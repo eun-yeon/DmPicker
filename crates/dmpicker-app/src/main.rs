@@ -380,6 +380,7 @@ fn scan_status(s: driver::ScanStage, hk: &str) -> String {
         driver::ScanStage::Reading(_) => format!("곡 목록 인식 중 {}%", (s.fill() * 100.0) as u32),
         driver::ScanStage::FindingEnd => "목록 끝 확인 중".to_string(),
         driver::ScanStage::Rechecking(done, of) => format!("다시 확인 중 {done}/{of}"),
+        driver::ScanStage::Checking(done, of) => format!("새 곡 자리 확인 중 {done}/{of}"),
     };
     format!("{head}\n만지면 혼나요! 멈추려면 {hk}")
 }
@@ -389,15 +390,21 @@ fn on_scan(a: &mut App) {
     let (stale, hk) = (a.stale.clone(), a.popup.hotkey.label());
     a.toast.show(&scan_status(driver::ScanStage::Reading(0.0), &hk), Badge::Progress(0.0), None);
     spawn_job(a, move |cancel, say| {
-        let r = driver::run_scan(&ctx, cancel, |s| say(&scan_status(s, &hk), Badge::Progress(s.fill()), None));
+        // 화면과 안 맞던 목록은 자리 몇 군데만 봐선 못 고침
+        let whole = stale.load(Ordering::Relaxed);
+        let r = driver::run_scan(&ctx, whole, cancel, |s| say(&scan_status(s, &hk), Badge::Progress(s.fill()), None));
         match r {
-            driver::JobResult::Scanned { entries, unknown, secs } => {
+            driver::JobResult::Scanned { entries, unknown, secs, added } => {
                 stale.store(false, Ordering::Relaxed);
                 let extra = if unknown > 0 { format!(" (확인 못 한 곡 {unknown}곡)") } else { String::new() };
-                say(&format!("인식 완료!\n총 {entries}곡, {secs:.0}초 걸렸어요{extra}"), Badge::Done, Some(3.0));
+                let found = match added {
+                    Some(n) => format!("새 곡 {n}곡을 찾았어요"),
+                    None => format!("총 {entries}곡"),
+                };
+                say(&format!("인식 완료!\n{found}, {secs:.0}초 걸렸어요{extra}"), Badge::Done, Some(3.0));
             }
             driver::JobResult::Touched(why) => say(&format!("만지지 말랬잖아요!\n{why}"), Badge::Failed, Some(4.0)),
-            driver::JobResult::Cancelled => say("인식을 취소했어요\n저장된 목록은 그대로예요", Badge::None, Some(3.0)),
+            driver::JobResult::Cancelled => say("인식을 취소했어요\n저장된 목록은 그대로예요", Badge::Failed, Some(3.0)),
             driver::JobResult::Failed(e) => say(&format!("인식을 멈췄어요\n{e}"), Badge::Failed, Some(5.0)),
             _ => {}
         }

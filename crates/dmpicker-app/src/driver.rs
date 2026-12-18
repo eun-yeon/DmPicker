@@ -40,6 +40,7 @@ pub struct LEntry {
     pub feat: Vec<i8>, // 게임 화면 재킷 특징, 양자화함
 }
 
+#[derive(Clone)]
 pub struct Learned {
     pub kind: ScreenKind,
     pub entries: Vec<LEntry>,
@@ -224,7 +225,8 @@ impl PendingLearned {
                     e.id = None;
                 }
             }
-            if e.id.is_none() && !e.random && !e.locked {
+            // LOCKED 칸도 다시 봄, 지나가며 흐리게 읽힌 줄이 회색으로 잘못 잡혔을 수 있음 (이름이 붙었어도)
+            if (e.id.is_none() && !e.random) || e.locked {
                 changed.insert(i);
             }
         }
@@ -330,6 +332,23 @@ impl Learned {
         true
     }
 
+    /// 흐려짐이 끝난 멈춘 화면의 줄 `row`로 온라인 목록 칸 `i`의 LOCKED 여부를 다시 정하고 그 결과를 돌려줌
+    /// 회색 줄이면 LOCKED 곡 (보유 팩의 안 푼 히든곡), 아니면 LOCKED가 아님
+    /// 지나가며 읽을 땐 줄이 흐려지는 중이라 회색인 줄이 회색으로 안 잡히거나, 색이 있는 줄이 회색으로 잡히기도 함
+    /// 틀리면 LOCKED 곡이 모르는 곡으로 프리스타일 목록에 들어가거나, 가진 곡이 프리스타일 목록에서 빠짐
+    fn relock(&mut self, i: usize, row: &RowRead, refs: &RefSet) -> bool {
+        let e = &mut self.entries[i];
+        if self.kind != ScreenKind::OnlineList || e.random {
+            return e.locked;
+        }
+        let grey = greyed(row, refs);
+        if grey != e.locked {
+            diagnostic!("recheck {i}: {}", if grey { "LOCKED" } else { "not LOCKED" });
+            e.locked = grey;
+        }
+        grey
+    }
+
     /// 회색으로 읽혀 LOCKED로 본 칸이 원래 회색 재킷인 곡이면 LOCKED가 아님
     fn unlock_grey_art(&mut self, refs: &RefSet) {
         for e in &mut self.entries {
@@ -341,10 +360,14 @@ impl Learned {
 
     /// `song`이 목록엔 없지만 모르는 칸 중 하나일 수 있음
     pub fn might_hold(&self, song: u32, titles: &HashMap<u32, String>) -> bool {
+        // 목록에 이미 있는 곡은 아님, 범위가 양 끝을 포함해서 옆 칸의 LOCKED 곡이 걸림
+        if self.index_of(song).is_some() {
+            return false;
+        }
         let Some(t) = titles.get(&song) else { return false };
         (0..self.entries.len()).any(|i| {
             let e = &self.entries[i];
-            e.id.is_none() && !e.random && self.bounds(i, titles).is_some_and(|b| b.fits(t))
+            e.id.is_none() && !e.random && !e.locked && self.bounds(i, titles).is_some_and(|b| b.fits(t))
         })
     }
 }
@@ -579,22 +602,72 @@ fn locate(m: &[Vec<bool>]) -> (Option<usize>, usize) {
     ((best.1 >= 8 && best.1 >= second + 3).then_some(best.0), best.1)
 }
 
+/// 목록에 없는 줄이 낀 화면에서의 커서 자리, 없는 곡 자리를 볼 때만 씀
+/// 선택 줄에서 위아래로 목록 칸을 차례로 맞춰 가고 안 맞는 줄은 낀 줄로 침
+/// 선택 줄이 낀 줄이면 위로 가장 가까운 목록 칸 (사이에 낀 줄이 더 있을 수 있음), [`locate`]처럼 확실할 때만
+/// 새 곡 여러 개가 붙어 있으면 한쪽은 거의 다 낀 줄이라, 선택 줄 위나 아래 다섯 줄이 전부 맞아도 받음
+fn locate_with_extra(m: &[Vec<bool>]) -> Option<usize> {
+    let n = m[0].len();
+    if n < m.len() {
+        return None;
+    }
+    // 선택 줄 위쪽은 `up` 칸부터 거꾸로, 아래쪽은 `down` 칸부터 차례로 맞는 줄 수
+    let fit = |up: usize, down: usize| {
+        let (mut above, mut below, mut hits) = (up, down, [0usize; 2]);
+        for k in (0..SEL_ROW).rev() {
+            if m[k][above] {
+                hits[0] += 1;
+                above = (above + n - 1) % n;
+            }
+        }
+        for row in &m[SEL_ROW + 1..] {
+            if row[below] {
+                hits[1] += 1;
+                below = (below + 1) % n;
+            }
+        }
+        hits
+    };
+    // (칸, 맞는 줄 수, 한쪽이 전부 맞음)
+    let mut best = (0usize, 0usize, false);
+    let mut second = 0usize;
+    // 선택 줄이 목록의 어느 칸으로 읽히면 낀 줄이 아님, 그 칸에서만 셈
+    let listed = m[SEL_ROW].iter().any(|&hit| hit);
+    for c in 0..n {
+        let on = m[SEL_ROW][c];
+        if !on && listed {
+            continue;
+        }
+        let [above, below] = if on { fit((c + n - 1) % n, (c + 1) % n) } else { fit(c, (c + 1) % n) };
+        let agree = usize::from(on) + above + below;
+        if agree > best.1 {
+            second = best.1;
+            best = (c, agree, above == SEL_ROW || below == NROWS - 1 - SEL_ROW);
+        } else if agree > second {
+            second = agree;
+        }
+    }
+    // 한쪽이 전부 맞은 자리는 줄이 이어져 있어서 그 자체로 확실함, 한 줄 건너 맞춘 다른 자리가 4줄까지 나옴
+    (if best.2 { best.1 > second } else { best.1 >= 7 && best.1 >= second + 3 }).then_some(best.0)
+}
+
 /// 화면 창이 저장 목록(제목 순서를 따름) 안에 자리가 있음
 fn placed(rows: &[RowRead; NROWS], learned: &Learned) -> bool {
     locate(&match_table(rows, learned)).0.is_some()
 }
 
 /// `a` 바로 다음의 `b`가 제목 순서상 거꾸로 감
-/// 한자와 기호는 순서가 따로 있어서 그룹으로만 비교함
+/// 한자·기호·숫자는 순서가 따로 있어서 그룹으로만 비교함
 fn goes_back((ga, a): &OrderKey, (gb, b): &OrderKey) -> bool {
     use dmpicker_nav::Group;
     if ga != gb { gb < ga } else { matches!(ga, Group::Letter(_) | Group::Hangul) && b < a }
 }
 
 /// 온라인의 LOCKED 곡처럼 재킷이 회색으로 보이는 줄, 컬러 재킷인 곡이 회색으로 잘려 나온 경우
-/// 원래 회색인 재킷도 있음
+/// 원래 회색인 재킷도 있음, 그 곡으로 잘 읽혔을 때만 그렇게 봄
+/// LOCKED 줄은 어느 곡으로도 흐릿하게 읽혀서(0.4 아래) 1순위가 우연히 회색 재킷 곡일 수 있음
 fn greyed(row: &RowRead, refs: &RefSet) -> bool {
-    row.is_greyscale && !row.top_id().is_some_and(|id| refs.grey_art(id))
+    row.is_greyscale && !row.top().is_some_and(|c| c.score >= GOOD_READ && refs.grey_art(c.id))
 }
 
 /// 온라인 화면에 목록에 없는 LOCKED 곡이 보임 (프리스타일 목록으로는 알 수 없는 안 푼 히든곡)
@@ -658,9 +731,19 @@ pub struct LiveIo<'a> {
     pub mode_seen: Option<u8>,
     /// 지난 확인 뒤로 누른 키 수와 누른 시간, 실패 기록용
     keys: (u32, u32),
+    /// 목록에 없는 줄이 낀 화면도 자리로 침 ([`locate_with_extra`])
+    extra: bool,
+    /// 마지막으로 자리를 읽은 창
+    last: Option<[RowRead; NROWS]>,
 }
 
 impl LiveIo<'_> {
+    /// 커서 자리와 맞는 줄 수, `extra`면 목록에 없는 줄이 낀 화면도 자리로 침
+    fn place(&self, m: &[Vec<bool>]) -> (Option<usize>, usize) {
+        let (pos, agree) = locate(m);
+        (pos.or_else(|| self.extra.then(|| locate_with_extra(m)).flatten()), agree)
+    }
+
     /// 멈춘 목록의 11줄, 줄이 멈춘 자리 격자에 붙은 연속 두 프레임이 같은 위치로 읽혀야 함
     /// 스크롤 중에도 줄을 지날 때마다 격자에 잠깐 붙어서 한 프레임으로는 못 믿음
     fn still_rows(&mut self) -> Result<Option<[RowRead; NROWS]>, Abort> {
@@ -684,7 +767,7 @@ impl LiveIo<'_> {
             match info.list.filter(|g| info.at_rest && g.on_grid()) {
                 Some(g) => {
                     let rows = read_window(&img, &g, self.refs);
-                    let pos = locate(&match_table(&rows, self.learned)).0;
+                    let pos = self.place(&match_table(&rows, self.learned)).0;
                     if prev == Some(pos) {
                         // 이동 중에 열렸으면 (감시가 못 잡은 Enter) 더 보내지 않음
                         if room::chat_open_at(&img, &g) {
@@ -729,7 +812,7 @@ impl GameIo for LiveIo<'_> {
             },
         };
         let m = match_table(&rows, self.learned);
-        let (pos, agree) = locate(&m);
+        let (pos, agree) = self.place(&m);
         let (keys, hold) = std::mem::take(&mut self.keys);
         diagnostic!("nav: {keys} keys at {hold} ms, then at {pos:?}");
         if self.learned.kind == ScreenKind::OnlineList && agree < rows.len() {
@@ -738,6 +821,7 @@ impl GameIo for LiveIo<'_> {
                 return Err(Abort::ListChanged);
             }
         }
+        self.last = Some(rows);
         Ok(match pos {
             Some(p) => Observation::At(p),
             None => Observation::Unknown,
@@ -859,6 +943,8 @@ pub enum ScanStage {
     FindingEnd,
     /// 읽고도 불확실한 칸을 다시 보는 중: 끝낸 수, 전체 수
     Rechecking(usize, usize),
+    /// 저장 목록에 없는 곡이 들어갈 자리만 보는 중: 끝낸 수, 전체 수
+    Checking(usize, usize),
 }
 
 /// 끝을 찾기 전 링의 최대 채움, 100 %는 다 읽었을 때만
@@ -872,6 +958,7 @@ impl ScanStage {
             ScanStage::Reading(p) => p.clamp(0.0, 1.0),
             ScanStage::FindingEnd => FINDING_FILL,
             ScanStage::Rechecking(..) => 1.0,
+            ScanStage::Checking(done, of) => done as f32 / of.max(1) as f32,
         }
     }
 }
@@ -1439,7 +1526,8 @@ pub enum JobResult {
     /// 저장 목록으로 곡에 못 감, 화면이 목록과 끝내 안 맞았거나 이동이 도착하지 못함
     /// 안 맞는 경우는 다른 계정이거나 인식 뒤 곡을 사거나 풀었을 때
     ListMismatch,
-    Scanned { entries: usize, unknown: usize, secs: f32 },
+    /// `added`는 자리만 봐서 끝낸 인식에서 새로 알게 된 곡 수, 목록을 다 읽었으면 `None`
+    Scanned { entries: usize, unknown: usize, secs: f32, added: Option<usize> },
     /// 사용자가 뭔가 건드려서 작업이 멈춤 (이유 문구)
     Touched(&'static str),
     Cancelled,
@@ -1499,7 +1587,7 @@ pub fn ensure_both(store: &Path, title_of: &dyn Fn(u32) -> String) {
 pub fn searchable(store: &Path, k: ScreenKind, titles: &HashMap<u32, String>) -> Option<HashSet<u32>> {
     let l = Learned::load(store, k)?;
     let mut ids: HashSet<u32> = l.entries.iter().filter(|e| !e.locked).filter_map(|e| e.id).collect();
-    if l.entries.iter().any(|e| e.id.is_none() && !e.random) {
+    if l.entries.iter().any(|e| e.id.is_none() && !e.random && !e.locked) {
         let maybe: Vec<u32> = titles.keys().copied().filter(|id| !ids.contains(id) && l.might_hold(*id, titles)).collect();
         ids.extend(maybe);
     }
@@ -1578,14 +1666,105 @@ fn tab_frame(screen: &Screen, geom: &ListGeom, cancel: &AtomicBool) -> Result<dm
     Err(Stop::Failed(TAB_ASK.into()))
 }
 
+/// 탭 이름 그림 둘을 같은 탭으로 봄 ([`tabs::current_label`])
+/// 지금 탭 이름은 불투명한 상자에 그려져서 같은 탭이면 다시 찍어도 사실상 같은 그림(1.000)
+/// 숫자만 다른 이름끼리는 0.988까지 닮아서 그보다 높게 잡음
+const TAB_SAME: f32 = 0.995;
+const TAB_MAGIC: &[u8; 8] = b"PICKTAB2";
+/// 모드마다 기억해 두는 수, 탭은 30개 남짓
+const TAB_KEEP: usize = 64;
+/// 기억할 만한 가장 먼 거리, ALL TRACK이 오른쪽에 안 보이는 가장 먼 탭이 27칸 (탭 33개에서 보이는 5개를 뺌)
+/// 보낸 키 수로 세기 때문에 한 바퀴를 넘게 돈 거리가 나올 수 있고 그건 이보다 큼 (온라인 방은 탭 27개)
+const TAB_FAR: usize = 27;
+
+/// 가 본 탭의 이름 그림과 거기서 ALL TRACK까지 왼쪽으로 간 칸 수
+/// 화면엔 지금 탭 오른쪽 이름만 보여서 ALL TRACK이 왼쪽에 있으면 몇 칸인지 모름
+/// 기억은 지름길일 뿐이고 도착은 늘 화면의 ALL TRACK 글자로 확인함
+#[derive(Default)]
+struct TabMemo {
+    tabs: Vec<(ScreenKind, usize, Vec<f32>)>,
+}
+
+impl TabMemo {
+    fn path(dir: &Path) -> PathBuf {
+        dir.join("tabs.bin")
+    }
+
+    /// 못 읽으면 빈 기억, 다시 배우면 됨
+    fn load(dir: &Path) -> Self {
+        let read = || {
+            let b = std::fs::read(Self::path(dir)).ok()?;
+            let mut rest = b.strip_prefix(TAB_MAGIC)?;
+            let mut tabs = Vec::new();
+            while !rest.is_empty() {
+                let (head, more) = rest.split_at_checked(6)?;
+                let len = u32::from_le_bytes(head[2..].try_into().ok()?) as usize;
+                let (label, more) = more.split_at_checked(len.checked_mul(4)?)?;
+                let kind = if head[0] == 1 { ScreenKind::OnlineList } else { ScreenKind::FreestyleList };
+                let left = head[1] as usize;
+                if (1..=TAB_FAR).contains(&left) {
+                    tabs.push((kind, left, label.chunks_exact(4).map(|c| f32::from_le_bytes(c.try_into().unwrap())).collect()));
+                }
+                rest = more;
+            }
+            Some(TabMemo { tabs })
+        };
+        read().unwrap_or_default()
+    }
+
+    fn save(&self, dir: &Path) -> std::io::Result<()> {
+        let mut b = TAB_MAGIC.to_vec();
+        for (kind, left, label) in &self.tabs {
+            b.push(u8::from(*kind == ScreenKind::OnlineList));
+            b.push(*left as u8);
+            b.extend_from_slice(&(label.len() as u32).to_le_bytes());
+            b.extend(label.iter().flat_map(|v| v.to_le_bytes()));
+        }
+        crate::sys::save_file(&Self::path(dir), &b)
+    }
+
+    fn alike(a: &[f32], b: &[f32]) -> f32 {
+        if a.len() == b.len() { features::dot(a, b) } else { 0.0 }
+    }
+
+    /// 이 탭에서 ALL TRACK까지 왼쪽으로 갈 칸 수, 가장 닮은 그림의 것
+    fn left(&self, kind: ScreenKind, label: &[f32]) -> Option<usize> {
+        let known = self.tabs.iter().filter(|t| t.0 == kind).map(|t| (Self::alike(&t.2, label), t.1));
+        known.filter(|&(same, _)| same >= TAB_SAME).max_by(|a, b| a.0.total_cmp(&b.0)).map(|(_, left)| left)
+    }
+
+    /// `label` 탭에서 ALL TRACK이 왼쪽 `left`칸이었음, 같은 탭의 다른 기억은 지움
+    /// 기억이 바뀌었는지 돌려줌
+    fn learn(&mut self, kind: ScreenKind, label: &[f32], left: usize) -> bool {
+        if !(1..=TAB_FAR).contains(&left) || self.left(kind, label) == Some(left) {
+            return false;
+        }
+        self.forget(kind, label);
+        self.tabs.push((kind, left, label.to_vec()));
+        // 오래된 것부터 버림
+        while self.tabs.iter().filter(|t| t.0 == kind).count() > TAB_KEEP {
+            let old = self.tabs.iter().position(|t| t.0 == kind).unwrap();
+            self.tabs.remove(old);
+        }
+        true
+    }
+
+    /// 이 탭의 기억을 버림, 기억한 만큼 갔는데 ALL TRACK이 아니었을 때
+    fn forget(&mut self, kind: ScreenKind, label: &[f32]) {
+        self.tabs.retain(|(k, _, l)| !(*k == kind && Self::alike(l, label) >= TAB_SAME));
+    }
+}
+
 /// 저장 목록은 ALL TRACK 기준이라 ALL TRACK이 현재 탭이 될 때까지 탭을 바꿈
 /// 아는 건 탭 이름뿐 (탭 순서와 개수는 DLC 팩에 따라 바뀜)
-/// 탭 줄에서 `k`칸 오른쪽에 보이면 RShift `k`번, 아니면 탭 줄에 보이는 수 이하씩 LShift
-/// 그래야 지나쳐도 다시 보임, ALL TRACK에서 멈춘 목록을 돌려줌
+/// 탭 줄에서 `k`칸 오른쪽에 보이면 RShift `k`번
+/// 안 보이면 왼쪽에 있는 것, 전에 가 본 탭이면 기억해 둔 칸 수만큼 LShift ([`TabMemo`])
+/// 처음 보는 탭이거나 기억이 틀렸으면 탭 줄에 보이는 수 이하씩 LShift, 그래야 지나쳐도 다시 보임
+/// ALL TRACK에서 멈춘 목록을 돌려줌
 ///
 /// 빈 탭(아무것도 없는 FAVORITE)은 잴 목록이 없어서 레이아웃상 탭 줄 자리를 읽음
 /// 거기서 ALL TRACK이 보여야만(선곡 화면이라는 증거) 키를 누름
-fn goto_all_track(screen: &Screen, cancel: &AtomicBool, hands: &HandsOff) -> Result<(dmpicker_engine::Rgb, ListGeom), Stop> {
+fn goto_all_track(screen: &Screen, store: &Path, cancel: &AtomicBool, hands: &HandsOff) -> Result<(dmpicker_engine::Rgb, ListGeom), Stop> {
     let not_here = || Stop::Failed(NOT_HERE.into());
     let settled = || screen.settled(cancel, Duration::from_secs(3))?.ok_or_else(not_here);
     let press = |key: EKey, n: usize| {
@@ -1623,24 +1802,91 @@ fn goto_all_track(screen: &Screen, cancel: &AtomicBool, hands: &HandsOff) -> Res
             }
         },
     };
-    let burst = tabs::strip_slots(layout_kind(&geom));
+    let kind = layout_kind(&geom);
+    let burst = tabs::strip_slots(kind);
+    let mut memo = TabMemo::load(store);
+    let keep = |memo: &TabMemo| {
+        if let Err(e) = memo.save(store) {
+            diagnostic!("tabs: not saved ({e})");
+        }
+    };
+    // 멈춰서 본 탭마다 이름 그림과 그때까지 왼쪽으로 간 칸 수 (오른쪽으로 간 건 뺌)
+    // 보낸 키 수라서 입력이 씹히면 실제보다 큼, 그렇게 배운 거리는 다음에 써 보고 틀리면 버림
+    let mut seen: Vec<(Vec<f32>, i64)> = Vec::new();
+    let mut gone = 0i64;
+    // 방금 기억한 거리로 떠난 탭
+    let mut trusted: Option<Vec<f32>> = None;
+    // 기억이 한 번 틀렸으면 이 작업에선 기억을 안 쓰고 새로 배우지도 않음 (어디서 어긋났는지 모름)
+    let mut sound = true;
     // 탭 수보다 많이 뒤로 갔으면 인식을 못 하는 것
     let mut back = 0;
+    // ALL TRACK에 온 줄 알았는데 멈춘 화면이 아니었던 횟수
+    let mut slips = 0;
     for round in 0.. {
         if round > 0 {
             img = tab_frame(screen, &geom, cancel)?;
         }
-        let (key, n) = match tabs::all_track_offset(&img, &geom, burst) {
-            Some(0) if round == 0 => return Ok((img, geom)),
-            Some(0) => return settled(), // 탭을 바꾸면 목록이 처음으로 돌아감
-            // 첫 장은 탭이 바뀌는 중일 수 있음, 키를 누르기 전에 탭 이름이 멈춘 프레임으로 다시 봄
-            _ if round == 0 => continue,
-            Some(k) if round < 50 => (EKey::RShift, k),
-            None if back < 48 => (EKey::LShift, burst),
+        let here = tabs::all_track_offset(&img, &geom, burst);
+        if here == Some(0) {
+            if round == 0 {
+                return Ok((img, geom));
+            }
+            // 탭을 바꾸면 목록이 처음으로 돌아감
+            // 그걸 기다리는 사이 늦게 먹은 입력으로 탭이 또 넘어갔을 수 있어서 멈춘 화면에서 다시 확인함
+            let frame = screen.settled(cancel, Duration::from_secs(3))?;
+            if !frame.as_ref().is_some_and(|f| tabs::all_track_offset(&f.0, &f.1, burst) == Some(0)) {
+                diagnostic!("tabs: left ALL TRACK while the list settled");
+                hands.check()?;
+                slips += 1;
+                if slips > 3 {
+                    break;
+                }
+                sound = false;
+                // 목록이 없으면 빈 탭으로 넘어간 것, 시작할 때처럼 ALL TRACK이 보이는 만큼 돌아감
+                if frame.is_none() {
+                    let k = nominal(&screen.grab()?).ok_or_else(not_here)?;
+                    press(EKey::RShift, k)?;
+                }
+                continue;
+            }
+            let Some(frame) = frame else { break };
+            // 지나온 탭마다 여기까지 왼쪽으로 몇 칸이었는지 기억함, 사용자가 탭을 옮긴 게 섞였으면 안 됨
+            hands.check()?;
+            if sound && seen.iter().filter(|(label, at)| memo.learn(kind, label, (gone - at).max(0) as usize)).count() > 0 {
+                keep(&memo);
+            }
+            return Ok(frame);
+        }
+        // 첫 장은 탭이 바뀌는 중일 수 있음, 키를 누르기 전에 탭 이름이 멈춘 프레임으로 다시 봄
+        if round == 0 {
+            continue;
+        }
+        // 기억한 만큼 갔는데 ALL TRACK이 오른쪽에도 안 보이면 그 기억이 틀린 것 (입력이 씹힌 채 배웠거나 탭이 바뀜)
+        // 그 기억을 버리고 탭 줄에 보이는 수만큼씩 가며 처음부터 찾음
+        if let Some(from) = trusted.take().filter(|_| here.is_none()) {
+            hands.check()?;
+            diagnostic!("tabs: the remembered distance did not lead to ALL TRACK, forgotten");
+            memo.forget(kind, &from);
+            keep(&memo);
+            (sound, back) = (false, 0);
+        }
+        let label = tabs::current_label(&img, &geom).filter(|_| sound);
+        seen.extend(label.clone().map(|l| (l, gone)));
+        let known = label.as_ref().and_then(|l| memo.left(kind, l));
+        let (key, n) = match (here, known) {
+            (Some(k), _) if round < 50 => (EKey::RShift, k),
+            (None, Some(far)) if back < 48 => {
+                trusted = label;
+                (EKey::LShift, far)
+            }
+            (None, None) if back < 48 => (EKey::LShift, burst),
             _ => break,
         };
         if key == EKey::LShift {
             back += n;
+            gone += n as i64;
+        } else {
+            gone -= n as i64;
         }
         press(key, n)?;
     }
@@ -1810,11 +2056,13 @@ fn navigator(model: &ListModel) -> Navigator {
 /// 인식에서 확정 못 한 칸은 지나가며 잘못 읽은 경우가 많아서 하나씩 가서 화면 가운데에 멈춘 채로 다시 읽음
 /// 취소, 포커스 잃음, 키·마우스 입력이 있으면 이유와 함께 멈춤 (그러면 목록 저장 안 함)
 /// 못 가는 칸은 건너뜀, `progress`에는 끝낸 칸 수가 들어감
+/// `extra`면 목록에 없는 줄이 낀 화면에서도 자리를 잡음 (목록에 아직 안 넣은 새 곡이 있을 때)
 fn recheck(
     screen: &Screen,
     ctx: &Ctx,
     l: &mut Learned,
     which: &[usize],
+    extra: bool,
     cancel: &AtomicBool,
     hands: &HandsOff,
     mut progress: impl FnMut(usize),
@@ -1842,6 +2090,8 @@ fn recheck(
             geom: None,
             mode_seen: None,
             keys: (0, 0),
+            extra,
+            last: None,
         };
         match nav.navigate(&mut io, i) {
             Ok(_) => {}
@@ -1864,12 +2114,44 @@ fn recheck(
             }
         };
         hands.check()?; // 프레임을 찍는 동안 안 건드렸음
+        // 화면이 칸 `i`에 서 있는지, 늦게 먹은 입력으로 옆 줄에 가 있으면 그 줄을 이 칸으로 읽게 됨
+        // 11줄이 목록의 그 자리와 맞으면 됨 (선택 줄이 모르는 칸이어도 나머지 줄로 자리가 정해짐)
+        // 목록에 아직 없는 새 곡이 끼어 있으면 그렇게는 안 맞아서, 바로 위아래 줄이 앞뒤 칸이고
+        // 선택 줄이 이 칸의 저장 재킷과 같을 때만 받음 (옆의 새 곡 위에 서 있을 수 있음)
+        let on_it = |l: &Learned, img: &dmpicker_engine::Rgb, geom: &ListGeom| {
+            let (n, rows) = (l.entries.len(), read_window(img, geom, &ctx.refs));
+            let around = || row_matches(&rows[SEL_ROW - 1], &l.entries[(i + n - 1) % n]) && row_matches(&rows[SEL_ROW + 1], &l.entries[(i + 1) % n]);
+            // 이 칸의 저장 재킷이 선택 줄보다 위아래 두 줄 안의 다른 줄과 훨씬 더 닮았으면 어긋나 서 있는 것
+            // 화면에 곡이 빠지고 들어와 있으면 11줄로는 맞는 것처럼 보임 (세 줄까지 달라도 자리로 침)
+            let shifted = || {
+                let like = |k: usize| qdot(&rows[k].feature, &l.entries[i].feat);
+                let near = [SEL_ROW - 2, SEL_ROW - 1, SEL_ROW + 1, SEL_ROW + 2].map(like).into_iter().fold(f32::MIN, f32::max);
+                near - like(SEL_ROW) >= LEAD
+            };
+            let placed = locate(&match_table(&rows, l)).0 == Some(i);
+            if extra { !shifted() && (placed || (around() && row_matches(&rows[SEL_ROW], &l.entries[i]))) } else { placed }
+        };
         let row = dmpicker_engine::read::read_row(&img, &geom, &ctx.refs, dmpicker_engine::SEL_ROW);
-        if l.reread(i, &row, &ctx.titles) {
+        let first = on_it(l, &img, &geom);
+        let was = l.entries[i].clone();
+        let mut named = first && l.reread(i, &row, &ctx.titles);
+        // 첫 화면에서 확실하게 읽힌 이름(또는 RANDOM)은 나중 화면의 더 약한 읽기로 안 바꿈
+        // 확실하지 않게 붙은 이름은 흐려짐이 끝난 화면에서 한 번 더 읽음 (닮은 재킷의 다른 곡일 수 있음)
+        let firm = named && (l.entries[i].random || (row.sure && row.top_id() == l.entries[i].id));
+        // 온라인 목록의 LOCKED 여부는 흐려짐이 끝난 화면으로 정함, 이미 LOCKED인 칸도 다시 봄
+        if firm && !l.entries[i].locked {
             continue;
         }
         // 커서가 막 도착했을 땐 줄이 아직 바뀌는 중일 수 있음, 흐려짐이 끝나면 한 번 더
-        diagnostic!("recheck {i}: not confirmed, {}; reading again", l.unconfirmed(i, &row, &ctx.titles));
+        if first && !named {
+            diagnostic!("recheck {i}: not confirmed, {}; reading again", l.unconfirmed(i, &row, &ctx.titles));
+        }
+        // 확실하지 않게 붙인 이름은 버리고 원래 칸에서 다시 읽음, 다음 화면을 못 얻어도 그 이름이 남지 않게 여기서 되돌림
+        // 원래 이름에서 다시 시작해야 다음 화면에 원래 곡이 확실히 읽혔을 때 그대로 남음
+        if !firm {
+            l.entries[i] = was;
+            named = false;
+        }
         if let Some(wait) = pressed.and_then(|t| FADE.checked_sub(t.elapsed())) {
             std::thread::sleep(wait);
         }
@@ -1878,8 +2160,16 @@ fn recheck(
             continue;
         };
         hands.check()?;
+        if !on_it(l, &img, &geom) {
+            diagnostic!("recheck {i}: the screen is not at this entry");
+            continue;
+        }
         let row = dmpicker_engine::read::read_row(&img, &geom, &ctx.refs, dmpicker_engine::SEL_ROW);
-        if !l.reread(i, &row, &ctx.titles) {
+        if !firm {
+            named = l.reread(i, &row, &ctx.titles);
+        }
+        let locked = l.relock(i, &row, &ctx.refs);
+        if !named && !locked {
             diagnostic!("recheck {i}: not confirmed when read again, {}", l.unconfirmed(i, &row, &ctx.titles));
         }
     }
@@ -1887,6 +2177,429 @@ fn recheck(
         progress(which.len());
     }
     Ok(())
+}
+
+// ------------------------------------------------------------------ 없는 곡 자리만 보기
+
+/// 저장 목록에 없는 곡이 들어갈 수 있는 구간, `lo` 칸과 `hi` 칸 사이
+/// 둘 다 제목 순서를 아는 칸이고, 목록이 순환이라 `hi`가 `lo`보다 앞일 수 있음
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Span {
+    lo: usize,
+    hi: usize,
+    songs: Vec<u32>,
+}
+
+/// 제목 순서를 아는 칸과 그 순서, RANDOM도 자리가 정해져 있음
+/// LOCKED 칸은 회색으로 보여서 기준으로 안 씀
+fn anchors(l: &Learned, titles: &HashMap<u32, String>) -> Vec<(usize, OrderKey)> {
+    l.entries
+        .iter()
+        .enumerate()
+        .filter_map(|(i, e)| {
+            if e.random {
+                return Some((i, (dmpicker_nav::Group::Random, Vec::new())));
+            }
+            if e.locked {
+                return None;
+            }
+            Some((i, order_key(titles.get(&e.id?)?)?))
+        })
+        .collect()
+}
+
+/// `missing` 곡마다 제목 순서로 들어갈 수 있는 구간, 겹치는 구간은 합침
+/// 한자·기호·숫자처럼 묶음 안 순서를 모르는 곡은 그 묶음 전체가 구간
+/// 저장 목록에 제목 순서가 거꾸로 간 곳이 있는 묶음도 마찬가지 (게임이 `order_key`와 다르게 놓는 제목이 있다는 뜻)
+/// 자리를 못 정하는 곡이 있으면 None
+fn spans(l: &Learned, missing: &[u32], titles: &HashMap<u32, String>) -> Option<Vec<Span>> {
+    use dmpicker_nav::Group;
+    let a = anchors(l, titles);
+    let n = a.len();
+    if n < 2 {
+        return None;
+    }
+    let odd: HashSet<Group> = (0..n).map(|j| (&a[j].1, &a[(j + 1) % n].1)).filter(|(x, y)| x.0 == y.0 && goes_back(x, y)).map(|(x, _)| x.0).collect();
+    let le = |x: &OrderKey, y: &OrderKey| if x.0 != y.0 { x.0 < y.0 } else { odd.contains(&x.0) || !goes_back(x, y) };
+    // 틈 `j`는 기준 칸 `j`와 그다음 기준 칸 사이, 목록이 끝나고 다시 시작하는 틈은 양쪽 어느 쪽에 맞아도 됨
+    let fits = |j: usize, k: &OrderKey| {
+        let (x, y) = (&a[j].1, &a[(j + 1) % n].1);
+        if y.0 < x.0 { le(x, k) || le(k, y) } else { le(x, k) && le(k, y) }
+    };
+    // 곡마다 맞는 틈을 다 덮는 가장 짧은 범위 (첫 틈, 틈 수)
+    let mut ranges: Vec<(usize, usize, u32)> = Vec::new();
+    for &id in missing {
+        let key = order_key(titles.get(&id)?)?;
+        let at: Vec<usize> = (0..n).filter(|&j| fits(j, &key)).collect();
+        let m = at.len();
+        let first = (0..m).max_by_key(|&i| (at[i] + n - at[(i + m - 1) % m]) % n)?;
+        ranges.push((at[first], (at[(first + m - 1) % m] + n - at[first]) % n + 1, id));
+    }
+    // 어느 범위에도 안 든 틈에서 끊어 한 줄로 펴고 겹치는 범위를 합침
+    let mut covered = vec![false; n];
+    for &(start, len, _) in &ranges {
+        (0..len).for_each(|d| covered[(start + d) % n] = true);
+    }
+    let cut = covered.iter().position(|c| !c)?;
+    ranges.iter_mut().for_each(|r| r.0 = (r.0 + n - cut) % n);
+    ranges.sort_unstable();
+    let mut out: Vec<(usize, usize, Vec<u32>)> = Vec::new();
+    for (start, len, id) in ranges {
+        match out.last_mut() {
+            Some((_, end, songs)) if start < *end => {
+                *end = (*end).max(start + len);
+                songs.push(id);
+            }
+            _ => out.push((start, start + len, vec![id])),
+        }
+    }
+    Some(out.into_iter().map(|(start, end, songs)| Span { lo: a[(start + cut) % n].0, hi: a[(end + cut) % n].0, songs }).collect())
+}
+
+/// 자리 하나를 보는 데 드는 시간과 목록 한 줄을 읽는 데 드는 시간 (초), 60자리 38초와 806줄 43초로 잼
+const SPOT_SECS: f32 = 0.65;
+const ROW_SECS: f32 = 0.053;
+/// 한 줄씩 내려가며 볼 때 한 줄에 드는 시간, 흐려짐이 끝나길 기다림
+const STEP_SECS: f32 = 0.45;
+/// 도착한 화면에서 선택 줄 아래로 보이는 줄 수
+const BELOW: usize = NROWS - 1 - SEL_ROW;
+
+/// 구간들을 보는 데 들 시간 어림, 도착한 화면에 다 안 들어오는 긴 구간은 한 줄씩 내려가야 함
+fn spans_secs(plan: &[Span], entries: usize) -> f32 {
+    plan.iter()
+        .map(|s| {
+            let dist = (s.hi + entries - s.lo) % entries;
+            SPOT_SECS + if dist + 1 > BELOW { dist as f32 * STEP_SECS } else { 0.0 }
+        })
+        .sum()
+}
+
+/// 자리만 보는 게 목록을 다 읽는 시간의 절반 안쪽일 때만 함
+/// 새 곡이 없으면 목록을 다 읽으러 넘어가서, 그 헛걸음이 길면 처음부터 다 읽는 것보다 훨씬 느림
+fn worth_spots(secs: f32, entries: usize) -> bool {
+    secs * 2.0 < entries as f32 * ROW_SECS
+}
+
+/// 구간을 한 줄씩 내려가며 본 선택 줄
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Found {
+    /// 목록의 다음 칸
+    Next,
+    /// 목록에 없던 곡
+    New(u32),
+    /// 방금 있던 칸 그대로 (입력이 씹힘)
+    Same,
+    Unclear,
+}
+
+/// 줄이 `songs` 중 하나로 읽힘, 그 곡보다 더 닮은 후보는 목록의 다른 칸 곡이어야 하고 (닮은 재킷)
+/// 목록에 없는 다른 곡(`rivals`, 다른 구간의 곡도)보다 확실히 앞서야 함
+fn new_song(row: &RowRead, l: &Learned, songs: &[u32], rivals: &[u32]) -> Option<Candidate> {
+    let best = *row.cands.iter().find(|c| songs.contains(&c.id))?;
+    let ahead = row.cands.iter().take_while(|c| c.id != best.id);
+    if ahead.clone().any(|c| c.id == RANDOM_ID || l.index_of(c.id).is_none()) {
+        return None;
+    }
+    let second = row.cands.iter().filter(|c| c.id != best.id && (songs.contains(&c.id) || rivals.contains(&c.id))).map(|c| c.score).fold(0.0, f32::max);
+    (best.score >= GOOD_READ && best.score - second >= dmpicker_engine::read::SURE_MARGIN).then_some(best)
+}
+
+/// 줄이 칸 `e`의 곡으로 읽힌 정도, 기준 재킷 점수와 저장해 둔 게임 화면 재킷과 닮은 정도 중 큰 쪽
+fn read_as(row: &RowRead, e: &LEntry) -> f32 {
+    if e.random {
+        return if row.is_random { 1.0 } else { 0.0 };
+    }
+    let by_id = e.id.and_then(|id| row.cands.iter().find(|c| c.id == id)).map_or(0.0, |c| c.score);
+    if e.feat.is_empty() { by_id } else { by_id.max(qdot(&row.feature, &e.feat)) }
+}
+
+/// 줄이 `songs` 중 어느 곡으로든 읽힌 정도
+fn read_as_any(row: &RowRead, songs: &[u32]) -> f32 {
+    row.cands.iter().filter(|c| songs.contains(&c.id)).map(|c| c.score).fold(0.0, f32::max)
+}
+
+/// 판정 하나가 받아들여지려면 다른 쪽으로 읽힌 정도보다 이만큼 앞서야 함
+const LEAD: f32 = dmpicker_engine::read::SURE_MARGIN;
+
+/// 줄이 `at` 칸 그대로임, 목록에 없는 곡 `rivals` 중 하나로 읽히는 것보다 확실히 앞서야 함 (닮은 재킷의 새 곡일 수 있음)
+fn on_entry(row: &RowRead, l: &Learned, at: usize, rivals: &[u32]) -> bool {
+    let e = &l.entries[at];
+    row_matches(row, e) && read_as(row, e) - read_as_any(row, rivals) >= LEAD
+}
+
+/// `at` 칸에서 Down을 한 번 누른 뒤의 선택 줄 `row`가 무엇인지
+/// `songs`는 이 구간에 들어올 수 있는 곡, `rivals`는 그 곡들을 포함해 목록에 없는 곡 전부
+/// 입력이 씹히면 `at` 칸 그대로임
+/// 다음 칸, 제자리, 없던 곡으로 읽힌 정도를 서로 견줘서 나머지 둘보다 확실히 앞서는 쪽만 받음
+fn judge(row: &RowRead, l: &Learned, at: usize, songs: &[u32], rivals: &[u32]) -> Found {
+    let (here, next) = (&l.entries[at], &l.entries[(at + 1) % l.entries.len()]);
+    let (as_here, as_next, as_new) = (read_as(row, here), read_as(row, next), read_as_any(row, rivals));
+    if let Some(c) = new_song(row, l, songs, rivals) {
+        if c.score - as_here.max(as_next) >= LEAD {
+            return Found::New(c.id);
+        }
+    }
+    if row_matches(row, next) && as_next - as_here.max(as_new) >= LEAD {
+        return Found::Next;
+    }
+    if row_matches(row, here) && as_here - as_next.max(as_new) >= LEAD {
+        return Found::Same;
+    }
+    Found::Unclear
+}
+
+/// 구간 하나를 본 결과: 넣은 곡 수, 넣은 뒤 `hi`의 칸 번호, 마지막에 멈춘 화면의 줄들,
+/// 그리고 `lo` 바로 위 줄과 `hi` 바로 아래 줄이 목록 그대로였는지
+type Walked = (usize, usize, [RowRead; NROWS], [bool; 2]);
+
+/// 구간 하나를 화면에서 확인함, `lo`로 가서 `hi`까지 보며 목록에 없던 곡을 끼워 넣음
+/// 화면이 예상과 다르면 None (목록은 넣다 만 상태일 수 있음)
+/// `first`는 지금 멈춰 있는 화면을 이미 읽은 줄들, 다시 안 찍고 씀
+/// `missing`은 목록에 없는 곡 전부, 구간 밖 자리에 그런 곡이 닮은 재킷으로 숨어 있는지 볼 때 견줌
+fn walk_span(
+    screen: &Screen,
+    ctx: &Ctx,
+    l: &mut Learned,
+    span: &Span,
+    missing: &[u32],
+    first: Option<[RowRead; NROWS]>,
+    cancel: &AtomicBool,
+    hands: &HandsOff,
+) -> Result<Option<Walked>, Stop> {
+    let model = match l.model(&|id| ctx.title(id)) {
+        Ok(m) => m,
+        Err(e) => {
+            diagnostic!("spots: no model ({e})");
+            return Ok(None);
+        }
+    };
+    let mut nav = navigator(&model);
+    let mut io = LiveIo { screen, refs: &ctx.refs, learned: l, cancel, hands, first, found: None, pressed: None, geom: None, mode_seen: None, keys: (0, 0), extra: true, last: None };
+    match nav.navigate(&mut io, span.lo) {
+        Ok(_) => {}
+        Err(NavError::Aborted(e @ (Abort::Cancelled | Abort::FocusLost | Abort::Touched | Abort::ChatOpen))) => return Err(e.into()),
+        Err(e) => {
+            diagnostic!("spots: entry {} not reached ({e})", span.lo);
+            return Ok(None);
+        }
+    }
+    // 도착을 확인한 화면 그대로 봄
+    let Some(mut rows) = io.last.take() else { return Ok(None) };
+    let n = l.entries.len();
+    let dist = (span.hi + n - span.lo) % n;
+    // 흐려짐이 끝난 뒤 멈춘 화면의 줄들
+    let look = || -> Result<Option<[RowRead; NROWS]>, Stop> {
+        std::thread::sleep(FADE);
+        let Some((img, geom)) = screen.settled(cancel, Duration::from_millis(1500))? else { return Ok(None) };
+        hands.check()?;
+        Ok(Some(read_window(&img, &geom, &ctx.refs)))
+    };
+    // 한 줄 움직인 뒤의 줄들, 막 도착한 줄은 흐려지는 중이라 끝난 뒤에 읽음
+    let step = |key: NKey| -> Result<Option<[RowRead; NROWS]>, Stop> {
+        if cancel.load(Ordering::Relaxed) {
+            return Err(Stop::Cancelled);
+        }
+        hands.check()?;
+        press_engine(screen.game, key, SAFE_MS, SAFE_MS)?;
+        look()
+    };
+    let mut rivals = missing.to_vec();
+    if !on_entry(&rows[SEL_ROW], l, span.lo, &rivals) {
+        // 목록에 없는 줄 위에 서 있음, 그 위에도 없는 줄이 더 있을 수 있어서 `lo`가 보일 때까지 올라감
+        let mut found = false;
+        for _ in 0..span.songs.len() + 2 {
+            let Some(up) = step(NKey::Up)? else { return Ok(None) };
+            rows = up;
+            if on_entry(&rows[SEL_ROW], l, span.lo, &rivals) {
+                found = true;
+                break;
+            }
+        }
+        if !found {
+            diagnostic!("spots: entry {} not seen above the cursor", span.lo);
+            return Ok(None);
+        }
+    }
+    // `lo` 바로 위 줄, 막 도착한 화면이면 흐려지는 중일 수 있어서 안 맞으면 한 번 더 봄
+    let above = |rows: &[RowRead; NROWS]| on_entry(&rows[SEL_ROW - 1], l, (span.lo + n - 1) % n, missing);
+    let mut before = above(&rows);
+    if !before {
+        let Some(again) = look()? else { return Ok(None) };
+        rows = again;
+        // 그사이 늦게 먹은 입력으로 다른 줄에 가 있으면 안 됨
+        if !on_entry(&rows[SEL_ROW], l, span.lo, missing) {
+            diagnostic!("spots: the cursor left entry {}", span.lo);
+            return Ok(None);
+        }
+        before = above(&rows);
+    }
+    // 아래로 `hi` 다음 칸까지 목록 그대로 보이면 사이에 낀 곡이 없음
+    if dist + 1 <= BELOW && (1..=dist + 1).all(|j| on_entry(&rows[SEL_ROW + j], l, (span.lo + j) % n, missing)) {
+        return Ok(Some((0, span.hi, rows, [before, true])));
+    }
+    let (mut at, mut hi) = (span.lo, span.hi);
+    let mut songs = span.songs.clone();
+    let (mut added, mut stuck) = (0, 0);
+    for _ in 0..dist + songs.len() + 4 {
+        let Some(mut rows) = step(NKey::Down)? else { return Ok(None) };
+        let row = &rows[SEL_ROW];
+        let found = judge(row, l, at, &songs, &rivals);
+        // 씹힌 줄 알았던 입력이 늦게 먹으면 두 줄을 내려가서 사이의 곡을 건너뜀, 바로 위 줄이 방금 있던 칸이어야 함
+        if matches!(found, Found::Next | Found::New(_)) && !on_entry(&rows[SEL_ROW - 1], l, at, &rivals) {
+            diagnostic!("spots: the row above is not entry {at}, moved more than one row");
+            return Ok(None);
+        }
+        match found {
+            Found::Next => {
+                at = (at + 1) % l.entries.len();
+                stuck = 0;
+                if at != hi {
+                    continue;
+                }
+                // `hi`와 그 위 다섯 줄이 고친 목록과 맞아야 함, 그리고 `hi` 바로 아래 줄
+                // 아래 줄이 안 맞으면 흐려짐이 끝난 뒤 한 번 더 보는데, 그 화면에서도 전부 다시 확인함
+                let n = l.entries.len();
+                let mut after = false;
+                for again in [false, true] {
+                    if again {
+                        let Some(later) = look()? else { return Ok(None) };
+                        rows = later;
+                    }
+                    if !(0..=SEL_ROW).all(|k| on_entry(&rows[k], l, (hi + n - SEL_ROW + k) % n, &rivals)) {
+                        diagnostic!("spots: the rows above entry {hi} do not fit the list");
+                        return Ok(None);
+                    }
+                    after = on_entry(&rows[SEL_ROW + 1], l, (hi + 1) % n, &rivals);
+                    if after {
+                        break;
+                    }
+                }
+                return Ok(Some((added, hi, rows, [before, after])));
+            }
+            Found::New(id) => {
+                diagnostic!("spots: {} after entry {at}", ctx.title(id));
+                l.entries.insert(at + 1, LEntry { id: Some(id), random: false, locked: false, feat: quant(&row.feature) });
+                if hi > at {
+                    hi += 1;
+                }
+                at += 1;
+                songs.retain(|&s| s != id);
+                rivals.retain(|&s| s != id);
+                added += 1;
+                stuck = 0;
+            }
+            Found::Same if stuck < 2 => stuck += 1,
+            _ => {
+                let read: Vec<String> = row.cands.iter().map(|c| format!("{} {:.3}", ctx.title(c.id), c.score)).collect();
+                diagnostic!("spots: after entry {at} the row is neither the next entry nor a missing song ({})", read.join(", "));
+                return Ok(None);
+            }
+        }
+    }
+    diagnostic!("spots: entry {hi} not seen below entry {}", span.lo);
+    Ok(None)
+}
+
+/// 저장 목록을 다 읽지 않고 고침: 모르던 칸을 다시 읽고, 곡 데이터엔 있는데 목록에 없는 곡의 자리만 봄
+/// 새로 알게 된 곡이 있으면 저장하고 그 결과를 돌려줌
+/// 없거나, 볼 자리가 너무 많거나, 화면이 목록과 다르면 None (목록을 다 읽어야 함)
+fn check_spots(
+    screen: &Screen,
+    ctx: &Ctx,
+    mut l: Learned,
+    t0: Instant,
+    cancel: &AtomicBool,
+    hands: &HandsOff,
+    progress: &mut impl FnMut(ScanStage),
+) -> Result<Option<JobResult>, Stop> {
+    let missing = |l: &Learned, seen: &HashSet<u32>| {
+        let have: HashSet<u32> = l.entries.iter().filter_map(|e| e.id).collect();
+        let mut ids: Vec<u32> = ctx.titles.keys().copied().filter(|id| ctx.refs.contains(*id) && !have.contains(id) && !seen.contains(id)).collect();
+        ids.sort_unstable();
+        ids
+    };
+    let unknown: Vec<usize> = (0..l.entries.len()).filter(|&i| l.entries[i].id.is_none() && !l.entries[i].random && !l.entries[i].locked).collect();
+    let mut seen = HashSet::new();
+    let Some(plan) = spans(&l, &missing(&l, &seen), &ctx.titles) else {
+        diagnostic!("spots: no place for a missing song");
+        return Ok(None);
+    };
+    let total = unknown.len() + plan.len();
+    let worth = worth_spots(unknown.len() as f32 * SPOT_SECS + spans_secs(&plan, l.entries.len()), l.entries.len());
+    let always = false;
+    let worth = worth || always;
+    diagnostic!("spots: {} unknown entries, {} spans for {} missing songs", unknown.len(), plan.len(), plan.iter().map(|s| s.songs.len()).sum::<usize>());
+    if total == 0 || !worth {
+        return Ok(None);
+    }
+    progress(ScanStage::Checking(0, total));
+    recheck(screen, ctx, &mut l, &unknown, true, cancel, hands, |done| progress(ScanStage::Checking(done, total)))?;
+    let named = unknown.iter().filter(|&&i| l.entries[i].id.is_some()).count();
+    // 곡을 넣으면 칸 번호가 밀려서 구간은 하나 볼 때마다 다시 구함
+    let (mut added, mut done) = (0, unknown.len());
+    let mut cur: Option<usize> = None;
+    let mut rows = None;
+    loop {
+        let Some(plan) = spans(&l, &missing(&l, &seen), &ctx.titles) else { return Ok(None) };
+        // 이미 본 구간에서 못 찾은 곡도 다른 자리에 있을 수 있어서 견줄 때는 다 넣음
+        let rest = missing(&l, &HashSet::new());
+        let n = l.entries.len();
+        // 곡을 넣으면 구간이 합쳐지거나 나뉘어서 남은 수를 다시 셈
+        let total = done + plan.len();
+        progress(ScanStage::Checking(done, total));
+        // 처음엔 앞 구간에서 가장 멀리 떨어진 구간부터, 그 뒤론 방금 본 곳에서 아래로 가장 가까운 구간
+        // 위쪽에 아직 안 본 구간이 바짝 붙어 있으면 그 구간의 새 곡이 화면 위쪽에 걸려서 확인이 어긋남
+        let pick = match cur {
+            Some(cur) => plan.iter().min_by_key(|s| (s.lo + n - cur) % n),
+            None => plan.iter().max_by_key(|s| plan.iter().map(|t| (s.lo + n - t.hi) % n).min().unwrap_or(0)),
+        };
+        let Some(span) = pick.cloned() else { break };
+        // 모르던 칸의 이름을 알고 나면 구간이 훨씬 길어질 수 있음
+        if !always && !worth_spots(spans_secs(&plan, n), n) {
+            diagnostic!("spots: the places left take too long");
+            return Ok(None);
+        }
+        let at = Instant::now();
+        let Some((new, hi, last, [before, after])) = walk_span(screen, ctx, &mut l, &span, &rest, rows.take(), cancel, hands)? else { return Ok(None) };
+        rows = Some(last);
+        // 구간 바로 밖에 목록에 없는 줄이 있으면 그쪽으로 이어지는 구간의 곡이어야 함
+        // 아니면 제목 순서로 계산한 자리가 아닌 곳에 곡이 있는 것 (게임이 다르게 놓는 제목, 다른 계정의 목록)
+        if (!before && !plan.iter().any(|s| s.hi == span.lo)) || (!after && !plan.iter().any(|s| s.lo == span.hi)) {
+            diagnostic!("spots: a row the list lacks next to entries {}..{}, where no missing song belongs", span.lo, span.hi);
+            return Ok(None);
+        }
+        diagnostic!("spots: entries {}..{} for {} songs, {new} new, {} ms", span.lo, span.hi, span.songs.len(), at.elapsed().as_millis());
+        added += new;
+        cur = Some(hi);
+        seen.extend(span.songs);
+        done += 1;
+    }
+    if cancel.load(Ordering::Relaxed) {
+        return Err(Stop::Cancelled);
+    }
+    hands.check()?;
+    if named + added == 0 {
+        diagnostic!("spots: nothing new");
+        return Ok(None);
+    }
+    l.unlock_grey_art(&ctx.refs);
+    if let Err(e) = l.model(&|id| ctx.title(id)) {
+        diagnostic!("spots: no model ({e})");
+        return Ok(None);
+    }
+    if out_of_order(&l, &ctx.titles) {
+        return Ok(None);
+    }
+    if let Err(e) = l.save(&ctx.store) {
+        diagnostic!("save: {e}");
+        return Err(Stop::Failed("목록을 저장하지 못했어요".into()));
+    }
+    if let Err(e) = l.save_derived(&ctx.store, &|id| ctx.title(id)) {
+        diagnostic!("derive {}: {e}", kind_name(other_kind(l.kind)));
+    }
+    let unknown = l.entries.iter().filter(|e| e.id.is_none() && !e.random && !e.locked).count();
+    diagnostic!("spots: {} entries, {named} named, {added} added, {unknown} unknown", l.entries.len());
+    Ok(Some(JobResult::Scanned { entries: l.entries.len(), unknown, secs: t0.elapsed().as_secs_f32(), added: Some(named + added) }))
 }
 
 /// 원형 목록이 제목 순서상 거꾸로 가는 곳들 (앞 칸, 뒤 칸), 목록 끝은 뺌
@@ -1930,15 +2643,16 @@ fn out_of_order(l: &Learned, titles: &HashMap<u32, String>) -> bool {
     false
 }
 
-/// ALL TRACK 전체 인식 (사용자가 직접 실행할 때만)
-pub fn run_scan(ctx: &Ctx, cancel: &AtomicBool, progress: impl FnMut(ScanStage)) -> JobResult {
+/// ALL TRACK 인식 (사용자가 직접 실행할 때만)
+/// 저장 목록이 화면과 맞으면 목록에 없는 곡 자리만 보고, `whole`이거나 그걸로 안 끝나면 목록을 다 읽음
+pub fn run_scan(ctx: &Ctx, whole: bool, cancel: &AtomicBool, progress: impl FnMut(ScanStage)) -> JobResult {
     crate::fail_log::begin();
-    let result = scan_job(ctx, cancel, progress);
+    let result = scan_job(ctx, whole, cancel, progress);
     crate::fail_log::finish(&ctx.store, crate::fail_log::Kind::Scan, &result);
     result
 }
 
-fn scan_job(ctx: &Ctx, cancel: &AtomicBool, mut progress: impl FnMut(ScanStage)) -> JobResult {
+fn scan_job(ctx: &Ctx, whole: bool, cancel: &AtomicBool, mut progress: impl FnMut(ScanStage)) -> JobResult {
     let screen = match focused_screen() {
         Ok(s) => s,
         Err(r) => return r,
@@ -1947,7 +2661,7 @@ fn scan_job(ctx: &Ctx, cancel: &AtomicBool, mut progress: impl FnMut(ScanStage))
     if screen.grab().is_ok_and(|img| room::chat_open(&img)) {
         return JobResult::Failed(CHAT.into());
     }
-    let (img, geom) = match goto_all_track(&screen, cancel, &hands) {
+    let mut frame = match goto_all_track(&screen, &ctx.store, cancel, &hands) {
         Ok(f) => f,
         Err(stop) => return stop.into(),
     };
@@ -1955,17 +2669,52 @@ fn scan_job(ctx: &Ctx, cancel: &AtomicBool, mut progress: impl FnMut(ScanStage))
         return JobResult::Cancelled;
     }
     let t0 = Instant::now();
-    let kind = layout_kind(&geom);
+    let kind = layout_kind(&frame.1);
     let saved = Learned::load(&ctx.store, kind);
+    let fits = |f: &(dmpicker_engine::Rgb, ListGeom), l: &Learned| placed(&read_window(&f.0, &f.1, &ctx.refs), l);
+    // 커서가 목록에 없는 새 곡 옆에 있어도 자리로 침
+    let near = |f: &(dmpicker_engine::Rgb, ListGeom), l: &Learned| {
+        let m = match_table(&read_window(&f.0, &f.1, &ctx.refs), l);
+        locate(&m).0.is_some() || locate_with_extra(&m).is_some()
+    };
+    let mut sorted = false;
+    // 온라인 방은 LOCKED 칸이 풀렸는지, 새로 생겼는지를 다 봐야 알아서 목록을 다 읽음
+    if let Some(l) = saved.as_ref().filter(|l| !whole && l.kind == ScreenKind::FreestyleList) {
+        // 한 번 잘못 읽었을 수 있어서 프레임을 하나 더 보고, 그래도 안 맞으면 다른 정렬일 수 있음
+        if !near(&frame, l) {
+            match screen.settled(cancel, Duration::from_millis(1500)) {
+                Ok(Some(f)) => frame = f,
+                Ok(None) => {}
+                Err(e) => return Stop::from(e).into(),
+            }
+        }
+        if !near(&frame, l) && hands.watching() {
+            progress(ScanStage::Sorting);
+            match sort_by_title(&mut LiveSort { screen: &screen, cancel }, &|| hands.check()) {
+                Ok(f) => frame = f,
+                Err(stop) => return stop.into(),
+            }
+            sorted = true;
+        }
+        if near(&frame, l) {
+            match check_spots(&screen, ctx, l.clone(), t0, cancel, &hands, &mut progress) {
+                Ok(Some(done)) => return done,
+                Ok(None) => diagnostic!("scan: reading the whole list"),
+                Err(stop) => return stop.into(),
+            }
+        }
+    }
     // 목록은 제목순으로 익힘, 정렬 창으로 순서를 확인하고 맞춤
     // 사용자 키를 감시 못 하면 저장 목록에서 화면 위치를 찾을 때만 진행
     if hands.watching() {
-        progress(ScanStage::Sorting);
-        if let Err(stop) = sort_by_title(&mut LiveSort { screen: &screen, cancel }, &|| hands.check()) {
-            return stop.into();
+        if !sorted {
+            progress(ScanStage::Sorting);
+            if let Err(stop) = sort_by_title(&mut LiveSort { screen: &screen, cancel }, &|| hands.check()) {
+                return stop.into();
+            }
         }
         progress(ScanStage::Reading(0.0));
-    } else if !saved.as_ref().is_some_and(|l| placed(&read_window(&img, &geom, &ctx.refs), l)) {
+    } else if !saved.as_ref().is_some_and(|l| fits(&frame, l)) {
         diagnostic!("scan: the sort is unknown and the keys are not watched");
         return JobResult::Failed(SORT_ASK.into());
     }
@@ -1985,7 +2734,7 @@ fn scan_job(ctx: &Ctx, cancel: &AtomicBool, mut progress: impl FnMut(ScanStage))
             // 제목 순서가 거꾸로 가는 곳은 양옆 중 한 칸이 오인식일 가능성이 큼
             let doubtful = recheck_targets(doubtful, &l, &ctx.titles);
             let at = Instant::now();
-            if let Err(stop) = recheck(&screen, ctx, &mut l, &doubtful, cancel, &hands, |done| progress(ScanStage::Rechecking(done, doubtful.len()))) {
+            if let Err(stop) = recheck(&screen, ctx, &mut l, &doubtful, false, cancel, &hands, |done| progress(ScanStage::Rechecking(done, doubtful.len()))) {
                 return stop.into();
             }
             diagnostic!("recheck: {} entries in {:.1}s", doubtful.len(), at.elapsed().as_secs_f32());
@@ -2023,7 +2772,7 @@ fn scan_job(ctx: &Ctx, cancel: &AtomicBool, mut progress: impl FnMut(ScanStage))
             if let Err(e) = l.save_derived(&ctx.store, &|id| ctx.title(id)) {
                 diagnostic!("derive {}: {e}", kind_name(other_kind(l.kind)));
             }
-            JobResult::Scanned { entries: l.entries.len(), unknown, secs: t0.elapsed().as_secs_f32() }
+            JobResult::Scanned { entries: l.entries.len(), unknown, secs: t0.elapsed().as_secs_f32(), added: None }
         }
         Err(stop) => stop.into(),
     }
@@ -2066,7 +2815,7 @@ fn pick_job(ctx: &Ctx, song: u32, mode: ButtonMode, diff: usize, cancel: &Atomic
         }
     }
     diagnostic!("job: focused, reading screen");
-    let first = match goto_all_track(&screen, cancel, &hands) {
+    let first = match goto_all_track(&screen, &ctx.store, cancel, &hands) {
         Ok(f) => f,
         Err(stop) => return stop.into(),
     };
@@ -2129,6 +2878,8 @@ fn pick_job(ctx: &Ctx, song: u32, mode: ButtonMode, diff: usize, cancel: &Atomic
             geom: Some(geom),
             mode_seen,
             keys: (0, 0),
+            extra: false,
+            last: None,
         };
         let res = nav.navigate(&mut io, target);
         let found = io.found.take();
