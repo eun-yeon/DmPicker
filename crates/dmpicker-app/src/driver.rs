@@ -1096,9 +1096,9 @@ const MISREAD: &str = "목록을 제대로 읽지 못했어요. 다시 인식해
 /// 곡 이동이 멈춘 이유를 알림 첫 줄로, `why`는 [`JobResult::Touched`] 값
 pub fn stopped_line(why: &str) -> &'static str {
     if why == FOCUS_LEFT {
-        "다른 창으로 바뀌어서 멈췄어요"
+        "다른 창으로 바뀌어 이동 중단"
     } else {
-        "키보드나 마우스 입력으로 멈췄어요"
+        "키보드나 마우스 입력으로 이동 중단"
     }
 }
 
@@ -3004,7 +3004,7 @@ fn label_ro(d: Diff) -> String {
 }
 
 /// 버튼 모드나 난이도를 못 맞췄거나 확인 못 함, 사용자가 직접 확인
-pub(crate) const CHART_ASK: &str = "버튼 모드나 난이도를 맞추지 못했어요\n게임에서 직접 확인해 주세요";
+pub(crate) const CHART_ASK: &str = "버튼 모드·난이도 확인 필요\n게임에서 직접 확인해 주세요";
 
 /// 곡에 도착한 뒤 버튼 모드와 난이도를 맞추고 화면으로 확인, 하나라도 못 맞추면 사용자용 안내 문구를 돌려줌
 /// 모드 키는 모드를 바로 지정하니 표시가 아직 다른 모드면 다시 눌러도 됨 (최대 두 번 더)
@@ -3055,7 +3055,7 @@ fn apply_chart(io: &LiveIo, mode: ButtonMode, diff: usize, t: u32) -> Result<Opt
                 return Ok(None);
             }
             if !avail[diff] {
-                return Ok(Some(format!("{} 채보가 없는 곡이에요\n{} 두었어요", Diff::ALL[diff].label(), label_ro(Diff::ALL[cur]))));
+                return Ok(Some(format!("{} 채보가 없는 곡\n{} 두었어요", Diff::ALL[diff].label(), label_ro(Diff::ALL[cur]))));
             }
             let Some(keys) = dmpicker_nav::diff_keys_from(avail, cur, diff) else { return Ok(Some(CHART_ASK.into())) };
             for k in keys {

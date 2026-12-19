@@ -3,7 +3,7 @@
 use super::*;
 use record_filter::{Bound, Control, Direction, Sort};
 
-pub(super) const FILTER_EMPTY_TEXT: &str = "필터에 맞는 곡이 없어요";
+pub(super) const FILTER_EMPTY_TEXT: &str = "필터에 맞는 곡 없음";
 pub(super) const FILTER_RESET_LABEL: &str = "필터 초기화";
 
 impl Popup {

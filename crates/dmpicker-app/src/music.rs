@@ -61,7 +61,7 @@ fn read_progress(a: &mut App) {
 
 fn finish_read(a: &mut App) {
     let model = &a.side.model;
-    let text = format!("{}곡을 읽었어요\n올릴 기록 {}개", model.read_count(), model.selected_count());
+    let text = format!("{}곡 읽기 완료\n올릴 기록 {}개", model.read_count(), model.selected_count());
     a.toast.show_done(&text, toast::MORPH_MS / 1000.0);
     a.side.finish_read();
 }
@@ -120,9 +120,9 @@ fn read_done(a: &mut App, result: Result<(), Stop>) {
         }
         a.side.close();
         let message = match stop {
-            Stop::Touched(why) => format!("만지지 말랬잖아요!\n{why}"),
-            Stop::Cancelled => "읽기를 취소했어요".into(),
-            Stop::Failed(reason) => format!("읽기를 멈췄어요\n{reason}"),
+            Stop::Touched(why) => format!("읽기 중단\n{why}"),
+            Stop::Cancelled => "읽기 취소".into(),
+            Stop::Failed(reason) => format!("읽기 실패\n{reason}"),
         };
         a.toast.show(&message, Badge::Failed, Some(4.0));
         return;
@@ -229,7 +229,7 @@ pub fn records_arrived(a: &mut App) {
     } else if reading && !a.side.model.visible() {
         a.music.discard_read(a.job.as_ref().map(|(cancel, _)| cancel.as_ref()));
         a.side.close();
-        a.toast.show("회원번호가 바뀌어 읽기를 멈췄어요\n다시 읽어 주세요", Badge::Failed, Some(4.0));
+        a.toast.show("회원번호가 바뀌어 읽기 중단\n다시 읽어 주세요", Badge::Failed, Some(4.0));
     } else if a.side.model.visible() {
         a.side.render(&a.popup);
     }

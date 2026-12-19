@@ -11,11 +11,11 @@ use windows::Win32::UI::WindowsAndMessaging::WM_APP;
 
 /// 응답이 도착함, 검색창 창으로 옴 (main.rs의 WM_APP 메시지와 안 겹치게)
 pub const READY: u32 = WM_APP + 3;
-pub const NOT_FOUND: &str = "볼 수 없는 플레이리스트예요";
+pub const NOT_FOUND: &str = "볼 수 없는 플레이리스트";
 const LATER: &str = "잠시 뒤 다시 시도해 주세요";
-const FAILED: &str = "플레이리스트를 불러오지 못했어요";
-const FAVORITES_UNREADABLE: &str = "즐겨찾기 파일을 읽지 못해서 저장할 수 없어요";
-pub const FAVORITES_SAVE_FAILED: &str = "즐겨찾기를 저장하지 못했어요";
+const FAILED: &str = "플레이리스트를 불러올 수 없음";
+const FAVORITES_UNREADABLE: &str = "즐겨찾기 파일을 읽을 수 없어 저장 불가";
+pub const FAVORITES_SAVE_FAILED: &str = "즐겨찾기 저장 실패";
 /// 히스토리에 남기는 곡·플레이리스트 수
 const RECENT_MAX: usize = 6;
 

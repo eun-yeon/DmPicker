@@ -8,7 +8,7 @@ use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::Arc;
-use std::time::{Instant, SystemTime, UNIX_EPOCH};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use dmpicker_search::{Diff, Mode};
 use serde_json::{json, Value};
@@ -96,7 +96,7 @@ pub fn valid_rate(rate: f64) -> bool {
 }
 
 /// 받는 동안의 기록 줄 상태 글
-const LOADING: &str = "기록을 불러오고 있어요";
+const LOADING: &str = "기록 불러오는 중";
 
 pub fn now() -> u64 {
     SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs()
@@ -108,15 +108,13 @@ pub struct Cache {
     user_no: Option<u64>,
     pub modes: [Option<Snapshot>; 4],
     pub loading: bool,
-    /// 받기 시작한 때, 불러오는 중 글을 훑는 빛이 여기서 시작함
-    pub loading_at: Instant,
     failed: [bool; 4],
     generation: u64,
 }
 
 impl Default for Cache {
     fn default() -> Self {
-        Self { nickname: String::new(), user_no: None, modes: Default::default(), loading: false, loading_at: Instant::now(), failed: [false; 4], generation: 0 }
+        Self { nickname: String::new(), user_no: None, modes: Default::default(), loading: false, failed: [false; 4], generation: 0 }
     }
 }
 
@@ -165,7 +163,7 @@ impl Cache {
     }
 
     pub fn save(&self, path: &Path) -> Result<(), &'static str> {
-        crate::sys::save_file(path, self.json().to_string().as_bytes()).map_err(|_| "기록을 저장하지 못했어요")
+        crate::sys::save_file(path, self.json().to_string().as_bytes()).map_err(|_| "기록 저장 실패")
     }
 
     pub fn set_nickname(&mut self, nickname: &str) {
@@ -246,17 +244,17 @@ impl Cache {
 
     pub fn status(&self, mode: Mode, now: u64) -> String {
         if !self.connected() {
-            return "닉네임을 넣으면 기록 필터를 쓸 수 있어요".into();
+            return "닉네임을 넣으면 기록 필터 사용 가능".into();
         }
         if self.loading {
             return LOADING.into();
         }
         let snapshot = self.modes[mode.index()].as_ref();
         if self.failed[mode.index()] {
-            return snapshot.map_or_else(|| "기록을 불러오지 못했어요".into(), |s| format!("갱신 실패 · {} 기록 사용 중", ago(s.received_at, now)));
+            return snapshot.map_or_else(|| "기록을 불러올 수 없음".into(), |s| format!("갱신 실패 · {} 기록 사용 중", ago(s.received_at, now)));
         }
         let Some(snapshot) = snapshot else {
-            return "새로고침으로 기록을 불러와 주세요".into();
+            return "새로고침으로 기록 불러오기".into();
         };
         // 받은 때만, 닉네임은 옆 버튼에 있고 모드는 검색어에 따라 여럿일 수 있어서 안 붙임
         ago(snapshot.received_at, now)
@@ -314,7 +312,6 @@ impl Loader {
             return;
         }
         cache.loading = true;
-        cache.loading_at = Instant::now();
         let job = Job { generation: cache.generation, nickname: cache.nickname.clone(), hwnd: hwnd.0 as isize };
         if self.active.is_some() {
             self.queued = Some(job);

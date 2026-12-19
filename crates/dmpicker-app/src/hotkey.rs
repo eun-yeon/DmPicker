@@ -74,16 +74,16 @@ impl Hotkey {
     /// `mods`에 `MOD_WIN`이 있을 수 있음 (Win 조합은 거부)
     pub fn check(self) -> Result<Hotkey, &'static str> {
         if self.mods.0 & MOD_WIN.0 != 0 || SYSTEM.contains(&self) {
-            return Err("Windows에서 쓰는 키예요");
+            return Err("Windows에서 쓰는 키");
         }
         if self.mods.0 & (MOD_CONTROL.0 | MOD_ALT.0) == 0 {
-            return Err("Ctrl이나 Alt를 함께 눌러 주세요");
+            return Err("Ctrl이나 Alt 조합 필요");
         }
         if key_name(self.vk).is_none() {
-            return Err("이 키는 쓸 수 없어요");
+            return Err("쓸 수 없는 키");
         }
         if IN_POPUP.contains(&self) {
-            return Err("검색창에서 쓰는 키예요");
+            return Err("검색창에서 쓰는 키");
         }
         Ok(self)
     }

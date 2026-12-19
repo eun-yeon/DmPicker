@@ -67,6 +67,9 @@ pub struct Scene {
     pub compositor: Compositor,
     target: DesktopWindowTarget,
     _root: ContainerVisual,
+    /// 그린 화면, 창 크기 칸이 위에서 아래로 `cells`개
+    surface: ICompositionSurface,
+    cells: usize,
     /// 그린 화면 아래 (판 밖으로 번지는 빛)와 위 (테두리 빛), 둘 다 창 좌표 (px)
     pub under: ContainerVisual,
     pub over: ContainerVisual,
@@ -84,8 +87,8 @@ struct Glass {
 }
 
 impl Glass {
-    /// 창 크기 `w`×`h` (px) 층을 `layers` 맨 아래에 숨긴 채로 붙임, `surface`는 높이 2`h`인 그린 화면
-    fn new(compositor: &Compositor, layers: &VisualCollection, surface: &ICompositionSurface, hwnd: HWND, w: f32, h: f32) -> Result<Self> {
+    /// 창 크기 `w`×`h` (px) 층을 `layers` 맨 아래에 숨긴 채로 붙임, `mask`는 판 모양 칸
+    fn new(compositor: &Compositor, layers: &VisualCollection, mask: &CompositionSurfaceBrush, hwnd: HWND, w: f32, h: f32) -> Result<Self> {
         // 이 창 속성이 없으면 뒤 화면 대신 단색이 나옴
         let on = BOOL(1);
         unsafe { DwmSetWindowAttribute(hwnd, DWMWA_USE_HOSTBACKDROPBRUSH, &on as *const BOOL as _, std::mem::size_of::<BOOL>() as u32)? };
@@ -96,7 +99,7 @@ impl Glass {
         backdrop.SetSourceParameter(&param, &compositor.CreateHostBackdropBrush()?)?;
         let masked = compositor.CreateMaskBrush()?;
         masked.SetSource(&backdrop)?;
-        masked.SetMask(&unstretched(compositor, surface, 1.0)?)?;
+        masked.SetMask(mask)?;
         let visual = compositor.CreateSpriteVisual()?;
         visual.SetSize(Vector2 { X: w, Y: h })?;
         visual.SetBrush(&masked)?;
@@ -106,20 +109,21 @@ impl Glass {
     }
 }
 
-/// 늘이지 않은 swapchain 붓, 높이가 창의 2배면 `align_y` 0은 위 칸 (그린 화면), 1은 아래 칸 (마스크)만 보임
-fn unstretched(compositor: &Compositor, surface: &ICompositionSurface, align_y: f32) -> Result<CompositionSurfaceBrush> {
+/// 늘이지 않은 swapchain 붓, 칸이 `cells`개일 때 위에서 `i`번째 칸만 보임
+fn cell(compositor: &Compositor, surface: &ICompositionSurface, i: usize, cells: usize) -> Result<CompositionSurfaceBrush> {
     let brush = compositor.CreateSurfaceBrushWithSurface(surface)?;
     brush.SetStretch(CompositionStretch::None)?;
     brush.SetHorizontalAlignmentRatio(0.0)?;
-    brush.SetVerticalAlignmentRatio(align_y)?;
+    // 칸이 창 크기라 남는 높이를 나누는 비율이 곧 칸 자리
+    brush.SetVerticalAlignmentRatio(i as f32 / (cells - 1).max(1) as f32)?;
     Ok(brush)
 }
 
 impl Scene {
     /// 그린 화면을 가운데 층으로 쌓고 맨 마지막에 창에 붙임
     /// 중간에 실패하면 창은 그대로라 DirectComposition으로 올릴 수 있음
-    /// `glass`면 swapchain 아래 칸이 유리 효과 마스크
-    pub fn new(hwnd: HWND, swapchain: &IDXGISwapChain1, device: &ID2D1Device, w: f32, h: f32, glass: bool) -> Result<Self> {
+    /// 칸은 `cells`개, `glass`면 맨 아래 칸이 유리 효과 마스크
+    pub fn new(hwnd: HWND, swapchain: &IDXGISwapChain1, device: &ID2D1Device, (w, h): (f32, f32), cells: usize, glass: bool) -> Result<Self> {
         let compositor = compositor().ok_or_else(|| windows::core::Error::from(E_FAIL))?;
         let size = Vector2 { X: w, Y: h };
         unsafe {
@@ -129,7 +133,7 @@ impl Scene {
             let surface = interop.CreateCompositionSurfaceForSwapChain(swapchain)?;
             let content = compositor.CreateSpriteVisual()?;
             content.SetSize(size)?;
-            content.SetBrush(&unstretched(&compositor, &surface, 0.0)?)?;
+            content.SetBrush(&cell(&compositor, &surface, 0, cells)?)?;
             let under = compositor.CreateContainerVisual()?;
             let over = compositor.CreateContainerVisual()?;
             for v in [&under, &over] {
@@ -141,10 +145,17 @@ impl Scene {
             layers.InsertAtTop(&over)?;
             let graphics = interop.CreateGraphicsDevice(device)?;
             // 흐림 층을 못 만들어도 빛과 그린 화면은 그대로 올림
-            let glass = if glass { Glass::new(&compositor, &layers, &surface, hwnd, w, h).inspect_err(|e| eprintln!("glass: {e:?}")).ok() } else { None };
+            let glass = if glass {
+                cell(&compositor, &surface, cells - 1, cells)
+                    .and_then(|mask| Glass::new(&compositor, &layers, &mask, hwnd, w, h))
+                    .inspect_err(|e| eprintln!("glass: {e:?}"))
+                    .ok()
+            } else {
+                None
+            };
             let target = compositor.cast::<ICompositorDesktopInterop>()?.CreateDesktopWindowTarget(hwnd, true)?;
             target.SetRoot(&root)?;
-            Ok(Self { compositor, target, _root: root, under, over, graphics, glass })
+            Ok(Self { compositor, target, _root: root, surface, cells, under, over, graphics, glass })
         }
     }
 
@@ -157,6 +168,11 @@ impl Scene {
 
     pub fn has_glass(&self) -> bool {
         self.glass.is_some()
+    }
+
+    /// 그린 화면의 위에서 `i`번째 칸을 비추는 붓
+    pub fn cell(&self, i: usize) -> Result<CompositionSurfaceBrush> {
+        cell(&self.compositor, &self.surface, i, self.cells)
     }
 
     /// 판 뒤 흐린 화면을 `glass` (0..1)만큼 보임, 0이면 숨김, 흐림 층이 없으면 아무것도 안 함

@@ -83,8 +83,11 @@ pub struct Gfx {
     /// 못 읽었으면 None, 설치된 글꼴로 대신 그림
     ui_fonts: Option<IDWriteFontCollection>,
     swapchain: IDXGISwapChain1,
-    /// 창 크기 (px), 유리 효과를 쓸 수 있으면 swapchain은 그 아래에 같은 크기 마스크 자리가 더 있음
-    size: (f32, f32),
+    /// 창 크기 (px), swapchain은 이 크기 칸을 위에서 아래로 쌓음
+    /// 그린 화면, 빛 띠를 비출 글 모양 (`shine`), 유리 효과 마스크 (쓸 수 있을 때)
+    pub size: (f32, f32),
+    cells: usize,
+    shine: bool,
     /// 버퍼마다 마스크 자리에 그린 모양, 같으면 다시 안 그림
     mask_keys: std::cell::RefCell<[Vec<f32>; 2]>,
     /// 이번 프레임에 마스크를 다시 그린 버퍼와 모양, EndDraw가 성공해야 Present 때 `mask_keys`에 넣음
@@ -111,7 +114,8 @@ enum Stage {
 
 impl Gfx {
     /// `max_fps`: [`MAX_FPS`] (검색창) 또는 [`TOAST_MAX_FPS`] (알림·성과 패널)
-    pub fn new(hwnd: HWND, width: u32, height: u32, max_fps: u32) -> Result<Self> {
+    /// `shine`이면 합성기가 빛 띠를 비출 글 모양 칸을 둠 (알림·성과 패널)
+    pub fn new(hwnd: HWND, width: u32, height: u32, max_fps: u32, shine: bool) -> Result<Self> {
         unsafe {
             let mut d3d: Option<ID3D11Device> = None;
             D3D11CreateDevice(
@@ -136,11 +140,12 @@ impl Gfx {
             let dc = d2d_device.CreateDeviceContext(D2D1_DEVICE_CONTEXT_OPTIONS_NONE)?;
 
             let dxgi_factory: IDXGIFactory2 = CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0))?;
-            // 유리 효과 마스크를 같은 버퍼 아래 칸에 그림, 판과 같은 Present로 나가서 한 프레임도 안 어긋남
+            // 글 모양과 유리 효과 마스크를 같은 버퍼 아래 칸에 그림, 판과 같은 Present로 나가서 한 프레임도 안 어긋남
             let glass = crate::sys::glass_supported();
+            let cells = 1 + shine as usize + glass as usize;
             let desc = DXGI_SWAP_CHAIN_DESC1 {
                 Width: width,
-                Height: if glass { height * 2 } else { height },
+                Height: height * cells as u32,
                 Format: DXGI_FORMAT_B8G8R8A8_UNORM,
                 SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
                 BufferUsage: DXGI_USAGE_RENDER_TARGET_OUTPUT,
@@ -151,12 +156,12 @@ impl Gfx {
             };
             let swapchain = dxgi_factory.CreateSwapChainForComposition(&dxgi_device, &desc, None)?;
 
-            let scene = Scene::new(hwnd, &swapchain, &d2d_device, width as f32, height as f32, glass).inspect_err(|e| eprintln!("scene: {e:?}"));
-            let (stage, swapchain) = match scene {
-                Ok(s) => (Stage::Scene(s), swapchain),
+            let scene = Scene::new(hwnd, &swapchain, &d2d_device, (width as f32, height as f32), cells, glass).inspect_err(|e| eprintln!("scene: {e:?}"));
+            let (stage, swapchain, cells) = match scene {
+                Ok(s) => (Stage::Scene(s), swapchain, cells),
                 Err(_) => {
-                    // 흐림 층이 없으니 마스크 칸 없이 창 크기로 다시 만듦
-                    let swapchain = if glass {
+                    // 아래 칸을 비출 합성기가 없으니 창 크기로 다시 만듦
+                    let swapchain = if cells > 1 {
                         drop(swapchain);
                         dxgi_factory.CreateSwapChainForComposition(&dxgi_device, &DXGI_SWAP_CHAIN_DESC1 { Height: height, ..desc }, None)?
                     } else {
@@ -168,7 +173,7 @@ impl Gfx {
                     visual.SetContent(&swapchain)?;
                     target.SetRoot(&visual)?;
                     dcomp.Commit()?;
-                    (Stage::Plain { _dcomp: dcomp, _target: target, _visual: visual }, swapchain)
+                    (Stage::Plain { _dcomp: dcomp, _target: target, _visual: visual }, swapchain, 1)
                 }
             };
 
@@ -183,6 +188,8 @@ impl Gfx {
                 ui_fonts,
                 swapchain,
                 size: (width as f32, height as f32),
+                cells,
+                shine: shine && cells > 1,
                 mask_keys: Default::default(),
                 mask_drawn: Default::default(),
                 back: std::cell::Cell::new(0),
@@ -239,19 +246,33 @@ impl Gfx {
         }
         // 다 그려지기 전엔 이 버퍼 마스크를 못 믿음, 실패하면 다음 차례에 다시 그림
         self.mask_keys.borrow_mut()[i].clear();
-        unsafe {
-            let mut xf = windows_numerics::Matrix3x2::identity();
-            self.dc.GetTransform(&mut xf);
-            self.dc.SetTransform(&windows_numerics::Matrix3x2::translation(0.0, self.size.1));
-            self.dc.PushAxisAlignedClip(&rect(0.0, 0.0, self.size.0, self.size.1), D2D1_ANTIALIAS_MODE_ALIASED);
-            self.dc.Clear(Some(&color(0.0, 0.0, 0.0, 0.0)));
-            let r = paint();
-            self.dc.PopAxisAlignedClip();
-            self.dc.SetTransform(&xf);
-            r?;
-        }
+        self.paint_cell(self.cells - 1, &windows_numerics::Matrix3x2::identity(), paint)?;
         *self.mask_drawn.borrow_mut() = Some((i, key.to_vec()));
         Ok(())
+    }
+
+    /// 그리는 중에 글 모양 칸을 지우고 `paint`로 흰 글을 그림, `xf`는 글을 창에 놓는 변환, 칸이 없으면 None
+    pub fn paint_shine<T>(&self, xf: &windows_numerics::Matrix3x2, paint: impl FnOnce() -> Result<T>) -> Result<Option<T>> {
+        if !self.shine {
+            return Ok(None);
+        }
+        self.paint_cell(1, xf, paint).map(Some)
+    }
+
+    fn paint_cell<T>(&self, cell: usize, xf: &windows_numerics::Matrix3x2, paint: impl FnOnce() -> Result<T>) -> Result<T> {
+        unsafe {
+            let mut was = windows_numerics::Matrix3x2::identity();
+            self.dc.GetTransform(&mut was);
+            let down = windows_numerics::Matrix3x2::translation(0.0, self.size.1 * cell as f32);
+            self.dc.SetTransform(&down);
+            self.dc.PushAxisAlignedClip(&rect(0.0, 0.0, self.size.0, self.size.1), D2D1_ANTIALIAS_MODE_ALIASED);
+            self.dc.Clear(Some(&color(0.0, 0.0, 0.0, 0.0)));
+            self.dc.SetTransform(&(*xf * down));
+            let r = paint();
+            self.dc.PopAxisAlignedClip();
+            self.dc.SetTransform(&was);
+            r
+        }
     }
 
     /// 창이 있는 모니터의 주사율을 다시 읽음 (창을 띄울 때 호출)
@@ -395,6 +416,23 @@ impl Gfx {
             l.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER)?;
             l.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER)?;
         }
+        Ok(l)
+    }
+
+    /// 숫자 폭이 모두 같은 캐시 레이아웃, 자리마다 따로 그려도 칸 폭이 안 변함
+    pub fn layout_tabular(&self, text: &str, fmt: &IDWriteTextFormat, max_w: f32, max_h: f32) -> Result<IDWriteTextLayout> {
+        // 보통 레이아웃과 안 섞이게 글 앞에 표시를 붙여 따로 보관
+        let key = (fmt.as_raw() as usize, format!("\u{1}{text}"), max_w.to_bits(), max_h.to_bits());
+        if let Some(l) = self.layouts.borrow().get(&key) {
+            return Ok(l.clone());
+        }
+        let l = self.layout_fresh(text, fmt, max_w, max_h)?;
+        unsafe {
+            let typo = self.dwrite.CreateTypography()?;
+            typo.AddFontFeature(DWRITE_FONT_FEATURE { nameTag: DWRITE_FONT_FEATURE_TAG_TABULAR_FIGURES, parameter: 1 })?;
+            l.SetTypography(&typo, DWRITE_TEXT_RANGE { startPosition: 0, length: text.encode_utf16().count() as u32 })?;
+        }
+        self.layouts.borrow_mut().insert(key, l.clone());
         Ok(l)
     }
 
@@ -632,6 +670,12 @@ pub fn layer(opacity: f32, mask: Option<&ID2D1Geometry>) -> D2D1_LAYER_PARAMETER
         opacityBrush: std::mem::ManuallyDrop::new(None),
         layerOptions: D2D1_LAYER_OPTIONS1_NONE,
     }
+}
+
+/// 안을 `brush`의 불투명도만큼 비치게 하는 레이어, `bounds` 밖은 안 그림
+/// 붓은 빌려 씀, PopLayer까지 부르는 쪽이 쥐고 있어야 함 (`layer`의 마스크와 같음)
+pub fn fade_layer(bounds: D2D_RECT_F, brush: &ID2D1Brush) -> D2D1_LAYER_PARAMETERS1 {
+    D2D1_LAYER_PARAMETERS1 { contentBounds: bounds, opacityBrush: std::mem::ManuallyDrop::new(Some(unsafe { std::mem::transmute_copy(brush) })), ..layer(1.0, None) }
 }
 
 pub fn color(r: f32, g: f32, b: f32, a: f32) -> D2D1_COLOR_F {

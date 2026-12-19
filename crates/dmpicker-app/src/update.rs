@@ -20,8 +20,8 @@ use windows::Win32::System::Threading::{
 use crate::{catalog::Catalog, http};
 
 const BASELINE_FILE: &str = "notified-baseline.json";
-const CHECKED_TEXT: &str = "곡 데이터 확인됨";
-const SAVE_FAILED_TEXT: &str = "곡 데이터를 저장하지 못했어요";
+const CHECKED_TEXT: &str = "곡 데이터 확인 완료";
+const SAVE_FAILED_TEXT: &str = "곡 데이터 저장 실패";
 /// 1.0.0이 쓰던 특징 캐시, 받은 세대를 쓰기 시작하면 지움
 const OLD_REFS_CACHE: &str = "refs.cache";
 
@@ -368,13 +368,14 @@ fn version_text(version: Version) -> String {
 fn exe_notice(state: &UpdateState, schema: Option<u64>) -> Option<ExeNotice> {
     let text = match schema {
         Some(_) => OUTDATED_TEXT.to_owned(),
-        None => exe_status(state)?,
+        None => version_text(exe_release(state)?.version()),
     };
     Some(ExeNotice { schema, text })
 }
 
+/// 설정 시트 머리 줄 문구
 fn exe_status(state: &UpdateState) -> Option<String> {
-    exe_release(state).map(|release| version_text(release.version()))
+    exe_release(state).map(|release| format!("새 버전 {}", release.version()))
 }
 
 /// 검증한 태그와 고정 경로로 만든 주소, 새 버전을 모르면 최신 릴리스 주소
@@ -1218,9 +1219,9 @@ fn notice_text(notice: &Notice, recognized: bool) -> Option<String> {
     }
     // 추가가 있으면 재킷 변경은 뺌, 할 일이 없는 정보고 한 줄이 알림 폭을 넘지 않게
     let mut text = if parts.is_empty() {
-        format!("자켓 {}개가 바뀌었어요", notice.changed_jackets)
+        format!("자켓 {}개 변경", notice.changed_jackets)
     } else {
-        format!("{}가 추가됐어요", parts.join(" · "))
+        format!("{} 추가", parts.join(" · "))
     };
     // 다시 인식이 필요한 건 새 곡뿐, 새 패턴·재킷은 저장한 목록과 상관없음
     if recognized && notice.new_songs != 0 {
@@ -1248,7 +1249,7 @@ fn success_text(published: &str, summary: &Summary) -> String {
         (summary.pattern_info, "패턴 특성"),
     ] {
         if count != 0 {
-            text.push_str(&format!(" · {label} {count}개 바뀜"));
+            text.push_str(&format!(" · {label} {count}개 변경"));
         }
     }
     text
@@ -1298,7 +1299,7 @@ fn published_label(published: &str) -> Option<String> {
 /// 없으면 실패 간격 없이 다음 검색창 열기에서 다시 확인해서 시간을 안 붙임
 fn failure_text(state: &UpdateState, has_generation: bool) -> String {
     if !has_generation {
-        return "곡 데이터를 확인하지 못했어요".into();
+        return "곡 데이터 확인 실패".into();
     }
     let seconds = state
         .next_eligible_at
@@ -1307,5 +1308,5 @@ fn failure_text(state: &UpdateState, has_generation: bool) -> String {
         .saturating_sub(now())
         .max(0);
     let hours = seconds.saturating_add(3599) / 3600;
-    format!("곡 데이터를 확인하지 못했어요 · {hours}시간 뒤 다시 확인")
+    format!("곡 데이터 확인 실패 · {hours}시간 뒤 다시 확인")
 }

@@ -18,6 +18,7 @@ use windows_numerics::{Vector2, Vector3};
 use crate::anim::{open_scale, Ease, Spring, Tween, OPEN, OPEN_FADE, OPEN_KICK};
 use crate::beam::{self, Beam, Kind};
 use crate::gfx::{self, alpha_step, circle, rect, white, with_alpha, Gfx, BEARING, MARGIN, SUB, TEXT};
+use crate::live_text::{self, Align, LiveText, Pen, Shine, SWAP_LIT};
 use crate::popup::{glass_level, QUICK_EASE, QUICK_SECS};
 use crate::scene::Scene;
 use crate::sys;
@@ -209,12 +210,18 @@ pub struct Toast {
     gfx: Option<Gfx>,
     fonts: Option<[IDWriteTextFormat; 2]>, // 윗줄·아랫줄 글자, gfx와 같이 만들고 버림
     shadow: Option<gfx::Shadow>,           // 캡슐 그림자, gfx와 같이 만들고 버림
+    /// 다 열려 멈춘 캡슐과 그림자를 그려 둔 그림, 숫자가 구르는 동안 글만 다시 그림 (자리와 유리 효과 정도가 같을 때만 씀)
+    still: Option<([f32; 5], ID2D1Bitmap1)>,
     /// 합성기에 올렸으면 진행 링의 호와 빛 (gfx와 같이 만들고 버림)
     lights: Option<Lights>,
     /// 결과 빛을 띄운 끝 배지의 `end_at`, 같은 결과에 두 번 안 띄움
     glowed: Option<Instant>,
     scale: f32,
     text: String,
+    /// 윗줄과 아랫줄, 숫자는 굴리고 글은 겹쳐 바꿈
+    lines: [LiveText; 2],
+    /// 두 줄짜리 메시지
+    two: bool,
     motion: BadgeMotion,
     /// 지금 메시지를 띄운 때와 자동으로 숨기기까지 (`since`부터 잼)
     shown_at: Instant,
@@ -306,6 +313,8 @@ struct Lights {
     spin: Beam,
     done: Beam,
     failed: Beam,
+    /// 진행 중인 윗줄을 지나가는 빛 띠, 못 만들면 앱이 그림
+    shine: Option<Shine>,
 }
 
 impl Drop for Lights {
@@ -315,7 +324,8 @@ impl Drop for Lights {
 }
 
 impl Lights {
-    fn new(scene: &Scene, s: f32) -> Result<Self> {
+    /// `window`는 창 크기 (px)
+    fn new(scene: &Scene, s: f32, window: (f32, f32)) -> Result<Self> {
         let c = &scene.compositor;
         let size = (BADGE + 4.0) * s;
         let geo = c.CreateEllipseGeometry()?;
@@ -352,6 +362,7 @@ impl Lights {
             spin: Beam::new(scene, Kind::Spin, w, h, h / 2.0, s)?,
             done: Beam::new(scene, Kind::Glow { failed: false }, w, h, h / 2.0, s)?,
             failed: Beam::new(scene, Kind::Glow { failed: true }, w, h, h / 2.0, s)?,
+            shine: Shine::new(scene, window).inspect_err(|e| eprintln!("toast shine: {e:?}")).ok(),
         })
     }
 
@@ -417,6 +428,9 @@ impl Lights {
             b.stop();
         }
         let _ = self.arc.SetIsVisible(false);
+        if let Some(s) = &self.shine {
+            let _ = s.stop();
+        }
     }
 }
 
@@ -437,10 +451,13 @@ impl Toast {
             gfx: None,
             fonts: None,
             shadow: None,
+            still: None,
             lights: None,
             glowed: None,
             scale: 1.0,
             text: String::new(),
+            lines: [LiveText::new(SWAP_LIT), LiveText::new(SWAP_LIT)],
+            two: false,
             motion: BadgeMotion::new(),
             shown_at: Instant::now(),
             hold: None,
@@ -480,6 +497,7 @@ impl Toast {
 
     /// `badge` 뒤에 `text` 표시, `secs` 뒤 자동으로 숨김 (None이면 계속 표시)
     pub fn show(&mut self, text: &str, badge: Badge, secs: Option<f32>) {
+        self.resume();
         let opening = !self.shown || self.open.target < 1.0;
         // 쉬는 상태 (투명 효과 끔 등)는 검색창처럼 띄울 때만 읽음, 진행률이 바뀔 때마다 읽지 않음
         if opening {
@@ -488,6 +506,19 @@ impl Toast {
         self.follow_glass();
         let bump = !opening && badge == Badge::None && text != self.text;
         let snap = opening || !matches!(self.motion.badge, Badge::Progress(_));
+        let (line1, line2) = text.split_once('\n').map_or((text, None), |(a, b)| (a, Some(b)));
+        // 줄 수나 배지 유무가 바뀌면 글 자리가 달라져서 제자리 바꾸기를 안 함
+        let moved = opening || line2.is_some() != self.two || (badge == Badge::None) != (self.motion.badge == Badge::None);
+        // 진행 중인 일의 윗줄엔 빛 띠가 지나감
+        let lit = matches!(badge, Badge::Progress(_));
+        if moved {
+            self.lines[0].snap(line1, lit, 0);
+            self.lines[1].snap(line2.unwrap_or_default(), false, 0);
+        } else {
+            self.lines[0].set(line1, lit, 0);
+            self.lines[1].set(line2.unwrap_or_default(), false, 0);
+        }
+        self.two = line2.is_some();
         self.motion.set(badge, snap);
         if !badge.is_end() {
             self.glowed = None;
@@ -512,7 +543,7 @@ impl Toast {
         }
         match &self.gfx {
             None => {
-                self.gfx = Gfx::new(self.hwnd, w as u32, h as u32, gfx::TOAST_MAX_FPS).ok();
+                self.gfx = Gfx::new(self.hwnd, w as u32, h as u32, gfx::TOAST_MAX_FPS, true).ok();
                 self.fonts = self.gfx.as_ref().and_then(|g| {
                     let f = |size: f32| g.ui_format(size * scale, DWRITE_FONT_WEIGHT_MEDIUM).ok();
                     Some([f(14.0)?, f(11.0)?])
@@ -523,7 +554,8 @@ impl Toast {
                 }
                 // 빛을 못 만들면 링은 앱이 그리고 빛은 없음
                 let scene = self.gfx.as_ref().and_then(|g| g.scene());
-                self.lights = scene.and_then(|sc| Lights::new(sc, scale).inspect_err(|e| eprintln!("toast lights: {e:?}")).ok());
+                self.lights = scene.and_then(|sc| Lights::new(sc, scale, (w as f32, h as f32)).inspect_err(|e| eprintln!("toast lights: {e:?}")).ok());
+                self.lines[0].set_shone(self.lights.as_ref().is_some_and(|l| l.shine.is_some()));
             }
             Some(g) if opening => g.retune(self.hwnd),
             Some(_) => {}
@@ -531,7 +563,9 @@ impl Toast {
         if opening {
             // 빈 상태나 닫히던 알림이 아직 보이던 상태에서 시작
             self.fade_from = if self.shown { self.open.value.clamp(0.0, 1.0) } else { 0.0 };
+            // 그래픽을 준비한 시간은 열리는 움직임에서 뺌
             self.opened_at = Instant::now();
+            self.last = self.opened_at;
             if !self.shown {
                 self.open.snap(0.0);
                 self.open.velocity = OPEN_KICK;
@@ -545,15 +579,16 @@ impl Toast {
             eprintln!("toast lights: {e:?}");
         }
         self.shown = true;
-        self.last = Instant::now();
         self.render();
     }
 
     fn drop_gfx(&mut self) {
         self.lights = None;
+        self.lines.iter_mut().for_each(LiveText::unbind);
         self.gfx = None;
         self.fonts = None;
         self.shadow = None;
+        self.still = None;
         // 자원이 없으면 `glass_mix`가 0, 옛 값이 남으면 `needs_draw`가 끝없이 참
         self.drawn_glass = 0.0;
     }
@@ -570,26 +605,39 @@ impl Toast {
         self.lights.is_some() && self.motion.end_at.is_none() && matches!(self.motion.badge, Badge::Progress(_) | Badge::Done)
     }
 
-    /// 앱이 다시 그려야 하는 움직임: 열고 닫기, 페이드 인, 끝 배지 모션, 합성기 없이 차오르는 링
+    /// 앱이 다시 그려야 하는 움직임: 열고 닫기, 페이드 인, 끝 배지 모션, 달라진 글줄, 합성기 없이 차오르는 링
     fn needs_draw(&self) -> bool {
         let fading = self.opened_at.elapsed().as_secs_f32() < OPEN_FADE;
         let glass = self.glass_mix() != self.drawn_glass;
-        !self.open.settled() || fading || glass || self.motion.needs_draw(self.arc_live())
+        !self.open.settled() || fading || glass || self.motion.needs_draw(self.arc_live()) || self.any_line(LiveText::stale)
+    }
+
+    /// 장치를 잃어 못 그리는 동안엔 글줄 때문에 루프를 돌리지 않음
+    fn any_line(&self, is: impl Fn(&LiveText) -> bool) -> bool {
+        self.gfx.is_some() && self.lines.iter().any(is)
+    }
+
+    /// 쉬던 움직임을 시작하기 전에 부름, 쉰 시간은 빼고 지금부터 잼
+    /// 이미 움직이는 중이면 그대로 둠, 진행 알림이 자주 와도 느려지지 않음
+    fn resume(&mut self) {
+        if !self.animating() {
+            self.last = Instant::now();
+        }
     }
 
     /// 다시 줄어들며 닫히기 시작
     pub fn hide(&mut self) {
         self.hold = None;
         if self.shown {
+            self.resume();
             self.open.tune(CLOSE);
             self.open.target = 0.0;
-            self.last = Instant::now(); // 그동안 스프링이 쉬었으니 지금부터 시간을 잼
         }
     }
 
     /// 프레임마다 볼 게 있음, 링 스프링은 합성기가 그려도 끝 배지로 넘어갈 때를 알려고 따라감
     pub fn animating(&self) -> bool {
-        self.shown && (self.needs_draw() || !self.motion.ring.settled() || self.motion.filling())
+        self.shown && (self.needs_draw() || !self.motion.ring.settled() || self.motion.filling() || self.any_line(LiveText::animating))
     }
 
     /// 애니메이션 한 프레임 ([`Toast::animating`] 동안 UI 루프에서 부름)
@@ -599,6 +647,7 @@ impl Toast {
         let was_moving = !self.open.settled();
         self.open.step(dt);
         self.motion.step(dt);
+        self.lines.iter_mut().for_each(|l| l.step(dt));
         self.last = now;
         if self.open.target == 0.0 && self.open.value < CLOSED {
             self.shown = false;
@@ -652,7 +701,8 @@ impl Toast {
         let (Some(g), Some([f1, f2]), Some(shadow)) = (&self.gfx, &self.fonts, &self.shadow) else { return Ok(()) };
         let glass = self.glass_mix();
         let s = self.scale;
-        let o = self.open.value;
+        // 멈추면 딱 맞는 크기로, 조금 모자란 채 두면 숫자가 구를 때마다 글자 자리가 미세하게 달라짐
+        let o = if self.open.settled() { self.open.target } else { self.open.value };
         // 검색창처럼 가운데 기준으로 커지며 (`open_scale`) 빠르게 페이드 인
         let (sx, sy) = open_scale(o);
         let (cx, cy) = ((W / 2.0 + MARGIN) * s, (H / 2.0 + MARGIN) * s);
@@ -676,54 +726,79 @@ impl Toast {
         // 내용은 같은 중심으로 캡슐 너비만큼 커짐 (늘 캡슐 안)
         let ride = windows_numerics::Matrix3x2 { M11: sx, M12: 0.0, M21: 0.0, M22: sx, M31: cx * (1.0 - sx), M32: cy * (1.0 - sx) };
         let (left, top, cw, ch) = (MARGIN * s, MARGIN * s, W * s, H * s);
-        let (line1, line2) = match self.text.split_once('\n') {
-            Some((a, b)) => (a, Some(b)),
-            None => (self.text.as_str(), None),
-        };
+        let lead = if self.motion.badge == Badge::None { INSET } else { BADGE_TEXT_X };
+        let (x0, tw) = (left + lead * s - BEARING, cw - (lead + INSET) * s);
+        let pen = |font, size: f32, tones| Pen { g, font, size: size * s, scale: s, tones, width: tw, align: Align::Left };
+        let (pen1, pen2) = (pen(f1, 14.0, &[TEXT]), pen(f2, 11.0, &[SUB]));
         unsafe {
             let dc = &g.dc;
-            let mask = shadow.cast(g, &plates, &identity)?;
+            // 한 줄이면 캡슐 가운데, 두 줄이면 정해진 자리
+            let y1 = if self.two { top + (15.5 * s).round() } else { top + (ch - live_text::line_height(g, f1)?) / 2.0 };
+            let (at1, at2) = (gfx::pt(x0, y1), gfx::pt(x0, top + (36.0 * s).round()));
+            for l in &self.lines {
+                l.prepare(g)?;
+            }
+            let still = [l, t, r, b, glass];
+            let resting = self.open.settled() && alpha >= 1.0 && self.glass_fade.done();
+            if !resting || self.still.as_ref().is_none_or(|(key, _)| *key != still) {
+                shadow.cast(g, &plates, &identity)?;
+                if resting {
+                    let _home = gfx::Retarget(dc, dc.GetTarget()?);
+                    let size = D2D_SIZE_U { width: g.size.0 as u32, height: g.size.1 as u32 };
+                    let bmp = dc.CreateBitmap(size, None, 0, &gfx::bitmap_props(D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_BITMAP_OPTIONS_TARGET))?;
+                    dc.SetTarget(&bmp);
+                    let d = gfx::Drawing::begin(dc, &identity);
+                    dc.Clear(None);
+                    gfx::draw_plates(g, shadow, &plates, &identity, glass)?;
+                    d.end()?;
+                    self.still = Some((still, bmp));
+                }
+            }
             let d = gfx::Drawing::begin(dc, &identity);
             g.begin_content();
-            // 그림자도 판과 같은 레이어 안이라 같이 페이드
-            dc.PushLayer(&gfx::layer(alpha, None), None);
-            gfx::draw_plates(g, shadow, &plates, &identity, glass)?;
-
-            {
-                let clip: ID2D1Geometry = g.factory.CreateRoundedRectangleGeometry(&shape)?.cast()?;
-                dc.PushLayer(&gfx::layer(1.0, Some(&clip)), None);
+            let content = || -> Result<()> {
                 dc.SetTransform(&ride);
-                let lead = if self.motion.badge == Badge::None { INSET } else { BADGE_TEXT_X };
-                let (x0, tw) = (left + lead * s - BEARING, cw - (lead + INSET) * s);
-                let t1 = g.brush(TEXT)?;
-                let t2 = g.brush(SUB)?;
-                match line2 {
-                    Some(l2) => {
-                        let (y1, y2) = (15.5, 36.0);
-                        let a = g.layout(line1, f1, tw, 20.0 * s)?;
-                        dc.DrawTextLayout(gfx::pt(x0, top + (y1 * s).round()), &a, &t1, D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT);
-                        let b = g.layout(l2, f2, tw, 16.0 * s)?;
-                        dc.DrawTextLayout(gfx::pt(x0, top + (y2 * s).round()), &b, &t2, D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT);
-                    }
-                    None => {
-                        let a = g.layout(line1, f1, tw, ch)?;
-                        a.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER)?;
-                        dc.DrawTextLayout(gfx::pt(x0, top), &a, &t1, D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT);
-                    }
-                }
+                self.lines[0].draw(&pen1, at1)?;
+                self.lines[1].draw(&pen2, at2)?;
                 if self.motion.badge != Badge::None {
                     self.motion.draw(g, (left + BADGE_X * s, top + ch / 2.0), s, &ride, arc_live)?;
                 }
                 dc.SetTransform(&identity);
-                dc.PopLayer();
+                Ok(())
+            };
+            match &self.still {
+                // 글은 캡슐 밖으로 안 나가서 자르지 않아도 같은 그림
+                Some((_, plate)) if resting => {
+                    dc.DrawBitmap(plate, None, 1.0, D2D1_INTERPOLATION_MODE_NEAREST_NEIGHBOR, None, None);
+                    content()?;
+                }
+                _ => {
+                    // 그림자도 판과 같은 레이어 안이라 같이 페이드
+                    dc.PushLayer(&gfx::layer(alpha, None), None);
+                    gfx::draw_plates(g, shadow, &plates, &identity, glass)?;
+                    let clip: ID2D1Geometry = g.factory.CreateRoundedRectangleGeometry(&shape)?.cast()?;
+                    dc.PushLayer(&gfx::layer(1.0, Some(&clip)), None);
+                    content()?;
+                    dc.PopLayer();
+                    dc.PopLayer();
+                }
             }
-            dc.PopLayer();
             g.end_content();
+            // 빛 띠를 비출 글, 판과 같은 변환과 페이드
+            let lit = g.paint_shine(&ride, || {
+                dc.PushLayer(&gfx::layer(alpha, None), None);
+                let lit = self.lines[0].draw_shone(&pen1, at1);
+                dc.PopLayer();
+                lit
+            })?;
+            if let Some(Err(e)) = self.lights.as_ref().and_then(|l| l.shine.as_ref()).map(|s| s.follow(lit.flatten(), &ride)) {
+                eprintln!("toast shine: {e:?}");
+            }
             // 유리 효과 마스크: 판과 같은 캡슐, 같은 페이드
             if glass > 0.0 {
                 g.paint_mask(&[l, t, r, b, alpha], || {
                     dc.PushLayer(&gfx::layer(alpha, None), None);
-                    dc.DrawImage(&mask, None, None, D2D1_INTERPOLATION_MODE_LINEAR, D2D1_COMPOSITE_MODE_SOURCE_OVER);
+                    dc.FillRoundedRectangle(&shape, &g.brush(white(1.0))?);
                     dc.PopLayer();
                     Ok(())
                 })?;

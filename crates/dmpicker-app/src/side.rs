@@ -28,8 +28,9 @@ use crate::gfx::{
     TEXT, TINT,
 };
 use crate::icons::Icon;
+use crate::live_text::{Align, LiveText, Pen, Shine, SWAP, SWAP_LIT};
 use crate::music_data::{CellInk, Position, Scan};
-use crate::popup::{self, lay, Badges, Fonts, Found, Paint, Popup, RowFold};
+use crate::popup::{self, lay, Badges, CardLive, Fonts, Found, Paint, Popup, RowFold};
 use crate::record_filter;
 use crate::sys;
 use crate::toast::{self, BadgeMotion};
@@ -161,7 +162,7 @@ impl Row {
 
     pub fn rate_text(&self) -> String {
         let Self::Score { entry, .. } = self else {
-            return "숫자를 확실히 읽지 못해서 뺐어요".into();
+            return "숫자를 확실히 읽지 못해 제외".into();
         };
         let new = entry.record().rate_text();
         match &entry.previous {
@@ -173,7 +174,7 @@ impl Row {
     pub fn gain(&self) -> String {
         let Self::Score { entry, state } = self else { return String::new() };
         match state {
-            RowState::Registered => return "등록됨".into(),
+            RowState::Registered => return "등록 완료".into(),
             RowState::Failed(reason) => return reason.clone(),
             _ => {}
         }
@@ -427,38 +428,35 @@ impl Model {
         match &self.phase {
             Phase::Card(card) => match card {
                 Card::Account => {
-                    Header::new("V-Archive 계정을 연결해 주세요", "account.txt 파일을 고르면 성과를 올릴 수 있어요", Some(File))
+                    Header::new("V-Archive 계정 연결 필요", "account.txt 파일을 고르면 성과를 올릴 수 있어요", Some(File))
                 }
                 Card::Loading if self.records == Records::Failed => {
-                    Header::new("기록을 불러오지 못했어요", "다시 받은 뒤 읽기를 시작할 수 있어요", Some(Refresh))
+                    Header::new("기록을 불러올 수 없음", "다시 받은 뒤 읽기를 시작할 수 있어요", Some(Refresh))
                 }
-                Card::Loading => Header::new("기록을 불러오고 있어요", "다 받으면 읽기를 시작해요", None),
-                Card::Resolution => Header::new("해상도를 높여 주세요", "1280×720 이상에서 기록을 읽을 수 있어요", None),
+                Card::Loading => Header::new("기록 불러오는 중", "다 받으면 읽기를 시작해요", None),
+                Card::Resolution => Header::new("높은 해상도 필요", "1280×720 이상에서 기록을 읽을 수 있어요", None),
                 Card::Start => {
                     let prev = if last == 0 { String::new() } else { format!("지난번 {last}곡 · ") };
-                    Header::new("기록을 읽어올게요", format!("{prev}읽는 동안 잠시 손을 쉬어 주세요"), Some(Start))
+                    Header::new("기록 읽기", format!("{prev}읽는 동안 잠시 손을 쉬어 주세요"), Some(Start))
                 }
-                Card::Resume => Header::new(format!("{n}곡까지 읽었어요"), "이어서 읽을 수 있어요", Some(Resume)),
+                Card::Resume => Header::new(format!("{n}곡에서 읽기 중단"), "이어서 읽을 수 있어요", Some(Resume)),
             },
             Phase::Reading => {
                 let title = match self.position {
-                    Some(Position::Resume) => "이어 읽을 곡을 찾고 있어요".into(),
+                    Some(Position::Resume) => "이어 읽을 곡 찾는 중".into(),
                     Some(Position::Burst) => "ALL 찾는 중".into(),
                     Some(Position::All(n)) if n > 0 => format!("ALL 찾는 중 {n}회"),
-                    _ => {
-                        let n = self.read_count();
-                        let count = if n > last || last == 0 { format!("{n}곡") } else { format!("{n} / {last}") };
-                        format!("기록 읽는 중 {count}")
-                    }
+                    // 곡 수는 언제든 달라져서 전체 수를 붙이지 않음
+                    _ => format!("기록 읽는 중 {}곡", self.read_count()),
                 };
-                Header::new(title, format!("만지면 혼나요! 멈추려면 {hotkey}"), None)
+                Header::new(title, format!("잠시 손을 쉬어 주세요 · 멈추려면 {hotkey}"), None)
             }
-            Phase::Confirm if self.records == Records::Waiting => Header::new("기록을 불러오고 있어요", "", None),
+            Phase::Confirm if self.records == Records::Waiting => Header::new("기록 불러오는 중", "", None),
             Phase::Confirm if self.records == Records::Failed => {
-                Header::new("기록을 불러오지 못했어요", "", Some(Refresh))
+                Header::new("기록을 불러올 수 없음", "", Some(Refresh))
             }
             Phase::Confirm => match &self.stopped {
-                Some(reason) => Header::new("등록을 멈췄어요", reason, register),
+                Some(reason) => Header::new("등록 중단", reason, register),
                 None => {
                     // 못 알아본 곡이 있으면 쓰는 법 안내 대신 그 사실을 알림, 곡 데이터를 받은 뒤 다시 읽으면 들어옴
                     let unknown = self.scan.unknown_count();
@@ -468,7 +466,7 @@ impl Model {
                         let count = self.rows.iter().filter(|r| self.in_tab(r) && self.candidate(r)).count();
                         format!("{count}개 · 올릴 기록 {total}개")
                     };
-                    Header::new(format!("{n}곡을 읽었어요"), note, register)
+                    Header::new(format!("{n}곡 읽기 완료"), note, register)
                 }
             },
             Phase::Uploading { done, total } => Header::new(format!("기록 등록 중 {done} / {total}"), format!("멈추려면 {hotkey}"), None),
@@ -478,7 +476,7 @@ impl Model {
                 } else {
                     format!("{skipped}개는 등록하지 못해 남겨 뒀어요")
                 };
-                Header::new(format!("기록 {uploaded}개를 등록했어요"), note, None)
+                Header::new(format!("기록 {uploaded}개 등록 완료"), note, None)
             }
             Phase::Hidden => Header::new("", "", None),
         }
@@ -770,7 +768,7 @@ impl Model {
         let result = match progress.skipped {
             None => RowState::Registered,
             Some(201) => RowState::Failed("V-Archive에 아직 없는 곡".into()),
-            Some(202) => RowState::Failed("같은 제목의 곡을 구분하지 못했어요".into()),
+            Some(202) => RowState::Failed("같은 제목의 곡 구분 불가".into()),
             Some(211) => RowState::Failed("없는 패턴".into()),
             Some(_) => RowState::Failed("등록 실패".into()),
         };
@@ -854,10 +852,10 @@ const DETAIL_W: f32 = lay::INSET * 2.0 + LABEL_W + (CELL_W + lay::CHIP_GAP) * 4.
 const DETAIL_H: f32 = GRID_TOP + HEAD_ROW_H + HEAD_GAP + lay::CHIP_H * 4.0 + lay::CHIP_GAP * 3.0 + lay::INSET;
 /// 값을 고치는 동안 표 아래에 한 줄 더 붙는 게임 글자 줄, 표의 다섯째 줄 자리
 const INK_ROW: usize = 4;
-const EMPTY_TEXT: &str = "아직 기록이 없어요";
+const EMPTY_TEXT: &str = "아직 기록 없음";
 /// 보기마다 줄이 없을 때 목록 자리 문구
-const VIEW_EMPTY: [&str; 3] = [EMPTY_TEXT, "첫 기록이 없어요", "오른 기록이 없어요"];
-const NO_MATCH: &str = "찾는 곡이 없어요";
+const VIEW_EMPTY: [&str; 3] = [EMPTY_TEXT, "첫 기록 없음", "오른 기록 없음"];
+const NO_MATCH: &str = "찾는 곡 없음";
 const SEARCH_HINT: &str = "곡 제목으로 찾기";
 /// 설정 시트 (시트 위 기준 DIP): 검색창 설정 시트의 리듬 그대로
 /// 계정 제목은 첫 라벨 자리 52, 버튼은 제목 +2 (두 줄 묶음의 가운데), 설명은 제목 +20, 맨 아래 버튼 아래 16 (= 오른쪽 여백)
@@ -1368,6 +1366,8 @@ struct Res {
     sweep: Option<(Beam, (f32, f32))>,
     /// 바를 도는 빛과 시작 카드 가장자리 빛
     card_beams: Option<(Beam, Beam)>,
+    /// 등록 중인 머리 줄 제목을 지나가는 빛 띠, 못 만들면 앱이 그림
+    shine: Option<Shine>,
     /// 상세 판 게임 글자 그림 (가져온 차례, 점수·레이트·콤보), 내용 없는 조각은 None
     ink: Option<(u32, [Option<ID2D1Bitmap1>; 3])>,
     size: (i32, i32),
@@ -1377,12 +1377,13 @@ struct Res {
 impl Res {
     fn new(hwnd: HWND, size: (i32, i32), scale: f32) -> WinResult<Self> {
         let fps = gfx::TOAST_MAX_FPS;
-        let gfx = Gfx::new(hwnd, size.0 as u32, size.1 as u32, fps)?;
+        let gfx = Gfx::new(hwnd, size.0 as u32, size.1 as u32, fps, true)?;
+        let shine = gfx.scene().and_then(|sc| Shine::new(sc, gfx.size).inspect_err(|e| eprintln!("side shine: {e:?}")).ok());
         let fonts = Fonts::new(&gfx, scale)?;
         let shadow = gfx::Shadow::new(&gfx, scale)?;
         let row_badges = popup::badge_bitmaps(&gfx, lay::BADGE, scale);
         let cell_badges = popup::badge_bitmaps(&gfx, CELL_BADGE, scale);
-        Ok(Self { gfx, fonts, shadow, row_badges, cell_badges, jackets: HashMap::new(), sweep: None, card_beams: None, ink: None, size, scale })
+        Ok(Self { gfx, fonts, shadow, row_badges, cell_badges, jackets: HashMap::new(), sweep: None, card_beams: None, shine, ink: None, size, scale })
     }
 
     fn paint(&self) -> Paint<'_> {
@@ -1469,6 +1470,11 @@ pub(crate) struct Window {
     tab_alpha: Tween,
     button: HeadButton,
     texts: Texts,
+    /// 머리 줄과 안내 카드의 제목·설명, 숫자는 굴리고 글은 바꾸고 읽거나 받는 동안 제목에 빛 띠
+    head_live: std::cell::RefCell<[LiveText; 2]>,
+    card_live: std::cell::RefCell<[LiveText; 2]>,
+    /// 그린 프레임 번호, 글줄이 바로 앞 프레임에도 보였는지 앎 (`LiveText::show`)
+    frame_no: u64,
     /// 열 때 만듦, 창이 떠 있는 동안엔 곡 목록 교체를 미룸
     names: Names,
     jacket_dir: PathBuf,
@@ -1546,6 +1552,9 @@ impl Window {
             tab_alpha: Tween::new(1.0),
             button: HeadButton::new(),
             texts: Texts::default(),
+            head_live: std::cell::RefCell::new([LiveText::new(SWAP_LIT), LiveText::new(SWAP_LIT)]),
+            card_live: std::cell::RefCell::new([LiveText::new(SWAP), LiveText::new(SWAP)]),
+            frame_no: 0,
             names: Names::new(),
             jacket_dir: PathBuf::new(),
             glass: false,
@@ -1613,6 +1622,9 @@ impl Window {
         if let Some((open, line)) = self.res.as_ref().and_then(|r| r.card_beams.as_ref()) {
             open.stop();
             line.stop();
+        }
+        if let Some(shine) = self.res.as_ref().and_then(|r| r.shine.as_ref()) {
+            let _ = shine.stop();
         }
         self.editing = None;
         self.typing = false;
@@ -1907,15 +1919,15 @@ impl Window {
         }
         t.linked = popup.account_path.as_ref().map(|p| p.is_file());
         t.account = match (&popup.account_path, t.linked) {
-            (None, _) => "연결된 계정이 없어요".into(),
-            (_, Some(false)) => "계정 파일을 찾을 수 없어요".into(),
+            (None, _) => "연결된 계정 없음".into(),
+            (_, Some(false)) => "계정 파일을 찾을 수 없음".into(),
             (Some(path), _) => {
                 let file = path.file_name().map_or_else(String::new, |n| n.to_string_lossy().into_owned());
                 [t.nickname.as_str(), &file].into_iter().filter(|t| !t.is_empty()).collect::<Vec<_>>().join(" · ")
             }
         };
         t.uploaded = match popup.music_uploaded_at {
-            0 => "아직 등록하지 않았어요".into(),
+            0 => "등록 기록 없음".into(),
             at => sys::local_label(at).map_or_else(String::new, |when| format!("마지막 등록 {when}")),
         };
         t.button = header.primary;
@@ -2265,6 +2277,11 @@ impl Window {
         let dt = if self.moving { (now - self.last).as_secs_f32() } else { 1.0 / gfx::TOAST_MAX_FPS as f32 };
         self.last = now;
         self.step(dt);
+        self.frame_no += 1;
+        // 닫는 동안엔 마지막으로 기록한 그림을 다시 써서 글줄도 그 모습에 멈춤
+        for t in self.head_live.get_mut().iter_mut().chain(self.card_live.get_mut()).filter(|_| !self.closing) {
+            t.step(dt);
+        }
         if self.closing && self.closed() {
             self.hide();
             return Ok(());
@@ -2274,6 +2291,7 @@ impl Window {
         }
         self.ensure_res();
         let Some(mut res) = self.res.take() else { return Ok(()) };
+        self.head_live.get_mut()[0].set_shone(res.shine.is_some());
         let r = unsafe { self.paint_with(&mut res, now) };
         self.res = Some(res);
         self.dirty = false;
@@ -2345,9 +2363,14 @@ impl Window {
             || self.detail.moving()
             || self.button.moving()
             || self.head.needs_draw(false)
+            || self.head_live.borrow().iter().chain(self.card_live.borrow().iter()).any(|t| t.moving(self.frame_no))
     }
 
     unsafe fn paint_with(&mut self, res: &mut Res, now: Instant) -> WinResult<()> {
+        // 번지며 바뀌는 글은 기록을 시작하기 전에 미리 그려 둠
+        for t in self.head_live.borrow().iter().chain(self.card_live.borrow().iter()) {
+            t.prepare(&res.gfx)?;
+        }
         let drawn = if self.closing && !self.drawn.is_empty() {
             self.drawn.clone()
         } else {
@@ -2525,6 +2548,20 @@ impl Window {
         dc.SetTransform(&identity);
         dc.PopLayer();
         g.end_content();
+        // 빛 띠를 비출 제목, 판과 같은 변환과 페이드
+        let panel = plates.get(1).filter(|_| self.kind == Kind::Panel && !self.settings);
+        let xf = panel.map_or(identity, |p| p.xf * win);
+        let lit = g.paint_shine(&xf, || {
+            let Some(panel) = panel else { return Ok(None) };
+            let (pen, at) = self.head_pen(&res.paint(), 0);
+            dc.PushLayer(&gfx::layer(alpha * alpha_step(panel.alpha * content_a), None), None);
+            let lit = self.head_live.borrow()[0].draw_shone(&pen, at);
+            dc.PopLayer();
+            lit
+        })?;
+        if let Some(Err(e)) = res.shine.as_ref().map(|s| s.follow(lit.flatten(), &xf)) {
+            eprintln!("side shine: {e:?}");
+        }
         if glass > 0.0 {
             let mut key = vec![alpha, win.M11, win.M31, win.M32];
             key.extend(self.beads.key(self.scale));
@@ -2623,11 +2660,25 @@ impl Window {
         let button = self.card_button();
         let used = button.map_or(0.0, |(_, r)| card.right - p.px(lay::INSET) - r.left + p.px(12.0));
         let tw = card.right - card.left - p.px(lay::INSET) * 2.0 - used;
-        p.draw_card_text(card.left + p.px(lay::INSET) - BEARING, card.top, tw, &self.texts.title, &self.texts.note)?;
+        let mut live = self.card_live.borrow_mut();
+        let loading = self.model.phase == Phase::Card(Card::Loading) && self.model.records != Records::Failed;
+        let lines = CardLive { lines: &mut live, lit: loading, swap: true, frame: self.frame_no };
+        p.draw_card_text(card.left + p.px(lay::INSET) - BEARING, card.top, tw, &self.texts.title, &self.texts.note, Some(lines))?;
         match button {
             Some((cmd, r)) => popup::draw_button(p.g, &p.f.item_bold, r, cmd.label(), self.lit == Some(cmd), p.s),
             None => Ok(()),
         }
+    }
+
+    /// 머리 줄 제목 (0)과 아랫줄 (1)의 붓과 자리, 곡 줄 글 자리와 같고 버튼이 있으면 그 앞까지
+    fn head_pen<'a>(&self, p: &Paint<'a>, i: usize) -> (Pen<'a>, windows_numerics::Vector2) {
+        let side = self.side_rect();
+        let (left, y) = (side.left + p.px(lay::PAD), side.top + p.px(lay::PAD));
+        let x = popup::jacket_slot(p.s, left, y).rect.right + p.px(10.0);
+        let buttons = alpha_step(self.button.alpha.value()) > 0.0;
+        let right = if buttons { self.rescan_rect().left - p.px(lay::GAP) } else { self.head_button_rect().right };
+        let (font, size, tones, dy): (_, _, &[_], _) = if i == 0 { (&p.f.title, 15.0, &[TEXT], 6.67) } else { (&p.f.sub, 12.0, &[SUB], 26.67) };
+        (Pen { g: p.g, font, size: size * p.s, scale: p.s, tones, width: right - x, align: Align::Left }, gfx::pt(x, y + p.px(dy)))
     }
 
     fn draw_head(&self, p: &Paint) -> WinResult<()> {
@@ -2638,9 +2689,19 @@ impl Window {
         self.head.draw(g, ((slot.left + slot.right) / 2.0, (slot.top + slot.bottom) / 2.0), p.s, &Matrix3x2::identity(), false)?;
         let (button, rescan) = (self.head_button_rect(), self.rescan_rect());
         let alpha = alpha_step(self.button.alpha.value());
-        let text_r = if alpha > 0.0 { rescan.left - p.px(lay::GAP) } else { button.right };
-        let (text_b, sub_b) = (g.brush(TEXT)?, g.brush(SUB)?);
-        p.draw_row_text(left, y, text_r, &self.texts.title, &self.texts.note, None, (&text_b, &sub_b))?;
+        let text_b = g.brush(TEXT)?;
+        // 읽거나 올리는 동안 제목에 빛 띠
+        {
+            let lit = matches!(self.model.phase, Phase::Reading | Phase::Uploading { .. });
+            let mut live = self.head_live.borrow_mut();
+            let [title, note] = &mut *live;
+            title.show(&self.texts.title, lit, 0, self.frame_no);
+            note.show(&self.texts.note, false, 0, self.frame_no);
+            for (i, line) in [title, note].into_iter().enumerate() {
+                let (pen, at) = self.head_pen(p, i);
+                unsafe { line.draw(&pen, at)? };
+            }
+        }
         if alpha > 0.0 {
             unsafe { g.dc.PushLayer(&gfx::layer(alpha, None), None) };
             let lit = self.lit.filter(|_| self.model.can_rescan());

@@ -18,6 +18,7 @@ mod hotkey;
 mod http;
 mod icons;
 mod keywords;
+mod live_text;
 mod music;
 mod pace;
 mod playlist;
@@ -177,10 +178,10 @@ fn reset_hotkey(a: &mut App) {
     if change_hotkey(a, hk) {
         a.popup.hotkey = hk;
         if save_settings(a) {
-            a.toast.show(&format!("단축키를 {}로 되돌렸어요", hk.label()), Badge::None, Some(2.0));
+            a.toast.show(&format!("단축키를 {}로 복원", hk.label()), Badge::None, Some(2.0));
         }
     } else {
-        a.toast.show(&format!("다른 프로그램이 {}를 쓰고 있어요", hk.label()), Badge::None, Some(3.0));
+        a.toast.show(&format!("다른 프로그램이 {} 사용 중", hk.label()), Badge::None, Some(3.0));
     }
 }
 
@@ -330,13 +331,13 @@ fn save_settings(a: &mut App) -> bool {
     a.popup.take_filter_changed();
     if a.settings_unreadable {
         if !std::mem::replace(&mut a.settings_noted, true) {
-            a.toast.show("설정 파일을 읽지 못해서 저장할 수 없어요", Badge::None, Some(3.0));
+            a.toast.show("설정 저장 실패\n설정 파일을 읽지 못했어요", Badge::None, Some(3.0));
         }
         return false;
     }
     let ok = sys::save_file(&settings_path(), settings_json(&a.popup).to_string().as_bytes()).is_ok();
     if !ok {
-        a.toast.show("설정을 저장하지 못했어요", Badge::None, Some(3.0));
+        a.toast.show("설정 저장 실패", Badge::None, Some(3.0));
     }
     ok
 }
@@ -359,7 +360,7 @@ fn hand_over(a: &mut App) -> Option<driver::Ctx> {
         input::request_foreground(game);
     }
     let Some(refs) = a.refs.clone() else {
-        a.toast.show("준비 중이에요\n잠시 뒤 다시 시도해 주세요", Badge::None, Some(2.0));
+        a.toast.show("준비 중\n잠시 뒤 다시 시도해 주세요", Badge::None, Some(2.0));
         return None;
     };
     Some(driver::Ctx { refs, store: a.store.clone(), titles: a.titles.clone(), hotkey: a.popup.hotkey })
@@ -389,17 +390,17 @@ fn on_pick(a: &mut App, id: u32, chart: Option<(dmpicker_search::Mode, dmpicker_
                 say(&n, Badge::None, Some(3.0));
             }
         }
-        driver::JobResult::NotFound => say(&format!("내 목록에서 찾지 못한 곡이에요\n{name} · 다시 인식해 보세요"), Badge::None, Some(3.0)),
-        driver::JobResult::NeedScan => say(&format!("먼저 내 곡 목록을 인식해 주세요\n{hk} → 목록 인식 시작"), Badge::None, Some(3.0)),
+        driver::JobResult::NotFound => say(&format!("내 목록에서 찾지 못한 곡\n{name} · 다시 인식해 보세요"), Badge::None, Some(3.0)),
+        driver::JobResult::NeedScan => say(&format!("곡 목록 인식 필요\n{hk} → 목록 인식 시작"), Badge::None, Some(3.0)),
         driver::JobResult::ListMismatch => {
             stale.store(true, Ordering::Relaxed);
-            say(&format!("저장된 곡 목록과 화면이 달라요\n계정이나 DLC가 바뀌었다면 {hk} → 다시 인식"), Badge::None, Some(5.0))
+            say(&format!("곡 목록과 화면 불일치\n계정이나 DLC가 바뀌었다면 {hk} → 다시 인식"), Badge::None, Some(5.0))
         }
         // 이동을 시작한 곡은 히스토리에 이미 있음
         driver::JobResult::Touched(why) => say(&format!("{}\n히스토리에서 다시 고를 수 있어요", driver::stopped_line(why)), Badge::None, Some(3.0)),
-        driver::JobResult::Cancelled => say("이동을 취소했어요", Badge::None, Some(2.0)),
+        driver::JobResult::Cancelled => say("이동 취소", Badge::None, Some(2.0)),
         driver::JobResult::Scanned { .. } => {}
-        driver::JobResult::Failed(e) => say(&format!("이동하지 못했어요\n{e}"), Badge::None, Some(5.0)),
+        driver::JobResult::Failed(e) => say(&format!("이동 실패\n{e}"), Badge::None, Some(5.0)),
     });
 }
 
@@ -413,7 +414,7 @@ fn scan_status(s: driver::ScanStage, hk: &str) -> String {
         driver::ScanStage::Rechecking(done, of) => format!("다시 확인 중 {done}/{of}"),
         driver::ScanStage::Checking(done, of) => format!("새 곡 자리 확인 중 {done}/{of}"),
     };
-    format!("{head}\n만지면 혼나요! 멈추려면 {hk}")
+    format!("{head}\n잠시 손을 쉬어 주세요 · 멈추려면 {hk}")
 }
 
 fn on_scan(a: &mut App) {
@@ -429,14 +430,14 @@ fn on_scan(a: &mut App) {
                 stale.store(false, Ordering::Relaxed);
                 let extra = if unknown > 0 { format!(" (확인 못 한 곡 {unknown}곡)") } else { String::new() };
                 let found = match added {
-                    Some(n) => format!("새 곡 {n}곡을 찾았어요"),
+                    Some(n) => format!("새 곡 {n}곡"),
                     None => format!("총 {entries}곡"),
                 };
-                say(&format!("인식 완료!\n{found}, {secs:.0}초 걸렸어요{extra}"), Badge::Done, Some(3.0));
+                say(&format!("인식 완료\n{found}, {secs:.0}초 걸렸어요{extra}"), Badge::Done, Some(3.0));
             }
-            driver::JobResult::Touched(why) => say(&format!("만지지 말랬잖아요!\n{why}"), Badge::Failed, Some(4.0)),
-            driver::JobResult::Cancelled => say("인식을 취소했어요\n저장된 목록은 그대로예요", Badge::Failed, Some(3.0)),
-            driver::JobResult::Failed(e) => say(&format!("인식을 멈췄어요\n{e}"), Badge::Failed, Some(5.0)),
+            driver::JobResult::Touched(why) => say(&format!("인식 중단\n{why}"), Badge::Failed, Some(4.0)),
+            driver::JobResult::Cancelled => say("인식 취소\n저장된 목록은 그대로예요", Badge::Failed, Some(3.0)),
+            driver::JobResult::Failed(e) => say(&format!("인식 실패\n{e}"), Badge::Failed, Some(5.0)),
             _ => {}
         }
     });
@@ -706,7 +707,7 @@ fn account_chosen(a: &mut App, path: Option<PathBuf>) {
         set_account_path(&mut a.popup, &mut a.side.model, Some(path));
         save_settings(a);
         if !a.popup.records.connected() {
-            a.toast.show("V-Archive 닉네임을 연결해 주세요", Badge::None, Some(3.0));
+            a.toast.show("V-Archive 닉네임 연결 필요", Badge::None, Some(3.0));
         }
     }
     // 확인하던 목록의 설정에서 같은 파일을 고르거나 그만두면 목록 그대로, 다른 파일이면 목록이 비어 시작 카드

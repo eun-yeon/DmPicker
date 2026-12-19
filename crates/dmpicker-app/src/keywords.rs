@@ -6,8 +6,8 @@ use std::path::PathBuf;
 use dmpicker_search::Song;
 use serde_json::{json, Value};
 
-pub const UNREADABLE: &str = "키워드 파일을 읽지 못해서 저장할 수 없어요";
-const SAVE_FAILED: &str = "키워드를 저장하지 못했어요";
+pub const UNREADABLE: &str = "키워드 파일을 읽을 수 없어 저장 불가";
+const SAVE_FAILED: &str = "키워드 저장 실패";
 
 #[derive(Clone)]
 struct Entry {

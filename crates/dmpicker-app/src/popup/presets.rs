@@ -4,7 +4,7 @@ use super::*;
 use crate::presets::Preset;
 
 const SAVE_LABEL: &str = "지금 검색 저장";
-const NO_PRESETS: &str = "저장한 프리셋이 없어요";
+const NO_PRESETS: &str = "저장한 프리셋 없음";
 pub(super) const DELETE_LABEL: &str = "삭제";
 
 /// 프리셋 시트 상태와 닫으면 돌아갈 입력·스크롤
@@ -76,7 +76,7 @@ impl Popup {
         } else if self.history_query.trim().is_empty() {
             Some(NO_PRESETS)
         } else {
-            Some("프리셋에 맞는 검색이 없어요")
+            Some("맞는 프리셋 없음")
         }
     }
 
@@ -384,7 +384,7 @@ impl Popup {
         }
         draw_button(g, &f.item, pl.delete, DELETE_LABEL, self.hover == Hit::PresetDelete, self.scale)?;
         draw_button(g, &f.item, pl.done, "완료", self.hover == Hit::DonePreset, self.scale)?;
-        self.text_line("비워 두면 검색어가 제목으로 보여요", &f.sub, pl.note, self.px(16.0), &g.brush(FAINT)?, (l0, r0))?;
+        self.text_line("비워 두면 검색어를 제목으로 사용", &f.sub, pl.note, self.px(16.0), &g.brush(FAINT)?, (l0, r0))?;
         Ok(())
     }
 
