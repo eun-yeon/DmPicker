@@ -1720,6 +1720,7 @@ impl Popup {
         self.status_line = status;
         if self.visible {
             self.retarget_panel();
+            self.snap_card();
         }
         true
     }
@@ -1986,6 +1987,7 @@ impl Popup {
         self.shown.snap(0.0);
         self.reset_query();
         self.retarget_panel();
+        self.snap_card();
         self.snap_segments();
         self.snap_filter_motion();
         self.snap_bar_swaps();
@@ -2348,6 +2350,15 @@ impl Popup {
         }
         self.card_now = card;
         self.sheet = sheet;
+    }
+
+    /// 안내 카드는 창과 같이 한 번에 뜸, 열면서 아래로 펼쳐지지 않음
+    /// 앱이 연 뒤에 정하는 안내 (`set_updates`)도 창이 막 나타나는 동안 오면 같음
+    fn snap_card(&mut self) {
+        if self.sheet_now() == Sheet::Card && self.shown_at.elapsed().as_secs_f32() < OPEN_FADE {
+            self.panel_h.snap(self.panel_h.target);
+            self.unfolding = false;
+        }
     }
 
     /// 지금 보기가 시트에 그릴 내용
