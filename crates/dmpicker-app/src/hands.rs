@@ -1,7 +1,7 @@
 //! 작업이 게임을 조작하는 동안 플레이어가 직접 누른 키·클릭·휠을 raw input으로 감지
 //! 작업 키는 SendInput이라 장치가 없거나, 글자 키처럼 게임 창에 바로 넣어 raw input에 안 잡힘
-//! 작업은 마우스를 안 써서 마우스 버튼은 전부 플레이어 것
-//! (정밀 터치패드도 장치 없이 올 수 있음), 움직이기만 하는 마우스는 게임이 안 따라가서 무시함
+//! 마우스 버튼은 전부 플레이어 것, 정밀 터치패드는 장치 없이 올 수 있음
+//! 이동만으로는 멈추지 않고 기록을 가린 경우에만 장치 입력 여부를 따로 봄
 //! 지켜보기만 하고 훅이나 입력 주입은 없음
 
 use std::cell::Cell;
@@ -39,6 +39,7 @@ pub struct Hands {
     hwnd: HWND,
     keys: StopKey,
     touched: Cell<bool>,
+    moved: Cell<bool>,
 }
 
 /// 키 입력에서 작업을 멈추는 검색창 단축키만 빼고 나머지는 손댄 걸로 침
@@ -138,6 +139,15 @@ fn held_now() -> [[bool; 2]; 3] {
     MOD_KEYS.map(|(_, _, sides)| sides.map(|k| unsafe { GetAsyncKeyState(k.0 as i32) } < 0))
 }
 
+fn mouse_touched(buttons: u16) -> bool {
+    buttons & PRESS_OR_WHEEL != 0
+}
+
+// 포인터 좌표를 다른 프로그램이 바꾼 경우와 장치에서 온 이동을 구분
+fn mouse_moved(device: bool, x: i32, y: i32) -> bool {
+    device && (x != 0 || y != 0)
+}
+
 impl Hands {
     /// `stop`은 검색창 단축키, raw input을 못 쓰면 None
     pub fn watch(stop: Hotkey) -> Option<Hands> {
@@ -149,12 +159,13 @@ impl Hands {
             return None;
         }
         // 수식 키가 이미 눌려 있을 수 있음 (단축키 누르는 중)
-        Some(Hands { hwnd, keys: StopKey::new(stop, held_now()), touched: Cell::new(false) })
+        Some(Hands { hwnd, keys: StopKey::new(stop, held_now()), touched: Cell::new(false), moved: Cell::new(false) })
     }
 
     /// 감지 시작 뒤로 플레이어가 키를 누르거나 클릭·스크롤했는지
     /// 중지 키인 단축키는 안 셈
     pub fn touched(&self) -> bool {
+        self.moved.set(false);
         let mut msg = MSG::default();
         while unsafe { PeekMessageW(&mut msg, Some(self.hwnd), WM_INPUT, WM_INPUT, PM_REMOVE) }.as_bool() {
             if let Some(what) = self.player(msg.lParam) {
@@ -168,6 +179,10 @@ impl Hands {
             eprintln!("hands: modifier released without the hotkey (key-up missed)");
         }
         self.touched.get()
+    }
+
+    pub fn moved(&self) -> bool {
+        self.moved.get()
     }
 
     /// 이 메시지에 담긴 플레이어 입력 설명 (로그용)
@@ -187,13 +202,15 @@ impl Hands {
             let right = if k.VKey == VK_SHIFT.0 { k.MakeCode == RIGHT_SHIFT } else { k.Flags & KEY_E0 != 0 };
             self.keys.key(k.VKey, right, up).then(|| format!("key {:#04x}{}", k.VKey, if up { " up" } else { "" }))
         } else if raw.header.dwType == RIM_TYPEMOUSE.0 {
-            // 버튼 누름과 휠만, 움직이기만 하면 플래그 없음
             // 뗌은 안 셈, 검색창에서 곡을 클릭하면 누를 때 작업이 시작돼서 뗌이 감시 뒤에 옴
             let m = unsafe { raw.data.mouse };
+            if mouse_moved(!raw.header.hDevice.0.is_null(), m.lLastX, m.lLastY) {
+                self.moved.set(true);
+            }
             let buttons = unsafe { m.Anonymous.Anonymous.usButtonFlags };
             let data = unsafe { m.Anonymous.Anonymous.usButtonData } as i16;
             let device = if raw.header.hDevice.0.is_null() { "none" } else { "yes" };
-            (buttons & PRESS_OR_WHEEL != 0)
+            mouse_touched(buttons)
                 .then(|| format!("mouse buttons {buttons:#06x} data {data} flags {:#06x} move {},{} device {device}", m.usFlags.0, m.lLastX, m.lLastY))
         } else {
             None

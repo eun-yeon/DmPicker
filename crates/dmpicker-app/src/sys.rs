@@ -4,6 +4,7 @@
 use std::path::Path;
 use std::sync::OnceLock;
 
+use dmpicker_engine::Rect;
 use windows::core::{s, w, Result, HSTRING, PCWSTR};
 use windows::Win32::Foundation::{FILETIME, HWND, LPARAM, POINT, RECT, SYSTEMTIME, WPARAM};
 use windows::Win32::Graphics::Gdi::*;
@@ -178,10 +179,57 @@ pub fn monitor_for_rect(rc: &RECT) -> HMONITOR {
 }
 
 pub fn monitor_work_area(m: HMONITOR) -> RECT {
-    unsafe {
-        let mut mi = MONITORINFO { cbSize: std::mem::size_of::<MONITORINFO>() as u32, ..Default::default() };
-        let _ = GetMonitorInfoW(m, &mut mi);
-        mi.rcWork
+    monitor_info(m).rcWork
+}
+
+fn monitor_info(m: HMONITOR) -> MONITORINFO {
+    let mut mi = MONITORINFO { cbSize: std::mem::size_of::<MONITORINFO>() as u32, ..Default::default() };
+    unsafe { let _ = GetMonitorInfoW(m, &mut mi); }
+    mi
+}
+
+fn covers(p: POINT, area: Rect) -> bool {
+    // 게임 커서 그림은 포인터 오른쪽 아래로 약 70×110px
+    Rect::new(p.x, p.y, 80, 120).intersect(&area).is_some()
+}
+
+fn pointer_target(game: RECT, monitor: RECT, area: Rect) -> Option<POINT> {
+    // 큰 창에서 오른쪽 아래가 표 위면 다른 모서리로, 화면 왼쪽 밖으로 나간 모서리는 뺌
+    let x = game.right.min(monitor.right) - 1;
+    let y = game.bottom.min(monitor.bottom) - 1;
+    let top = game.top.max(monitor.top);
+    [POINT { x, y }, POINT { x, y: top }, POINT { x: game.left, y: top }]
+        .into_iter()
+        .find(|p| p.x >= monitor.left && !covers(*p, area))
+}
+
+pub struct MusicPointer {
+    game: RECT,
+    area: Rect,
+    corner: Option<POINT>,
+}
+
+impl MusicPointer {
+    pub fn new(area: Rect) -> Option<Self> {
+        let game = game_rect()?;
+        let monitor = monitor_info(monitor_for_rect(&game)).rcMonitor;
+        Some(Self { game, area, corner: pointer_target(game, monitor, area) })
+    }
+
+    fn inside(&self, p: POINT) -> bool {
+        let r = self.game;
+        self.corner != Some(p) && p.x >= r.left && p.x < r.right && p.y >= r.top && p.y < r.bottom
+    }
+
+    pub fn in_game(&self, hwnd: HWND) -> Result<bool> {
+        let mut p = POINT::default();
+        unsafe { GetCursorPos(&mut p)? };
+        // 다른 창 (작은 판·알림) 위의 이동은 허용, 표와 목록은 다른 창에 가려져도 게임이 반응할 수 있음
+        Ok(self.inside(p) && (covers(p, self.area) || unsafe { WindowFromPoint(p) } == hwnd))
+    }
+
+    pub fn park(&self) -> bool {
+        self.corner.is_some_and(|to| unsafe { SetCursorPos(to.x, to.y) }.is_ok())
     }
 }
 
@@ -294,6 +342,14 @@ pub fn notify(hwnd: isize, message: u32) {
     unsafe {
         let _ = PostMessageW(Some(HWND(hwnd as _)), message, WPARAM(0), LPARAM(0));
     }
+}
+
+/// 유닉스 초를 이 PC 시간대의 "12월 19일 20:15"로
+pub fn local_label(secs: u64) -> Option<String> {
+    // FILETIME은 1601년부터 100ns 단위, 1970년까지 11,644,473,600초
+    let ticks = secs.checked_add(11_644_473_600)?.checked_mul(10_000_000)?;
+    let local = local_time(&FILETIME { dwLowDateTime: ticks as u32, dwHighDateTime: (ticks >> 32) as u32 })?;
+    Some(format!("{}월 {}일 {:02}:{:02}", local.wMonth, local.wDay, local.wHour, local.wMinute))
 }
 
 pub fn local_time(stamp: &FILETIME) -> Option<SYSTEMTIME> {

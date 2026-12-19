@@ -3,11 +3,13 @@
 // 릴리스 빌드는 콘솔 창 없이 실행
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod account_file;
 mod anim;
 mod beam;
 mod blob;
 mod catalog;
 mod driver;
+use driver::music_data;
 mod edit;
 mod fail_log;
 mod gfx;
@@ -16,17 +18,20 @@ mod hotkey;
 mod http;
 mod icons;
 mod keywords;
+mod music;
 mod pace;
 mod playlist;
 mod popup;
 mod presets;
 mod record_filter;
 mod scene;
+mod side;
 mod sys;
 mod toast;
 mod tray;
 mod update;
 mod varchive;
+use varchive::upload;
 
 use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
@@ -66,6 +71,9 @@ struct Status {
 
 struct App {
     popup: Popup,
+    side: side::Window,
+    music: music::Jobs,
+    choosing_file: bool,
     toast: Toast,
     tray: tray::Tray,
     hotkey_on: bool,
@@ -94,13 +102,14 @@ struct App {
     settings_noted: bool,
 }
 
-/// 단축키 뒤 화면 확인 결과: 선곡 목록이 보였으면 Some(그 화면, 그 목록에서 고를 수 있는 곡, 첫 인식 전엔 None)
-type Peeked = Option<(ScreenKind, Option<HashSet<u32>>)>;
+/// 고를 곡 목록은 선곡 화면에서만 필요함
+type Peeked = Option<(driver::Peek, Option<HashSet<u32>>)>;
 
 thread_local! {
     // 종료 때 앱을 해제하지 않도록 누출한 참조만 보관
     static APP: Cell<Option<&'static RefCell<App>>> = const { Cell::new(None) };
     static POPUP: Cell<HWND> = const { Cell::new(HWND(std::ptr::null_mut())) };
+    static SIDE: Cell<HWND> = const { Cell::new(HWND(std::ptr::null_mut())) };
 }
 
 /// 아직 초기화 전이거나 이미 빌린 상태면 건너뜀
@@ -108,6 +117,14 @@ fn with_app<R>(f: impl FnOnce(&mut App) -> R) -> Option<R> {
     let cell = APP.with(Cell::get)?;
     let mut guard = cell.try_borrow_mut().ok()?;
     Some(f(&mut guard))
+}
+
+fn frame_wait(popup: bool, spent: std::time::Duration) -> std::time::Duration {
+    let fps = if popup { gfx::MAX_FPS } else { gfx::TOAST_MAX_FPS };
+    let interval = std::time::Duration::from_nanos(1_000_000_000u64.div_ceil(fps as u64));
+    let left = interval.saturating_sub(spent);
+    // 검색창은 1ms 미만을 더 기다리면 화면 맞춤을 놓칠 수 있음
+    if popup && left < std::time::Duration::from_millis(1) { std::time::Duration::ZERO } else { left }
 }
 
 fn store_dir() -> PathBuf {
@@ -122,7 +139,7 @@ fn data_dir() -> std::io::Result<PathBuf> {
 fn sync_hotkey(a: &mut App) {
     let game_front = capture::find_game_window().is_some_and(input::is_foreground);
     let busy = a.job.as_ref().is_some_and(|(_, h)| !h.is_finished());
-    let want = a.popup.visible || game_front || busy;
+    let want = a.popup.visible || game_front || busy || unsafe { GetForegroundWindow() } == a.side.hwnd;
     if want && !a.hotkey_on {
         a.hotkey_on = register_hotkey(a.popup.hwnd, a.popup.hotkey);
     } else if !want && a.hotkey_on {
@@ -177,18 +194,21 @@ fn post_status(slot: &Arc<Mutex<Option<Status>>>, hwnd: isize, text: impl Into<S
     }
 }
 
-/// 단축키로 검색창을 엶, 선곡 목록이 보일 때만 (플레이 중에 잘못 눌러도 포커스를 안 가져감)
+/// 선곡 목록이나 성과 화면에서만 열어 플레이 중에 포커스를 뺏지 않음
 /// 화면 확인과 고를 곡 읽기는 작업 스레드에서, 끝나면 `WM_APP_OPEN`
 /// 목록이 안 보이면 아무것도 안 함
 fn request_open(a: &mut App) {
     if a.peeking {
         return;
     }
-    // 닫히는 중인 검색창이 화면 캡처에 섞이지 않게 바로 숨기고 포커스를 게임에 돌려줌
-    if a.popup.visible {
+    // 닫히는 중인 검색창·성과 창이 화면 캡처에 섞이지 않게 바로 숨기고 포커스를 게임에 돌려줌
+    let popup = a.popup.visible;
+    if popup {
         a.popup.hide_now();
         a.updates.closed();
-        // 숨긴 검색창이 다시 합성된 화면에서 빠질 때까지
+    }
+    if a.side.hide_now() || popup {
+        // 숨긴 창이 다시 합성된 화면에서 빠질 때까지
         unsafe {
             let _ = windows::Win32::Graphics::Dwm::DwmFlush();
         }
@@ -204,7 +224,13 @@ fn request_open(a: &mut App) {
         let t0 = std::time::Instant::now();
         let kind = driver::peek();
         eprintln!("peek: {kind:?} ({} ms)", t0.elapsed().as_millis());
-        *slot.lock().unwrap() = kind.map(|k| (k, driver::searchable(&store, k, &titles)));
+        *slot.lock().unwrap() = kind.map(|screen| {
+            let owned = match &screen {
+                driver::Peek::List(k) => driver::searchable(&store, *k, &titles),
+                driver::Peek::Music { .. } => None,
+            };
+            (screen, owned)
+        });
     }));
 }
 
@@ -258,6 +284,10 @@ fn apply_settings(p: &mut Popup, v: &serde_json::Value) {
     p.record_filter = record_filter::Options::from_json(&v["filter"]);
     p.load_presets(&v["presets"]);
     p.records.set_nickname(v["varchive_nickname"].as_str().unwrap_or_default());
+    p.account_path = v["account_path"].as_str().filter(|s| !s.is_empty()).map(PathBuf::from);
+    p.music_count = v["music_count"].as_u64().unwrap_or_default() as usize;
+    p.music_uploaded_at = v["music_uploaded_at"].as_u64().unwrap_or_default();
+    p.music_tabs = v["music_tabs"].as_u64().unwrap_or_default() as usize;
     if let Some(m) = v["mode"].as_str() {
         if let Some(m) = dmpicker_search::Mode::from_label(m) {
             p.mode_choice = m;
@@ -291,7 +321,8 @@ fn settings_json(p: &Popup) -> serde_json::Value {
     hidden_dlc.sort();
     let mut hidden_songs: Vec<_> = p.hidden_songs().iter().collect();
     hidden_songs.sort();
-    serde_json::json!({ "mode": p.mode_choice.label(), "diff": p.diff_choice.label(), "hotkey": p.hotkey.label(), "keep_query": p.keep_query, "show_dlc": p.show_dlc, "glass": p.glass, "hidden_dlc": hidden_dlc, "hidden_songs": hidden_songs, "varchive_nickname": p.records.nickname, "filter": p.record_filter.json(), "presets": p.presets_json() })
+    serde_json::json!({ "mode": p.mode_choice.label(), "diff": p.diff_choice.label(), "hotkey": p.hotkey.label(), "keep_query": p.keep_query, "show_dlc": p.show_dlc, "glass": p.glass, "hidden_dlc": hidden_dlc, "hidden_songs": hidden_songs, "varchive_nickname": p.records.nickname,
+        "account_path": p.account_path, "music_count": p.music_count, "music_uploaded_at": p.music_uploaded_at, "music_tabs": p.music_tabs, "filter": p.record_filter.json(), "presets": p.presets_json() })
 }
 
 /// 저장하지 못하면 알림 (다시 켜면 예전 값으로 돌아감)
@@ -436,6 +467,8 @@ fn on_action(a: &mut App, act: Action) -> Option<After> {
             let _ = a.popup.render();
         }
         Action::Nickname => {
+            a.side.model = side::Model::default();
+            a.popup.music_uploaded_at = 0;
             save_settings(a);
             save_records(a);
             request_records(a);
@@ -527,7 +560,7 @@ fn apply_mode(had_data: bool, visible: bool, open: bool, busy: bool) -> Option<b
 fn apply_ready(a: &mut App) {
     let had_data = a.updates.active.has_data();
     let busy = jobs_busy(a);
-    let Some(fill) = apply_mode(had_data, a.popup.visible, a.popup.is_open(), busy) else { return; };
+    let Some(fill) = apply_mode(had_data, a.popup.visible || a.side.model.visible(), a.popup.is_open(), busy) else { return; };
     let Some(ready) = a.updates.take_ready() else { return; };
     let changed = ready.changed_jackets(&a.updates.active);
     let update::Ready { catalog, active, refs, titles, summary } = ready;
@@ -644,14 +677,55 @@ fn quit(a: &mut App) {
     unsafe { PostQuitMessage(0) };
 }
 
-/// 빌림을 놓은 뒤 할 일, 둘 다 모달 루프가 돌 수 있음
+/// 성과 등록 창 위에 파일 대화상자, 고르는 동안 창이 포커스를 잃어도 안 닫힘
+fn choose_account(a: &mut App) -> After {
+    a.choosing_file = true;
+    After::Account(a.side.hwnd)
+}
+
+fn set_account_path(popup: &mut Popup, model: &mut side::Model, path: Option<PathBuf>) {
+    if popup.account_path != path {
+        *model = side::Model::default();
+        popup.music_uploaded_at = 0;
+        popup.account_path = path;
+    }
+}
+
+/// 성과 등록 설정의 연결 해제, 다른 파일로 바꿀 때처럼 읽어 둔 목록도 버리고 계정 연결 안내 카드로
+/// 닉네임은 검색창 필터 설정이라 그대로
+pub(crate) fn disconnect_account(a: &mut App) {
+    set_account_path(&mut a.popup, &mut a.side.model, None);
+    a.side.close_settings();
+    a.side.card(&a.popup);
+    save_settings(a);
+}
+
+fn account_chosen(a: &mut App, path: Option<PathBuf>) {
+    a.choosing_file = false;
+    if let Some(path) = path {
+        set_account_path(&mut a.popup, &mut a.side.model, Some(path));
+        save_settings(a);
+        if !a.popup.records.connected() {
+            a.toast.show("V-Archive 닉네임을 연결해 주세요", Badge::None, Some(3.0));
+        }
+    }
+    // 확인하던 목록의 설정에서 같은 파일을 고르거나 그만두면 목록 그대로, 다른 파일이면 목록이 비어 시작 카드
+    if a.side.model.browsing() {
+        a.side.render(&a.popup);
+    } else {
+        a.side.card(&a.popup);
+    }
+}
+
+/// 모달 대화상자에서도 창 메시지가 들어와 앱 빌림을 먼저 놓아야 함
 enum After {
+    Account(HWND),
     Menu { tray: HWND, x: i32, y: i32, hotkey: Hotkey },
     Open(String),
 }
 
 extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
-    if msg == WM_IME_SETCONTEXT && hwnd == POPUP.with(Cell::get) {
+    if msg == WM_IME_SETCONTEXT && (hwnd == POPUP.with(Cell::get) || hwnd == SIDE.with(Cell::get)) {
         // 조합 중인 글자는 직접 그림, 후보 창 (한자)은 남겨 둠
         let lp = LPARAM(lp.0 & !(ISC_SHOWUICOMPOSITIONWINDOW as isize));
         return unsafe { DefWindowProcW(hwnd, msg, wp, lp) };
@@ -675,6 +749,10 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
                 Some(tray::Menu::Quit) => quit(a),
                 None => {}
             });
+        }
+        Some(After::Account(owner)) => {
+            let path = account_file::choose(owner);
+            with_app(|a| account_chosen(a, path));
         }
         Some(After::Open(url)) => {
             if let Err(e) = update::open_url(&url) {
@@ -708,6 +786,16 @@ fn reentered(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
 }
 
 fn on_message(a: &mut App, hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> (Option<LRESULT>, Option<After>) {
+    if msg == music::READY {
+        music::receive(a);
+        return (Some(LRESULT(0)), None);
+    }
+    if a.choosing_file && matches!(msg, WM_HOTKEY | WM_ACTIVATE | WM_APP_INACTIVE) {
+        return (Some(LRESULT(0)), None);
+    }
+    if hwnd == a.side.hwnd && msg != WM_ENDSESSION {
+        return music::message(a, msg, wp, lp);
+    }
     if hwnd == a.tray.hwnd {
         if let Some((x, y)) = a.tray.clicked(msg, wp, lp) {
             // 메뉴가 떠 있는 동안은 메시지 루프가 멈춰 닫기 애니메이션이 안 돎
@@ -735,7 +823,13 @@ fn on_message(a: &mut App, hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> (Opt
             println!("CANCEL");
             return (Some(LRESULT(0)), None);
         }
-        if a.popup.is_open() {
+        if a.side.model.visible() {
+            if a.side.model.busy() {
+                a.side.finish_pending();
+            } else {
+                music::close(a);
+            }
+        } else if a.popup.is_open() {
             a.popup.hide();
             a.updates.closed();
         } else {
@@ -748,6 +842,7 @@ fn on_message(a: &mut App, hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> (Opt
         sync_hotkey(a);
         a.popup.settle();
         a.toast.settle();
+        a.side.settle();
         update_tick(a);
         a.toast.tick();
         return (Some(LRESULT(0)), None);
@@ -767,7 +862,16 @@ fn on_message(a: &mut App, hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> (Opt
         let found = a.peeked.lock().unwrap().take();
         // 확인하는 동안 다른 창으로 넘어갔으면 (Alt+Tab, 트레이 메뉴) 버림
         let game_front = capture::find_game_window().is_some_and(input::is_foreground);
-        if let (Some((kind, owned)), true) = (found, game_front) {
+        if let (Some((screen, owned)), true) = (found, game_front) {
+            let kind = match screen {
+                driver::Peek::Music { enough } => {
+                    a.open_kind = None;
+                    a.side.enough = enough;
+                    a.side.card(&a.popup);
+                    return (Some(LRESULT(0)), None);
+                }
+                driver::Peek::List(kind) => kind,
+            };
             a.open_kind = Some(kind);
             a.popup.show(owned, a.stale.load(Ordering::Relaxed));
             // Windows가 포커스를 안 주면 바로 숨김, 보이는데 글자는 게임으로 가는 일이 없게
@@ -783,8 +887,14 @@ fn on_message(a: &mut App, hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> (Opt
     }
     if msg == varchive::READY {
         while let Some(reply) = a.records.take() {
+            let previous = a.popup.records.user_no();
             if a.popup.records_reply(reply) {
+                if a.popup.records.member_changed(previous) {
+                    a.popup.music_uploaded_at = 0;
+                    save_settings(a);
+                }
                 save_records(a);
+                music::records_arrived(a);
             }
         }
         let _ = a.popup.render();
@@ -856,6 +966,13 @@ fn main() -> Result<()> {
         let updates = update::Updater::new(store_dir(), dir.clone(), &startup);
         let app: &'static RefCell<App> = Box::leak(Box::new(RefCell::new(App {
             popup: Popup::new(hwnd, startup.catalog),
+            side: {
+                let side = side::Window::new(Some(wndproc))?;
+                SIDE.with(|c| c.set(side.hwnd));
+                side
+            },
+            music: music::Jobs::default(),
+            choosing_file: false,
             toast,
             tray,
             hotkey_on: false,
@@ -895,10 +1012,12 @@ fn main() -> Result<()> {
         });
 
         let mut msg = MSG::default();
-        const FRAME: std::time::Duration = std::time::Duration::from_micros(1_000_000 / gfx::MAX_FPS as u64);
+        // 기본 타이머는 15.6 ms 단위라 몇 ms만 쉬려다 화면 서너 장을 넘김, 못 만들면 ms로 쉼
+        use windows::Win32::System::Threading::{CreateWaitableTimerExW, SetWaitableTimer, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, INFINITE, TIMER_ALL_ACCESS};
+        let timer = CreateWaitableTimerExW(None, windows::core::PCWSTR::null(), CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_ALL_ACCESS.0).ok();
         let mut frame_start = std::time::Instant::now();
         loop {
-            let animating = with_app(|a| a.popup.animating() || a.toast.animating()).unwrap_or(false);
+            let animating = with_app(|a| a.popup.animating() || a.toast.animating() || a.side.animating()).unwrap_or(false);
             if animating {
                 while PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
                     if msg.message == WM_QUIT {
@@ -908,8 +1027,17 @@ fn main() -> Result<()> {
                     let _ = TranslateMessage(&msg);
                     DispatchMessageW(&msg);
                 }
-                with_app(|a| {
-                    if a.popup.visible && a.popup.animating() {
+                let left = with_app(|a| {
+                    let popup = a.popup.animating();
+                    // 메시지로 일찍 깨어나도 알림과 패널은 다음 프레임 시각까지 그림을 미룸
+                    if !popup {
+                        let left = frame_wait(false, frame_start.elapsed());
+                        if !left.is_zero() {
+                            return left;
+                        }
+                    }
+                    frame_start = std::time::Instant::now();
+                    if popup {
                         if let Err(e) = a.popup.render() {
                             eprintln!("render error: {e:?}");
                         }
@@ -917,15 +1045,22 @@ fn main() -> Result<()> {
                     if a.toast.animating() {
                         a.toast.frame();
                     }
-                });
-                // Present가 이미 프레임 vblank를 기다림 (Gfx::sync), 여긴 곧장 돌아올 때 (창이 가려짐) 헛돌지 않게만 함
-                // 입력이 오면 바로 깨어남
-                let spent = frame_start.elapsed();
-                if spent < FRAME {
-                    let ms = (FRAME - spent).as_millis() as u32;
-                    MsgWaitForMultipleObjects(None, false, ms, QS_ALLINPUT);
+                    if a.side.animating() {
+                        a.side.frame(&a.popup, a.music.edit_cache(&a.popup.records), a.toast.since());
+                    }
+                    frame_wait(popup, frame_start.elapsed())
+                }).unwrap_or_default();
+                if !left.is_zero() {
+                    let due = -(left.as_nanos().div_ceil(100) as i64);
+                    match timer {
+                        Some(t) if SetWaitableTimer(t, &due, 0, None, None, false).is_ok() => {
+                            MsgWaitForMultipleObjects(Some(&[t]), false, INFINITE, QS_ALLINPUT);
+                        }
+                        _ => {
+                            MsgWaitForMultipleObjects(None, false, left.as_nanos().div_ceil(1_000_000) as u32, QS_ALLINPUT);
+                        }
+                    }
                 }
-                frame_start = std::time::Instant::now();
             } else {
                 if !GetMessageW(&mut msg, None, 0, 0).as_bool() {
                     with_app(stop_all);

@@ -37,21 +37,21 @@ mod presets;
 
 const LIMIT: usize = 50;
 const IDENTITY: windows_numerics::Matrix3x2 = windows_numerics::Matrix3x2::identity();
-const TIMER_CARET: usize = 2;
-const CARET_BLINK_MS: u32 = 530;
+pub(crate) const TIMER_CARET: usize = 2;
+pub(crate) const CARET_BLINK_MS: u32 = 530;
 const TIMER_FOCUS: usize = 3; // 포커스를 잃은 뒤, 캡처 도구가 가져간 게 아니면 닫음
-const TIMER_SEARCH: usize = 4; // 입력이 멈추면 입력한 글로 검색
+pub(crate) const TIMER_SEARCH: usize = 4; // 입력이 멈추면 입력한 글로 검색
 /// 입력이 이만큼 멈춰야 결과를 바꿈
 /// 단어를 치면서 거치는 덜 조합된 글자마다 목록이 통째로 바뀌지 않게
-const SEARCH_DELAY_MS: u32 = 180;
-const WM_MOUSELEAVE: u32 = 0x02A3;
+pub(crate) const SEARCH_DELAY_MS: u32 = 180;
+pub(crate) const WM_MOUSELEAVE: u32 = 0x02A3;
 /// 열기: 띄울 때 0에서 1로 (살짝 튐), 알림과 같음
 const OPEN_SPRING: Spring = Spring::new(0.0, OPEN.0, OPEN.1);
 /// 선택 강조 위치: 임계 감쇠라 넘치지 않고 줄까지 미끄러짐
-const SEL_SPRING: Spring = Spring::new(0.0, 900.0, 60.0);
+pub(crate) const SEL_SPRING: Spring = Spring::new(0.0, 900.0, 60.0);
 /// 닫기: 흐려지는 동안 검색창 전체가 바 가운데 쪽으로 이만큼 줄어듦
-const CLOSE_SCALE: f32 = 0.95;
-const CLOSE_SECS: f32 = 0.16;
+pub(crate) const CLOSE_SCALE: f32 = 0.95;
+pub(crate) const CLOSE_SECS: f32 = 0.16;
 /// 단축키를 못 받은 이유를 보여 주는 시간
 const HOTKEY_NOTE_SECS: f32 = 2.0;
 /// 세그먼트 손잡이 양 끝 스프링 (`SegThumb`), 가는 쪽 앞 끝은 0.3초·튐 0.2, 뒤 끝은 0.42초·튐 0.3
@@ -70,19 +70,19 @@ const PRESS_Y: f32 = 10.0 / 12.0;
 const PRESS_SECS: f32 = 0.42;
 const PRESS_EASE: Ease = Ease(0.33, 1.0, 0.68, 1.0);
 /// 닫기: 판이 이 불투명도까지 흐려질 때쯤 글과 줄은 이미 사라짐
-const CLOSE_TEXT_GONE: f32 = 0.5;
+pub(crate) const CLOSE_TEXT_GONE: f32 = 0.5;
 /// 패널 페이드, 높이는 그동안 바 아래에서 펼쳐지고 접힘 (`panel_h`)
-const SHEET_IN_SECS: f32 = 0.22;
+pub(crate) const SHEET_IN_SECS: f32 = 0.22;
 const SHEET_OUT_SECS: f32 = 0.16;
 /// 판 높이가 멈췄다고 보는 차 (px), 0에서 펼 때 0.56초에 멈춤
 /// 스프링 기준 0.01이면 0.85초까지 그리고 끝 0.35초는 0.25 px도 안 남은 움직임
-const PANEL_REST: f32 = 0.1;
+pub(crate) const PANEL_REST: f32 = 0.1;
 /// 판 높이 스프링 (stiffness, damping), 줄 접기 (`RowFold`)도 같은 걸 써서 시트를 바꿀 때와 같은 빠르기로 움직임
-const PANEL_SPRING: (f32, f32) = (330.0, 29.0);
+pub(crate) const PANEL_SPRING: (f32, f32) = (330.0, 29.0);
 /// 줄이 빠지며 흐려지는 시간
 const ROW_FADE_SECS: f32 = 0.15;
 /// 목록·설정·검색 제외 스크롤 스프링 (stiffness, damping)
-const SCROLL_SPRING: (f32, f32) = (600.0, 46.0);
+pub(crate) const SCROLL_SPRING: (f32, f32) = (600.0, 46.0);
 /// 보기·탭·카드를 바꿀 때 옛 내용에서 새 내용으로 섞이는 시간 (`Crossfade`)
 const SWAP_SECS: f32 = 0.25;
 /// 즐겨찾기 별 (`StarMotion`): 색과 채움은 켤 때도 끌 때도 이 시간에 바뀜, 눌림과 점 튀기는 켤 때만
@@ -150,11 +150,14 @@ const SEG_SORT: usize = 4;
 const SEG_PLAY: usize = 5;
 
 /// 논리 (96 dpi) 레이아웃, 검색창 전체 너비는 늘 `W`
-mod lay {
+pub(crate) mod lay {
     pub const W: f32 = 540.0;
     pub use crate::gfx::MARGIN; // 그림자 자리
     pub const BAR_H: f32 = 46.0;
     pub const BAR_R: f32 = 23.0;
+    /// 바 왼쪽 아이콘 가운데와 입력 글 시작, 바 왼쪽 끝에서
+    pub const LEAD_X: f32 = 24.0;
+    pub const TEXT_X: f32 = 46.0;
     pub const BTN_D: f32 = 46.0;
     pub const BTN_GAP: f32 = 8.0;
     pub const BEADS: usize = 3; // 필터, 히스토리, 톱니 버튼 (하나당 바가 54 줄어듦)
@@ -172,7 +175,8 @@ mod lay {
     /// 키워드 칩·결과 줄 수 한도 기준 높이 (설정 시트만 한 줄 더 김)
     pub const CONTENT_H: f32 = 402.0;
     /// 탭 아래 끝, 제목·요약은 다른 시트 첫 줄 띠(위 8, 높이 48)에 두고 탭은 그 아래 8부터 높이 32
-    pub const EXCLUDE_TOP: f32 = 96.0;
+    pub const EXCLUDE_TOP: f32 = PAD + ROW_H + GAP + TAB_H;
+    pub const TAB_H: f32 = 32.0;
     pub const DLC_ROW_H: f32 = 40.0;
     /// DLC 6.6줄, 곡 5.5줄이라 아래에 더 있는 줄이 걸쳐 보임
     pub const EXCLUDE_LIST_H: f32 = 264.0;
@@ -185,6 +189,12 @@ mod lay {
     pub const KNOB: f32 = 18.0; // 둘레 3
     pub const CARD_H: f32 = 84.0;
     pub const CARD_BTN_W: f32 = 112.0;
+    /// 글 버튼, 모서리는 키워드 칩과 같음
+    pub const BUTTON_H: f32 = 30.0;
+    pub const BUTTON_R: f32 = 8.0;
+    /// 키워드 칩, 줄 사이·칩 사이가 같음
+    pub const CHIP_H: f32 = 28.0;
+    pub const CHIP_GAP: f32 = 6.0;
     pub const COND_W: f32 = 52.0; // 글은 가운데, 오른쪽 끝이 16 정렬선
     /// 필터 시트: 맨 아래 기록 상태 세그먼트 (254..286) 아래 16
     pub const FILTER_H: f32 = 302.0;
@@ -197,12 +207,12 @@ mod lay {
     pub const CHIP_X: f32 = 11.0;
     pub const PANEL_MAX: f32 = PAD * 2.0 + ROW_H * ROWS as f32; // 304
     /// 히스토리 맨 위 탭 띠: 위 8 + 세그먼트 32, 그 아래 8은 줄 목록의 PAD (6줄이면 344)
-    pub const TABS_H: f32 = PAD + 32.0;
+    pub const TABS_H: f32 = PAD + TAB_H;
     /// 뽑은 기록 맨 위 띠: 위 8 + 무작위 줄 + 라벨 (위 8, 줄 높이 16), 그 아래 8은 줄 목록의 PAD
     /// 첫 줄이 키워드 칩처럼 패널 위 88에서 시작 (6줄이면 384, 설정 시트보다 낮음)
     pub const ROLLS_HEAD_H: f32 = PAD + ROW_H + 8.0 + 16.0;
     /// 키워드 칩 줄 한도: 칩 위 88, 아래 안내 문구·여백 44를 빼고 창 높이에 드는 줄 (칩 28 + 간격 6)
-    pub const CHIP_LINES: usize = ((PANEL_MAX.max(CONTENT_H) - 88.0 - 44.0 + 6.0) / 34.0) as usize; // 8
+    pub const CHIP_LINES: usize = ((PANEL_MAX.max(CONTENT_H) - 88.0 - 44.0 + CHIP_GAP) / (CHIP_H + CHIP_GAP)) as usize; // 8
     /// 플레이리스트 결과 아래 칸의 글 줄 높이와 줄 수 한도, 넘는 코멘트는 말줄임
     pub const NOTE_LINE: f32 = 19.0;
     pub const NOTE_LINES: usize = 5;
@@ -210,15 +220,30 @@ mod lay {
     pub const FOOT_PAD: f32 = 12.0;
 }
 
-struct Fonts {
-    input: IDWriteTextFormat,
+pub(crate) struct Fonts {
+    pub input: IDWriteTextFormat,
     placeholder: IDWriteTextFormat,
-    title: IDWriteTextFormat,
-    sub: IDWriteTextFormat,
-    item: IDWriteTextFormat,
-    item_bold: IDWriteTextFormat,
+    pub title: IDWriteTextFormat,
+    pub sub: IDWriteTextFormat,
+    pub item: IDWriteTextFormat,
+    pub item_bold: IDWriteTextFormat,
     item_regular: IDWriteTextFormat,
-    small: IDWriteTextFormat,
+    pub small: IDWriteTextFormat,
+}
+
+impl Fonts {
+    pub fn new(g: &Gfx, s: f32) -> Result<Self> {
+        Ok(Self {
+            input: g.ui_format(18.0 * s, DWRITE_FONT_WEIGHT_NORMAL)?,
+            placeholder: g.ui_format(17.0 * s, DWRITE_FONT_WEIGHT_NORMAL)?,
+            title: g.ui_format(15.0 * s, DWRITE_FONT_WEIGHT_SEMI_BOLD)?,
+            sub: g.ui_format(12.0 * s, DWRITE_FONT_WEIGHT_NORMAL)?,
+            item: g.ui_format(13.0 * s, DWRITE_FONT_WEIGHT_MEDIUM)?,
+            item_bold: g.ui_format(13.0 * s, DWRITE_FONT_WEIGHT_SEMI_BOLD)?,
+            item_regular: g.ui_format(13.0 * s, DWRITE_FONT_WEIGHT_NORMAL)?,
+            small: g.ui_format(11.0 * s, DWRITE_FONT_WEIGHT_SEMI_BOLD)?,
+        })
+    }
 }
 
 struct Effects {
@@ -708,23 +733,409 @@ impl SortArrows {
 }
 
 /// 섞을 내용들과 비율 (합 1, 다 편 시트 자리, 변환 없음)
-type Parts = Vec<(ID2D1CommandList, f32)>;
+pub(crate) type Parts = Vec<(ID2D1CommandList, f32)>;
 type BlobShapes = (Vec<blob::Shape>, Vec<blob::Shape>);
+
+/// 바 오른쪽 버튼 `N`개: 머무르면 바 끝에서 사슬처럼 짜내듯 하나씩 나오고 떠나면 거꾸로 들어감
+/// 바와 녹아 붙은 한 덩어리 (`geometry`), 누르면 부풀고 움직이는 동안 가로로 늘어남
+/// 검색창은 필터·히스토리·톱니, 성과 등록 창은 톱니 하나, `T`는 누를 때의 보기
+pub(crate) struct Beads<const N: usize, T> {
+    reveal: [Spring; N],                 // 버튼별 0 숨김 .. 1 표시 (하나당 바가 54 줄어듦), 튐
+    out: bool,                           // 버튼들을 내보내는 중 (스프링은 시차를 두고 따라감)
+    follow: [Option<(Instant, f32)>; N], // 버튼별로 시차 뒤에 움직일 때와 목표
+    press: [Spring; N],                  // 버튼별 배율, 마우스로 누르는 동안 부풂
+    down: Option<(usize, T)>,            // 마우스로 누르고 있는 버튼과 그때 보기, 보기가 바뀌면 놓음
+    letgo: [bool; N],                    // 짧게 눌렀다 뗀 버튼, 누름이 75 %까지 보인 뒤 돌아감
+    at: Option<(f32, f32)>,              // 버튼을 누른 채인 커서 자리 (px), 버튼이 움직여도 원 안인지 다시 봄
+    stretch: [Spring; N],                // 버튼별 가로로 늘어난 정도, 가로 속도를 따라감
+    icon_alpha: Tween,                   // 버튼 아이콘
+    hover_since: Option<Instant>,        // 드러내는 영역에 들어온 때
+    leave_since: Option<Instant>,        // 판 밖으로 나간 때
+    path: Option<(BlobShapes, ID2D1PathGeometry1)>, // 녹여 붙인 바+버튼들 경로와 그 모양들, 같으면 다시 안 만듦
+}
+
+impl<const N: usize, T: Copy + PartialEq> Beads<N, T> {
+    pub(crate) fn new() -> Self {
+        Self {
+            reveal: [Spring::new(0.0, BEAD_SPRING.0, BEAD_SPRING.1); N],
+            out: false,
+            follow: [None; N],
+            press: [Spring::new(1.0, BEAD_SPRING.0, BEAD_SPRING.1); N],
+            down: None,
+            letgo: [false; N],
+            at: None,
+            stretch: [Spring::new(0.0, BEAD_STRETCH.0, BEAD_STRETCH.1); N],
+            icon_alpha: Tween::new(0.0),
+            hover_since: None,
+            leave_since: None,
+            path: None,
+        }
+    }
+
+    /// 창을 새로 열 때: 다 들어간 채, 누름·머무름 없이 (만든 경로는 그대로 씀)
+    pub(crate) fn reset(&mut self) {
+        let path = self.path.take();
+        *self = Self { path, ..Self::new() };
+    }
+
+    /// 그리기 장치를 버리면 경로도 버림
+    pub(crate) fn drop_path(&mut self) {
+        self.path = None;
+    }
+
+    /// 바가 버튼에 내준 진행, 버튼 하나당 1 (튀어도 조금만 넘침), 바 폭과 글이 돌아오는 거리가 같이 씀
+    pub(crate) fn bar_reveal(&self) -> f32 {
+        self.reveal.iter().map(|s| s.value.clamp(-0.15, 1.15)).sum()
+    }
+
+    /// 바가 버튼에 내준 폭 (px)
+    pub(crate) fn bar_cut(&self, s: f32) -> f32 {
+        ((lay::BTN_D + lay::BTN_GAP) * s).round() * self.bar_reveal()
+    }
+
+    /// 버튼 `k`의 최종 (고정) 위치, 마지막 버튼이 바 오른쪽 끝이고 앞 버튼은 그 왼쪽으로 하나씩
+    pub(crate) fn circle(&self, k: usize, s: f32) -> (f32, f32, f32) {
+        let px = |v: f32| (v * s).round();
+        let r = px(lay::BTN_D) / 2.0;
+        let x = px(lay::MARGIN + lay::W) - r - px(lay::BTN_D + lay::BTN_GAP) * (N - 1 - k) as f32;
+        (x, px(lay::MARGIN) + px(lay::BAR_H) / 2.0, r)
+    }
+
+    /// 버튼 `k`가 지금 그려지는 위치, 사슬처럼 차례로 짜내듯 나와 살짝 넘침
+    /// 맨 앞 버튼이 먼저 바 끝에서 나와 오른쪽 끝에 서고, 다음 버튼이 그 안에서 나올 때마다
+    /// 앞 버튼들은 줄어드는 바를 따라 한 칸씩 왼쪽으로 비켜남 (들어갈 땐 거꾸로)
+    pub(crate) fn now(&self, k: usize, s: f32) -> (f32, f32, f32) {
+        let px = |v: f32| (v * s).round();
+        let (gx, gy, rad) = self.circle(N - 1, s);
+        let r = self.reveal.map(|s| s.value);
+        let slide: f32 = r[k + 1..].iter().map(|v| v.clamp(-0.15, 1.15)).sum();
+        let x = gx - (1.0 - r[0]) * px(lay::BTN_D) * 0.65 - px(lay::BTN_D + lay::BTN_GAP) * slide;
+        (x, gy, rad * (0.55 + 0.45 * r[k].clamp(0.0, 1.2)))
+    }
+
+    /// 버튼 `k`의 아이콘이 보이는 정도, 거의 다 나와야 (진행 0.6부터) 보이고 눌림
+    /// 바나 다른 버튼 속에 숨은 버튼은 0
+    pub(crate) fn shown(&self, k: usize) -> f32 {
+        ((self.reveal[k].value - 0.6) / 0.3).clamp(0.0, 1.0)
+    }
+
+    /// 버튼 `k`를 그리는 타원 (x, y, 가로 반지름, 세로 반지름), 움직이는 동안 가로로 늘어남 (넓이 그대로)
+    /// `full`이면 누름 배율을 다 넣음, 아니면 1배까지만 (녹여 붙이는 모양, 부푼 만큼은 녹이지 않고 합쳐서 이웃과 안 이어짐)
+    pub(crate) fn shape(&self, k: usize, full: bool, s: f32) -> (f32, f32, f32, f32) {
+        let (x, y, r) = self.now(k, s);
+        let p = self.press[k].value;
+        let r = r * if full { p } else { p.min(1.0) };
+        let st = 1.0 + self.stretch[k].value.max(0.0);
+        (x, y, r * st, r / st)
+    }
+
+    pub(crate) fn step_reveal(&mut self, dt: f32) {
+        self.reveal.iter_mut().for_each(|r| r.step(dt));
+    }
+
+    /// 버튼 모양 한 걸음: 누름 배율, 가로 속도를 따라가는 늘어남
+    /// 속도는 위치 차 대신 나오기 스프링 속도로 바로 셈, 프레임 간격이 흔들려도 잡음 없음
+    pub(crate) fn step(&mut self, dt: f32, view: T, s: f32) {
+        // 누른 채 키보드 등으로 보기가 바뀌면 놓음
+        if self.down.is_some_and(|(_, v)| v != view) {
+            self.release();
+        }
+        // 커서가 가만히 있어도 버튼이 움직여 누른 자리가 원 밖이 될 수 있음
+        self.follow_press(s);
+        // `now`의 x를 시간으로 미분 (DIP/초), 앞 버튼은 뒤 버튼들이 나오는 만큼 왼쪽으로 비켜남
+        let lead = 0.65 * lay::BTN_D * self.reveal[0].velocity;
+        for k in 0..N {
+            let slide: f32 = self.reveal[k + 1..].iter().filter(|s| (-0.15..=1.15).contains(&s.value)).map(|s| (lay::BTN_D + lay::BTN_GAP) * s.velocity).sum();
+            let v = lead - slide;
+            // 끝이 꺾이지 않게 tanh로 포화
+            self.stretch[k].target = BEAD_STRETCH_MAX * (v.abs() / BEAD_STRETCH_SPEED).tanh();
+            self.stretch[k].step(dt);
+            if self.letgo[k] && self.press[k].value >= BEAD_PRESS_SHOWN {
+                self.letgo[k] = false;
+                self.swell(k, false);
+            }
+            self.press[k].step(dt);
+        }
+    }
+
+    /// 멈춘 스프링은 목표 값 그대로, 쉬는 버튼은 정확히 1배·0이라 정확한 원
+    pub(crate) fn rest(&mut self) {
+        for sp in &mut self.reveal {
+            if sp.settled() {
+                sp.snap(sp.target);
+            }
+        }
+        for sp in self.press.iter_mut().chain(self.stretch.iter_mut()) {
+            if sp.settled_to(BEAD_REST) {
+                sp.snap(sp.target);
+            }
+        }
+    }
+
+    pub(crate) fn moving(&self) -> bool {
+        self.reveal.iter().any(|r| !r.settled())
+            || self.follow.iter().any(Option::is_some)
+            || self.press.iter().chain(&self.stretch).any(|s| !s.settled_to(BEAD_REST))
+            || !self.icon_alpha.done()
+            || self.hover_since.is_some()
+            || self.leave_since.is_some()
+    }
+
+    /// 모양 마스크에 녹여 붙일 바와 지금 그리는 버튼들, 1배 넘게 부푼 버튼은 녹이지 않고 그대로 합침 (px)
+    /// 부푼 원을 경로 위에 따로 칠하면 가장자리 반투명 픽셀이 두 번 겹쳐 1배를 지날 때 테두리가 밝아짐
+    pub(crate) fn shapes(&self, bar: D2D_RECT_F, s: f32) -> BlobShapes {
+        let (hw, hh) = ((bar.right - bar.left) / 2.0, (bar.bottom - bar.top) / 2.0);
+        let r = (bar.bottom - bar.top).min((lay::BAR_R * s).round() * 2.0) / 2.0;
+        let bar = blob::Shape::Bar { cx: (bar.left + hw) as f64, hw: hw as f64, hh: hh as f64, r: r.min(hw) as f64 };
+        let drawn = || (0..N).filter(|&k| self.reveal[k].value > 0.02);
+        let bead_ellipse = |k: usize, full: bool| {
+            let (cx, _, rx, ry) = self.shape(k, full, s);
+            blob::Shape::Ellipse { cx: cx as f64, rx: rx as f64, ry: ry as f64 }
+        };
+        let melted = std::iter::once(bar).chain(drawn().map(|k| bead_ellipse(k, false))).collect();
+        let swollen = drawn().filter(|&k| self.press[k].value > 1.0).map(|k| bead_ellipse(k, true)).collect();
+        (melted, swollen)
+    }
+
+    /// 녹여 붙인 바+버튼들 경로 (창 px), 모양이 지난 프레임과 같으면 그대로 씀
+    pub(crate) fn geometry(&mut self, g: &Gfx, bar: D2D_RECT_F, s: f32) -> Result<ID2D1PathGeometry1> {
+        let shapes = self.shapes(bar, s);
+        if let Some((last, path)) = &self.path {
+            if *last == shapes {
+                return Ok(path.clone());
+            }
+        }
+        let cy = (lay::MARGIN * s).round() + (lay::BAR_H * s).round() / 2.0;
+        let parts = blob::outline(&shapes.0, &shapes.1, (BLOB_K * s) as f64, s as f64);
+        let path = unsafe { g.factory.CreatePathGeometry()? };
+        unsafe {
+            let sink = path.Open()?;
+            for part in &parts {
+                // 위쪽은 왼쪽에서 오른쪽으로, 아래쪽은 거꾸로 돌아와 닫음
+                let top = part.iter().map(|&(x, t)| gfx::pt(x as f32, cy - t as f32));
+                let bottom = part[1..part.len() - 1].iter().rev().map(|&(x, t)| gfx::pt(x as f32, cy + t as f32));
+                let pts: Vec<_> = top.chain(bottom).collect();
+                sink.BeginFigure(pts[0], D2D1_FIGURE_BEGIN_FILLED);
+                sink.AddLines(&pts[1..]);
+                sink.EndFigure(D2D1_FIGURE_END_CLOSED);
+            }
+            sink.Close()?;
+        }
+        self.path = Some((shapes, path.clone()));
+        Ok(path)
+    }
+
+    /// 유리 효과 마스크를 다시 그릴지 정하는 값: 버튼마다 녹이는 타원과 부푼 타원 (안 그린 버튼은 0)
+    pub(crate) fn key(&self, s: f32) -> Vec<f32> {
+        (0..N)
+            .flat_map(|k| {
+                let ((x, _, rx, ry), (_, _, fx, fy)) = (self.shape(k, false, s), self.shape(k, true, s));
+                if self.reveal[k].value > 0.02 { [x, rx, ry, fx, fy] } else { [0.0; 5] }
+            })
+            .collect()
+    }
+
+    /// 지금 그려진 원으로 판정한 버튼, 아이콘이 보이는 버튼만 (`shown`), 둘이 걸리면 가운데가 가까운 쪽
+    pub(crate) fn hit(&self, (x, y): (f32, f32), s: f32) -> Option<usize> {
+        (0..N)
+            .filter_map(|k| {
+                let (bx, by, br) = self.now(k, s);
+                let d2 = (x - bx).powi(2) + (y - by).powi(2);
+                (self.shown(k) > 0.0 && d2 <= br * br).then_some((d2, k))
+            })
+            .min_by(|a, b| a.0.total_cmp(&b.0))
+            .map(|(_, k)| k)
+    }
+
+    /// 드러내는 영역: 바 오른쪽 부분 + 버튼들이 나오는 자리, `bar`는 지금 바
+    pub(crate) fn zone(&self, bar: D2D_RECT_F, (x, y): (f32, f32), s: f32) -> bool {
+        let px = |v: f32| (v * s).round();
+        let (gx, _, gr) = self.circle(N - 1, s);
+        let near = |k: usize| {
+            let (bx, by, br) = self.circle(k, s);
+            (x - bx).powi(2) + (y - by).powi(2) <= (br + px(6.0)).powi(2)
+        };
+        (y >= bar.top - px(6.0) && y <= bar.bottom + px(6.0) && x >= bar.left + (bar.right - bar.left) * 0.55 && x <= gx + gr + px(6.0))
+            || (0..N).any(near)
+    }
+
+    /// 커서가 움직임: 드러내는 영역에 머무르면 나오고 (`update`), 영역 밖이어도 판 위 (`inside`)면 그대로
+    /// 판 밖으로 나가 한동안 안 돌아오면 들어감
+    pub(crate) fn track(&mut self, zone: bool, inside: bool) {
+        if zone {
+            self.leave_since = None;
+            if !self.out && self.hover_since.is_none() {
+                self.hover_since = Some(Instant::now());
+            }
+        } else {
+            self.hover_since = None;
+            if inside {
+                self.leave_since = None;
+            } else if self.out && self.leave_since.is_none() {
+                self.leave_since = Some(Instant::now());
+            }
+        }
+    }
+
+    /// 커서가 창을 떠남
+    pub(crate) fn left(&mut self) {
+        self.hover_since = None;
+        if self.out && self.leave_since.is_none() {
+            self.leave_since = Some(Instant::now());
+        }
+    }
+
+    /// 호버 머무름·떠남 시간 처리, 앞 버튼이 먼저 움직이고 다른 버튼은 하나씩 시차 뒤에 따라감
+    /// `force`면 머무름과 상관없이 그쪽으로, 닫히는 동안엔 그대로
+    /// 나가고 들어가기가 바뀌었으면 바뀐 쪽
+    pub(crate) fn update(&mut self, now: Instant, force: Option<bool>, closing: bool) -> Option<bool> {
+        for k in 0..N {
+            if let Some((_, to)) = self.follow[k].filter(|&(at, _)| now >= at) {
+                self.reveal[k].target = to;
+                self.follow[k] = None;
+            }
+        }
+        let mut want = self.out;
+        if let Some(t) = self.hover_since {
+            if now - t >= Duration::from_millis(100) {
+                want = true;
+                self.hover_since = None;
+            }
+        }
+        if let Some(t) = self.leave_since {
+            if now - t >= Duration::from_millis(400) {
+                want = false;
+                self.leave_since = None;
+            }
+        }
+        want = force.unwrap_or(want);
+        if closing || want == self.out {
+            return None;
+        }
+        self.out = want;
+        let to = if want { 1.0 } else { 0.0 };
+        for i in 0..N {
+            let k = if want { i } else { N - 1 - i };
+            if i == 0 {
+                self.reveal[k].target = to;
+                self.follow[k] = None;
+            } else {
+                self.follow[k] = Some((now + BEAD_STAGGER * i as u32, to));
+            }
+        }
+        if want {
+            self.icon_alpha.go_delayed(1.0, 0.09, 0.12, Ease::STANDARD);
+        } else {
+            self.icon_alpha.go(0.0, 0.05, Ease::STANDARD);
+        }
+        Some(want)
+    }
+
+    /// 버튼을 마우스로 누름, 떼거나 캡처를 잃거나 보기가 바뀔 때까지 부푼 채
+    /// `view`는 누른 뒤의 보기, 누를 때 바로 바뀌는 보기를 넘겨야 바로 안 놓임
+    pub(crate) fn press(&mut self, k: usize, at: (f32, f32), view: T, hwnd: HWND) {
+        self.hold(k, view);
+        self.at = Some(at);
+        unsafe {
+            SetCapture(hwnd);
+        }
+    }
+
+    /// 누른 자리 없이 누른 채로, 버튼이 움직여도 다시 보지 않음
+    pub(crate) fn hold(&mut self, k: usize, view: T) {
+        self.down = Some((k, view));
+        self.at = None;
+        self.letgo[k] = false;
+        self.swell(k, true);
+    }
+
+    /// 누른 채 움직임: 버튼 원 밖으로 나가면 1배로, 다시 들어오면 다시 부풂
+    pub(crate) fn drag(&mut self, at: (f32, f32), s: f32) {
+        if self.down.is_some() {
+            self.at = Some(at);
+            self.follow_press(s);
+        }
+    }
+
+    /// 누른 자리가 지금 버튼 원 (누름 배율을 뺀 원래 크기) 안이면 부풀리고 밖이면 1배로
+    fn follow_press(&mut self, s: f32) {
+        let (Some((k, _)), Some((x, y))) = (self.down, self.at) else { return };
+        let (bx, by, br) = self.now(k, s);
+        let over = (x - bx).powi(2) + (y - by).powi(2) <= br * br;
+        if over != (self.press[k].target > 1.0) {
+            self.swell(k, over);
+        }
+    }
+
+    /// 누른 버튼을 부풀리거나 나올 때와 같은 스프링으로 1배로 되돌림
+    fn swell(&mut self, k: usize, on: bool) {
+        let s = &mut self.press[k];
+        if on {
+            s.tune(BEAD_PRESS_IN);
+            s.target = BEAD_PRESS;
+        } else {
+            s.tune(BEAD_SPRING);
+            s.target = 1.0;
+        }
+    }
+
+    /// 버튼에서 손을 뗌, 버튼 밖에서 떼도 돌아옴
+    pub(crate) fn release(&mut self) {
+        if self.down.is_some() {
+            self.lost_capture();
+            unsafe {
+                let _ = ReleaseCapture();
+            }
+        }
+    }
+
+    /// 다른 데로 캡처를 뺏김: 안 바꾸고 놓음
+    /// 짧게 눌렀으면 75 %까지 부푼 뒤 돌아감 (`step`), 커서가 밖이라 이미 돌아가는 중이면 그대로
+    pub(crate) fn lost_capture(&mut self) {
+        let Some((k, _)) = self.down.take() else { return };
+        if self.press[k].target > 1.0 && self.press[k].value < BEAD_PRESS_SHOWN {
+            self.letgo[k] = true;
+        } else {
+            self.swell(k, false);
+        }
+    }
+
+    /// 버튼 `k`의 바탕과 아이콘, 호버 (`hover`)면 옅게 채우고 열린 보기 (`open`)면 눌린 채
+    /// 아이콘은 누름만큼만 커지고 늘어나진 않음, `icon`이 None이면 아이콘은 부른 쪽이 그림
+    /// 아이콘이 안 보이는 버튼은 안 그리고 false
+    pub(crate) fn draw(&self, g: &Gfx, k: usize, icon: Option<Icon>, (hover, open): (bool, bool), s: f32) -> Result<bool> {
+        let ia = self.icon_alpha.value() * self.shown(k);
+        if ia <= 0.01 {
+            return Ok(false);
+        }
+        let (bx, by, rx, ry) = self.shape(k, true, s);
+        let lit = hover || open;
+        if lit {
+            let hb = g.brush(white(if open { FILL_SELECTED } else { FILL_HOVER } * ia))?;
+            unsafe { g.dc.FillEllipse(&ellipse(bx, by, rx, ry), &hb) };
+        }
+        if let Some(icon) = icon {
+            let ink = if lit { TEXT } else { SUB };
+            g.fill_icon(icon, bx, by, (lay::ICON * s).round() * self.press[k].value, &g.brush(with_alpha(ink, ia))?)?;
+        }
+        Ok(true)
+    }
+}
 
 /// 겹쳐 바꾸기: 지난 프레임에 보인 그림과 새 내용을 같은 자리에서 섞음
 /// 비율대로 더해서 양쪽에 같은 글자는 섞는 동안에도 진하기 그대로
 /// 보통 겹치기로 덮어 그리면 같은 글자가 50 ms쯤 69 %까지 옅어짐
-struct Crossfade {
+pub(crate) struct Crossfade {
     /// 새 내용 비율 0 .. 1, 옛 그림은 나머지
     shown: Tween,
     /// 지난 프레임에 보인 내용들과 비율
-    last: Parts,
+    pub(crate) last: Parts,
     /// 옛 그림: 바꿀 때 보이던 내용들과 비율
     old: Parts,
 }
 
 impl Crossfade {
-    fn new() -> Self {
+    pub(crate) fn new() -> Self {
         Self { shown: Tween::new(1.0), last: Vec::new(), old: Vec::new() }
     }
 
@@ -732,7 +1143,7 @@ impl Crossfade {
     /// 한 프레임에 두 번 바뀌면 지난 그림은 이미 옛 그림이라 그대로 둠
     /// 옅은 내용부터 버린 합이 1/64 안일 때까지 버림
     /// 섞는 중에 연달아 바꿔도 몇 장만 남고, 남은 비율을 다시 나눠도 튐이 안 보임
-    fn swap(&mut self) {
+    pub(crate) fn swap(&mut self) {
         if !self.last.is_empty() {
             let mut old = std::mem::take(&mut self.last);
             old.sort_by(|a, b| a.1.total_cmp(&b.1));
@@ -751,17 +1162,22 @@ impl Crossfade {
     }
 
     /// 겹치지 않고 지금 내용만 바로 다 보임
-    fn reset(&mut self) {
+    pub(crate) fn reset(&mut self) {
         self.shown.snap(1.0);
         self.last.clear();
         self.old.clear();
     }
 
-    fn animating(&self) -> bool {
+    pub(crate) fn animating(&self) -> bool {
         !self.shown.done()
     }
 
-    fn retire(&mut self) {
+    /// 새 내용이 반 넘게 보임, 그 전엔 옛 그림이 더 진해서 새 내용을 누르게 하지 않음
+    pub(crate) fn fresh(&self) -> bool {
+        self.shown.value() >= 0.5
+    }
+
+    pub(crate) fn retire(&mut self) {
         if self.shown.done() {
             self.old.clear();
         }
@@ -770,7 +1186,7 @@ impl Crossfade {
     /// 이번 프레임에 보일 그림과 그 구성 (다음 `last`), 섞는 중이면 옛 내용들과 `now`를 비율대로 섞음
     /// 옛 그림이 없으면 빈 그림에서 나타남
     /// 섞는 효과는 프레임마다 새로 만듦, 섞은 줄 목록은 시트 옛 그림 안에 참조로 남아서 고쳐 쓰면 그것까지 바뀜
-    unsafe fn compose(&self, g: &Gfx, now: ID2D1CommandList) -> Result<(ID2D1Image, Parts)> {
+    pub(crate) unsafe fn compose(&self, g: &Gfx, now: ID2D1CommandList) -> Result<(ID2D1Image, Parts)> {
         let w = alpha_step(self.shown.value());
         if w >= 1.0 {
             return Ok((now.cast()?, vec![(now, 1.0)]));
@@ -800,7 +1216,7 @@ impl Crossfade {
 }
 
 /// `draw`가 그리는 것을 단위 변환으로 기록함, 그릴 땐 지금 변환으로 그 자리에 다시 그림
-unsafe fn record(dc: &ID2D1DeviceContext, draw: impl FnOnce() -> Result<()>) -> Result<ID2D1CommandList> {
+pub(crate) unsafe fn record(dc: &ID2D1DeviceContext, draw: impl FnOnce() -> Result<()>) -> Result<ID2D1CommandList> {
     let list = dc.CreateCommandList()?;
     dc.SetTarget(&list);
     let d = Drawing::begin(dc, &IDENTITY);
@@ -997,28 +1413,28 @@ impl ToggleMotion {
 /// 세그먼트 손잡이 양 끝 (칸 단위), 끝마다 따로 움직여 가는 쪽 끝이 먼저 감
 /// 도중에 목표가 바뀌어도 지금 속도에서 이어감
 #[derive(Clone, Copy)]
-struct SegThumb {
+pub(crate) struct SegThumb {
     left: Spring,
     right: Spring,
 }
 
 impl SegThumb {
-    fn new() -> Self {
+    pub(crate) fn new() -> Self {
         Self { left: Spring::new(0.0, SEG_LEAD.0, SEG_LEAD.1), right: Spring::new(1.0, SEG_LEAD.0, SEG_LEAD.1) }
     }
 
-    fn snap(&mut self, at: f32) {
+    pub(crate) fn snap(&mut self, at: f32) {
         self.left.snap(at);
         self.right.snap(at + 1.0);
     }
 
     /// 손잡이가 향하는 칸
-    fn target(&self) -> f32 {
+    pub(crate) fn target(&self) -> f32 {
         self.left.target
     }
 
     /// 오른쪽으로 가면 오른쪽 끝이 앞
-    fn go(&mut self, to: f32) {
+    pub(crate) fn go(&mut self, to: f32) {
         let (lead, trail) = if to > self.left.value { (&mut self.right, &mut self.left) } else { (&mut self.left, &mut self.right) };
         lead.tune(SEG_LEAD);
         trail.tune(SEG_TRAIL);
@@ -1027,7 +1443,7 @@ impl SegThumb {
     }
 
     /// 멈추면 목표 칸 그대로
-    fn step(&mut self, dt: f32) {
+    pub(crate) fn step(&mut self, dt: f32) {
         self.left.step(dt);
         self.right.step(dt);
         if self.settled() {
@@ -1036,11 +1452,11 @@ impl SegThumb {
     }
 
     /// 넓은 탭은 한 칸이 400 px 가까이라 0.001칸까지 봄
-    fn settled(&self) -> bool {
+    pub(crate) fn settled(&self) -> bool {
         self.left.settled_to(1e-3) && self.right.settled_to(1e-3)
     }
 
-    fn ends(&self) -> (f32, f32) {
+    pub(crate) fn ends(&self) -> (f32, f32) {
         (self.left.value, self.right.value)
     }
 }
@@ -1166,17 +1582,17 @@ struct ExcludeRow {
     removal: Option<RowFold>,
 }
 
-/// 줄 하나가 접히는 모션, 검색 제외 줄과 프리셋 탭의 빈 목록 안내 띠가 같이 씀
+/// 줄 하나가 접히는 모션, 검색 제외 줄과 프리셋 탭의 빈 목록 안내 띠, 성과 등록 줄이 같이 씀
 /// 높이는 판 스프링이라 판이 줄을 따라가도 시트를 바꿀 때와 같은 빠르기, 불투명도는 `ROW_FADE_SECS` 동안 고르게
 #[derive(Clone, Copy, Debug)]
-struct RowFold {
+pub(crate) struct RowFold {
     /// 높이 1 다 폄 .. 0 접힘
     height: Spring,
-    alpha: f32,
+    pub alpha: f32,
 }
 
 impl RowFold {
-    fn new() -> Self {
+    pub fn new() -> Self {
         let mut height = Spring::new(1.0, PANEL_SPRING.0, PANEL_SPRING.1);
         height.target = 0.0;
         Self { height, alpha: 1.0 }
@@ -1187,16 +1603,16 @@ impl RowFold {
         Self { height: Spring::new(1.0, PANEL_SPRING.0, PANEL_SPRING.1), alpha: 1.0 }
     }
 
-    fn step(&mut self, dt: f32) {
+    pub fn step(&mut self, dt: f32) {
         self.height.step(dt);
         self.alpha = (self.alpha - dt / ROW_FADE_SECS).max(0.0);
     }
 
-    fn height(self) -> f32 {
+    pub fn height(self) -> f32 {
         self.height.value.max(0.0)
     }
 
-    fn done(self) -> bool {
+    pub fn done(self) -> bool {
         self.height.settled_to(1e-3) && self.alpha == 0.0
     }
 }
@@ -1261,6 +1677,11 @@ pub struct Popup {
     filter_empty: bool,
     pub record_filter: record_filter::Options,
     pub records: varchive::Cache,
+    pub account_path: Option<std::path::PathBuf>,
+    pub music_count: usize,
+    /// 성과를 마지막으로 등록한 때 (유닉스 초), 한 번도 없으면 0
+    pub music_uploaded_at: u64,
+    pub music_tabs: usize,
     filter_sheet: record_filter::FilterInput,
     filter_dirty: bool,
     nickname_edit: Option<SavedQuery>,
@@ -1322,15 +1743,7 @@ pub struct Popup {
     hover: Hit,
     // 애니메이션
     open_s: Spring,      // 띄울 때 0에서 1로 (살짝 튐)
-    reveal: [Spring; lay::BEADS], // 버튼별 0 숨김 .. 1 표시 (하나당 바가 54 줄어듦), 튐
-    beads_out: bool,     // 버튼들을 내보내는 중 (스프링은 시차를 두고 따라감)
-    reveal_follow: [Option<(Instant, f32)>; lay::BEADS], // 버튼별로 시차 뒤에 움직일 때와 목표
-    bead_press: [Spring; lay::BEADS], // 버튼별 배율, 마우스로 누르는 동안 부풂
-    bead_down: Option<(usize, View)>, // 마우스로 누르고 있는 버튼과 그때 보기, 보기가 바뀌면 놓음
-    bead_letgo: [bool; lay::BEADS], // 짧게 눌렀다 뗀 버튼, 누름이 75 %까지 보인 뒤 돌아감
-    bead_at: Option<(f32, f32)>, // 버튼을 누른 채인 커서 자리 (클라이언트 px), 버튼이 움직여도 원 안인지 다시 봄
-    bead_stretch: [Spring; lay::BEADS], // 버튼별 가로로 늘어난 정도, 가로 속도를 따라감
-    icon_alpha: Tween,      // 버튼 아이콘
+    beads: Beads<{ lay::BEADS }, View>, // 필터, 히스토리, 톱니 버튼
     filter_swap: IconSwap,  // 필터 버튼 아이콘, 기록 필터가 걸리면 채운 깔때기로 번지며 바뀜
     cond_shown: Presence,   // 바 채보 칸, 나타나고 사라질 때 번지며 줄어듦 (아이콘 바꾸기와 같은 빠르기)
     cond_text: String,      // 바 채보 칸 글, 사라지는 동안엔 마지막 글 그대로
@@ -1351,8 +1764,6 @@ pub struct Popup {
     star: Option<StarMotion>, // 키워드 시트 별 버튼 모션, 시트를 닫으면 버림
     toggles: [ToggleMotion; 3], // 검색어 유지, DLC 표시, 유리 효과
     glass_fade: Tween, // 유리 효과가 보이는 정도, 설정에서 바꾸면 토글 색과 같이 바뀜
-    hover_since: Option<Instant>,
-    leave_since: Option<Instant>,
     in_zone: bool, // 커서가 버튼들을 드러내는 영역에 있음
     tracking: bool,
     shown_at: Instant,
@@ -1366,10 +1777,9 @@ pub struct Popup {
     // 리소스
     jackets: HashMap<u32, Option<ID2D1Bitmap1>>,
     /// 지금 배율로 줄이고 그림자를 깐 기록 배지 [MAX COMBO, PERFECT]와 둘레 여백 (px), 못 만들면 None
-    badges: Option<Option<([ID2D1Bitmap1; 2], f32)>>,
+    badges: Option<Option<Badges>>,
     fonts: Option<Fonts>,
     fx: Option<Effects>,
-    blob_path: Option<(BlobShapes, ID2D1PathGeometry1)>, // 녹여 붙인 바+버튼들 경로와 그 모양들, 같으면 다시 안 만듦
     beams: Option<Beams>,
 }
 
@@ -1384,6 +1794,35 @@ struct Beams {
 impl Beams {
     fn all(&self) -> [&Beam; 3] {
         [&self.open, &self.card, &self.random]
+    }
+}
+
+/// 열 때 바를 도는 빛과 시작 카드 가장자리 빛, 검색창과 성과 등록 카드가 같이 씀
+pub(crate) fn bar_card_beams(sc: &crate::scene::Scene, s: f32) -> Result<(Beam, Beam)> {
+    let px = |v: f32| v * s;
+    Ok((
+        Beam::new(sc, Kind::Spin, px(lay::W), px(lay::BAR_H), px(lay::BAR_R), s)?,
+        Beam::new(sc, Kind::Line { colorful: false }, px(lay::W), px(lay::CARD_H), px(lay::PANEL_R), s)?,
+    ))
+}
+
+/// 찾은 곡과 패턴 (곡 id), 이름으로 찾은 곡은 모든 패턴이 맞고 패턴 조건은 나온 패턴만 맞음
+#[derive(Default, Debug)]
+pub(crate) struct Found {
+    songs: HashSet<u32>,
+    charts: HashSet<(u32, Mode, Diff)>,
+    /// 곡이든 패턴이든 하나라도 나온 곡
+    touched: HashSet<u32>,
+}
+
+impl Found {
+    /// 곡 줄은 그 곡이 어떻게든 나왔으면 맞음
+    pub(crate) fn song(&self, id: u32) -> bool {
+        self.touched.contains(&id)
+    }
+
+    pub(crate) fn chart(&self, id: u32, mode: Mode, diff: Diff) -> bool {
+        self.songs.contains(&id) || self.charts.contains(&(id, mode, diff))
     }
 }
 
@@ -1427,6 +1866,25 @@ fn s_to_u16(s: &str) -> usize {
 }
 
 /// UTF-16 위치 `u`의 바이트 위치 (DirectWrite 위치를 글 위치로)
+/// 레이아웃 `l`로 그린 글 `q`에서 x (첫 글자 왼쪽이 0)에 가장 가까운 글자 경계, 바이트 위치
+fn hit_index(l: &IDWriteTextLayout, q: &str, x: f32) -> usize {
+    let (mut trailing, mut inside) = (BOOL(0), BOOL(0));
+    let mut m = DWRITE_HIT_TEST_METRICS::default();
+    if unsafe { l.HitTestPoint(x, 1.0, &mut trailing, &mut inside, &mut m) }.is_err() {
+        return 0;
+    }
+    let u = m.textPosition + if trailing.as_bool() { m.length } else { 0 };
+    byte_at_u16(q, u as usize)
+}
+
+/// 바 `bar` 오른쪽 끝 글 칸 (검색창 채보, 성과 등록 창 보기 전환): 버튼 높이로 바 가운데, 바 끝에서 8 안쪽
+pub(crate) fn cond_rect(bar: D2D_RECT_F, s: f32) -> D2D_RECT_F {
+    let px = |v: f32| (v * s).round();
+    let cy = (bar.top + bar.bottom) / 2.0;
+    let w = px(lay::COND_W);
+    rect(bar.right - px(8.0) - w, cy - px(15.0), bar.right - px(8.0), cy + px(15.0))
+}
+
 fn byte_at_u16(s: &str, u: usize) -> usize {
     let mut n = 0;
     for (i, c) in s.char_indices() {
@@ -1482,8 +1940,28 @@ fn inside(r: &D2D_RECT_F, x: f32, y: f32) -> bool {
 }
 
 /// 세그먼트 컨트롤 `r`의 `n`칸 중 `x`에 있는 칸
-fn segment_at(r: &D2D_RECT_F, x: f32, n: usize) -> usize {
+pub(crate) fn segment_at(r: &D2D_RECT_F, x: f32, n: usize) -> usize {
     (((x - r.left) / (r.right - r.left)) * n as f32).clamp(0.0, (n - 1) as f32) as usize
+}
+
+pub(crate) fn window_top(anchor: &RECT, scale: f32) -> i32 {
+    anchor.top + ((anchor.bottom - anchor.top) as f32 * 0.28) as i32 - (lay::MARGIN * scale).round() as i32
+}
+
+pub(crate) fn head_button_width(text_w: f32, scale: f32) -> f32 {
+    (text_w + (28.0 * scale).round()).round()
+}
+
+pub(crate) fn head_button_rect(top: f32, right: f32, width: f32, scale: f32) -> D2D_RECT_F {
+    let cy = top + (lay::PAD * scale).round() + (lay::ROW_H * scale).round() / 2.0;
+    let half = (lay::BUTTON_H * 0.5 * scale).round();
+    rect(right - width, cy - half, right, cy + half)
+}
+
+pub(crate) fn sheet_tabs_rect(panel: D2D_RECT_F, scale: f32) -> D2D_RECT_F {
+    let pad = (lay::PAD * scale).round();
+    let top = panel.top + ((lay::EXCLUDE_TOP - lay::TAB_H) * scale).round();
+    rect(panel.left + pad, top, panel.right - pad, panel.top + (lay::EXCLUDE_TOP * scale).round())
 }
 
 impl Popup {
@@ -1526,6 +2004,10 @@ impl Popup {
             filter_empty: false,
             record_filter: record_filter::Options::default(),
             records: varchive::Cache::default(),
+            account_path: None,
+            music_count: 0,
+            music_uploaded_at: 0,
+            music_tabs: 0,
             filter_sheet: record_filter::FilterInput::default(),
             filter_dirty: false,
             nickname_edit: None,
@@ -1569,15 +2051,7 @@ impl Popup {
             roll_edit: None,
             hover: Hit::None,
             open_s: OPEN_SPRING,
-            reveal: [Spring::new(0.0, BEAD_SPRING.0, BEAD_SPRING.1); lay::BEADS],
-            beads_out: false,
-            reveal_follow: [None; lay::BEADS],
-            bead_press: [Spring::new(1.0, BEAD_SPRING.0, BEAD_SPRING.1); lay::BEADS],
-            bead_down: None,
-            bead_letgo: [false; lay::BEADS],
-            bead_at: None,
-            bead_stretch: [Spring::new(0.0, BEAD_STRETCH.0, BEAD_STRETCH.1); lay::BEADS],
-            icon_alpha: Tween::new(0.0),
+            beads: Beads::new(),
             filter_swap: IconSwap::new(Icon::Filter),
             cond_shown: Presence::new(1.0),
             cond_text: String::new(),
@@ -1598,8 +2072,6 @@ impl Popup {
             star: None,
             toggles: [ToggleMotion::new(), ToggleMotion::new(), ToggleMotion::new()],
             glass_fade: Tween::new(0.0),
-            hover_since: None,
-            leave_since: None,
             in_zone: false,
             tracking: false,
             shown_at: now,
@@ -1614,7 +2086,6 @@ impl Popup {
             badges: None,
             fonts: None,
             fx: None,
-            blob_path: None,
             beams: None,
         }
     }
@@ -1751,18 +2222,14 @@ impl Popup {
 
     /// 검색어: 입력한 글의 캐럿 자리에 조합 중인 글자를 끼움
     fn query(&self) -> String {
-        let (t, c) = (self.edit.text(), self.edit.caret());
-        format!("{}{}{}", &t[..c], self.preedit, &t[c..])
+        with_preedit(&self.edit, &self.preedit)
     }
 
     pub fn animating(&self) -> bool {
         self.visible
             && (!self.open_s.settled()
                 || self.shown_at.elapsed().as_secs_f32() < OPEN_FADE
-                || self.reveal.iter().any(|r| !r.settled())
-                || self.reveal_follow.iter().any(Option::is_some)
-                || self.bead_press.iter().chain(&self.bead_stretch).any(|s| !s.settled_to(BEAD_REST))
-                || !self.icon_alpha.done()
+                || self.beads.moving()
                 || self.sort_arrow.moving()
                 || self.cond_shown.moving()
                 || self.lead_swap.moving()
@@ -1785,9 +2252,7 @@ impl Popup {
                 || self.settings_scrolling
                 || self.exclude_rows.iter().any(|r| r.removal.is_some() || !r.motion.done())
                 || self.preset_fold.is_some()
-                || (self.records.loading && self.sheet == Sheet::Filter)
-                || self.hover_since.is_some()
-                || self.leave_since.is_some())
+                || (self.records.loading && self.sheet == Sheet::Filter))
     }
 
     /// 결과 대신 보여 주는 안내 카드
@@ -1871,19 +2336,13 @@ impl Popup {
     /// 움직이는 동안엔 안 맞춤, 맞추면 1 px씩 계단처럼 튐
     /// 버튼 배율·늘어남도 멈추면 정확히 1배·0이라 쉬는 버튼은 정확한 원
     fn rest_on_pixels(&mut self) {
-        for sp in self.reveal.iter_mut().chain([&mut self.open_s]) {
-            if sp.settled() {
-                sp.snap(sp.target);
-            }
+        if self.open_s.settled() {
+            self.open_s.snap(self.open_s.target);
         }
         if self.panel_h.settled_to(PANEL_REST) {
             self.panel_h.snap(self.panel_h.target);
         }
-        for sp in self.bead_press.iter_mut().chain(self.bead_stretch.iter_mut()) {
-            if sp.settled_to(BEAD_REST) {
-                sp.snap(sp.target);
-            }
-        }
+        self.beads.rest();
     }
 
     /// 판 뒤 흐림이 보이는 정도 (0..1), 흐림 층을 못 만들었으면 0
@@ -1904,8 +2363,7 @@ impl Popup {
         let (w, h) = self.win_size();
         let cx = (anchor.left + anchor.right) / 2;
         let x = cx - w / 2;
-        let ah = anchor.bottom - anchor.top;
-        let y = anchor.top + (ah as f32 * 0.28) as i32 - self.px(lay::MARGIN) as i32;
+        let y = window_top(&anchor, self.scale);
         self.settings_room = (anchor.bottom - y) as f32 - self.panel_top() - self.px(lay::INSET);
 
         unsafe {
@@ -1934,7 +2392,7 @@ impl Popup {
         self.gfx = None;
         self.fonts = None;
         self.fx = None;
-        self.blob_path = None;
+        self.beads.path = None;
         self.jackets.clear();
         self.badges = None;
         self.sheet_swap.reset();
@@ -1971,15 +2429,7 @@ impl Popup {
         self.open_s.target = 1.0;
         self.open_s.velocity = OPEN_KICK;
         self.shown_at = Instant::now();
-        self.reveal.iter_mut().for_each(|r| r.snap(0.0));
-        self.beads_out = false;
-        self.reveal_follow = [None; lay::BEADS];
-        self.bead_press.iter_mut().for_each(|s| s.snap(1.0));
-        self.bead_down = None;
-        self.bead_at = None;
-        self.bead_letgo = [false; lay::BEADS];
-        self.bead_stretch.iter_mut().for_each(|s| s.snap(0.0));
-        self.icon_alpha.snap(0.0);
+        self.beads.reset();
         self.filter_keyed = false;
         self.panel_h.snap(0.0);
         // 닫기 전 접히던 줄의 판 빠르기가 새로 여는 판에 더해지지 않게
@@ -1996,8 +2446,6 @@ impl Popup {
             self.toggles[toggle as usize].snap(self.toggle_value(toggle));
         }
         self.glass_fade.snap(self.glass_now() as u8 as f32);
-        self.hover_since = None;
-        self.leave_since = None;
         self.in_zone = false;
         self.tracking = false;
         self.last_mouse = None;
@@ -2063,8 +2511,8 @@ impl Popup {
             let _ = KillTimer(Some(self.hwnd), TIMER_FOCUS);
             let _ = KillTimer(Some(self.hwnd), TIMER_SEARCH);
         }
-        self.hover_since = None;
-        self.leave_since = None;
+        self.beads.hover_since = None;
+        self.beads.leave_since = None;
         self.close.go(1.0, CLOSE_SECS, Ease::DECEL);
         if self.gfx.is_none() {
             self.finish_hide();
@@ -2088,16 +2536,7 @@ impl Popup {
     fn init_resources(&mut self) -> Result<()> {
         let g = self.gfx.as_ref().unwrap();
         let s = self.scale;
-        self.fonts = Some(Fonts {
-            input: g.ui_format(18.0 * s, DWRITE_FONT_WEIGHT_NORMAL)?,
-            placeholder: g.ui_format(17.0 * s, DWRITE_FONT_WEIGHT_NORMAL)?,
-            title: g.ui_format(15.0 * s, DWRITE_FONT_WEIGHT_SEMI_BOLD)?,
-            sub: g.ui_format(12.0 * s, DWRITE_FONT_WEIGHT_NORMAL)?,
-            item: g.ui_format(13.0 * s, DWRITE_FONT_WEIGHT_MEDIUM)?,
-            item_bold: g.ui_format(13.0 * s, DWRITE_FONT_WEIGHT_SEMI_BOLD)?,
-            item_regular: g.ui_format(13.0 * s, DWRITE_FONT_WEIGHT_NORMAL)?,
-            small: g.ui_format(11.0 * s, DWRITE_FONT_WEIGHT_SEMI_BOLD)?,
-        });
+        self.fonts = Some(Fonts::new(g, s)?);
 
         // 모양 마스크: 바+버튼들은 프레임마다 녹여 붙인 경로 (`blob_path`), 패널은 따로 선명하게
         let sheets = g.effect(&CLSID_D2D1Composite)?;
@@ -2131,9 +2570,10 @@ impl Popup {
         // 빛을 못 만들면 빛 없이 그대로
         let beams = g.scene().map(|sc| -> Result<Beams> {
             let px = |v: f32| v * s;
+            let (open, card) = bar_card_beams(sc, s)?;
             Ok(Beams {
-                open: Beam::new(sc, Kind::Spin, px(lay::W), px(lay::BAR_H), px(lay::BAR_R), s)?,
-                card: Beam::new(sc, Kind::Line { colorful: false }, px(lay::W), px(lay::CARD_H), px(lay::PANEL_R), s)?,
+                open,
+                card,
                 random: Beam::new(sc, Kind::Line { colorful: true }, px(lay::W - 2.0 * lay::PAD), px(lay::ROW_H), px(lay::PANEL_R - lay::PAD), s)?,
             })
         });
@@ -2145,35 +2585,22 @@ impl Popup {
         if let Some(b) = self.jackets.get(&id) {
             return b.clone();
         }
-        let path = self.catalog.jacket_dir.join(format!("{id}.webp"));
-        let bmp = dmpicker_update::store::read_limited(&path, dmpicker_update::MAX_JACKET_BYTES).ok().and_then(|bytes| {
-            dmpicker_update::archive::validate_webp(&bytes).ok()?;
-            image::load_from_memory_with_format(&bytes, image::ImageFormat::WebP).ok()
-        }).and_then(|im| {
-            let im = im.to_rgba8();
-            self.gfx.as_ref()?.bitmap_from_rgba(im.width(), im.height(), im.as_raw()).ok()
-        });
+        let bmp = self.gfx.as_ref().and_then(|g| load_jacket(g, &self.catalog.jacket_dir, id));
         self.jackets.insert(id, bmp.clone());
         bmp
     }
 
-    /// 기록 배지 [MAX COMBO, PERFECT]와 둘레 여백 (px), 배율마다 한 번만 만듦
-    /// 그릴 때 줄이면 160 px 원본이 18 DIP로 9분의 1이 돼서 미리 이 배율 크기로 줄여 1:1로 그림
-    fn badge_bitmaps(&mut self) -> Option<([ID2D1Bitmap1; 2], f32)> {
+    /// 재킷 파일 폴더, 성과 등록 창이 자기 그래픽 장치로 따로 읽음
+    pub(crate) fn jacket_dir(&self) -> &std::path::Path {
+        &self.catalog.jacket_dir
+    }
+
+    /// 배율마다 한 번만 만듦
+    fn badge_bitmaps(&mut self) -> Option<Badges> {
         if let Some(b) = &self.badges {
             return b.clone();
         }
-        let size = self.px(lay::BADGE) as u32;
-        let made = badge_sources().as_ref().and_then(|sources| {
-            let g = self.gfx.as_ref()?;
-            let mut pad = 0;
-            let mut make = |src: &image::RgbaImage| {
-                let (side, p, bgra) = badge_pixels(src, size, self.scale);
-                pad = p;
-                g.bitmap_from_bgra(side, side, &bgra).ok()
-            };
-            Some(([make(&sources[0])?, make(&sources[1])?], pad as f32))
-        });
+        let made = self.gfx.as_ref().and_then(|g| badge_bitmaps(g, lay::BADGE, self.scale));
         self.badges = Some(made.clone());
         made
     }
@@ -2182,121 +2609,33 @@ impl Popup {
 
     fn bar_rect(&self) -> D2D_RECT_F {
         let m = self.px(lay::MARGIN);
-        let w = self.px(lay::W) - self.px(lay::BTN_D + lay::BTN_GAP) * self.bar_reveal();
+        let w = self.px(lay::W) - self.beads.bar_cut(self.scale);
         let h = self.px(lay::BAR_H);
         let (sx, sy) = open_scale(self.open_s.value);
         let (cx, cy) = (m + w / 2.0, m + h / 2.0);
         rect(cx - w * sx / 2.0, cy - h * sy / 2.0, cx + w * sx / 2.0, cy + h * sy / 2.0)
     }
 
-    /// 바가 버튼에 내준 진행, 버튼 하나당 1 (튀어도 조금만 넘침), 바 폭과 글이 돌아오는 거리가 같이 씀
     fn bar_reveal(&self) -> f32 {
-        self.reveal.iter().map(|s| s.value.clamp(-0.15, 1.15)).sum()
+        self.beads.bar_reveal()
     }
 
-    /// 버튼 `k`가 지금 그려지는 위치, 사슬처럼 차례로 짜내듯 나와 살짝 넘침
-    /// 맨 앞 버튼이 먼저 바 끝에서 나와 오른쪽 끝에 서고, 다음 버튼이 그 안에서 나올 때마다
-    /// 앞 버튼들은 줄어드는 바를 따라 한 칸씩 왼쪽으로 비켜남 (들어갈 땐 거꾸로)
-    fn bead_now(&self, k: usize) -> (f32, f32, f32) {
-        let (gx, gy, rad) = self.bead_circle(lay::BEADS - 1);
-        let r = self.reveal.map(|s| s.value);
-        let slide: f32 = r[k + 1..].iter().map(|v| v.clamp(-0.15, 1.15)).sum();
-        let x = gx - (1.0 - r[0]) * self.px(lay::BTN_D) * 0.65 - self.px(lay::BTN_D + lay::BTN_GAP) * slide;
-        (x, gy, rad * (0.55 + 0.45 * r[k].clamp(0.0, 1.2)))
-    }
-
-    /// 버튼 `k`의 아이콘이 보이는 정도, 거의 다 나와야 (진행 0.6부터) 보이고 눌림
-    /// 바나 다른 버튼 속에 숨은 버튼은 0
-    fn bead_shown(&self, k: usize) -> f32 {
-        ((self.reveal[k].value - 0.6) / 0.3).clamp(0.0, 1.0)
-    }
-
-    /// 버튼 `k`를 그리는 타원 (x, y, 가로 반지름, 세로 반지름), 움직이는 동안 가로로 늘어남 (넓이 그대로)
-    /// `full`이면 누름 배율을 다 넣음, 아니면 1배까지만 (녹여 붙이는 모양, 부푼 만큼은 녹이지 않고 합쳐서 이웃과 안 이어짐)
     fn bead_shape(&self, k: usize, full: bool) -> (f32, f32, f32, f32) {
-        let (x, y, r) = self.bead_now(k);
-        let p = self.bead_press[k].value;
-        let r = r * if full { p } else { p.min(1.0) };
-        let s = 1.0 + self.bead_stretch[k].value.max(0.0);
-        (x, y, r * s, r / s)
+        self.beads.shape(k, full, self.scale)
     }
 
-    /// 버튼 모양 한 걸음: 누름 배율, 가로 속도를 따라가는 늘어남
-    /// 속도는 위치 차 대신 나오기 스프링 속도로 바로 셈, 프레임 간격이 흔들려도 잡음 없음
     fn step_beads(&mut self, dt: f32) {
-        // 누른 채 키보드 등으로 보기가 바뀌면 놓음
-        if self.bead_down.is_some_and(|(_, view)| view != self.view) {
-            self.release_bead();
-        }
-        // 커서가 가만히 있어도 버튼이 움직여 누른 자리가 원 밖이 될 수 있음
-        self.follow_press();
-        // `bead_now`의 x를 시간으로 미분 (DIP/초), 앞 버튼은 뒤 버튼들이 나오는 만큼 왼쪽으로 비켜남
-        let lead = 0.65 * lay::BTN_D * self.reveal[0].velocity;
-        for k in 0..lay::BEADS {
-            let slide: f32 = self.reveal[k + 1..].iter().filter(|s| (-0.15..=1.15).contains(&s.value)).map(|s| (lay::BTN_D + lay::BTN_GAP) * s.velocity).sum();
-            let v = lead - slide;
-            // 끝이 꺾이지 않게 tanh로 포화
-            self.bead_stretch[k].target = BEAD_STRETCH_MAX * (v.abs() / BEAD_STRETCH_SPEED).tanh();
-            self.bead_stretch[k].step(dt);
-            if self.bead_letgo[k] && self.bead_press[k].value >= BEAD_PRESS_SHOWN {
-                self.bead_letgo[k] = false;
-                self.swell_bead(k, false);
-            }
-            self.bead_press[k].step(dt);
-        }
+        self.beads.step(dt, self.view, self.scale);
     }
 
-    /// 모양 마스크에 녹여 붙일 바와 지금 그리는 버튼들, 1배 넘게 부푼 버튼은 녹이지 않고 그대로 합침 (px)
-    /// 부푼 원을 경로 위에 따로 칠하면 가장자리 반투명 픽셀이 두 번 겹쳐 1배를 지날 때 테두리가 밝아짐
-    fn blob_shapes(&self) -> (Vec<blob::Shape>, Vec<blob::Shape>) {
-        let bar = self.bar_rect();
-        let (hw, hh) = ((bar.right - bar.left) / 2.0, (bar.bottom - bar.top) / 2.0);
-        let r = (bar.bottom - bar.top).min(self.px(lay::BAR_R) * 2.0) / 2.0;
-        let bar = blob::Shape::Bar { cx: (bar.left + hw) as f64, hw: hw as f64, hh: hh as f64, r: r.min(hw) as f64 };
-        let drawn = || (0..lay::BEADS).filter(|&k| self.reveal[k].value > 0.02);
-        let bead_ellipse = |k: usize, full: bool| {
-            let (cx, _, rx, ry) = self.bead_shape(k, full);
-            blob::Shape::Ellipse { cx: cx as f64, rx: rx as f64, ry: ry as f64 }
-        };
-        let melted = std::iter::once(bar).chain(drawn().map(|k| bead_ellipse(k, false))).collect();
-        let swollen = drawn().filter(|&k| self.bead_press[k].value > 1.0).map(|k| bead_ellipse(k, true)).collect();
-        (melted, swollen)
-    }
-
-    /// 녹여 붙인 바+버튼들 경로, 모양이 지난 프레임과 같으면 그대로 씀
     fn blob_geometry(&mut self) -> Result<ID2D1PathGeometry1> {
-        let shapes = self.blob_shapes();
-        if let Some((last, path)) = &self.blob_path {
-            if *last == shapes {
-                return Ok(path.clone());
-            }
-        }
-        let cy = self.px(lay::MARGIN) + self.px(lay::BAR_H) / 2.0;
-        let parts = blob::outline(&shapes.0, &shapes.1, (BLOB_K * self.scale) as f64, self.scale as f64);
-        let g = self.gfx.as_ref().unwrap();
-        let path = unsafe { g.factory.CreatePathGeometry()? };
-        unsafe {
-            let sink = path.Open()?;
-            for part in &parts {
-                // 위쪽은 왼쪽에서 오른쪽으로, 아래쪽은 거꾸로 돌아와 닫음
-                let top = part.iter().map(|&(x, t)| gfx::pt(x as f32, cy - t as f32));
-                let bottom = part[1..part.len() - 1].iter().rev().map(|&(x, t)| gfx::pt(x as f32, cy + t as f32));
-                let pts: Vec<_> = top.chain(bottom).collect();
-                sink.BeginFigure(pts[0], D2D1_FIGURE_BEGIN_FILLED);
-                sink.AddLines(&pts[1..]);
-                sink.EndFigure(D2D1_FIGURE_END_CLOSED);
-            }
-            sink.Close()?;
-        }
-        self.blob_path = Some((shapes, path.clone()));
-        Ok(path)
+        let bar = self.bar_rect();
+        self.beads.geometry(self.gfx.as_ref().unwrap(), bar, self.scale)
     }
 
     /// 버튼 `k`의 최종 (고정) 위치, 톱니가 오른쪽 끝이고 그 왼쪽으로 히스토리, 필터
     fn bead_circle(&self, k: usize) -> (f32, f32, f32) {
-        let r = self.px(lay::BTN_D) / 2.0;
-        let x = self.px(lay::MARGIN + lay::W) - r - self.px(lay::BTN_D + lay::BTN_GAP) * (lay::BEADS - 1 - k) as f32;
-        (x, self.px(lay::MARGIN) + self.px(lay::BAR_H) / 2.0, r)
+        self.beads.circle(k, self.scale)
     }
 
     fn panel_top(&self) -> f32 {
@@ -2391,12 +2730,8 @@ impl Popup {
         self.rows_of(self.sheet_now())
     }
 
-    /// 바의 채보 칸
     fn cond_rect(&self) -> D2D_RECT_F {
-        let b = self.bar_rect();
-        let cy = (b.top + b.bottom) / 2.0;
-        let w = self.px(lay::COND_W);
-        rect(b.right - self.px(8.0) - w, cy - self.px(15.0), b.right - self.px(8.0), cy + self.px(15.0))
+        cond_rect(self.bar_rect(), self.scale)
     }
 
     /// 바에 채보 "4B · HD"가 보임, 키워드·프리셋 이름·닉네임 입력 중·뽑은 기록과 결과 화면의 플레이리스트 주소엔 안 보임
@@ -2421,7 +2756,12 @@ impl Popup {
 
     fn text_origin(&self) -> (f32, f32) {
         let b = self.bar_rect();
-        (b.left + self.px(46.0), b.top)
+        (b.left + self.px(lay::TEXT_X), b.top)
+    }
+
+    /// 동명곡 구분에는 검색에서 숨긴 곡도 필요함
+    pub(crate) fn songs(&self) -> &[Song] {
+        &self.catalog.songs
     }
 
     /// 지금 스크롤한 자리, 그리기·판정이 같이 씀
@@ -2512,7 +2852,7 @@ impl Popup {
         let fav = rect(fav_r - self.px(30.0), done.top, fav_r, done.bottom);
         // 곡 줄 아래 8에 라벨 (줄 높이 16), 그 아래 8부터 칩 (높이 28, 세로 간격 6)
         // 안내 문구는 칩 아래 12 (줄 높이 16), 맨 아래 여백은 양옆과 같은 16
-        let (h, gap) = (self.px(28.0), self.px(6.0));
+        let (h, gap) = (self.px(lay::CHIP_H), self.px(lay::CHIP_GAP));
         let chips_top = y(88.0);
         let words = self.keyword_song().map_or(&[][..], |s| &s.user_keys[..]);
         let flow = self.chip_flow(words.iter().map(String::as_str));
@@ -2535,9 +2875,8 @@ impl Popup {
 
     /// 시트 맨 위 줄의 글 버튼: 오른쪽 끝을 `right`에 맞추고 줄 가운데, 높이 30에 글 좌우로 14
     fn head_button(&self, right: f32, label: &str) -> D2D_RECT_F {
-        let w = (self.measure(label, |f| &f.item) + self.px(28.0)).round();
-        let cy = self.panel_top() + self.px(lay::PAD) + self.px(lay::ROW_H) / 2.0;
-        rect(right - w, cy - self.px(15.0), right, cy + self.px(15.0))
+        let width = head_button_width(self.measure(label, |f| &f.item), self.scale);
+        head_button_rect(self.panel_top(), right, width, self.scale)
     }
 
     /// 시트 맨 위 줄의 완료 버튼, 레벨 칸 자리
@@ -2668,7 +3007,7 @@ impl Popup {
     /// 시트 배치 (`keyword_layout`)와 추가할 자리 검사가 같이 씀
     fn chip_flow<'a>(&self, words: impl IntoIterator<Item = &'a str>) -> Vec<(f32, f32, usize)> {
         let (l, r) = (self.px(lay::MARGIN + lay::INSET), self.px(lay::MARGIN + lay::W - lay::INSET));
-        let gap = self.px(6.0);
+        let gap = self.px(lay::CHIP_GAP);
         let (mut x, mut line) = (l, 0);
         words
             .into_iter()
@@ -2698,11 +3037,7 @@ impl Popup {
     /// `font`로 쓴 `text`의 너비, 끝 공백 포함 (글꼴이 아직 없으면 0)
     fn measure(&self, text: &str, font: impl Fn(&Fonts) -> &IDWriteTextFormat) -> f32 {
         let (Some(g), Some(f)) = (&self.gfx, &self.fonts) else { return 0.0 };
-        let mut m = DWRITE_TEXT_METRICS::default();
-        match g.layout(text, font(f), 4000.0, self.px(lay::BAR_H)) {
-            Ok(l) if unsafe { l.GetMetrics(&mut m) }.is_ok() => m.widthIncludingTrailingWhitespace,
-            _ => 0.0,
-        }
+        Paint { g, f, s: self.scale }.measure(text, font(f))
     }
 
     /// `font`로 쓴 `text` 한 줄의 줄 상자 높이 (글꼴이 아직 없으면 0)
@@ -2722,11 +3057,10 @@ impl Popup {
         rect(r - self.px(lay::CARD_BTN_W), cy - self.px(15.0), r, cy + self.px(15.0))
     }
 
-    /// 캐럿 자리 (조합 중이면 조합 글자의 앞), IME 후보 창을 여기에 둠
-    fn caret_pos(&self) -> (f32, f32) {
-        let (x0, y0) = self.text_origin();
-        let x = self.input_layout().map_or(0.0, |l| text_x(&l, &self.query(), self.edit.caret()));
-        (x0 - self.text_scroll + x, y0 + self.px(lay::BAR_H) * 0.25)
+    /// 캐럿 x (조합 중이면 조합 글자의 앞), IME 후보 창을 여기에 둠
+    fn caret_x(&self) -> f32 {
+        let (x0, _) = self.text_origin();
+        x0 - self.text_scroll + self.input_layout().map_or(0.0, |l| text_x(&l, &self.query(), self.edit.caret()))
     }
 
     /// 입력 글 (조합 중인 글자 포함)의 레이아웃, 가로로 안 자름
@@ -2737,15 +3071,8 @@ impl Popup {
 
     /// 입력 칸의 `x` (클라이언트 px)에 가장 가까운 글자 경계, 검색어의 바이트 위치
     fn text_index(&self, x: f32) -> usize {
-        let Some(l) = self.input_layout() else { return 0 };
         let (tx, _) = self.text_origin();
-        let (mut trailing, mut inside) = (BOOL(0), BOOL(0));
-        let mut m = DWRITE_HIT_TEST_METRICS::default();
-        if unsafe { l.HitTestPoint(x - tx + self.text_scroll, 1.0, &mut trailing, &mut inside, &mut m) }.is_err() {
-            return 0;
-        }
-        let u = m.textPosition + if trailing.as_bool() { m.length } else { 0 };
-        byte_at_u16(&self.query(), u as usize)
+        self.input_layout().map_or(0, |l| hit_index(&l, &self.query(), x - tx + self.text_scroll))
     }
 
     /// 입력 칸 커서 모양 (I 빔)을 쓸 때, 필터 시트 레이트 칸도 글 입력 칸
@@ -2856,17 +3183,8 @@ impl Popup {
     }
 
     fn hit(&self, x: f32, y: f32) -> Hit {
-        // 버튼은 지금 그려진 원으로 판정, 아이콘이 보이는 버튼만 (`bead_shown`), 둘이 걸리면 가운데가 가까운 쪽
-        let bead = [(BEAD_FILTER, Hit::Filter), (BEAD_HISTORY, Hit::History), (BEAD_GEAR, Hit::Gear)]
-            .into_iter()
-            .filter_map(|(k, h)| {
-                let (bx, by, br) = self.bead_now(k);
-                let d2 = (x - bx).powi(2) + (y - by).powi(2);
-                (self.bead_shown(k) > 0.0 && d2 <= br * br).then_some((d2, h))
-            })
-            .min_by(|a, b| a.0.total_cmp(&b.0));
-        if let Some((_, h)) = bead {
-            return h;
+        if let Some(k) = self.beads.hit((x, y), self.scale) {
+            return [Hit::Filter, Hit::History, Hit::Gear][k];
         }
         let bar = self.bar_rect();
         if inside(&bar, x, y) {
@@ -3083,13 +3401,12 @@ impl Popup {
         let total = rows.len();
         let q = self.query();
         if !q.trim().is_empty() {
-            let ids: HashSet<_> = rows.iter().filter_map(|r| r.song()).map(|i| self.catalog.songs[i].id).collect();
-            let hits: HashSet<_> = self.find_in(&q, Some(&ids)).into_iter().collect();
-            let songs: HashSet<_> = hits.iter().filter_map(|r| r.song()).collect();
-            // 이름 검색은 같은 곡의 기록을 남기고, 패턴 조건은 나온 패턴에만 적용함
+            let id = |i: usize| self.catalog.songs[i].id;
+            let ids: HashSet<_> = rows.iter().filter_map(|r| r.song()).map(id).collect();
+            let found = self.found(self.find_in(&q, Some(&ids)));
             rows.retain(|r| match *r {
-                Row::Song(i) => songs.contains(&i),
-                Row::Chart(i, ..) => hits.contains(r) || hits.contains(&Row::Song(i)),
+                Row::Song(i) => found.song(id(i)),
+                Row::Chart(i, mode, diff) => found.chart(id(i), mode, diff),
                 _ => false,
             });
         }
@@ -3492,8 +3809,8 @@ impl Popup {
         if v == View::Results {
             self.kb_focus = None;
             // 키로 나간 경우: 커서가 떠날 때처럼 버튼들이 들어감
-            if !self.in_zone && self.leave_since.is_none() {
-                self.leave_since = Some(Instant::now());
+            if !self.in_zone && self.beads.leave_since.is_none() {
+                self.beads.leave_since = Some(Instant::now());
             }
         }
         self.retarget_panel();
@@ -3965,9 +4282,7 @@ impl Popup {
 
     /// 탭 (세그먼트): 히스토리 탭처럼 양 끝이 줄 강조와 같음, 첫 줄 띠 아래 8에 높이 32, 바로 아래부터 줄 목록
     fn exclude_tabs_rect(&self) -> D2D_RECT_F {
-        let top = self.panel_top();
-        rect(self.px(lay::MARGIN) + self.px(lay::PAD), top + self.px(lay::EXCLUDE_TOP - 32.0),
-            self.px(lay::MARGIN + lay::W) - self.px(lay::PAD), top + self.px(lay::EXCLUDE_TOP))
+        sheet_tabs_rect(self.sheet_geom().rect, self.scale)
     }
 
     /// 스크롤되는 목록은 판 끝에서 잘려야 안쪽에 빈 선이 생기지 않음
@@ -4632,8 +4947,8 @@ impl Popup {
         self.view = View::Results;
         self.kb_focus = None;
         // 커서가 버튼 영역 밖이면 떠날 때처럼 버튼들이 들어감 (`set_view`와 같음)
-        if !self.in_zone && self.leave_since.is_none() {
-            self.leave_since = Some(Instant::now());
+        if !self.in_zone && self.beads.leave_since.is_none() {
+            self.beads.leave_since = Some(Instant::now());
         }
         self.searched.clear();
         self.search_now();
@@ -4771,20 +5086,60 @@ impl Popup {
     /// 레벨·서열표·패턴 특성 조건이 있으면 맞는 패턴마다, BPM 조건만이면 곡 (설정의 모드·난이도로 이동)
     /// 히스토리에선 그 탭의 곡만 `owned`로 넘김
     fn find_in(&self, q: &str, owned: Option<&HashSet<u32>>) -> Vec<Row> {
+        self.find_with(q, |q| self.catalog.search(q, LIMIT, owned), |f| self.catalog.filter(f, self.mode_choice, owned))
+    }
+
+    /// 이름 검색은 `by_name`, 조건 검색은 `by_filter`로 찾은 줄, 조건 검색이면 맨 앞에 무작위 줄
+    fn find_with(
+        &self,
+        q: &str,
+        by_name: impl FnOnce(&str) -> Vec<usize>,
+        by_filter: impl FnOnce(&dmpicker_search::Filter) -> Vec<(usize, Option<(Mode, Diff)>)>,
+    ) -> Vec<Row> {
         let Some(f) = self.catalog.parse_filter(q) else {
             // 특성 조건을 치다 만 글은 엉뚱한 곡 이름 결과 대신 빈 목록
             if self.catalog.has_tag_syntax(q) {
                 return Vec::new();
             }
-            return self.catalog.search(q, LIMIT, owned).into_iter().map(Row::Song).collect();
+            return by_name(q).into_iter().map(Row::Song).collect();
         };
         let row = |(i, pattern)| match pattern {
             Some((mode, diff)) => Row::Chart(i, mode, diff),
             None => Row::Song(i),
         };
-        let hits = self.catalog.filter(&f, self.mode_choice, owned);
+        let hits = by_filter(&f);
         let random = (!hits.is_empty()).then_some(Row::Random);
         random.into_iter().chain(hits.into_iter().map(row)).collect()
+    }
+
+    fn found(&self, rows: Vec<Row>) -> Found {
+        let mut found = Found::default();
+        for row in rows {
+            let Some(i) = row.song() else { continue };
+            let id = self.catalog.songs[i].id;
+            found.touched.insert(id);
+            match row {
+                Row::Chart(_, mode, diff) => {
+                    found.charts.insert((id, mode, diff));
+                }
+                _ => {
+                    found.songs.insert(id);
+                }
+            }
+        }
+        found
+    }
+
+    /// 곡 id `ids` 안에서 검색창과 같은 규칙으로 찾음, 성과 등록 목록을 거를 때 씀
+    /// 목록엔 검색에서 숨긴 곡도 있어서 같이 찾고, 걸러 보는 거라 개수 제한 없이
+    pub(crate) fn find_ids(&self, q: &str, ids: &HashSet<u32>) -> Found {
+        let songs = &self.catalog.songs;
+        let rows = self.find_with(
+            q,
+            |q| self.catalog.search_owned(q, ids.len(), Some(ids)),
+            |f| f.find(songs, self.mode_choice, |i| ids.contains(&songs[i].id)),
+        );
+        self.found(rows)
     }
 
     /// 히스토리 줄: 고른 탭에서 지금 목록에 있는 곡과 플레이리스트, 즐겨찾기는 곡이 있으면 맨 위에 무작위 줄
@@ -4948,13 +5303,7 @@ impl Popup {
 
     /// 정밀 휠·터치패드 값을 모아 칸 수로, 방향이 바뀌면 모은 값을 버림
     fn wheel_steps(&mut self, delta: i32) -> i32 {
-        if delta.signum() != self.wheel_acc.signum() {
-            self.wheel_acc = 0;
-        }
-        self.wheel_acc += delta;
-        let steps = self.wheel_acc / WHEEL_DELTA as i32;
-        self.wheel_acc %= WHEEL_DELTA as i32;
-        steps
+        wheel_steps(&mut self.wheel_acc, delta)
     }
 
     /// 휠: 목록을 `d`줄 스크롤, 강조는 자기 자리를 지키거나 커서 아래 줄로 감
@@ -5065,56 +5414,12 @@ impl Popup {
         }
     }
 
-    /// 바 오른쪽 버튼을 마우스로 누름, 떼거나 캡처를 잃거나 보기가 바뀔 때까지 부푼 채
     fn press_bead(&mut self, k: usize, at: (f32, f32)) {
-        self.bead_down = Some((k, self.view));
-        self.bead_at = Some(at);
-        self.bead_letgo[k] = false;
-        self.swell_bead(k, true);
-        unsafe {
-            SetCapture(self.hwnd);
-        }
+        self.beads.press(k, at, self.view, self.hwnd);
     }
 
-    /// 누른 자리가 지금 버튼 원 (누름 배율을 뺀 원래 크기) 안이면 부풀리고 밖이면 1배로
-    fn follow_press(&mut self) {
-        let (Some((k, _)), Some((x, y))) = (self.bead_down, self.bead_at) else { return };
-        let (bx, by, br) = self.bead_now(k);
-        let over = (x - bx).powi(2) + (y - by).powi(2) <= br * br;
-        if over != (self.bead_press[k].target > 1.0) {
-            self.swell_bead(k, over);
-        }
-    }
-
-    /// 누른 버튼을 부풀리거나 나올 때와 같은 스프링으로 1배로 되돌림
-    fn swell_bead(&mut self, k: usize, on: bool) {
-        let s = &mut self.bead_press[k];
-        if on {
-            s.tune(BEAD_PRESS_IN);
-            s.target = BEAD_PRESS;
-        } else {
-            s.tune(BEAD_SPRING);
-            s.target = 1.0;
-        }
-    }
-
-    /// 버튼에서 손을 뗌, 버튼 밖에서 떼도 돌아옴
     fn release_bead(&mut self) {
-        if let Some((k, _)) = self.bead_down.take() {
-            self.let_go_bead(k);
-            unsafe {
-                let _ = ReleaseCapture();
-            }
-        }
-    }
-
-    /// 짧게 눌렀으면 75 %까지 부푼 뒤 돌아감 (`step_beads`), 커서가 밖이라 이미 돌아가는 중이면 그대로
-    fn let_go_bead(&mut self, k: usize) {
-        if self.bead_press[k].target > 1.0 && self.bead_press[k].value < BEAD_PRESS_SHOWN {
-            self.bead_letgo[k] = true;
-        } else {
-            self.swell_bead(k, false);
-        }
+        self.beads.release();
     }
 
     /// 세그먼트마다 고른 칸: 모드, 난이도, 히스토리 탭, 검색 제외 탭, 정렬, 기록 상태
@@ -5303,67 +5608,21 @@ impl Popup {
     /// 버튼들의 호버 머무름·떠남 시간 처리, 앞 버튼이 먼저 움직이고 다른 버튼은 하나씩 시차 뒤에 따라감
     /// 설정·히스토리·필터 보기 (히스토리에서 연 키워드·뽑은 기록 시트 포함)에선 늘 나옴
     fn update_reveal(&mut self, now: Instant) {
-        for k in 0..lay::BEADS {
-            if let Some((_, to)) = self.reveal_follow[k].filter(|&(at, _)| now >= at) {
-                self.reveal[k].target = to;
-                self.reveal_follow[k] = None;
-            }
-        }
-        let mut want = self.beads_out;
-        if let Some(t) = self.hover_since {
-            if now - t >= Duration::from_millis(100) {
-                want = true;
-                self.hover_since = None;
-            }
-        }
-        if let Some(t) = self.leave_since {
-            if now - t >= Duration::from_millis(400) {
-                want = false;
-                self.leave_since = None;
-            }
-        }
-        if matches!(self.bead_view(), View::Settings | View::History | View::Filter) {
-            want = true;
-        }
-        if self.closing {
-            return;
-        }
-        if want == self.beads_out {
-            return;
-        }
-        self.beads_out = want;
+        let open = matches!(self.bead_view(), View::Settings | View::History | View::Filter);
         // 들어갈 땐 지금 민 거리에서 바와 같이 돌아옴 (`return_scroll`)
         let r = self.bar_reveal();
+        let Some(want) = self.beads.update(now, open.then_some(true), self.closing) else { return };
         self.text_return = (!want && r > 0.0).then_some((self.text_scroll, r));
-        let to = if want { 1.0 } else { 0.0 };
-        for i in 0..lay::BEADS {
-            let k = if want { i } else { lay::BEADS - 1 - i };
-            if i == 0 {
-                self.reveal[k].target = to;
-                self.reveal_follow[k] = None;
-            } else {
-                self.reveal_follow[k] = Some((now + BEAD_STAGGER * i as u32, to));
-            }
-        }
-        if want {
-            self.icon_alpha.go_delayed(1.0, 0.09, 0.12, Ease::STANDARD);
-        } else {
-            self.icon_alpha.go(0.0, 0.05, Ease::STANDARD);
-        }
     }
 
     // ---------------------------------------------------------------- 입력
 
     /// 메시지를 처리했으면 Some(action)
     pub fn handle(&mut self, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<(isize, Action)> {
+        if self.view == View::Filter && self.nickname_edit.is_none() && cancel_rate_ime(self.hwnd, msg, lp) {
+            return Some((0, Action::None));
+        }
         match msg {
-            WM_IME_STARTCOMPOSITION | WM_IME_COMPOSITION | WM_IME_ENDCOMPOSITION if self.view == View::Filter && self.nickname_edit.is_none() => {
-                // 삼키기만 하면 IME에 남은 조합이 시트를 나간 뒤 검색 칸에 붙음
-                if msg == WM_IME_STARTCOMPOSITION || (msg == WM_IME_COMPOSITION && lp.0 as u32 & GCS_COMPSTR.0 != 0) {
-                    self.notify_composition(CPS_CANCEL);
-                }
-                Some((0, Action::None))
-            }
             WM_IME_STARTCOMPOSITION => {
                 self.set_keyword_note(None);
                 // 선택이 있으면 먼저 지우고 그 자리에서 조합 (검색은 이어 오는 조합 메시지가 함)
@@ -5373,22 +5632,8 @@ impl Popup {
                 Some((0, Action::None))
             }
             WM_IME_COMPOSITION => {
-                let flags = lp.0 as u32;
-                unsafe {
-                    let himc = ImmGetContext(self.hwnd);
-                    if flags & GCS_RESULTSTR.0 != 0 {
-                        let r = ime_string(himc, GCS_RESULTSTR);
-                        self.edit.insert(&r);
-                        self.preedit.clear();
-                    }
-                    if flags & GCS_COMPSTR.0 != 0 {
-                        self.preedit = ime_string(himc, GCS_COMPSTR);
-                    } else if flags & GCS_RESULTSTR.0 == 0 {
-                        self.preedit.clear();
-                    }
-                    let _ = ImmReleaseContext(self.hwnd, himc);
-                }
-                self.requery(if flags & GCS_RESULTSTR.0 != 0 { Edit::Result } else { Edit::Typed });
+                let result = take_composition(self.hwnd, lp.0 as u32, &mut self.edit, &mut self.preedit);
+                self.requery(if result { Edit::Result } else { Edit::Typed });
                 self.place_candidate_window();
                 Some((0, Action::None))
             }
@@ -5406,23 +5651,11 @@ impl Popup {
                     }
                     return Some((0, Action::None));
                 }
-                // BMP 밖 글자 (이모지)는 UTF-16 두 조각으로 옴, 앞 조각을 들고 있다가 합침 (짝이 안 맞으면 버림)
                 let c = wp.0 as u32;
                 if c == 0x20 && (self.space_toggles_row() || self.space_held) {
                     return Some((0, Action::None));
                 }
-                let ch = match c {
-                    0xD800..=0xDBFF => {
-                        self.high_surrogate = Some(c as u16);
-                        None
-                    }
-                    0xDC00..=0xDFFF => self.high_surrogate.take().and_then(|h| char::decode_utf16([h, c as u16]).next()?.ok()),
-                    _ => {
-                        self.high_surrogate = None;
-                        char::from_u32(c).filter(|_| c >= 0x20 && c != 0x7F)
-                    }
-                };
-                if let Some(ch) = ch {
+                if let Some(ch) = typed_char(&mut self.high_surrogate, c) {
                     self.edit.insert(ch.encode_utf8(&mut [0; 4]));
                     self.requery(Edit::Typed);
                 }
@@ -5463,15 +5696,9 @@ impl Popup {
             WM_KEYDOWN | WM_SYSKEYDOWN => {
                 let mut vk = VIRTUAL_KEY(wp.0 as u16);
                 if vk == VK_PROCESSKEY {
-                    let real = unsafe { ImmGetVirtualKey(self.hwnd) };
-                    vk = VIRTUAL_KEY(real as u16);
-                    if matches!(vk, VK_RETURN | VK_UP | VK_DOWN | VK_LEFT | VK_RIGHT | VK_HOME | VK_END | VK_DELETE | VK_ESCAPE | VK_PRIOR | VK_NEXT | VK_TAB)
-                        || (vk == VK_SPACE && (self.space_held || self.space_toggles_row() || self.space_presses_setting() || self.space_presses_filter())) {
-                        // 한국어 Windows 관례: Enter·화살표는 글자를 확정하고 동작도 함
-                        self.complete_composition();
-                    } else {
-                        return None; // IME가 처리하는 키 (자모, 조합 중 Backspace 등)
-                    }
+                    let space = self.space_held || self.space_toggles_row() || self.space_presses_setting() || self.space_presses_filter();
+                    vk = ime_key(self.hwnd, space)?;
+                    self.complete_composition();
                 }
                 let ctrl = unsafe { GetKeyState(VK_CONTROL.0 as i32) } < 0;
                 // F10은 Alt 없이도 WM_SYSKEYDOWN으로 와서 메시지 종류 대신 Alt 눌림 비트(29)를 봄
@@ -5528,17 +5755,7 @@ impl Popup {
                     if vk.0 as u8 != b'C' {
                         self.set_keyword_note(None);
                     }
-                    match vk.0 as u8 {
-                        b'A' => {
-                            self.edit.select_all();
-                            self.input_changed();
-                        }
-                        b'C' => {
-                            self.copy();
-                        }
-                        b'X' => self.cut(),
-                        _ => self.paste(),
-                    }
+                    self.edit_shortcut(vk.0 as u8);
                     return Some((0, Action::None));
                 }
                 if let Some(action) = self.exclude_key(vk, repeat) {
@@ -5569,10 +5786,7 @@ impl Popup {
                 self.tracking = false;
                 self.in_zone = false;
                 self.hover = Hit::None;
-                self.hover_since = None;
-                if self.beads_out && self.leave_since.is_none() {
-                    self.leave_since = Some(Instant::now());
-                }
+                self.beads.left();
                 Some((0, Action::None))
             }
             WM_MOUSEWHEEL => {
@@ -5636,7 +5850,7 @@ impl Popup {
                 self.release_exclude();
                 Some((0, if over { self.toggle_exclude(i) } else { Action::None }))
             }
-            WM_LBUTTONUP if self.bead_down.is_some() => {
+            WM_LBUTTONUP if self.beads.down.is_some() => {
                 self.release_bead();
                 Some((0, Action::None))
             }
@@ -5660,9 +5874,7 @@ impl Popup {
                 if let Some(toggle) = self.toggle_down.take() {
                     self.toggles[toggle as usize].press.go(1.0, QUICK_SECS, QUICK_EASE);
                 }
-                if let Some((k, _)) = self.bead_down.take() {
-                    self.let_go_bead(k);
-                }
+                self.beads.lost_capture();
                 None
             }
             WM_ACTIVATE => {
@@ -5816,12 +6028,7 @@ impl Popup {
             // 조합 중인 글자는 먼저 확정 (그래야 그 자리에 남음)
             VK_LEFT | VK_RIGHT | VK_HOME | VK_END => {
                 self.complete_composition();
-                match vk {
-                    VK_LEFT => self.edit.left(ctrl, shift),
-                    VK_RIGHT => self.edit.right(ctrl, shift),
-                    VK_HOME => self.edit.home(shift),
-                    _ => self.edit.end(shift),
-                }
+                move_caret(&mut self.edit, vk, ctrl, shift);
                 self.input_changed();
                 Action::None
             }
@@ -5829,8 +6036,7 @@ impl Popup {
             VK_BACK | VK_DELETE if vk == VK_DELETE || self.preedit.is_empty() => {
                 self.complete_composition();
                 // 지운 게 없으면 결과를 새로 기다리지 않음
-                let gone = if vk == VK_BACK { self.edit.backspace(ctrl) } else { self.edit.delete(ctrl) };
-                if gone {
+                if erase(&mut self.edit, vk, ctrl) {
                     self.requery(Edit::Typed);
                     self.fade_if_cleared();
                 }
@@ -5848,11 +6054,7 @@ impl Popup {
             self.input_changed();
             return;
         }
-        // 누른 채 버튼 원 밖으로 나가면 1배로, 다시 들어오면 다시 부풂
-        if self.bead_down.is_some() {
-            self.bead_at = Some((x, y));
-            self.follow_press();
-        }
+        self.beads.drag((x, y), self.scale);
         if !self.tracking {
             let mut tme = TRACKMOUSEEVENT {
                 cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32,
@@ -5866,34 +6068,8 @@ impl Popup {
             self.tracking = true;
         }
         self.hover = self.hit(x, y);
-        // 드러내는 영역: 바 오른쪽 부분 + 버튼들이 나오는 자리
-        let bar = self.bar_rect();
-        let (gx, _, gr) = self.bead_circle(BEAD_GEAR);
-        let near = |k: usize| {
-            let (bx, by, br) = self.bead_circle(k);
-            (x - bx).powi(2) + (y - by).powi(2) <= (br + self.px(6.0)).powi(2)
-        };
-        let in_zone = (y >= bar.top - self.px(6.0)
-            && y <= bar.bottom + self.px(6.0)
-            && x >= bar.left + (bar.right - bar.left) * 0.55
-            && x <= gx + gr + self.px(6.0))
-            || (0..lay::BEADS).any(near);
-        self.in_zone = in_zone;
-        if in_zone {
-            self.leave_since = None;
-            if !self.beads_out && self.hover_since.is_none() {
-                self.hover_since = Some(Instant::now());
-            }
-        } else {
-            self.hover_since = None;
-            if self.hover == Hit::None {
-                if self.beads_out && self.leave_since.is_none() {
-                    self.leave_since = Some(Instant::now());
-                }
-            } else {
-                self.leave_since = None;
-            }
-        }
+        self.in_zone = self.beads.zone(self.bar_rect(), (x, y), self.scale);
+        self.beads.track(self.in_zone, self.hover != Hit::None);
         // Windows는 커서가 가만히 있어도 이동 메시지를 보냄 (띄운 뒤, 입력·스크롤 뒤)
         // 진짜 움직였을 때만 줄을 호버함, 아니면 선택이 커서 아래로 되돌아감
         let pos = (x as i32, y as i32);
@@ -6072,52 +6248,26 @@ impl Popup {
 
     /// IME에 조합을 끝내라고 (CPS_COMPLETE) 또는 버리라고 (CPS_CANCEL) 알림
     fn notify_composition(&self, how: NOTIFY_IME_INDEX) {
-        unsafe {
-            let himc = ImmGetContext(self.hwnd);
-            if !himc.is_invalid() {
-                let _ = ImmNotifyIME(himc, NI_COMPOSITIONSTR, how, 0);
-                let _ = ImmReleaseContext(self.hwnd, himc);
-            }
-        }
+        notify_composition(self.hwnd, how);
     }
 
     /// 조합 중인 글자를 캐럿 자리에 확정, 조합이 없으면 아무것도 안 함
     fn complete_composition(&mut self) {
-        if self.preedit.is_empty() {
-            return;
-        }
-        self.notify_composition(CPS_COMPLETE);
-        if !self.preedit.is_empty() {
-            let p = std::mem::take(&mut self.preedit);
-            self.edit.insert(&p);
+        if finish_composition(self.hwnd, &mut self.edit, &mut self.preedit) {
             self.requery(Edit::Result);
         }
     }
 
-    /// 선택한 글을 클립보드에, 넣었으면 true (선택이 없거나 다른 프로그램이 클립보드를 잡고 있으면 false)
-    fn copy(&self) -> bool {
-        let s = self.edit.selected();
-        !s.is_empty() && sys::set_clipboard_text(self.hwnd, s)
-    }
-
-    /// 클립보드에 넣었을 때만 선택을 지움
-    fn cut(&mut self) {
-        if self.copy() && self.edit.delete_selection() {
-            self.requery(Edit::Typed);
-            self.fade_if_cleared();
+    /// 입력 칸 편집 단축키 Ctrl+`A`·`C`·`X`·`V`, 바뀐 글은 다시 찾음
+    fn edit_shortcut(&mut self, letter: u8) {
+        match clipboard_key(self.hwnd, &mut self.edit, letter) {
+            Some(true) => {
+                self.requery(Edit::Typed);
+                self.fade_if_cleared();
+            }
+            Some(false) => self.input_changed(),
+            None => {}
         }
-    }
-
-    /// 클립보드 글을 한 줄로 정리해 선택 자리에 넣음
-    fn paste(&mut self) {
-        let Some(t) = sys::clipboard_text(self.hwnd) else { return };
-        let t = clean_paste(&t);
-        if t.is_empty() && self.edit.selection().is_none() {
-            return;
-        }
-        self.edit.insert(&t);
-        self.requery(Edit::Typed);
-        self.fade_if_cleared();
     }
 
     fn end_drag(&mut self) {
@@ -6129,23 +6279,7 @@ impl Popup {
     }
 
     fn place_candidate_window(&self) {
-        let (cx, cy) = self.caret_pos();
-        unsafe {
-            let himc = ImmGetContext(self.hwnd);
-            if himc.is_invalid() {
-                return;
-            }
-            let cf = CANDIDATEFORM {
-                dwIndex: 0,
-                dwStyle: CFS_CANDIDATEPOS,
-                ptCurrentPos: POINT { x: cx as i32, y: (cy + self.px(lay::BAR_H) * 0.35) as i32 },
-                rcArea: RECT::default(),
-            };
-            let _ = ImmSetCandidateWindow(himc, &cf);
-            let comp = COMPOSITIONFORM { dwStyle: CFS_POINT, ptCurrentPos: POINT { x: cx as i32, y: cy as i32 }, rcArea: RECT::default() };
-            let _ = ImmSetCompositionWindow(himc, &comp);
-            let _ = ImmReleaseContext(self.hwnd, himc);
-        }
+        place_ime(self.hwnd, self.caret_x(), self.text_origin().1, self.px(lay::BAR_H));
     }
 
     // ---------------------------------------------------------------- 그리기
@@ -6185,59 +6319,18 @@ impl Popup {
         Ok(())
     }
 
-    /// 줄의 아랫줄을 (`x`, `y`)부터 너비 `w`에 그림, 다 들어가면 꼬리까지 한 덩어리로
-    /// 넘치면 꼬리는 다 보이게 두고 앞 글만 말줄임한 뒤 그 바로 뒤에 꼬리를 이음
-    /// 꼬리 끝 `lit` 바이트 (레이트)는 `lit_b`로 따로 이어 그림, 앞이 공백이라 한 덩어리로 쓴 자리와 같음
-    /// 서열표 기준선을 맞추게 맨 앞 레이아웃을 돌려줌
-    fn draw_sub(&self, x: f32, y: f32, w: f32, text: &str, tail: Option<(&str, usize)>, (b, lit_b): (&ID2D1SolidColorBrush, &ID2D1SolidColorBrush)) -> Result<IDWriteTextLayout> {
-        let (g, f) = (self.gfx.as_ref().unwrap(), self.fonts.as_ref().unwrap());
-        // 그린 레이아웃과 끝 공백까지 넣은 너비
-        let draw = |text: &str, x: f32, w: f32, b: &ID2D1SolidColorBrush| -> Result<(IDWriteTextLayout, f32)> {
-            let l = g.layout(text, &f.sub, w.max(0.0), self.px(16.0))?;
-            let mut m = DWRITE_TEXT_METRICS::default();
-            unsafe {
-                g.dc.DrawTextLayout(gfx::pt(x, y), &l, b, D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT);
-                l.GetMetrics(&mut m)?;
-            }
-            Ok((l, m.widthIncludingTrailingWhitespace))
-        };
-        let Some((tail, lit)) = tail else { return Ok(draw(text, x, w, b)?.0) };
-        let (head, rate) = tail.split_at(tail.len() - lit);
-        let full = format!("{text}{tail}");
-        let (l, used) = if self.measure(&full, |f| &f.sub) <= w {
-            draw(&format!("{text}{head}"), x, w, b)?
-        } else {
-            let (l, tw) = draw(text, x, w - self.measure(tail, |f| &f.sub), b)?;
-            let (_, hw) = draw(head, x + tw, w - tw, b)?;
-            (l, tw + hw)
-        };
-        // 남은 폭이 반올림으로 모자라도 레이트는 말줄임 안 함
-        if !rate.is_empty() {
-            draw(rate, x + used, w, lit_b)?;
-        }
-        Ok(l)
+    fn paint(&self) -> Paint<'_> {
+        Paint { g: self.gfx.as_ref().unwrap(), f: self.fonts.as_ref().unwrap(), s: self.scale }
     }
 
-    /// 위쪽이 `y`인 줄의 재킷 자리: 줄 강조 안쪽 8에 32 x 32로 세로 가운데
-    /// 모서리는 6 고정, 줄 강조와 동심인 4는 강조·바보다 훨씬 각져 보이고 8은 작은 앱 아이콘처럼 보임
+    /// 위쪽이 `y`인 줄의 재킷 자리, 줄 강조는 판 안쪽 8
     fn jacket_slot(&self, y: f32) -> D2D1_ROUNDED_RECT {
-        let size = self.px(32.0);
-        let (x, top) = (self.px(lay::MARGIN) + self.px(lay::PAD) + self.px(8.0), y + (self.px(lay::ROW_H) - size) / 2.0);
-        rrect(x, top, x + size, top + size, self.px(6.0))
+        jacket_slot(self.scale, self.px(lay::MARGIN) + self.px(lay::PAD), y)
     }
 
-    /// 위쪽이 `y`인 줄의 제목과 아랫줄, 재킷 자리 오른쪽 10부터 `right`까지 (넘치면 말줄임)
-    /// 결과·히스토리·뽑은 기록·키워드·검색 제외의 곡 줄과 무작위 줄이 같이 씀
-    /// 꼬리 끝 몇 바이트 (레이트)는 제목 색 (`draw_sub`)
-    /// 레벨 칸이 맞추게 제목·아랫줄의 글자 기준선 y를 돌려줌
-    fn draw_row_text(&self, y: f32, right: f32, title: &str, sub: &str, tail: Option<(&str, usize)>, (title_b, sub_b): (&ID2D1SolidColorBrush, &ID2D1SolidColorBrush)) -> Result<(f32, f32)> {
-        let (g, f) = (self.gfx.as_ref().unwrap(), self.fonts.as_ref().unwrap());
-        let x = self.jacket_slot(y).rect.right + self.px(10.0);
-        let (title_y, sub_y) = (y + self.px(6.67), y + self.px(26.67));
-        let tl = g.layout(title, &f.title, right - x, self.px(19.0))?;
-        unsafe { g.dc.DrawTextLayout(gfx::pt(x, title_y), &tl, title_b, D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT) };
-        let sl = self.draw_sub(x, sub_y, right - x, sub, tail, (sub_b, title_b))?;
-        Ok((title_y + baseline(&tl), sub_y + baseline(&sl)))
+    /// 결과·히스토리·뽑은 기록·키워드·검색 제외의 곡 줄과 무작위 줄이 같이 씀 (`Paint::draw_row_text`)
+    fn draw_row_text(&self, y: f32, right: f32, title: &str, sub: &str, tail: Option<(&str, usize)>, brushes: (&ID2D1SolidColorBrush, &ID2D1SolidColorBrush)) -> Result<(f32, f32)> {
+        self.paint().draw_row_text(self.px(lay::MARGIN) + self.px(lay::PAD), y, right, title, sub, tail, (brushes.0, brushes.1))
     }
 
     /// 위쪽이 `y`인 무작위로 고르기 줄: 재킷 자리에 셔플 아이콘, 제목과 아랫줄 `note`는 `right` 왼쪽 8까지
@@ -6343,24 +6436,13 @@ impl Popup {
         Ok(())
     }
 
-    /// 이미 그린 글 위에 밝은 띠를 얹어 왼쪽에서 오른쪽으로 훑음, 글자 모양 안에만 보임
-    /// 띠 그라데이션은 글 폭의 4배, 그 40~60 % 자리가 밝고 한 번에 글 폭 3배만큼 움직임
-    /// 받기 시작할 때 띠가 글 왼쪽 밖에 있어서 중간에 갑자기 나타나지 않음
+    /// 이미 그린 글 위에 밝은 띠를 얹어 훑음 (`shimmer`)
     fn draw_shimmer(&self, text: &str, font: &IDWriteTextFormat, at: windows_numerics::Vector2, width: f32, now: Instant) -> Result<()> {
         let g = self.gfx.as_ref().unwrap();
         let l = g.layout(text, font, width, self.px(20.0))?;
         let mut m = DWRITE_TEXT_METRICS::default();
         unsafe { l.GetMetrics(&mut m)? };
-        let w = m.width.max(1.0);
-        let t = (now.saturating_duration_since(self.records.loading_at).as_secs_f32() / SHIMMER_SECS).fract();
-        let x = at.X - 3.0 * w + 3.0 * w * t;
-        let clear = with_alpha(TEXT, 0.0);
-        let stops = [
-            D2D1_GRADIENT_STOP { position: 0.4, color: clear },
-            D2D1_GRADIENT_STOP { position: 0.5, color: TEXT },
-            D2D1_GRADIENT_STOP { position: 0.6, color: clear },
-        ];
-        let brush = gfx::gradient(&g.dc, &stops, gfx::pt(x, at.Y), gfx::pt(x + 4.0 * w, at.Y))?;
+        let brush = shimmer(g, at, m.width, now.saturating_duration_since(self.records.loading_at).as_secs_f32(), TEXT)?;
         unsafe { g.dc.DrawTextLayout(at, &l, &brush, D2D1_DRAW_TEXT_OPTIONS_NONE) };
         Ok(())
     }
@@ -6464,7 +6546,7 @@ impl Popup {
     }
 
     fn caret_visible(&self, now: Instant) -> bool {
-        ((now - self.caret_t0).as_millis() / CARET_BLINK_MS as u128).is_multiple_of(2)
+        caret_on(self.caret_t0, now)
     }
 
     /// 레이트 숫자 칸: 버튼과 같은 30 높이·모서리 8, 비면 "최소"·"최대"를 흐리게
@@ -6480,7 +6562,7 @@ impl Popup {
         } else {
             FILL_TRACK + (FILL_SELECTED - FILL_TRACK) * on
         };
-        let (h, cy) = (r.bottom - r.top, (r.top + r.bottom) / 2.0);
+        let h = r.bottom - r.top;
         unsafe {
             dc.FillRoundedRectangle(&rounded(r, self.px(8.0)), &g.brush(white(fill))?);
             let Some(edit) = editing else {
@@ -6493,26 +6575,8 @@ impl Popup {
                 dc.DrawTextLayout(gfx::pt(r.left, r.top), &l, &g.brush(white(ink))?, D2D1_DRAW_TEXT_OPTIONS_NONE);
                 return Ok(());
             };
-            let text = edit.text();
-            let l = g.layout(text, &f.item, self.px(200.0), h)?;
-            l.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER)?;
-            let mut m = DWRITE_TEXT_METRICS::default();
-            l.GetMetrics(&mut m)?;
-            let ox = (r.left + r.right) / 2.0 - m.widthIncludingTrailingWhitespace / 2.0;
-            if let Some((a, b)) = edit.selection() {
-                let (x0, x1) = (ox + text_x(&l, text, a), ox + text_x(&l, text, b));
-                dc.FillRoundedRectangle(&rrect(x0, cy - self.px(9.0), x1, cy + self.px(9.0), self.px(3.0)), &g.brush(white(FILL_STRONG))?);
-            }
-            dc.DrawTextLayout(gfx::pt(ox, r.top), &l, &g.brush(TEXT)?, D2D1_DRAW_TEXT_OPTIONS_NONE);
-            let blink_on = self.caret_visible(now);
-            if blink_on && edit.selection().is_none() && !self.closing {
-                let x = ox + text_x(&l, text, edit.caret()) + self.px(1.0);
-                let ch = self.px(15.0);
-                let top = (cy - ch / 2.0).round();
-                dc.FillRectangle(&rect(x, top, x + self.scale.round().max(1.0), top + ch), &g.brush(CARET)?);
-            }
+            self.paint().draw_field(r, edit, self.caret_visible(now) && !self.closing)
         }
-        Ok(())
     }
 
     /// 키워드 시트 (다 편 시트 자리): 곡 줄과 별·완료 버튼, 라벨, 칩, 안내 문구
@@ -6563,7 +6627,7 @@ impl Popup {
             let mark = self.keyword_remove_mark();
             for (i, ((c, b), word)) in kl.chips.iter().zip(&song.user_keys).enumerate() {
                 let marked = mark == Some(i);
-                dc.FillRoundedRectangle(&rounded(*c, self.px(8.0)), &g.brush(white(if marked { FILL_STRONG } else { FILL_HOVER }))?);
+                dc.FillRoundedRectangle(&rounded(*c, self.px(lay::BUTTON_R)), &g.brush(white(if marked { FILL_STRONG } else { FILL_HOVER }))?);
                 let wx = c.left + self.px(10.0);
                 let wl = g.layout(word, &f.item, b.left - self.px(4.0) - wx, c.bottom - c.top)?;
                 wl.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER)?;
@@ -6602,91 +6666,18 @@ impl Popup {
         Ok(())
     }
 
-    /// 검색 바 입력 칸의 안내 글이나 입력한 글, 선택, 캐럿
-    /// 캐럿이 칸 안에 오게 민 거리를 돌려줌, 부르는 쪽이 `text_scroll`에 넣음
+    /// 검색 바 입력 칸 (`Paint::draw_input`), 캐럿이 칸 안에 오게 민 거리를 돌려줌, 부르는 쪽이 `text_scroll`에 넣음
+    /// 버튼이 들어가는 동안엔 글이 바와 같이 돌아오고 (`return_scroll`), 다 들어가 멈추면 원래대로
     fn draw_input(&self, bar: D2D_RECT_F, now: Instant) -> Result<f32> {
-        let (g, f) = (self.gfx.as_ref().unwrap(), self.fonts.as_ref().unwrap());
-        let dc = &g.dc;
-        let s = self.scale;
-        let text_b = g.brush(TEXT)?;
-        let bar_h = bar.bottom - bar.top;
-        let cy = (bar.top + bar.bottom) / 2.0;
-        unsafe {
-            let (tx, _) = self.text_origin();
-            let tw = (self.text_right() - tx).max(10.0);
-            let q = self.query();
-            if q.is_empty() {
-                let ph = g.brush(FAINT)?;
-                let l = g.layout(self.input_hint(), &f.placeholder, tw, bar_h)?;
-                l.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER)?;
-                // 커서가 첫 글자를 파고들지 않게 살짝 오른쪽에
-                dc.DrawTextLayout(gfx::pt(tx + self.px(2.0), bar.top), &l, &ph, D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT);
-            }
-            // 글은 가로로 자르지 않고 입력 칸 밖을 잘라 그림, 조합 중인 글자는 캐럿 자리에 밑줄
-            let l = g.layout_fresh(&q, &f.input, 100_000.0, bar_h)?;
-            l.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER)?;
-            let c = self.edit.caret();
-            if !self.preedit.is_empty() {
-                let range = DWRITE_TEXT_RANGE { startPosition: s_to_u16(&q[..c]) as u32, length: s_to_u16(&self.preedit) as u32 };
-                l.SetUnderline(true, range)?;
-            }
-            // 캐럿 (조합 중이면 조합 글자 뒤)이 입력 칸 안에 오게 가로로 밈
-            // 버튼이 들어가는 동안엔 바와 같이 돌아오고 (`return_scroll`), 다 들어가 멈추면 원래대로
-            let caret_x = text_x(&l, &q, c + self.preedit.len());
-            let end = text_x(&l, &q, q.len());
-            let room = tw - self.px(3.0);
-            let text_scroll = match self.text_return {
-                Some((s0, r0)) => return_scroll(s0, r0, self.bar_reveal(), caret_x, room),
-                None => {
-                    let mut scroll = self.text_scroll;
-                    if caret_x - scroll > room {
-                        scroll = caret_x - room;
-                    } else if caret_x < scroll {
-                        scroll = caret_x;
-                    }
-                    scroll.clamp(0.0, (end - room).max(0.0))
-                }
-            };
-            let ox = tx - text_scroll;
-            let field = rect(tx - self.px(2.0), bar.top, tx + tw, bar.bottom);
-            dc.PushAxisAlignedClip(&field, D2D1_ANTIALIAS_MODE_ALIASED);
-            // 글이 가려진 쪽 가장자리는 잘린 끝 대신 흐리게, 캐럿은 빼고
-            let (fl, fr) = edge_fades((field.left, field.right), (ox, ox + end), (ox + text_x(&l, &q, c), ox + caret_x), self.px(lay::TEXT_FADE));
-            // 레이어 브러시 참조, 있으면 레이어를 넣은 것
-            // PopLayer 뒤 이 함수가 끝날 때 해제
-            let edge_brush = if fl > 0.0 || fr > 0.0 {
-                let w = field.right - field.left;
-                let edge = |f: f32| if f > 0.0 { 0.0 } else { 1.0 };
-                let stops = [(0.0, edge(fl)), (fl / w, 1.0), (1.0 - fr / w, 1.0), (1.0, edge(fr))]
-                    .map(|(position, a)| D2D1_GRADIENT_STOP { position, color: white(a) });
-                let ob = gfx::gradient(&g.dc, &stops, gfx::pt(field.left, 0.0), gfx::pt(field.right, 0.0))?;
-                let mut lp = D2D1_LAYER_PARAMETERS1 { contentBounds: field, opacityBrush: std::mem::ManuallyDrop::new(Some(ob.into())), ..gfx::layer(1.0, None) };
-                dc.PushLayer(&lp, None);
-                std::mem::ManuallyDrop::into_inner(std::mem::replace(&mut lp.opacityBrush, std::mem::ManuallyDrop::new(None)))
-            } else {
-                None
-            };
-            let selection = self.edit.selection().filter(|_| self.preedit.is_empty());
-            if let Some((a, b)) = selection {
-                let sb = g.brush(white(FILL_STRONG))?;
-                let (x0, x1) = (ox + text_x(&l, &q, a), ox + text_x(&l, &q, b));
-                dc.FillRoundedRectangle(&rrect(x0, cy - self.px(11.0), x1, cy + self.px(11.0), self.px(3.0)), &sb);
-            }
-            dc.DrawTextLayout(gfx::pt(ox, bar.top), &l, &text_b, D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT);
-            if edge_brush.is_some() {
-                dc.PopLayer();
-            }
-            let blink_on = self.caret_visible(now);
-            // 필터 시트에선 글자가 입력 칸에 안 들어가서 닉네임을 넣을 때만, 숫자 칸 캐럿은 그 칸에
-            let typing = self.view != View::Filter || self.nickname_edit.is_some();
-            if blink_on && typing && self.preedit.is_empty() && selection.is_none() && !self.closing {
-                let cx = ox + caret_x + self.px(1.0);
-                let caret = g.brush(CARET)?;
-                dc.FillRectangle(&rect(cx, cy - self.px(10.0), cx + (1.5 * s).round(), cy + self.px(10.0)), &caret);
-            }
-            dc.PopAxisAlignedClip();
-            Ok(text_scroll)
-        }
+        let (tx, _) = self.text_origin();
+        // 필터 시트에선 글자가 입력 칸에 안 들어가서 닉네임을 넣을 때만, 숫자 칸 캐럿은 그 칸에
+        let typing = self.view != View::Filter || self.nickname_edit.is_some();
+        let caret = self.caret_visible(now) && typing && !self.closing;
+        let fit = |caret_x, end, room| match self.text_return {
+            Some((s0, r0)) => return_scroll(s0, r0, self.bar_reveal(), caret_x, room),
+            None => fit_scroll(self.text_scroll, caret_x, end, room),
+        };
+        self.paint().draw_input(bar, (tx, self.text_right() - tx), self.input_hint(), (&self.edit, &self.preedit), caret, fit)
     }
 
     fn draw_frame(&mut self) -> Result<()> {
@@ -6718,7 +6709,7 @@ impl Popup {
         self.step_bar_swaps(dt);
         self.retarget_panel();
         self.open_s.step(dt);
-        self.reveal.iter_mut().for_each(|r| r.step(dt));
+        self.beads.step_reveal(dt);
         self.step_beads(dt);
         self.panel_h.step(dt);
         self.rest_on_pixels();
@@ -6777,7 +6768,6 @@ impl Popup {
         // 둥근 사각형은 반지름이 높이 절반을 넘으면 모양이 정해지지 않음
         let pr = self.px(lay::PANEL_R).min((panel.bottom - panel.top) / 2.0).min((panel.right - panel.left) / 2.0);
         let (gx, _gy, gr) = self.bead_circle(BEAD_GEAR);
-        let beads: [_; lay::BEADS] = std::array::from_fn(|k| self.bead_shape(k, true));
         // 열 땐 따로 페이드 인, 닫을 땐 그 순간의 불투명도에서 흐려짐
         let fade = 1.0 - self.close.value();
         let open_t = Ease::OUT.apply((self.shown_at.elapsed().as_secs_f32() / OPEN_FADE).min(1.0)) * fade;
@@ -6935,32 +6925,19 @@ impl Popup {
                             None => {}
                         },
                     }
-                    // 기록 배지: 재킷 오른쪽 아래에 걸쳐 18, 그림자까지 미리 그린 비트맵을 1:1로
-                    if let (Some((bitmaps, pad)), Some(badge)) = (&badges, self.row_badge(row)) {
-                        let bmp = &bitmaps[(badge == varchive::Badge::Perfect) as usize];
-                        let size = self.px(lay::BADGE);
-                        let (right, bottom) = (slot.rect.right + self.px(6.0), slot.rect.bottom + self.px(4.0));
-                        let at = rect(right - size - pad, bottom - size - pad, right + pad, bottom + pad);
-                        dc.DrawBitmap(bmp, Some(&at), if dim { DISABLED.a } else { 1.0 }, D2D1_INTERPOLATION_MODE_LINEAR, None, None);
+                    if let (Some(badges), Some(badge)) = (&badges, self.row_badge(row)) {
+                        draw_row_badge(g, badges, badge, &slot, s, if dim { DISABLED.a } else { 1.0 });
                     }
                     let (title_b, line_b) = if dim { (&off_b, &off_b) } else { (&text_b, &sub_b) };
                     let tail = tail.as_ref().map(|(text, rate_len)| (text.as_str(), *rate_len));
-                    let (title_base, sub_base) = self.draw_row_text(y, lvl_r - lvl_w - self.px(8.0), &title, &sub, tail, (title_b, line_b))?;
+                    let bases = self.draw_row_text(y, lvl_r - lvl_w - self.px(8.0), &title, &sub, tail, (title_b, line_b))?;
 
                     // 레벨 칸: 레벨 "HD 11"은 곡 이름과, 서열표 "13.4"는 아랫줄과 같은 글자 기준선
                     // 그 모드·난이도 패턴이 없는 곡은 비우고 (플레이리스트·뽑은 기록은 채보만), 서열표가 없는 패턴은 아래만 비움
                     // 고를 수 없는 줄은 서열표도 흐리게
                     let Some((label, floor)) = self.level_text(row) else { continue };
-                    let lx = lvl_r - lvl_w;
-                    let ll = g.layout(&label, &f.item_bold, lvl_w, self.px(20.0))?;
-                    ll.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_TRAILING)?;
-                    dc.DrawTextLayout(gfx::pt(lx, title_base - baseline(&ll)), &ll, title_b, D2D1_DRAW_TEXT_OPTIONS_NONE);
-                    if let Some(fl) = floor {
-                        let fl = g.layout(&format!("{fl:.1}"), &f.sub, lvl_w, self.px(16.0))?;
-                        fl.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_TRAILING)?;
-                        let fb = if dim { &off_b } else { &floor_b };
-                        dc.DrawTextLayout(gfx::pt(lx, sub_base - baseline(&fl)), &fl, fb, D2D1_DRAW_TEXT_OPTIONS_NONE);
-                    }
+                    let fb = if dim { &off_b } else { &floor_b };
+                    self.paint().draw_row_end(lvl_r, lvl_w, bases, &label, floor.map(|fl| format!("{fl:.1}")).as_deref(), (title_b, fb))?;
                 }
                 dc.PopAxisAlignedClip();
 
@@ -6987,15 +6964,7 @@ impl Popup {
                 let Some(card) = self.card_now else { return Ok(()) };
                 let (title, sub, button) = self.card_text(card);
                 let tw = r0 - l0 - if button.is_some() { self.px(lay::CARD_BTN_W + 12.0) } else { 0.0 };
-                let tl = g.layout(title, &f.title, tw, self.px(40.0))?;
-                let sl_ = g.layout(sub, &f.sub, tw, self.px(40.0))?;
-                let (mut tm, mut sm) = (DWRITE_TEXT_METRICS::default(), DWRITE_TEXT_METRICS::default());
-                tl.GetMetrics(&mut tm)?;
-                sl_.GetMetrics(&mut sm)?;
-                let gap = self.px(4.0);
-                let y0 = ct + ((self.px(lay::CARD_H) - (tm.height + gap + sm.height)) / 2.0).round();
-                dc.DrawTextLayout(gfx::pt(l0t, y0), &tl, &text_b, D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT);
-                dc.DrawTextLayout(gfx::pt(l0t, y0 + tm.height + gap), &sl_, &sub_b, D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT);
+                self.paint().draw_card_text(l0t, ct, tw, title, sub)?;
                 if let Some(button) = button {
                     draw_button(g, &f.item_bold, self.card_button(), button, matches!(self.hover, Hit::CardButton), s)?;
                 }
@@ -7079,7 +7048,7 @@ impl Popup {
 
             // 바 왼쪽 아이콘과 채보 칸이 바뀌는 동안엔 번지게 그릴 그림을 미리 기록, 다 바뀌면 5)에서 바로 그림
             let cy = (bar.top + bar.bottom) / 2.0;
-            let lead_x = bar.left + self.px(24.0);
+            let lead_x = bar.left + self.px(lay::LEAD_X);
             let lead_drawn = if self.lead_swap.moving() {
                 let blur = ICON_SWAP_BLUR * s;
                 let draw = |(icon, k, a, b): (Icon, f32, f32, f32)| {
@@ -7091,14 +7060,14 @@ impl Popup {
             };
             // 필터 버튼 아이콘도 같은 식, 다 바뀌면 6)에서 바로 그림
             // 버튼은 그 보기가 열려 있으면 눌린 채 (`bead_view`), 아니면 호버할 때 밝아짐
-            let ia = self.icon_alpha.value();
+            let ia = self.beads.icon_alpha.value();
             let pressed = self.bead_view();
             let bead_lit = |hit: Hit, view: View| self.hover == hit || pressed == view;
             let filter_drawn = if self.filter_swap.moving() {
-                let (bx, by, _, _) = beads[BEAD_FILTER];
-                let a0 = ia * self.bead_shown(BEAD_FILTER);
+                let (bx, by, _, _) = self.bead_shape(BEAD_FILTER, true);
+                let a0 = ia * self.beads.shown(BEAD_FILTER);
                 let ink = if bead_lit(Hit::Filter, View::Filter) { TEXT } else { SUB };
-                let size = icon_box * self.bead_press[BEAD_FILTER].value;
+                let size = icon_box * self.beads.press[BEAD_FILTER].value;
                 let blur = ICON_SWAP_BLUR * s;
                 let draw = |(icon, k, a, b): (Icon, f32, f32, f32)| {
                     soften(g, blur * b, || g.fill_icon(icon, bx, by, size * k, &g.brush(with_alpha(ink, a0 * alpha_step(a)))?))
@@ -7156,35 +7125,22 @@ impl Popup {
             }
 
             // 버튼이 다 들어가 멈추면 바를 따라 돌아오던 입력 칸 글은 원래대로
-            if self.reveal.iter().all(Spring::settled) {
+            if self.beads.reveal.iter().all(Spring::settled) {
                 self.text_return = None;
             }
             self.text_scroll = self.draw_input(bar, now)?;
 
-            // 6) 필터·히스토리·톱니 버튼, 아이콘은 버튼마다 따로 나타남 (`bead_shown`)
+            // 6) 필터·히스토리·톱니 버튼, 아이콘은 버튼마다 따로 나타남 (`Beads::shown`)
             let icons = [
                 (BEAD_FILTER, Hit::Filter, View::Filter, self.filter_swap.icon()),
                 (BEAD_HISTORY, Hit::History, View::History, Icon::History),
                 (BEAD_GEAR, Hit::Gear, View::Settings, Icon::Settings),
             ];
             for (k, hit, view, icon) in icons {
-                let (bx, by, rx, ry) = beads[k];
-                let ia = ia * self.bead_shown(k);
-                if ia <= 0.01 {
-                    continue;
-                }
-                let lit = bead_lit(hit, view);
-                if lit {
-                    let hb = g.brush(white(if pressed == view { FILL_SELECTED } else { FILL_HOVER } * ia))?;
-                    dc.FillEllipse(&ellipse(bx, by, rx, ry), &hb);
-                }
-                if k == BEAD_FILTER && self.filter_swap.moving() {
+                let swapping = k == BEAD_FILTER && self.filter_swap.moving();
+                if self.beads.draw(g, k, (!swapping).then_some(icon), (self.hover == hit, pressed == view), s)? && swapping {
                     filter_drawn.iter().for_each(|img| dc.DrawImage(img, None, None, D2D1_INTERPOLATION_MODE_LINEAR, D2D1_COMPOSITE_MODE_SOURCE_OVER));
-                    continue;
                 }
-                // 아이콘은 누름만큼만 커지고 늘어나진 않음
-                let ink = if lit { TEXT } else { SUB };
-                g.fill_icon(icon, bx, by, icon_box * self.bead_press[k].value, &g.brush(with_alpha(ink, ia))?)?;
             }
 
             // 7) 패널 내용 (움직이는 패널 모양으로 자름, 보기·카드·탭을 바꾸면 겹쳐 바꿈)
@@ -7204,14 +7160,10 @@ impl Popup {
 
             // 8) 유리 효과 마스크: 판과 같은 모양·불투명도, 모양 마스크는 닫을 때 줄어드는 변환까지 들어간 창 좌표
             if glass > 0.0 {
-                // 키는 1)의 모양 마스크를 정하는 값만: 바, 버튼마다 녹이는 타원과 부푼 타원 (안 그린 버튼은 0)
-                let bead = |i: usize| {
-                    let (x, _, rx, ry) = self.bead_shape(i, false);
-                    if self.reveal[i].value > 0.02 { [x, rx, ry, beads[i].2, beads[i].3] } else { [0.0; 5] }
-                };
+                // 키는 1)의 모양 마스크를 정하는 값만: 바, 버튼들 (`Beads::key`), 패널
                 let panel_key = if has_panel { [panel.left, panel.top, panel.right, panel.bottom, panel_a] } else { [0.0; 5] };
                 let mut key = vec![bar.left, bar.top, bar.right, bar.bottom, open_t, k];
-                (0..lay::BEADS).for_each(|i| key.extend(bead(i)));
+                key.extend(self.beads.key(s));
                 key.extend(panel_key);
                 g.paint_mask(&key, || {
                     dc.PushLayer(&gfx::layer(open_t, None), None);
@@ -7268,15 +7220,292 @@ impl Popup {
 
 /// 레이아웃 첫 줄의 글자 기준선, 위 끝에서 잰 거리
 /// 한 줄짜리 글에만 씀, 줄이 더 있으면 버퍼가 모자라 첫 줄도 안 채워지고 0
-fn baseline(l: &IDWriteTextLayout) -> f32 {
+pub(crate) fn baseline(l: &IDWriteTextLayout) -> f32 {
     let mut m = [DWRITE_LINE_METRICS::default()];
     let mut n = 0;
     let _ = unsafe { l.GetLineMetrics(Some(&mut m), &mut n) };
     m[0].baseline
 }
 
+/// 줄·카드 그리기 재료, 검색창과 성과 등록 창이 같이 씀
+pub(crate) struct Paint<'a> {
+    pub g: &'a Gfx,
+    pub f: &'a Fonts,
+    pub s: f32,
+}
+
+impl Paint<'_> {
+    pub fn px(&self, v: f32) -> f32 {
+        (v * self.s).round()
+    }
+
+    /// `font`로 쓴 `text`의 너비, 끝 공백 포함
+    pub fn measure(&self, text: &str, font: &IDWriteTextFormat) -> f32 {
+        let mut m = DWRITE_TEXT_METRICS::default();
+        match self.g.layout(text, font, 4000.0, self.px(lay::BAR_H)) {
+            Ok(l) if unsafe { l.GetMetrics(&mut m) }.is_ok() => m.widthIncludingTrailingWhitespace,
+            _ => 0.0,
+        }
+    }
+
+    /// 줄의 아랫줄을 (`x`, `y`)부터 너비 `w`에 그림, 다 들어가면 꼬리까지 한 덩어리로
+    /// 넘치면 꼬리는 다 보이게 두고 앞 글만 말줄임한 뒤 그 바로 뒤에 꼬리를 이음
+    /// 꼬리 끝 `lit` 바이트 (레이트)는 `lit_b`로 따로 이어 그림, 앞이 공백이라 한 덩어리로 쓴 자리와 같음
+    /// 서열표 기준선을 맞추게 맨 앞 레이아웃을 돌려줌
+    fn draw_sub(&self, x: f32, y: f32, w: f32, text: &str, tail: Option<(&str, usize)>, (b, lit_b): (&ID2D1Brush, &ID2D1Brush)) -> Result<IDWriteTextLayout> {
+        let (g, f) = (self.g, self.f);
+        // 그린 레이아웃과 끝 공백까지 넣은 너비
+        let draw = |text: &str, x: f32, w: f32, b: &ID2D1Brush| -> Result<(IDWriteTextLayout, f32)> {
+            let l = g.layout(text, &f.sub, w.max(0.0), self.px(16.0))?;
+            let mut m = DWRITE_TEXT_METRICS::default();
+            unsafe {
+                g.dc.DrawTextLayout(gfx::pt(x, y), &l, b, D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT);
+                l.GetMetrics(&mut m)?;
+            }
+            Ok((l, m.widthIncludingTrailingWhitespace))
+        };
+        let Some((tail, lit)) = tail else { return Ok(draw(text, x, w, b)?.0) };
+        let (head, rate) = tail.split_at(tail.len() - lit);
+        let full = format!("{text}{tail}");
+        let (l, used) = if self.measure(&full, &f.sub) <= w {
+            draw(&format!("{text}{head}"), x, w, b)?
+        } else {
+            let (l, tw) = draw(text, x, w - self.measure(tail, &f.sub), b)?;
+            let (_, hw) = draw(head, x + tw, w - tw, b)?;
+            (l, tw + hw)
+        };
+        // 남은 폭이 반올림으로 모자라도 레이트는 말줄임 안 함
+        if !rate.is_empty() {
+            draw(rate, x + used, w, lit_b)?;
+        }
+        Ok(l)
+    }
+
+    /// 줄 강조 왼쪽이 `left`, 위쪽이 `y`인 줄의 제목과 아랫줄, 재킷 자리 오른쪽 10부터 `right`까지 (넘치면 말줄임)
+    /// 꼬리 끝 몇 바이트 (레이트)는 제목 색 (`draw_sub`)
+    /// 오른쪽 칸이 맞추게 제목·아랫줄의 글자 기준선 y를 돌려줌
+    #[allow(clippy::too_many_arguments)]
+    pub fn draw_row_text(&self, left: f32, y: f32, right: f32, title: &str, sub: &str, tail: Option<(&str, usize)>, (title_b, sub_b): (&ID2D1Brush, &ID2D1Brush)) -> Result<(f32, f32)> {
+        let x = jacket_slot(self.s, left, y).rect.right + self.px(10.0);
+        let (title_y, sub_y) = (y + self.px(6.67), y + self.px(26.67));
+        let tl = self.g.layout(title, &self.f.title, right - x, self.px(19.0))?;
+        unsafe { self.g.dc.DrawTextLayout(gfx::pt(x, title_y), &tl, title_b, D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT) };
+        let sl = self.draw_sub(x, sub_y, right - x, sub, tail, (sub_b, title_b))?;
+        Ok((title_y + baseline(&tl), sub_y + baseline(&sl)))
+    }
+
+    /// 줄 오른쪽 칸 (`right`에서 왼쪽으로 폭 `w`): 위 글은 제목과, 아래 글은 아랫줄과 같은 글자 기준선 (`bases`)
+    pub fn draw_row_end(&self, right: f32, w: f32, bases: (f32, f32), top: &str, bottom: Option<&str>, (top_b, bottom_b): (&ID2D1Brush, &ID2D1Brush)) -> Result<()> {
+        let (g, x) = (self.g, right - w);
+        unsafe {
+            let tl = g.layout(top, &self.f.item_bold, w, self.px(20.0))?;
+            tl.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_TRAILING)?;
+            g.dc.DrawTextLayout(gfx::pt(x, bases.0 - baseline(&tl)), &tl, top_b, D2D1_DRAW_TEXT_OPTIONS_NONE);
+            if let Some(bottom) = bottom {
+                let bl = g.layout(bottom, &self.f.sub, w, self.px(16.0))?;
+                bl.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_TRAILING)?;
+                g.dc.DrawTextLayout(gfx::pt(x, bases.1 - baseline(&bl)), &bl, bottom_b, D2D1_DRAW_TEXT_OPTIONS_NONE);
+            }
+        }
+        Ok(())
+    }
+
+    /// 고치는 중인 숫자 칸 글: 가운데 맞춘 글과 선택 띠, `caret`이면 선택이 없을 때 캐럿
+    pub fn draw_field(&self, r: D2D_RECT_F, edit: &Editor, caret: bool) -> Result<()> {
+        let g = self.g;
+        let dc = &g.dc;
+        let (h, cy) = (r.bottom - r.top, (r.top + r.bottom) / 2.0);
+        unsafe {
+            let text = edit.text();
+            let l = g.layout(text, &self.f.item, self.px(200.0), h)?;
+            l.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER)?;
+            let mut m = DWRITE_TEXT_METRICS::default();
+            l.GetMetrics(&mut m)?;
+            let ox = (r.left + r.right) / 2.0 - m.widthIncludingTrailingWhitespace / 2.0;
+            if let Some((a, b)) = edit.selection() {
+                let (x0, x1) = (ox + text_x(&l, text, a), ox + text_x(&l, text, b));
+                dc.FillRoundedRectangle(&rrect(x0, cy - self.px(9.0), x1, cy + self.px(9.0), self.px(3.0)), &g.brush(white(FILL_STRONG))?);
+            }
+            dc.DrawTextLayout(gfx::pt(ox, r.top), &l, &g.brush(TEXT)?, D2D1_DRAW_TEXT_OPTIONS_NONE);
+            if caret && edit.selection().is_none() {
+                let x = ox + text_x(&l, text, edit.caret()) + self.px(1.0);
+                let ch = self.px(15.0);
+                let top = (cy - ch / 2.0).round();
+                dc.FillRectangle(&rect(x, top, x + self.s.round().max(1.0), top + ch), &g.brush(CARET)?);
+            }
+        }
+        Ok(())
+    }
+
+    /// 바 입력 칸: 비었으면 안내 글, 아니면 입력한 글과 선택, 조합 중인 글자는 캐럿 자리에 밑줄, `caret`이면 캐럿
+    /// 글 자리는 `x`부터 폭 `w`, 글은 가로로 자르지 않고 칸 밖을 잘라 그림
+    /// `fit`이 (캐럿 x, 글 끝 x, 보이는 폭)으로 글을 가로로 민 거리를 정함, 그 거리를 돌려줌
+    pub fn draw_input(&self, bar: D2D_RECT_F, (tx, w): (f32, f32), hint: &str, (edit, preedit): (&Editor, &str), caret: bool, fit: impl FnOnce(f32, f32, f32) -> f32) -> Result<f32> {
+        let (g, f) = (self.g, self.f);
+        let dc = &g.dc;
+        let bar_h = bar.bottom - bar.top;
+        let cy = (bar.top + bar.bottom) / 2.0;
+        unsafe {
+            let tw = w.max(10.0);
+            let q = with_preedit(edit, preedit);
+            if q.is_empty() {
+                let l = g.layout(hint, &f.placeholder, tw, bar_h)?;
+                l.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER)?;
+                // 커서가 첫 글자를 파고들지 않게 살짝 오른쪽에
+                dc.DrawTextLayout(gfx::pt(tx + self.px(2.0), bar.top), &l, &g.brush(FAINT)?, D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT);
+            }
+            let l = g.layout_fresh(&q, &f.input, 100_000.0, bar_h)?;
+            l.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER)?;
+            let c = edit.caret();
+            if !preedit.is_empty() {
+                let range = DWRITE_TEXT_RANGE { startPosition: s_to_u16(&q[..c]) as u32, length: s_to_u16(preedit) as u32 };
+                l.SetUnderline(true, range)?;
+            }
+            // 캐럿 (조합 중이면 조합 글자 뒤)이 입력 칸 안에 오게 가로로 밈
+            let caret_x = text_x(&l, &q, c + preedit.len());
+            let end = text_x(&l, &q, q.len());
+            let text_scroll = fit(caret_x, end, tw - self.px(3.0));
+            let ox = tx - text_scroll;
+            let field = rect(tx - self.px(2.0), bar.top, tx + tw, bar.bottom);
+            dc.PushAxisAlignedClip(&field, D2D1_ANTIALIAS_MODE_ALIASED);
+            // 글이 가려진 쪽 가장자리는 잘린 끝 대신 흐리게, 캐럿은 빼고
+            let (fl, fr) = edge_fades((field.left, field.right), (ox, ox + end), (ox + text_x(&l, &q, c), ox + caret_x), self.px(lay::TEXT_FADE));
+            // 레이어 브러시 참조, 있으면 레이어를 넣은 것
+            // PopLayer 뒤 이 함수가 끝날 때 해제
+            let edge_brush = if fl > 0.0 || fr > 0.0 {
+                let w = field.right - field.left;
+                let edge = |f: f32| if f > 0.0 { 0.0 } else { 1.0 };
+                let stops = [(0.0, edge(fl)), (fl / w, 1.0), (1.0 - fr / w, 1.0), (1.0, edge(fr))]
+                    .map(|(position, a)| D2D1_GRADIENT_STOP { position, color: white(a) });
+                let ob = gfx::gradient(&g.dc, &stops, gfx::pt(field.left, 0.0), gfx::pt(field.right, 0.0))?;
+                let mut lp = D2D1_LAYER_PARAMETERS1 { contentBounds: field, opacityBrush: std::mem::ManuallyDrop::new(Some(ob.into())), ..gfx::layer(1.0, None) };
+                dc.PushLayer(&lp, None);
+                std::mem::ManuallyDrop::into_inner(std::mem::replace(&mut lp.opacityBrush, std::mem::ManuallyDrop::new(None)))
+            } else {
+                None
+            };
+            let selection = edit.selection().filter(|_| preedit.is_empty());
+            if let Some((a, b)) = selection {
+                let (x0, x1) = (ox + text_x(&l, &q, a), ox + text_x(&l, &q, b));
+                dc.FillRoundedRectangle(&rrect(x0, cy - self.px(11.0), x1, cy + self.px(11.0), self.px(3.0)), &g.brush(white(FILL_STRONG))?);
+            }
+            dc.DrawTextLayout(gfx::pt(ox, bar.top), &l, &g.brush(TEXT)?, D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT);
+            if edge_brush.is_some() {
+                dc.PopLayer();
+            }
+            if caret && preedit.is_empty() && selection.is_none() {
+                let cx = ox + caret_x + self.px(1.0);
+                dc.FillRectangle(&rect(cx, cy - self.px(10.0), cx + (1.5 * self.s).round(), cy + self.px(10.0)), &g.brush(CARET)?);
+            }
+            dc.PopAxisAlignedClip();
+            Ok(text_scroll)
+        }
+    }
+
+    /// 입력 글 `q`의 바이트 위치 `at` 자리 x (첫 글자 왼쪽이 0), IME 후보 창 자리를 잡을 때 씀
+    pub fn input_x(&self, q: &str, at: usize) -> f32 {
+        self.g.layout(q, &self.f.input, 100_000.0, self.px(lay::BAR_H)).map_or(0.0, |l| text_x(&l, q, at))
+    }
+
+    /// 입력 글 `q`에서 x (첫 글자 왼쪽이 0)에 가장 가까운 글자 경계, 누른 자리에 캐럿을 놓을 때 씀
+    pub fn input_index(&self, q: &str, x: f32) -> usize {
+        self.g.layout(q, &self.f.input, 100_000.0, self.px(lay::BAR_H)).map_or(0, |l| hit_index(&l, q, x))
+    }
+
+    /// 안내 카드 글: 제목과 설명을 한 덩어리로 카드 높이 가운데, 글자 x가 `x`, 폭 `w`
+    pub fn draw_card_text(&self, x: f32, top: f32, w: f32, title: &str, sub: &str) -> Result<()> {
+        let (g, f) = (self.g, self.f);
+        unsafe {
+            let tl = g.layout(title, &f.title, w, self.px(40.0))?;
+            let sl = g.layout(sub, &f.sub, w, self.px(40.0))?;
+            let (mut tm, mut sm) = (DWRITE_TEXT_METRICS::default(), DWRITE_TEXT_METRICS::default());
+            tl.GetMetrics(&mut tm)?;
+            sl.GetMetrics(&mut sm)?;
+            let gap = self.px(4.0);
+            let y0 = top + ((self.px(lay::CARD_H) - (tm.height + gap + sm.height)) / 2.0).round();
+            g.dc.DrawTextLayout(gfx::pt(x, y0), &tl, &g.brush(TEXT)?, D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT);
+            g.dc.DrawTextLayout(gfx::pt(x, y0 + tm.height + gap), &sl, &g.brush(SUB)?, D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT);
+        }
+        Ok(())
+    }
+}
+
+/// 줄 강조 왼쪽이 `left`, 위쪽이 `y`인 줄의 재킷 자리: 줄 강조 안쪽 8에 32 x 32로 세로 가운데
+/// 모서리는 6 고정, 줄 강조와 동심인 4는 강조·바보다 훨씬 각져 보이고 8은 작은 앱 아이콘처럼 보임
+pub(crate) fn jacket_slot(s: f32, left: f32, y: f32) -> D2D1_ROUNDED_RECT {
+    let px = |v: f32| (v * s).round();
+    let size = px(32.0);
+    let (x, top) = (left + px(8.0), y + (px(lay::ROW_H) - size) / 2.0);
+    rrect(x, top, x + size, top + size, px(6.0))
+}
+
+/// 기록 배지 [MAX COMBO, PERFECT]와 둘레 여백 (px)
+pub(crate) type Badges = ([ID2D1Bitmap1; 2], f32);
+
+/// 한 변 `size` DIP 기록 배지, 그릴 때 줄이면 160 px 원본이 18 DIP로 9분의 1이 돼서 미리 이 배율 크기로 줄여 1:1로 그림
+pub(crate) fn badge_bitmaps(g: &Gfx, size: f32, scale: f32) -> Option<Badges> {
+    let sources = badge_sources().as_ref()?;
+    let size = (size * scale).round() as u32;
+    let mut pad = 0;
+    let mut make = |src: &image::RgbaImage| {
+        let (side, p, bgra) = badge_pixels(src, size, scale);
+        pad = p;
+        g.bitmap_from_bgra(side, side, &bgra).ok()
+    };
+    Some(([make(&sources[0])?, make(&sources[1])?], pad as f32))
+}
+
+/// 배지 오른쪽 아래 끝이 (`right`, `bottom`), 그림자까지 미리 그린 비트맵을 1:1로
+pub(crate) fn draw_badge_at(g: &Gfx, (bitmaps, pad): &Badges, badge: varchive::Badge, right: f32, bottom: f32, alpha: f32) {
+    let bmp = &bitmaps[(badge == varchive::Badge::Perfect) as usize];
+    let side = unsafe { bmp.GetPixelSize() }.width as f32;
+    let at = rect(right - side + pad, bottom - side + pad, right + pad, bottom + pad);
+    unsafe { g.dc.DrawBitmap(bmp, Some(&at), alpha, D2D1_INTERPOLATION_MODE_LINEAR, None, None) };
+}
+
+/// 결과 줄 배지: 재킷 오른쪽 아래에 걸쳐 18 (오른쪽은 재킷 + 6, 아래는 재킷 + 4)
+pub(crate) fn draw_row_badge(g: &Gfx, badges: &Badges, badge: varchive::Badge, slot: &D2D1_ROUNDED_RECT, s: f32, alpha: f32) {
+    draw_badge_at(g, badges, badge, slot.rect.right + (6.0 * s).round(), slot.rect.bottom + (4.0 * s).round(), alpha);
+}
+
+/// 재킷 파일을 읽어 비트맵으로, 없거나 못 읽으면 None
+pub(crate) fn load_jacket(g: &Gfx, dir: &std::path::Path, id: u32) -> Option<ID2D1Bitmap1> {
+    let path = dir.join(format!("{id}.webp"));
+    let bytes = dmpicker_update::store::read_limited(&path, dmpicker_update::MAX_JACKET_BYTES).ok()?;
+    dmpicker_update::archive::validate_webp(&bytes).ok()?;
+    let im = image::load_from_memory_with_format(&bytes, image::ImageFormat::WebP).ok()?.to_rgba8();
+    g.bitmap_from_rgba(im.width(), im.height(), im.as_raw()).ok()
+}
+
+/// 훑는 밝은 띠 붓, 훑을 자리 왼쪽 끝 `at`, 폭 `w`, 훑기 시작하고 `secs`초 뒤, 가장 밝은 색 `ink`
+/// 띠 그라데이션은 폭의 4배, 그 40~60 % 자리가 밝고 한 번에 폭 3배만큼 움직임
+/// 시작할 때 띠가 왼쪽 밖에 있어서 중간에 갑자기 나타나지 않음
+fn shimmer(g: &Gfx, at: windows_numerics::Vector2, w: f32, secs: f32, ink: D2D1_COLOR_F) -> Result<ID2D1LinearGradientBrush> {
+    let w = w.max(1.0);
+    let t = (secs / SHIMMER_SECS).fract();
+    let x = at.X - 3.0 * w + 3.0 * w * t;
+    let clear = with_alpha(ink, 0.0);
+    let stops = [
+        D2D1_GRADIENT_STOP { position: 0.4, color: clear },
+        D2D1_GRADIENT_STOP { position: 0.5, color: ink },
+        D2D1_GRADIENT_STOP { position: 0.6, color: clear },
+    ];
+    gfx::gradient(&g.dc, &stops, gfx::pt(x, at.Y), gfx::pt(x + 4.0 * w, at.Y))
+}
+
+/// 휠 값을 모아 칸 수로, 정밀 휠과 터치패드는 한 칸이 될 때까지 모음
+pub(crate) fn wheel_steps(acc: &mut i32, delta: i32) -> i32 {
+    if delta.signum() != acc.signum() {
+        *acc = 0;
+    }
+    *acc += delta;
+    let steps = *acc / WHEEL_DELTA as i32;
+    *acc %= WHEEL_DELTA as i32;
+    steps
+}
+
 /// 재킷을 둥근 자리 `slot`에 줄여 채움, 불투명도 `alpha`
-fn draw_jacket(g: &Gfx, bmp: &ID2D1Bitmap1, slot: &D2D1_ROUNDED_RECT, alpha: f32) -> Result<()> {
+pub(crate) fn draw_jacket(g: &Gfx, bmp: &ID2D1Bitmap1, slot: &D2D1_ROUNDED_RECT, alpha: f32) -> Result<()> {
     unsafe {
         let r = slot.rect;
         let bb = g.dc.CreateBitmapBrush(bmp, None, None)?;
@@ -7369,8 +7598,18 @@ fn gaussian_blur(v: &[f32], n: usize, sigma: f32) -> Vec<f32> {
 }
 
 /// 패널 버튼: 둥근 채움 (`draw_button_fill`)과 가운데 글
-fn draw_button(g: &Gfx, font: &IDWriteTextFormat, r: D2D_RECT_F, label: &str, lit: bool, s: f32) -> Result<()> {
+pub(crate) fn draw_button(g: &Gfx, font: &IDWriteTextFormat, r: D2D_RECT_F, label: &str, lit: bool, s: f32) -> Result<()> {
     draw_button_fill(g, r, lit, s)?;
+    draw_button_label(g, font, r, label)
+}
+
+/// 바 안 글 버튼, 반지름이 높이 절반이라 바 모서리 23에서 안쪽 여백 8을 뺀 15와 같아 바 곡선과 나란함
+pub(crate) fn draw_pill_button(g: &Gfx, font: &IDWriteTextFormat, r: D2D_RECT_F, label: &str, lit: bool) -> Result<()> {
+    fill_button(g, &rounded(r, (r.bottom - r.top) / 2.0), lit)?;
+    draw_button_label(g, font, r, label)
+}
+
+fn draw_button_label(g: &Gfx, font: &IDWriteTextFormat, r: D2D_RECT_F, label: &str) -> Result<()> {
     unsafe {
         let l = g.layout_centered(label, font, r.right - r.left, r.bottom - r.top)?;
         g.dc.DrawTextLayout(gfx::pt(r.left, r.top), &l, &g.brush(TEXT)?, D2D1_DRAW_TEXT_OPTIONS_NONE);
@@ -7389,20 +7628,29 @@ fn set_plate(flood: &ID2D1Effect, glass: f32) -> Result<()> {
 }
 
 /// 누를 수 없는 패널 버튼: 세그먼트 트랙만큼 옅은 채움에 고를 수 없는 줄 글자색, 호버 없음
-fn draw_button_off(g: &Gfx, font: &IDWriteTextFormat, r: D2D_RECT_F, label: &str, s: f32) -> Result<()> {
+pub(crate) fn draw_button_off(g: &Gfx, font: &IDWriteTextFormat, r: D2D_RECT_F, label: &str, s: f32) -> Result<()> {
     unsafe {
-        g.dc.FillRoundedRectangle(&rounded(r, (8.0 * s).round()), &g.brush(white(FILL_TRACK))?);
+        g.dc.FillRoundedRectangle(&rounded(r, (lay::BUTTON_R * s).round()), &g.brush(white(FILL_TRACK))?);
         let l = g.layout_centered(label, font, r.right - r.left, r.bottom - r.top)?;
         g.dc.DrawTextLayout(gfx::pt(r.left, r.top), &l, &g.brush(DISABLED)?, D2D1_DRAW_TEXT_OPTIONS_NONE);
     }
     Ok(())
 }
 
+/// 캐럿 깜빡임에서 `since`부터 `now`까지 지났을 때 보이는 차례인지
+pub(crate) fn caret_on(since: Instant, now: Instant) -> bool {
+    ((now - since).as_millis() / CARET_BLINK_MS as u128).is_multiple_of(2)
+}
+
 /// 패널 버튼 바탕: 둥근 채움, 호버·포커스·눌림이면 진하게 (글 버튼과 키워드 시트의 별 버튼)
-fn draw_button_fill(g: &Gfx, r: D2D_RECT_F, lit: bool, s: f32) -> Result<()> {
+pub(crate) fn draw_button_fill(g: &Gfx, r: D2D_RECT_F, lit: bool, s: f32) -> Result<()> {
+    fill_button(g, &rounded(r, (lay::BUTTON_R * s).round()), lit)
+}
+
+fn fill_button(g: &Gfx, shape: &D2D1_ROUNDED_RECT, lit: bool) -> Result<()> {
     unsafe {
         let fill = g.brush(white(if lit { FILL_STRONG } else { FILL_SELECTED }))?;
-        g.dc.FillRoundedRectangle(&rounded(r, (8.0 * s).round()), &fill);
+        g.dc.FillRoundedRectangle(shape, &fill);
     }
     Ok(())
 }
@@ -7440,7 +7688,7 @@ fn draw_toggle_off(g: &Gfx, r: D2D_RECT_F, s: f32) -> Result<()> {
 }
 
 /// 세그먼트 컨트롤: 트랙 + 손잡이 (호버 덧칠 없음), 손잡이는 둘레 3 안쪽이라 모서리도 3 작음
-fn draw_segments(
+pub(crate) fn draw_segments(
     g: &Gfx,
     f: &Fonts,
     r: D2D_RECT_F,
@@ -7511,6 +7759,157 @@ fn draw_segment_set(g: &Gfx, f: &Fonts, r: D2D_RECT_F, seg: &Segments, rad: f32,
         }
     }
     Ok(())
+}
+
+/// 검색어: 입력한 글의 캐럿 자리에 조합 중인 글자를 끼움
+pub(crate) fn with_preedit(edit: &Editor, preedit: &str) -> String {
+    let (t, c) = (edit.text(), edit.caret());
+    format!("{}{preedit}{}", &t[..c], &t[c..])
+}
+
+/// 캐럿이 보이는 폭 `room` 안에 오게 지난번 민 거리 `scroll`을 고침, 글 끝 `end` 뒤로는 안 밈
+pub(crate) fn fit_scroll(mut scroll: f32, caret: f32, end: f32, room: f32) -> f32 {
+    if caret - scroll > room {
+        scroll = caret - room;
+    } else if caret < scroll {
+        scroll = caret;
+    }
+    scroll.clamp(0.0, (end - room).max(0.0))
+}
+
+/// WM_CHAR 글자, BMP 밖 글자 (이모지)는 UTF-16 두 조각으로 와서 앞 조각을 `high`에 들고 있다가 합침 (짝이 안 맞으면 버림)
+pub(crate) fn typed_char(high: &mut Option<u16>, code: u32) -> Option<char> {
+    match code {
+        0xD800..=0xDBFF => {
+            *high = Some(code as u16);
+            None
+        }
+        0xDC00..=0xDFFF => high.take().and_then(|h| char::decode_utf16([h, code as u16]).next()?.ok()),
+        _ => {
+            *high = None;
+            char::from_u32(code).filter(|_| code >= 0x20 && code != 0x7F)
+        }
+    }
+}
+
+/// WM_IME_COMPOSITION: 완성된 글자는 캐럿 자리에 넣고 조합 중인 글자는 `preedit`에, 완성된 글자가 있었으면 참
+pub(crate) fn take_composition(hwnd: HWND, flags: u32, edit: &mut Editor, preedit: &mut String) -> bool {
+    let result = flags & GCS_RESULTSTR.0 != 0;
+    unsafe {
+        let himc = ImmGetContext(hwnd);
+        if result {
+            edit.insert(&ime_string(himc, GCS_RESULTSTR));
+            preedit.clear();
+        }
+        if flags & GCS_COMPSTR.0 != 0 {
+            *preedit = ime_string(himc, GCS_COMPSTR);
+        } else if !result {
+            preedit.clear();
+        }
+        let _ = ImmReleaseContext(hwnd, himc);
+    }
+    result
+}
+
+/// 조합 중인 글자를 캐럿 자리에 확정, 넣었으면 참
+/// IME가 이 처리 중에 보내는 결과 메시지는 버려짐 (`reentered`)
+pub(crate) fn finish_composition(hwnd: HWND, edit: &mut Editor, preedit: &mut String) -> bool {
+    if preedit.is_empty() {
+        return false;
+    }
+    notify_composition(hwnd, CPS_COMPLETE);
+    edit.insert(&std::mem::take(preedit));
+    true
+}
+
+/// Ctrl+`letter` 편집 단축키 (A 전체 선택, C 복사, X 잘라내기, V 붙여넣기)
+/// 글이 바뀌면 Some(참), 선택만 바뀌면 Some(거짓), 바뀐 게 없으면 None
+/// 잘라내기는 클립보드에 넣었을 때만 지우고, 붙여넣는 글은 한 줄로 정리함
+pub(crate) fn clipboard_key(hwnd: HWND, edit: &mut Editor, letter: u8) -> Option<bool> {
+    // 선택이 없거나 다른 프로그램이 클립보드를 잡고 있으면 못 넣음
+    let copy = |edit: &Editor| !edit.selected().is_empty() && sys::set_clipboard_text(hwnd, edit.selected());
+    match letter {
+        b'A' => {
+            edit.select_all();
+            Some(false)
+        }
+        b'C' => {
+            copy(edit);
+            None
+        }
+        b'X' => (copy(edit) && edit.delete_selection()).then_some(true),
+        _ => {
+            let t = clean_paste(&sys::clipboard_text(hwnd)?);
+            if t.is_empty() && edit.selection().is_none() {
+                return None;
+            }
+            edit.insert(&t);
+            Some(true)
+        }
+    }
+}
+
+/// ←·→·Home·End로 캐럿을 옮김 (Ctrl은 단어 단위, Shift는 선택), 이 키들이면 참
+pub(crate) fn move_caret(edit: &mut Editor, vk: VIRTUAL_KEY, ctrl: bool, shift: bool) -> bool {
+    match vk {
+        VK_LEFT => edit.left(ctrl, shift),
+        VK_RIGHT => edit.right(ctrl, shift),
+        VK_HOME => edit.home(shift),
+        VK_END => edit.end(shift),
+        _ => return false,
+    }
+    true
+}
+
+/// Backspace·Delete (Ctrl은 단어 단위), 지운 게 있으면 참
+pub(crate) fn erase(edit: &mut Editor, vk: VIRTUAL_KEY, ctrl: bool) -> bool {
+    if vk == VK_BACK { edit.backspace(ctrl) } else { edit.delete(ctrl) }
+}
+
+/// 바 입력 칸의 IME 창 자리: 조합 창은 캐럿 `x`, 바 위쪽 `top`에서 바 높이 `bar_h`의 4분의 1 아래
+/// 후보 창 (한자)은 그보다 바 높이의 0.35 아래
+pub(crate) fn place_ime(hwnd: HWND, x: f32, top: f32, bar_h: f32) {
+    let y = top + bar_h * 0.25;
+    unsafe {
+        let himc = ImmGetContext(hwnd);
+        if himc.is_invalid() {
+            return;
+        }
+        let cf = CANDIDATEFORM { dwIndex: 0, dwStyle: CFS_CANDIDATEPOS, ptCurrentPos: POINT { x: x as i32, y: (y + bar_h * 0.35) as i32 }, rcArea: RECT::default() };
+        let _ = ImmSetCandidateWindow(himc, &cf);
+        let comp = COMPOSITIONFORM { dwStyle: CFS_POINT, ptCurrentPos: POINT { x: x as i32, y: y as i32 }, rcArea: RECT::default() };
+        let _ = ImmSetCompositionWindow(himc, &comp);
+        let _ = ImmReleaseContext(hwnd, himc);
+    }
+}
+
+pub(crate) fn notify_composition(hwnd: HWND, how: NOTIFY_IME_INDEX) {
+    unsafe {
+        let himc = ImmGetContext(hwnd);
+        if !himc.is_invalid() {
+            let _ = ImmNotifyIME(himc, NI_COMPOSITIONSTR, how, 0);
+            let _ = ImmReleaseContext(hwnd, himc);
+        }
+    }
+}
+
+// 조합 메시지만 삼키면 숫자 칸을 떠난 뒤 다른 입력 칸에 조합이 붙음
+pub(crate) fn cancel_rate_ime(hwnd: HWND, msg: u32, lp: LPARAM) -> bool {
+    if msg == WM_IME_STARTCOMPOSITION || (msg == WM_IME_COMPOSITION && lp.0 as u32 & GCS_COMPSTR.0 != 0) {
+        notify_composition(hwnd, CPS_CANCEL);
+    }
+    matches!(msg, WM_IME_STARTCOMPOSITION | WM_IME_COMPOSITION | WM_IME_ENDCOMPOSITION)
+}
+
+// 한글 조합 중에도 Enter·화살표는 창에서 처리하고 자모와 Backspace는 입력기에 맡김
+pub(crate) fn ime_key(hwnd: HWND, space: bool) -> Option<VIRTUAL_KEY> {
+    let key = VIRTUAL_KEY(unsafe { ImmGetVirtualKey(hwnd) } as u16);
+    ime_command(key, space).then_some(key)
+}
+
+fn ime_command(key: VIRTUAL_KEY, space: bool) -> bool {
+    matches!(key, VK_RETURN | VK_UP | VK_DOWN | VK_LEFT | VK_RIGHT | VK_HOME | VK_END | VK_DELETE | VK_ESCAPE | VK_PRIOR | VK_NEXT | VK_TAB)
+        || (key == VK_SPACE && space)
 }
 
 unsafe fn ime_string(himc: HIMC, kind: IME_COMPOSITION_STRING) -> String {

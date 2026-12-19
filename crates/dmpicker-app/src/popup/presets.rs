@@ -230,8 +230,8 @@ impl Popup {
         self.view = View::Results;
         self.kb_focus = None;
         self.preset_fold = None;
-        if !self.in_zone && self.leave_since.is_none() {
-            self.leave_since = Some(Instant::now());
+        if !self.in_zone && self.beads.leave_since.is_none() {
+            self.beads.leave_since = Some(Instant::now());
         }
         // 같은 검색어라도 기록 조건·정렬·채보 설정이 달라질 수 있음
         self.searched.clear();

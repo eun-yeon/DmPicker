@@ -216,6 +216,9 @@ impl Popup {
         self.complete_composition();
         let nickname = self.query().trim().to_owned();
         self.cancel_nickname();
+        if nickname == self.records.nickname {
+            return Action::RefreshRecords;
+        }
         self.records.set_nickname(&nickname);
         self.refresh_record_rows();
         Action::Nickname

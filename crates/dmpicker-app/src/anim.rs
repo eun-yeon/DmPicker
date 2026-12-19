@@ -141,11 +141,15 @@ impl Tween {
     }
 
     pub fn value(&self) -> f32 {
+        // 움직인 적 없으면 시계를 안 읽음, 줄마다 하나씩 있어서 줄이 많으면 프레임마다 수천 번
+        if self.dur == 0.0 {
+            return self.to;
+        }
         let t = ((self.start.elapsed().as_secs_f32() - self.delay) / self.dur).clamp(0.0, 1.0);
         self.from + (self.to - self.from) * self.ease.apply(t)
     }
 
     pub fn done(&self) -> bool {
-        self.start.elapsed().as_secs_f32() >= self.delay + self.dur
+        self.dur == 0.0 || self.start.elapsed().as_secs_f32() >= self.delay + self.dur
     }
 }

@@ -25,6 +25,8 @@ macro_rules! diagnostic {
     ($($arg:tt)*) => { crate::fail_log::line(format_args!($($arg)*)) };
 }
 
+pub mod music_data;
+
 const ALIGN_SIM: f32 = 0.85;
 const GOOD_READ: f32 = 0.6;
 /// 저장된 게임 내 특징이 계산 방식과 안 맞게 되면 `dmpicker_engine::features::FEATURE_VERSION`과 같이 올림
@@ -478,8 +480,7 @@ fn fingerprint(img: &dmpicker_engine::Rgb) -> u64 {
 /// 게임이 멈추면 새 화면을 안 그려서 찍을 때마다 똑같은 그림이 나옴
 /// 살아 있는 선곡 화면은 배경이 늘 움직여서 가만히 있어도 프레임마다 그림이 다름 (곡 12개 168쌍 모두 달랐음)
 /// 똑같은 그림은 새 정보가 아니라 건너뛰고, 그동안은 시간 제한에서 뺌
-/// 건너뛰기만 해서 잘못 봐도 다음 새 그림을 기다릴 뿐임, 오래 같으면 예전처럼 그 그림을 씀
-/// 목록이 보이는 그림만, 목록 없는 화면은 멈춘 게임인지 원래 정지한 화면인지 몰라서 예전처럼 시간 제한으로 끝냄
+/// 목록이 없으면 원래 정지한 화면과 구별할 수 없어 대기 시간에서 빼지 않음
 #[derive(Default)]
 struct Freeze {
     /// 지금 같은 그림이 이어지기 시작한 시각
@@ -490,8 +491,7 @@ struct Freeze {
 /// 같은 그림이 이보다 오래 이어지면 게임이 멈춘 것, 그 직전 그림도 멈춘 화면일 수 있어서 안 믿음
 /// 이보다 짧으면 느린 게임(4 fps까지)의 한 프레임일 수 있음, 그때마다 판단을 버리면 그런 게임에선 위치를 못 정함
 const FROZEN_MIN: Duration = Duration::from_millis(250);
-/// 같은 그림을 이보다 오래 건너뛰진 않음, 원래 가만한 화면일 수도 있어서 그 뒤엔 예전처럼 그 그림을 씀
-/// 멈춤 판단이 틀려도 예전보다 이만큼만 늦음, 게임이 3초쯤 멈추는 PC가 있음
+/// 가만한 화면을 무한정 기다리지 않되 3초쯤 멈추는 게임에도 여유를 둠
 const FROZEN_MAX: Duration = Duration::from_secs(5);
 
 impl Freeze {
@@ -501,7 +501,7 @@ impl Freeze {
     }
 
     /// 방금 찍은 그림을 건너뛸지, 바로 전에 찍은 그림과 똑같으면(`repeated`) 건너뜀
-    /// 이 대기에서 건너뛴 시간이 모두 합쳐 [`FROZEN_MAX`]를 넘으면 그 뒤로는 예전처럼 씀
+    /// 이 대기에서 건너뛴 시간이 모두 합쳐 [`FROZEN_MAX`]를 넘으면 같은 그림도 판독에 씀
     fn same(&mut self, repeated: bool) -> bool {
         if repeated {
             self.since.get_or_insert_with(Instant::now);
@@ -516,7 +516,7 @@ impl Freeze {
         false
     }
 
-    /// 지금 이어지는 같은 그림이 멈춘 게임 것인지, 건너뛰기를 그만둔 뒤엔 예전처럼 안 따짐
+    /// 건너뛰기를 멈춘 뒤에는 같은 그림을 게임 정지로 보지 않음
     fn frozen(&self) -> bool {
         self.since.is_some_and(|s| s.elapsed() >= FROZEN_MIN) && self.spent() <= FROZEN_MAX
     }
@@ -1103,7 +1103,7 @@ pub fn stopped_line(why: &str) -> &'static str {
 }
 
 /// 인식·이동 중엔 손을 떼야 함, 키·클릭·휠은 목록을 움직이고 다른 창은 키를 가져감
-/// 마우스 이동만은 괜찮음 (게임이 안 따라감)
+/// 선곡 화면은 마우스 이동을 무시하고 MUSIC DATA는 목록에 닿으면 선택이 바뀜
 struct HandsOff {
     game: Hwnd,
     /// 사용자의 키와 마우스 버튼, raw input이 없으면 포커스로만 알 수 있음
@@ -1123,6 +1123,10 @@ impl HandsOff {
     /// 사용자 키를 감시 중 (raw input 시작됨), 정렬 바꾸기에 필요함
     fn watching(&self) -> bool {
         self.hands.is_some()
+    }
+
+    fn mouse_moved(&self) -> bool {
+        self.hands.as_ref().is_some_and(Hands::moved)
     }
 
     fn check(&self) -> Result<(), Stop> {
@@ -1544,11 +1548,27 @@ impl From<Stop> for JobResult {
     }
 }
 
-/// 단축키를 누르면 게임을 잠깐 봄: 게임이 앞에 있고 선곡 화면 (프리스타일, 온라인 방)이면 그 모드
+#[derive(Debug)]
+pub enum Peek {
+    List(ScreenKind),
+    Music { enough: bool },
+}
+
+fn peek_frame(img: &dmpicker_engine::Rgb) -> Option<Peek> {
+    let kind = classify(img);
+    if kind != ScreenKind::Other {
+        return Some(Peek::List(kind));
+    }
+    // 빈 FAVORITE도 열고 곡을 고르면 ALL TRACK으로 감
+    if let Some((kind, _)) = tabs::empty_tab(img) {
+        return Some(Peek::List(kind));
+    }
+    music_data::inspect(img).map(|_| Peek::Music { enough: img.height >= 720 })
+}
+
 /// 지금 화면에 보이는 그대로 읽음 (전용 전체 화면에선 PrintWindow가 지난 프레임을 줄 수 있음)
 /// 목록이 움직이거나 (탭 전환) 게임이 막 앞으로 오는 중일 수 있어서 60 ms 간격으로 4번까지 보고, 보이면 바로 돌려줌
-/// 목록을 못 찾으면 빈 탭인지도 봄 (빈 FAVORITE도 열고, 고르면 ALL TRACK으로 감)
-pub fn peek() -> Option<ScreenKind> {
+pub fn peek() -> Option<Peek> {
     let game = capture::find_game_window()?;
     for attempt in 0..4 {
         if attempt > 0 {
@@ -1558,12 +1578,8 @@ pub fn peek() -> Option<ScreenKind> {
             continue;
         }
         let Ok(img) = capture::capture(game, CaptureMethod::ScreenBlt) else { continue };
-        let kind = classify(&img);
-        if kind != ScreenKind::Other {
-            return Some(kind);
-        }
-        if let Some((kind, _)) = tabs::empty_tab(&img) {
-            return Some(kind);
+        if let Some(found) = peek_frame(&img) {
+            return Some(found);
         }
     }
     None
@@ -1610,11 +1626,11 @@ fn focus_game(game: Hwnd) -> bool {
 }
 
 /// 포커스를 받은 게임 창 (호출하는 쪽이 포커스를 넘겨줌)
-fn focused_screen() -> Result<Screen, JobResult> {
-    let Some(game) = capture::find_game_window() else { return Err(JobResult::Failed("DJMAX가 인식되지 않아요".into())) };
+fn focused_screen() -> Result<Screen, Stop> {
+    let Some(game) = capture::find_game_window() else { return Err(Stop::Failed("DJMAX가 인식되지 않아요".into())) };
     let minimized = game.is_minimized();
     if !focus_game(game) {
-        return Err(JobResult::Failed("게임 창을 앞으로 가져오지 못했어요".into()));
+        return Err(Stop::Failed("게임 창을 앞으로 가져오지 못했어요".into()));
     }
     if minimized {
         wait_restored(game);
@@ -2045,11 +2061,15 @@ fn sort_by_title<S: SortIo>(io: &mut S, check: &dyn Fn() -> Result<(), Stop>) ->
     Err(fail(SORT_ASK))
 }
 
+fn movement_tuner(floor: u32) -> TimingTuner {
+    TimingTuner::new(SAFE_MS as f32, floor as f32, 120.0)
+}
+
 /// 곡 이동과 다시 보기용 이동기, 처음부터 입력당 25 ms이고 더 빠르게는 안 함
 /// 더 빠르면 목록이 멈춘 듯한 뒤에 입력이 늦게 먹어서 커서가 본 칸을 지나칠 수 있음
 fn navigator(model: &ListModel) -> Navigator {
     let mut nav = Navigator::new(model, NavConfig { max_burst: 16, max_rounds: 15, ..NavConfig::default() });
-    nav.tuner = TimingTuner::new(SAFE_MS as f32, SAFE_MS as f32, 120.0);
+    nav.tuner = movement_tuner(SAFE_MS);
     nav
 }
 
@@ -2655,7 +2675,7 @@ pub fn run_scan(ctx: &Ctx, whole: bool, cancel: &AtomicBool, progress: impl FnMu
 fn scan_job(ctx: &Ctx, whole: bool, cancel: &AtomicBool, mut progress: impl FnMut(ScanStage)) -> JobResult {
     let screen = match focused_screen() {
         Ok(s) => s,
-        Err(r) => return r,
+        Err(r) => return r.into(),
     };
     let hands = HandsOff::begin(screen.game, ctx.hotkey);
     if screen.grab().is_ok_and(|img| room::chat_open(&img)) {
@@ -2802,7 +2822,7 @@ pub fn run_pick(ctx: &Ctx, song: u32, mode: ButtonMode, diff: usize, cancel: &At
 fn pick_job(ctx: &Ctx, song: u32, mode: ButtonMode, diff: usize, cancel: &AtomicBool) -> JobResult {
     let screen = match focused_screen() {
         Ok(s) => s,
-        Err(r) => return r,
+        Err(r) => return r.into(),
     };
     let hands = HandsOff::begin(screen.game, ctx.hotkey);
     // 방장이 아니거나 채팅 입력창이 열려 있으면 키를 하나도 안 누름, 화면을 못 읽으면 막지 않음

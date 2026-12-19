@@ -1,5 +1,7 @@
 //! V-Archive 기록 사본과 수동 갱신
 
+pub mod upload;
+
 use std::collections::BTreeMap;
 use std::fmt::Write;
 use std::path::Path;
@@ -32,6 +34,10 @@ impl Record {
         if self.score == 100.0 { Some(Badge::Perfect) } else { self.max_combo.then_some(Badge::MaxCombo) }
     }
 
+    pub fn rate(&self) -> u16 {
+        (self.score * 100.0).round() as u16
+    }
+
     pub fn rate_text(&self) -> String {
         format!("{:.2}%", self.score)
     }
@@ -57,7 +63,7 @@ fn records(values: &[Value]) -> Option<BTreeMap<(u32, Diff), Record>> {
     Some(records)
 }
 
-pub fn parse(raw: &[u8], mode: Mode, received_at: u64) -> Option<Snapshot> {
+fn parse_response(raw: &[u8], mode: Mode, received_at: u64) -> Option<(u64, Snapshot)> {
     let value: Value = serde_json::from_slice(raw).ok()?;
     if !value["success"].as_bool()? || value["button"].as_u64()? != button(mode) as u64 {
         return None;
@@ -66,7 +72,7 @@ pub fn parse(raw: &[u8], mode: Mode, received_at: u64) -> Option<Snapshot> {
     if value["count"].as_u64()? != values.len() as u64 {
         return None;
     }
-    Some(Snapshot { received_at, records: records(values)? })
+    Some((value["userNo"].as_u64()?, Snapshot { received_at, records: records(values)? }))
 }
 
 pub fn button(mode: Mode) -> u8 {
@@ -96,8 +102,10 @@ pub fn now() -> u64 {
     SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs()
 }
 
+#[derive(Clone)]
 pub struct Cache {
     pub nickname: String,
+    user_no: Option<u64>,
     pub modes: [Option<Snapshot>; 4],
     pub loading: bool,
     /// 받기 시작한 때, 불러오는 중 글을 훑는 빛이 여기서 시작함
@@ -108,7 +116,7 @@ pub struct Cache {
 
 impl Default for Cache {
     fn default() -> Self {
-        Self { nickname: String::new(), modes: Default::default(), loading: false, loading_at: Instant::now(), failed: [false; 4], generation: 0 }
+        Self { nickname: String::new(), user_no: None, modes: Default::default(), loading: false, loading_at: Instant::now(), failed: [false; 4], generation: 0 }
     }
 }
 
@@ -116,17 +124,21 @@ impl Cache {
     /// 다시 받으면 되는 사본이라 못 읽으면 빈 사본으로 시작하고 다음 저장에서 덮어씀
     /// 막아 두면 옛 버전 파일이나 깨진 파일을 지우기 전까지 매번 저장 못 함
     pub fn load(path: &Path, nickname: &str) -> Self {
-        let mut cache = std::fs::read(path).ok().and_then(|raw| Self::from_bytes(&raw)).unwrap_or_default();
+        let mut cache = Self::saved(path).unwrap_or_default();
         cache.set_nickname(nickname);
         cache
     }
 
-    fn from_bytes(raw: &[u8]) -> Option<Self> {
+    pub(crate) fn saved(path: &Path) -> Option<Self> {
+        Self::from_bytes(&std::fs::read(path).ok()?)
+    }
+
+    pub(crate) fn from_bytes(raw: &[u8]) -> Option<Self> {
         let value: Value = serde_json::from_slice(raw).ok()?;
         if value["version"].as_u64()? != 1 {
             return None;
         }
-        let mut cache = Self { nickname: value["nickname"].as_str()?.to_owned(), ..Self::default() };
+        let mut cache = Self { nickname: value["nickname"].as_str()?.to_owned(), user_no: value["userNo"].as_u64(), ..Self::default() };
         let modes = value["modes"].as_object()?;
         for mode in Mode::ALL {
             if let Some(v) = modes.get(mode.label()) {
@@ -149,7 +161,7 @@ impl Cache {
                 modes.insert(mode.label().to_owned(), json!({ "received_at": snapshot.received_at, "records": records }));
             }
         }
-        json!({ "version": 1, "nickname": self.nickname, "modes": modes })
+        json!({ "version": 1, "nickname": self.nickname, "userNo": self.user_no, "modes": modes })
     }
 
     pub fn save(&self, path: &Path) -> Result<(), &'static str> {
@@ -162,6 +174,7 @@ impl Cache {
             return;
         }
         self.nickname = nickname.to_owned();
+        self.user_no = None;
         self.modes = Default::default();
         self.failed = [false; 4];
         self.loading = false;
@@ -170,6 +183,23 @@ impl Cache {
 
     pub fn connected(&self) -> bool {
         !self.nickname.is_empty()
+    }
+
+    pub(crate) fn user_no(&self) -> Option<u64> {
+        self.user_no
+    }
+
+    pub(crate) fn member_changed(&self, previous: Option<u64>) -> bool {
+        previous.zip(self.user_no).is_some_and(|(old, new)| old != new)
+    }
+
+    pub(crate) fn complete(&self) -> bool {
+        upload::owner(self).is_ok()
+    }
+
+    // 예전 사본으로 목록은 그릴 수 있어도 등록은 이번 조회가 모두 성공해야 함
+    pub(crate) fn refreshed(&self) -> bool {
+        !self.loading && !self.failed.contains(&true) && self.complete()
     }
 
     pub fn known(&self, mode: Mode) -> bool {
@@ -183,11 +213,28 @@ impl Cache {
         self.modes[mode.index()].as_ref()?.records.get(&(title, diff))
     }
 
+    // 등록을 시작할 때 복제한 사본에서 조회 진행 상태까지 되살리지 않게 기록만 가져옴
+    pub(crate) fn apply_upload(&mut self, uploaded: Cache) {
+        if self.user_no == uploaded.user_no {
+            self.modes = uploaded.modes;
+        }
+    }
+
     pub fn apply(&mut self, reply: Reply) -> bool {
         if reply.generation != self.generation || reply.nickname != self.nickname {
             return false;
         }
         self.loading = false;
+        // 회원번호 없는 옛 사본에 새 회원의 일부 모드만 섞으면 다음 조회 때 구분할 수 없음
+        if self.user_no.is_none() && self.modes.iter().any(Option::is_some) && reply.modes.iter().any(Option::is_none) {
+            self.failed = [true; 4];
+            return true;
+        }
+        // 같은 닉네임의 다른 회원 기록을 옛 사본에 섞지 않음
+        if reply.user_no.is_some() && self.user_no != reply.user_no {
+            self.modes = Default::default();
+            self.user_no = reply.user_no;
+        }
         for (i, result) in reply.modes.into_iter().enumerate() {
             self.failed[i] = result.is_none();
             if let Some(snapshot) = result {
@@ -228,6 +275,7 @@ fn ago(received_at: u64, now: u64) -> String {
 }
 
 pub struct Reply {
+    user_no: Option<u64>,
     generation: u64,
     nickname: String,
     modes: [Option<Snapshot>; 4],
@@ -279,7 +327,7 @@ impl Loader {
         let cancel = Arc::new(AtomicBool::new(false));
         self.active = Some(cancel.clone());
         let (tx, hwnd) = (self.tx.clone(), job.hwnd);
-        let failed = Reply { generation: job.generation, nickname: job.nickname.clone(), modes: Default::default() };
+        let failed = Reply { user_no: None, generation: job.generation, nickname: job.nickname.clone(), modes: Default::default() };
         if std::thread::Builder::new().spawn(move || {
             let reply = receive(job, |url| {
                 let got = crate::http::varchive(url, &cancel);
@@ -303,10 +351,19 @@ impl Loader {
     }
 }
 
-fn receive(job: Job, mut get: impl FnMut(&str) -> Option<Vec<u8>>) -> Reply {
-    let modes = Mode::ALL.map(|mode| {
-        let raw = get(&url(&job.nickname, mode))?;
-        parse(&raw, mode, now())
+fn receive(job: Job, get: impl Fn(&str) -> Option<Vec<u8>> + Sync) -> Reply {
+    let mut user_no = None;
+    let modes = std::thread::scope(|scope| {
+        let fetch = &get;
+        let pending = Mode::ALL.map(|mode| {
+            let path = url(&job.nickname, mode);
+            std::thread::Builder::new().spawn_scoped(scope, move || parse_response(&fetch(&path)?, mode, now())).ok()
+        });
+        // 응답 순서와 상관없이 모드 순서대로 같은 회원인지 확인
+        pending.map(|task| {
+            let (id, snapshot) = task?.join().ok()??;
+            (*user_no.get_or_insert(id) == id).then_some(snapshot)
+        })
     });
-    Reply { generation: job.generation, nickname: job.nickname, modes }
+    Reply { user_no, generation: job.generation, nickname: job.nickname, modes }
 }

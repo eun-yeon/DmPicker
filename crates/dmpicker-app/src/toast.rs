@@ -4,7 +4,7 @@
 use std::time::{Duration, Instant};
 
 use windows::core::{w, Interface, Result};
-use windows::Win32::Foundation::{COLORREF, HWND};
+use windows::Win32::Foundation::{COLORREF, HWND, RECT};
 use windows::Win32::Graphics::Direct2D::Common::*;
 use windows::Win32::Graphics::Direct2D::*;
 use windows::Win32::Graphics::DirectWrite::*;
@@ -17,7 +17,7 @@ use windows_numerics::{Vector2, Vector3};
 
 use crate::anim::{open_scale, Ease, Spring, Tween, OPEN, OPEN_FADE, OPEN_KICK};
 use crate::beam::{self, Beam, Kind};
-use crate::gfx::{self, alpha_step, circle, rect, rrect, white, with_alpha, Gfx, BEARING, MARGIN, SUB, TEXT, TINT};
+use crate::gfx::{self, alpha_step, circle, rect, white, with_alpha, Gfx, BEARING, MARGIN, SUB, TEXT};
 use crate::popup::{glass_level, QUICK_EASE, QUICK_SECS};
 use crate::scene::Scene;
 use crate::sys;
@@ -33,8 +33,169 @@ pub enum Badge {
 }
 
 impl Badge {
+    pub(crate) fn progress(n: usize, total: usize) -> Self {
+        Self::Progress(n as f32 / total.max(n).max(1) as f32)
+    }
+
     fn is_end(self) -> bool {
         matches!(self, Badge::Done | Badge::Failed)
+    }
+}
+
+/// 진행 고리가 차오르고 끝 배지 (체크·X)로 바뀌는 움직임, 알림과 성과 등록 머리 줄이 같이 씀
+pub(crate) struct BadgeMotion {
+    pub badge: Badge,
+    pub ring: Spring,            // 진행 고리 채움, `Badge::Progress`를 따라감
+    pub end_at: Option<Instant>, // 끝 배지로 바뀌기 시작한 때
+}
+
+impl BadgeMotion {
+    pub fn new() -> Self {
+        Self { badge: Badge::None, ring: Spring::new(0.0, 300.0, 34.0), end_at: None }
+    }
+
+    /// `snap`이면 고리를 바로 맞춤 (띄울 때, 진행이 아니던 배지에서)
+    /// 진행 중에 끝나면 고리가 다 찬 걸 보여 준 뒤 체크로 (`step`)
+    pub fn set(&mut self, badge: Badge, snap: bool) {
+        match badge {
+            Badge::Progress(p) if snap => self.ring.snap(p),
+            Badge::Progress(p) => self.ring.target = p,
+            Badge::Done if self.badge != badge => {
+                self.ring.target = 1.0;
+                self.end_at = if !snap && self.ring.value < FULL { None } else { Some(Instant::now()) };
+            }
+            Badge::Failed if self.badge != badge => self.end_at = Some(Instant::now()),
+            _ => {}
+        }
+        if !badge.is_end() {
+            self.end_at = None;
+        }
+        self.badge = badge;
+    }
+
+    /// 이미 본 결과를 다시 띄울 땐 바뀌는 움직임 없이 끝 모습
+    pub fn rest(&mut self) {
+        if let Some(at) = &mut self.end_at {
+            *at = at.checked_sub(std::time::Duration::from_millis(MORPH_MS as u64)).unwrap_or(*at);
+        }
+    }
+
+    pub fn step(&mut self, dt: f32) {
+        self.ring.step(dt);
+        if self.filling() && self.ring.value >= FULL {
+            self.end_at = Some(Instant::now());
+        }
+    }
+
+    /// `shown`에 띄운 배지를 다 보여 줬는지 재는 기준: 끝 배지는 바뀌기 시작한 때, 고리가 아직 차는 동안은 None
+    pub fn since(&self, shown: Instant) -> Option<Instant> {
+        if self.badge.is_end() { self.end_at } else { Some(shown) }
+    }
+
+    /// 끝났는데 고리가 아직 덜 참, 0.99에서 멈춘 고리도 끝까지
+    pub fn filling(&self) -> bool {
+        self.badge == Badge::Done && self.end_at.is_none()
+    }
+
+    /// 다시 그려야 하는 움직임, `arc_live`면 차오르는 고리는 합성기가 그림
+    pub fn needs_draw(&self, arc_live: bool) -> bool {
+        let morphing = self.end_at.is_some_and(|t| t.elapsed().as_secs_f32() * 1000.0 < MORPH_MS);
+        morphing || (!arc_live && (!self.ring.settled() || self.filling()))
+    }
+
+    /// `c`를 중심으로 배지를 그림 (`ride`가 창 좌표로 바꾸는 판 좌표), 배율 `s`
+    /// `arc_live`면 차오르는 호는 합성기가 그려서 트랙만 그림
+    pub fn draw(&self, g: &Gfx, c: (f32, f32), s: f32, ride: &windows_numerics::Matrix3x2, arc_live: bool) -> Result<()> {
+        let dc = &g.dc;
+        let t = self.end_at.map_or(0.0, |t| t.elapsed().as_secs_f32() * 1000.0);
+        let (track_a, ring_a, disc_a, scale, hop, check) =
+            if self.end_at.is_some() { morph(t) } else { (1.0, 1.0, 0.0, 1.0, 0.0, 0.0) };
+        // 배지 중심 기준으로 커지고 뛰어오른 뒤 판을 따라감
+        let local = windows_numerics::Matrix3x2 {
+            M11: scale,
+            M12: 0.0,
+            M21: 0.0,
+            M22: scale,
+            M31: c.0 * (1.0 - scale),
+            M32: c.1 * (1.0 - scale) + hop * s,
+        };
+        unsafe {
+            dc.SetTransform(&(local * *ride));
+            let (stroke, r) = (RING_STROKE * s, (BADGE - RING_STROKE) / 2.0 * s);
+            if track_a > 0.0 {
+                dc.DrawEllipse(&circle(c.0, c.1, r), &g.brush(white(alpha_step(TRACK * track_a)))?, stroke, None);
+            }
+            let round = g.factory.CreateStrokeStyle(
+                &D2D1_STROKE_STYLE_PROPERTIES1 {
+                    startCap: D2D1_CAP_STYLE_ROUND,
+                    endCap: D2D1_CAP_STYLE_ROUND,
+                    lineJoin: D2D1_LINE_JOIN_ROUND,
+                    ..Default::default()
+                },
+                None,
+            )?;
+            let fill = self.ring.value.clamp(0.0, 1.0);
+            if ring_a > 0.0 && fill > 0.002 && !arc_live {
+                let ring_b = g.brush(white(alpha_step(RING * ring_a)))?;
+                if fill > 0.998 {
+                    dc.DrawEllipse(&circle(c.0, c.1, r), &ring_b, stroke, None);
+                } else {
+                    // 12시 방향부터 시계 방향
+                    let a = fill * std::f32::consts::TAU;
+                    let path = g.factory.CreatePathGeometry()?;
+                    let sink = path.Open()?;
+                    sink.BeginFigure(gfx::pt(c.0, c.1 - r), D2D1_FIGURE_BEGIN_HOLLOW);
+                    sink.AddArc(&D2D1_ARC_SEGMENT {
+                        point: gfx::pt(c.0 + r * a.sin(), c.1 - r * a.cos()),
+                        size: D2D_SIZE_F { width: r, height: r },
+                        rotationAngle: 0.0,
+                        sweepDirection: D2D1_SWEEP_DIRECTION_CLOCKWISE,
+                        arcSize: if fill > 0.5 { D2D1_ARC_SIZE_LARGE } else { D2D1_ARC_SIZE_SMALL },
+                    });
+                    sink.EndFigure(D2D1_FIGURE_END_OPEN);
+                    sink.Close()?;
+                    dc.DrawGeometry(&path, &ring_b, stroke, &round);
+                }
+            }
+            if disc_a > 0.0 {
+                let disc = if self.badge == Badge::Failed { RED } else { GREEN };
+                dc.FillEllipse(&circle(c.0, c.1, (BADGE / 2.0 + 1.0) * s), &g.brush(with_alpha(disc, alpha_step(disc_a)))?);
+            }
+            if check > 0.0 {
+                // 글리프 길이의 앞 `check`만큼, 획 순서대로
+                let at = |(x, y): (f32, f32)| gfx::pt(c.0 + (x - BADGE / 2.0) * s, c.1 + (y - BADGE / 2.0) * s);
+                let strokes: Vec<Vec<windows_numerics::Vector2>> = if self.badge == Badge::Failed {
+                    CROSS.iter().map(|st| st.iter().map(|&p| at(p)).collect()).collect()
+                } else {
+                    vec![CHECK.iter().map(|&p| at(p)).collect()]
+                };
+                let seg = |a: windows_numerics::Vector2, b: windows_numerics::Vector2| ((b.X - a.X).powi(2) + (b.Y - a.Y).powi(2)).sqrt();
+                let total: f32 = strokes.iter().flat_map(|st| st.windows(2).map(|w| seg(w[0], w[1]))).sum();
+                let mut left = check * total;
+                let path = g.factory.CreatePathGeometry()?;
+                let sink = path.Open()?;
+                for st in &strokes {
+                    if left <= 0.0 {
+                        break;
+                    }
+                    sink.BeginFigure(st[0], D2D1_FIGURE_BEGIN_HOLLOW);
+                    for w in st.windows(2) {
+                        let l = seg(w[0], w[1]);
+                        let k = (left / l).min(1.0);
+                        sink.AddLine(gfx::pt(w[0].X + (w[1].X - w[0].X) * k, w[0].Y + (w[1].Y - w[0].Y) * k));
+                        left -= l;
+                        if left <= 0.0 {
+                            break;
+                        }
+                    }
+                    sink.EndFigure(D2D1_FIGURE_END_OPEN);
+                }
+                sink.Close()?;
+                dc.DrawGeometry(&path, &g.brush(white(1.0))?, 2.0 * s, &round);
+            }
+            dc.SetTransform(ride);
+        }
+        Ok(())
     }
 }
 
@@ -54,10 +215,12 @@ pub struct Toast {
     glowed: Option<Instant>,
     scale: f32,
     text: String,
-    badge: Badge,
-    ring: Spring,             // 진행 링 채움, `Badge::Progress`를 따라감
-    end_at: Option<Instant>,  // 끝 배지로 바뀌기 시작한 때
-    until: Option<Instant>,
+    motion: BadgeMotion,
+    /// 지금 메시지를 띄운 때와 자동으로 숨기기까지 (`since`부터 잼)
+    shown_at: Instant,
+    hold: Option<Duration>,
+    /// 고리를 다 채우고 체크로 바뀐 뒤부터 잼 (`show_done`)
+    after_fill: bool,
     open: Spring, // 0 숨김, 1 표시 (가는 길에 살짝 넘침)
     opened_at: Instant, // 페이드 인 시작, 검색창처럼 스프링과 따로 감
     fade_from: f32,     // 페이드 인 시작 불투명도 (닫히던 알림을 다시 열 때)
@@ -66,20 +229,31 @@ pub struct Toast {
 }
 
 /// 캡슐 (양 끝이 반원)
-const W: f32 = 384.0;
-const H: f32 = 64.0;
+pub(crate) const W: f32 = 384.0;
+pub(crate) const H: f32 = 64.0;
+/// 게임 화면 가장자리에서 띄우는 거리
+pub(crate) const EDGE: f32 = 24.0;
 /// 글과 바를 둥근 끝에서 띄움
 const INSET: f32 = 24.0;
 /// 닫는 스프링, 열 땐 검색창처럼 살짝 튀고 (`OPEN`) 닫을 땐 안 튐
-const CLOSE: (f32, f32) = (520.0, 46.0);
+pub(crate) const CLOSE: (f32, f32) = (520.0, 46.0);
+pub(crate) const CLOSED: f32 = 0.02;
 /// 새 메시지가 지금 것을 바꿀 때 스프링에 주는 반동
 const BUMP: f32 = -0.8;
+
+pub(crate) fn anchor() -> (RECT, f32) {
+    let game = sys::game_rect();
+    let anchor = game.unwrap_or_else(sys::cursor_work_area);
+    let scale = sys::ui_scale(&anchor, game.is_some());
+    (anchor, scale)
+}
+
 /// 배지: 지름 24 DIP 원, 중심이 캡슐 안쪽으로 이만큼, 글은 그 뒤에
 const BADGE: f32 = 24.0;
 const BADGE_X: f32 = 32.0;
 const BADGE_TEXT_X: f32 = 56.0;
 /// 진행 링이 체크로 바뀌는 모션의 곡선과 시간
-const MORPH_MS: f32 = 900.0;
+pub(crate) const MORPH_MS: f32 = 900.0;
 const EASE: Ease = Ease(0.25, 0.1, 0.25, 1.0);
 const SOFT: Ease = Ease(0.34, 1.35, 0.64, 1.0);
 const POP: Ease = Ease(0.34, 1.96, 0.94, 1.0);
@@ -267,10 +441,10 @@ impl Toast {
             glowed: None,
             scale: 1.0,
             text: String::new(),
-            badge: Badge::None,
-            ring: Spring::new(0.0, 300.0, 34.0),
-            end_at: None,
-            until: None,
+            motion: BadgeMotion::new(),
+            shown_at: Instant::now(),
+            hold: None,
+            after_fill: false,
             open: Spring::new(0.0, OPEN.0, OPEN.1),
             opened_at: Instant::now(),
             fade_from: 0.0,
@@ -313,29 +487,16 @@ impl Toast {
         }
         self.follow_glass();
         let bump = !opening && badge == Badge::None && text != self.text;
-        let snap = opening || !matches!(self.badge, Badge::Progress(_));
-        match badge {
-            Badge::Progress(p) if snap => self.ring.snap(p),
-            Badge::Progress(p) => self.ring.target = p,
-            // 진행 중에 끝나면 링이 다 찬 걸 보여 준 뒤 체크로 (`frame`)
-            Badge::Done if self.badge != badge => {
-                let filling = matches!(self.badge, Badge::Progress(_)) && !opening;
-                self.ring.target = 1.0;
-                self.end_at = if filling && self.ring.value < FULL { None } else { Some(Instant::now()) };
-            }
-            Badge::Failed if self.badge != badge => self.end_at = Some(Instant::now()),
-            _ => {}
-        }
+        let snap = opening || !matches!(self.motion.badge, Badge::Progress(_));
+        self.motion.set(badge, snap);
         if !badge.is_end() {
-            self.end_at = None;
             self.glowed = None;
         }
         self.text = text.to_string();
-        self.badge = badge;
-        self.until = secs.map(|s| Instant::now() + Duration::from_secs_f32(s));
-        let game = sys::game_rect();
-        let anchor = game.unwrap_or_else(sys::cursor_work_area);
-        let scale = sys::ui_scale(&anchor, game.is_some());
+        self.shown_at = Instant::now();
+        self.hold = secs.map(Duration::from_secs_f32);
+        self.after_fill = false;
+        let (anchor, scale) = anchor();
         // 조금 다르면 그대로 둠, 창과 swapchain이 늘 같은 배율로 만들어짐
         if (scale - self.scale).abs() > 0.01 {
             self.scale = scale;
@@ -345,7 +506,7 @@ impl Toast {
         let (w, h) = (((W + 2.0 * MARGIN) * scale) as i32, ((H + 2.0 * MARGIN) * scale) as i32);
         let x = (anchor.left + anchor.right) / 2 - w / 2;
         // 캡슐 위 끝이 게임 위에서 24, 창은 여백만큼 게임 위로 나감 (클릭이 통과해서 괜찮음)
-        let y = anchor.top + ((24.0 - MARGIN) * scale).floor() as i32;
+        let y = anchor.top + ((EDGE - MARGIN) * scale).floor() as i32;
         unsafe {
             let _ = SetWindowPos(self.hwnd, Some(HWND_TOPMOST), x, y, w, h, SWP_NOACTIVATE | SWP_SHOWWINDOW);
         }
@@ -361,7 +522,8 @@ impl Toast {
                     self.drop_gfx(); // 글꼴·그림자를 못 만들면 다음 알림에서 처음부터 다시
                 }
                 // 빛을 못 만들면 링은 앱이 그리고 빛은 없음
-                self.lights = self.gfx.as_ref().and_then(|g| g.scene()).and_then(|sc| Lights::new(sc, scale).inspect_err(|e| eprintln!("toast lights: {e:?}")).ok());
+                let scene = self.gfx.as_ref().and_then(|g| g.scene());
+                self.lights = scene.and_then(|sc| Lights::new(sc, scale).inspect_err(|e| eprintln!("toast lights: {e:?}")).ok());
             }
             Some(g) if opening => g.retune(self.hwnd),
             Some(_) => {}
@@ -379,7 +541,7 @@ impl Toast {
         } else if bump {
             self.open.velocity = BUMP;
         }
-        if let Some(Err(e)) = self.lights.as_ref().map(|l| l.follow(badge, snap, &self.ring)) {
+        if let Some(Err(e)) = self.lights.as_ref().map(|l| l.follow(badge, snap, &self.motion.ring)) {
             eprintln!("toast lights: {e:?}");
         }
         self.shown = true;
@@ -405,21 +567,19 @@ impl Toast {
 
     /// 링이 차오르는 걸 합성기가 그리는 중 (끝 배지 모션 전까지)
     fn arc_live(&self) -> bool {
-        self.lights.is_some() && self.end_at.is_none() && matches!(self.badge, Badge::Progress(_) | Badge::Done)
+        self.lights.is_some() && self.motion.end_at.is_none() && matches!(self.motion.badge, Badge::Progress(_) | Badge::Done)
     }
 
     /// 앱이 다시 그려야 하는 움직임: 열고 닫기, 페이드 인, 끝 배지 모션, 합성기 없이 차오르는 링
     fn needs_draw(&self) -> bool {
-        let morphing = self.end_at.is_some_and(|t| t.elapsed().as_secs_f32() * 1000.0 < MORPH_MS);
-        let filling = self.badge == Badge::Done && self.end_at.is_none();
         let fading = self.opened_at.elapsed().as_secs_f32() < OPEN_FADE;
         let glass = self.glass_mix() != self.drawn_glass;
-        !self.open.settled() || fading || morphing || glass || (!self.arc_live() && (!self.ring.settled() || filling))
+        !self.open.settled() || fading || glass || self.motion.needs_draw(self.arc_live())
     }
 
     /// 다시 줄어들며 닫히기 시작
     pub fn hide(&mut self) {
-        self.until = None;
+        self.hold = None;
         if self.shown {
             self.open.tune(CLOSE);
             self.open.target = 0.0;
@@ -429,8 +589,7 @@ impl Toast {
 
     /// 프레임마다 볼 게 있음, 링 스프링은 합성기가 그려도 끝 배지로 넘어갈 때를 알려고 따라감
     pub fn animating(&self) -> bool {
-        let filling = self.badge == Badge::Done && self.end_at.is_none(); // 0.99에서 멈춘 링도 끝까지
-        self.shown && (self.needs_draw() || !self.ring.settled() || filling)
+        self.shown && (self.needs_draw() || !self.motion.ring.settled() || self.motion.filling())
     }
 
     /// 애니메이션 한 프레임 ([`Toast::animating`] 동안 UI 루프에서 부름)
@@ -439,12 +598,9 @@ impl Toast {
         let dt = (now - self.last).as_secs_f32();
         let was_moving = !self.open.settled();
         self.open.step(dt);
-        self.ring.step(dt);
-        if self.badge == Badge::Done && self.end_at.is_none() && self.ring.value >= FULL {
-            self.end_at = Some(now);
-        }
+        self.motion.step(dt);
         self.last = now;
-        if self.open.target == 0.0 && self.open.value < 0.02 {
+        if self.open.target == 0.0 && self.open.value < CLOSED {
             self.shown = false;
             if let Some(l) = &self.lights {
                 l.stop();
@@ -461,12 +617,22 @@ impl Toast {
         }
     }
 
+    /// 진행 고리를 다 채우고 체크로 바뀐 뒤 `secs` 동안 보이는 완료 알림
+    /// 진행 고리를 어림한 첫 성과 읽기는 덜 찬 채 끝나서 고리를 채우는 동안 체크가 그려지다 닫히지 않게
+    pub fn show_done(&mut self, text: &str, secs: f32) {
+        self.show(text, Badge::Done, Some(secs));
+        self.after_fill = true;
+    }
+
+    /// 자동으로 숨길 시간을 재는 기준 (`hold_start`)
+    pub fn since(&self) -> Option<Instant> {
+        hold_start(self.after_fill, &self.motion, self.shown_at)
+    }
+
     /// 주기 타이머에서 부름
     pub fn tick(&mut self) {
-        if let Some(t) = self.until {
-            if Instant::now() >= t {
-                self.hide();
-            }
+        if self.hold.is_some_and(|hold| self.since().is_some_and(|at| at.elapsed() >= hold)) {
+            self.hide();
         }
     }
 
@@ -498,7 +664,9 @@ impl Toast {
             edge = edge.map(f32::round);
         }
         let [l, t, r, b] = edge;
-        let shape = rrect(l + 0.5, t + 0.5, r - 0.5, b - 0.5, (b - t - 1.0) / 2.0);
+        let identity = windows_numerics::Matrix3x2::identity();
+        let plates = [gfx::Plate { rect: rect(l, t, r, b), radius: (b - t) / 2.0, xf: identity, alpha: 1.0 }];
+        let shape = plates[0].shape();
         let alpha = if self.open.target > 0.0 {
             let t = Ease::OUT.apply((self.opened_at.elapsed().as_secs_f32() / OPEN_FADE).min(1.0));
             self.fade_from + (1.0 - self.fade_from) * t
@@ -514,32 +682,18 @@ impl Toast {
         };
         unsafe {
             let dc = &g.dc;
-            // 그림자 입력: 캡슐 모양을 흰색으로 채움, 크기가 바뀌어서 프레임마다 새로 기록
-            let target = dc.GetTarget()?;
-            let _home = gfx::Retarget(dc, target.clone());
-            let mask = dc.CreateCommandList()?;
-            dc.SetTarget(&mask);
-            let d = gfx::Drawing::begin(dc, &windows_numerics::Matrix3x2::identity());
-            dc.FillRoundedRectangle(&shape, &g.brush(white(1.0))?);
-            d.end()?;
-            mask.Close()?;
-            shadow.set_input_image(&mask.cast()?);
-
-            dc.SetTarget(&target);
-            let d = gfx::Drawing::begin(dc, &windows_numerics::Matrix3x2::identity());
+            let mask = shadow.cast(g, &plates, &identity)?;
+            let d = gfx::Drawing::begin(dc, &identity);
             g.begin_content();
             // 그림자도 판과 같은 레이어 안이라 같이 페이드
             dc.PushLayer(&gfx::layer(alpha, None), None);
-            dc.DrawImage(&shadow.output(glass)?, None, None, D2D1_INTERPOLATION_MODE_LINEAR, D2D1_COMPOSITE_MODE_SOURCE_OVER);
-            dc.FillRoundedRectangle(&shape, &g.brush(with_alpha(TINT, gfx::plate_alpha(glass)))?);
-            // 테두리 선, 위쪽이 더 밝음
-            dc.DrawRoundedRectangle(&shape, &g.rim_gradient(shape.rect.top, shape.rect.bottom, 1.0)?, 1.0, None);
+            gfx::draw_plates(g, shadow, &plates, &identity, glass)?;
 
             {
                 let clip: ID2D1Geometry = g.factory.CreateRoundedRectangleGeometry(&shape)?.cast()?;
                 dc.PushLayer(&gfx::layer(1.0, Some(&clip)), None);
                 dc.SetTransform(&ride);
-                let lead = if self.badge == Badge::None { INSET } else { BADGE_TEXT_X };
+                let lead = if self.motion.badge == Badge::None { INSET } else { BADGE_TEXT_X };
                 let (x0, tw) = (left + lead * s - BEARING, cw - (lead + INSET) * s);
                 let t1 = g.brush(TEXT)?;
                 let t2 = g.brush(SUB)?;
@@ -557,10 +711,10 @@ impl Toast {
                         dc.DrawTextLayout(gfx::pt(x0, top), &a, &t1, D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT);
                     }
                 }
-                if self.badge != Badge::None {
-                    self.draw_badge(g, (left + BADGE_X * s, top + ch / 2.0), &ride, arc_live)?;
+                if self.motion.badge != Badge::None {
+                    self.motion.draw(g, (left + BADGE_X * s, top + ch / 2.0), s, &ride, arc_live)?;
                 }
-                dc.SetTransform(&windows_numerics::Matrix3x2::identity());
+                dc.SetTransform(&identity);
                 dc.PopLayer();
             }
             dc.PopLayer();
@@ -569,7 +723,7 @@ impl Toast {
             if glass > 0.0 {
                 g.paint_mask(&[l, t, r, b, alpha], || {
                     dc.PushLayer(&gfx::layer(alpha, None), None);
-                    dc.FillRoundedRectangle(&shape, &g.brush(white(1.0))?);
+                    dc.DrawImage(&mask, None, None, D2D1_INTERPOLATION_MODE_LINEAR, D2D1_COMPOSITE_MODE_SOURCE_OVER);
                     dc.PopLayer();
                     Ok(())
                 })?;
@@ -583,9 +737,9 @@ impl Toast {
         // 빛이 안 돼도 알림은 띄움
         if let Some(l) = &self.lights {
             // 결과 배지 모션이 시작될 때 결과 빛을 한 번
-            if self.end_at.is_some() && self.glowed != self.end_at {
-                self.glowed = self.end_at;
-                if let Err(e) = l.ended(self.badge == Badge::Failed) {
+            if self.motion.end_at.is_some() && self.glowed != self.motion.end_at {
+                self.glowed = self.motion.end_at;
+                if let Err(e) = l.ended(self.motion.badge == Badge::Failed) {
                     eprintln!("toast lights: {e:?}");
                 }
             }
@@ -599,97 +753,10 @@ impl Toast {
         self.gfx.as_ref().unwrap().present()
     }
 
-    /// `c`를 중심으로 배지를 그림 (카드 좌표, `ride`가 창 좌표로 바꿈)
-    /// `arc_live`면 차오르는 호는 합성기가 그려서 트랙만 그림
-    unsafe fn draw_badge(&self, g: &Gfx, c: (f32, f32), ride: &windows_numerics::Matrix3x2, arc_live: bool) -> Result<()> {
-        let s = self.scale;
-        let dc = &g.dc;
-        let t = self.end_at.map_or(0.0, |t| t.elapsed().as_secs_f32() * 1000.0);
-        let (track_a, ring_a, disc_a, scale, hop, check) =
-            if self.end_at.is_some() { morph(t) } else { (1.0, 1.0, 0.0, 1.0, 0.0, 0.0) };
-        // 배지 중심 기준으로 커지고 뛰어오른 뒤 캡슐을 따라감
-        let local = windows_numerics::Matrix3x2 {
-            M11: scale,
-            M12: 0.0,
-            M21: 0.0,
-            M22: scale,
-            M31: c.0 * (1.0 - scale),
-            M32: c.1 * (1.0 - scale) + hop * s,
-        };
-        dc.SetTransform(&(local * ride));
-        let (stroke, r) = (RING_STROKE * s, (BADGE - RING_STROKE) / 2.0 * s);
-        if track_a > 0.0 {
-            dc.DrawEllipse(&circle(c.0, c.1, r), &g.brush(white(alpha_step(TRACK * track_a)))?, stroke, None);
-        }
-        let round = g.factory.CreateStrokeStyle(
-            &D2D1_STROKE_STYLE_PROPERTIES1 {
-                startCap: D2D1_CAP_STYLE_ROUND,
-                endCap: D2D1_CAP_STYLE_ROUND,
-                lineJoin: D2D1_LINE_JOIN_ROUND,
-                ..Default::default()
-            },
-            None,
-        )?;
-        let fill = self.ring.value.clamp(0.0, 1.0);
-        if ring_a > 0.0 && fill > 0.002 && !arc_live {
-            let ring_b = g.brush(white(alpha_step(RING * ring_a)))?;
-            if fill > 0.998 {
-                dc.DrawEllipse(&circle(c.0, c.1, r), &ring_b, stroke, None);
-            } else {
-                // 12시 방향부터 시계 방향
-                let a = fill * std::f32::consts::TAU;
-                let path = g.factory.CreatePathGeometry()?;
-                let sink = path.Open()?;
-                sink.BeginFigure(gfx::pt(c.0, c.1 - r), D2D1_FIGURE_BEGIN_HOLLOW);
-                sink.AddArc(&D2D1_ARC_SEGMENT {
-                    point: gfx::pt(c.0 + r * a.sin(), c.1 - r * a.cos()),
-                    size: D2D_SIZE_F { width: r, height: r },
-                    rotationAngle: 0.0,
-                    sweepDirection: D2D1_SWEEP_DIRECTION_CLOCKWISE,
-                    arcSize: if fill > 0.5 { D2D1_ARC_SIZE_LARGE } else { D2D1_ARC_SIZE_SMALL },
-                });
-                sink.EndFigure(D2D1_FIGURE_END_OPEN);
-                sink.Close()?;
-                dc.DrawGeometry(&path, &ring_b, stroke, &round);
-            }
-        }
-        if disc_a > 0.0 {
-            let disc = if self.badge == Badge::Failed { RED } else { GREEN };
-            dc.FillEllipse(&circle(c.0, c.1, (BADGE / 2.0 + 1.0) * s), &g.brush(with_alpha(disc, alpha_step(disc_a)))?);
-        }
-        if check > 0.0 {
-            // 글리프 길이의 앞 `check`만큼, 획 순서대로
-            let at = |(x, y): (f32, f32)| gfx::pt(c.0 + (x - BADGE / 2.0) * s, c.1 + (y - BADGE / 2.0) * s);
-            let strokes: Vec<Vec<windows_numerics::Vector2>> = if self.badge == Badge::Failed {
-                CROSS.iter().map(|st| st.iter().map(|&p| at(p)).collect()).collect()
-            } else {
-                vec![CHECK.iter().map(|&p| at(p)).collect()]
-            };
-            let seg = |a: windows_numerics::Vector2, b: windows_numerics::Vector2| ((b.X - a.X).powi(2) + (b.Y - a.Y).powi(2)).sqrt();
-            let total: f32 = strokes.iter().flat_map(|st| st.windows(2).map(|w| seg(w[0], w[1]))).sum();
-            let mut left = check * total;
-            let path = g.factory.CreatePathGeometry()?;
-            let sink = path.Open()?;
-            for st in &strokes {
-                if left <= 0.0 {
-                    break;
-                }
-                sink.BeginFigure(st[0], D2D1_FIGURE_BEGIN_HOLLOW);
-                for w in st.windows(2) {
-                    let l = seg(w[0], w[1]);
-                    let k = (left / l).min(1.0);
-                    sink.AddLine(gfx::pt(w[0].X + (w[1].X - w[0].X) * k, w[0].Y + (w[1].Y - w[0].Y) * k));
-                    left -= l;
-                    if left <= 0.0 {
-                        break;
-                    }
-                }
-                sink.EndFigure(D2D1_FIGURE_END_OPEN);
-            }
-            sink.Close()?;
-            dc.DrawGeometry(&path, &g.brush(white(1.0))?, 2.0 * s, &round);
-        }
-        dc.SetTransform(ride);
-        Ok(())
-    }
+}
+
+/// `shown`에 띄운 메시지의 유지 시간을 재는 기준, 보통은 띄운 때
+/// `after_fill`이면 체크로 바뀌기 시작한 때 (`BadgeMotion::since`), 같은 끝 배지가 이어 와도 이번 메시지보다 앞서진 않음
+fn hold_start(after_fill: bool, motion: &BadgeMotion, shown: Instant) -> Option<Instant> {
+    if after_fill { motion.since(shown).map(|at| at.max(shown)) } else { Some(shown) }
 }

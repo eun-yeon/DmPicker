@@ -8,8 +8,13 @@
 const PACE_MS: [u32; 6] = [8, 10, 13, 16, 20, SAFE_MS];
 /// 시작값이자 덜 움직였을 때 내려가는 가장 느린 값
 pub const SAFE_MS: u32 = 25;
+pub const MAX_MS: u32 = 80;
 /// 한 단계 빠르게 하기 전에 연속으로 다 움직여야 하는 횟수
 const DOWN_AFTER: u32 = 3;
+
+pub fn longer_hold(ms: u32) -> u32 {
+    (ms * 3 / 2).min(MAX_MS)
+}
 
 pub struct Pace {
     ms: u32,
@@ -34,7 +39,7 @@ impl Pace {
     pub fn moved(&mut self, presses: usize, first: usize, shift: usize) {
         if shift == 0 {
             // 안 움직임, 프레임 레이트가 떨어졌거나 길게 끊김
-            self.ms = (self.ms * 3 / 2).min(80);
+            self.ms = longer_hold(self.ms);
             self.run = 0;
         } else if first < presses {
             // 놓쳤거나 늦은 입력, 한 단계 느리게 하되 25 ms보다 느려지진 않음

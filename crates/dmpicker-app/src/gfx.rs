@@ -59,7 +59,7 @@ pub const BEARING: f32 = 1.0;
 /// 애니메이션 프레임 상한, 프레임은 그래도 모니터 주사율에 맞춰 나감 (`Gfx::sync`)
 /// 검색창: 240 Hz까지는 주사율 그대로, CPU가 fps에 비례해 늘어서 더 빠른 모니터는 나눠서 이 아래로
 pub const MAX_FPS: u32 = 240;
-/// 알림: 곡 인식 중에도 계속 그려서, 키 입력이 게임 프레임에 기대는 인식이 게임과 CPU를 덜 다투게 낮춤
+/// 알림·성과 패널: 곡 인식 중에도 계속 그려서, 키 입력이 게임 프레임에 기대는 인식이 게임과 CPU를 덜 다투게 낮춤
 pub const TOAST_MAX_FPS: u32 = 120;
 
 /// UI 글꼴, exe에 넣어 둬서 설치 안 된 PC에서도 같은 글꼴로 보임
@@ -110,7 +110,7 @@ enum Stage {
 }
 
 impl Gfx {
-    /// `max_fps`: [`MAX_FPS`] (검색창) 또는 [`TOAST_MAX_FPS`] (알림)
+    /// `max_fps`: [`MAX_FPS`] (검색창) 또는 [`TOAST_MAX_FPS`] (알림·성과 패널)
     pub fn new(hwnd: HWND, width: u32, height: u32, max_fps: u32) -> Result<Self> {
         unsafe {
             let mut d3d: Option<ID3D11Device> = None;
@@ -465,6 +465,69 @@ impl Shadow {
             self.blend.GetOutput()
         }
     }
+
+    /// 판 모양을 판 불투명도만큼 흰색으로 채워 그림자 입력으로 넣고, 유리 효과 마스크로도 쓰게 돌려줌
+    /// 모양이 프레임마다 바뀌어서 그리기 전에 따로 기록함, `xf`는 판 전체를 움직이는 변환
+    pub fn cast(&self, g: &Gfx, plates: &[Plate], xf: &windows_numerics::Matrix3x2) -> Result<ID2D1CommandList> {
+        unsafe {
+            let dc = &g.dc;
+            let target = dc.GetTarget()?;
+            let _home = Retarget(dc, target);
+            let mask = dc.CreateCommandList()?;
+            dc.SetTarget(&mask);
+            let d = Drawing::begin(dc, xf);
+            for p in plates {
+                dc.SetTransform(&(p.xf * *xf));
+                dc.FillRoundedRectangle(&p.shape(), &g.brush(white(alpha_step(p.alpha)))?);
+            }
+            d.end()?;
+            mask.Close()?;
+            self.set_input_image(&mask.cast()?);
+            Ok(mask)
+        }
+    }
+}
+
+/// 판 한 장: 바깥 테두리 자리, 모서리, 판을 따로 움직이는 변환, 불투명도
+#[derive(Clone, Copy)]
+pub struct Plate {
+    pub rect: D2D_RECT_F,
+    pub radius: f32,
+    pub xf: windows_numerics::Matrix3x2,
+    pub alpha: f32,
+}
+
+impl Plate {
+    /// 반 px 안쪽 모양, 1 px 테두리 선이 바깥 픽셀 한 줄에 그대로 그려짐
+    pub fn shape(&self) -> D2D1_ROUNDED_RECT {
+        let r = self.rect;
+        rrect(r.left + 0.5, r.top + 0.5, r.right - 0.5, r.bottom - 0.5, (self.radius - 0.5).max(0.0))
+    }
+}
+
+/// 그림자 위에 판 바탕과 위가 밝은 테두리 선, 그리기 (BeginDraw) 안에서 부름
+/// 그림자는 [`Shadow::cast`]로 미리 넣어 둔 모양
+pub fn draw_plates(g: &Gfx, shadow: &Shadow, plates: &[Plate], xf: &windows_numerics::Matrix3x2, glass: f32) -> Result<()> {
+    let dc = &g.dc;
+    unsafe {
+        let mut was = windows_numerics::Matrix3x2::identity();
+        dc.GetTransform(&mut was);
+        // 그림자 출력은 이미 창 좌표
+        dc.SetTransform(&windows_numerics::Matrix3x2::identity());
+        dc.DrawImage(&shadow.output(glass)?, None, None, D2D1_INTERPOLATION_MODE_LINEAR, D2D1_COMPOSITE_MODE_SOURCE_OVER);
+        for p in plates {
+            let a = alpha_step(p.alpha);
+            if a <= 0.0 {
+                continue;
+            }
+            let shape = p.shape();
+            dc.SetTransform(&(p.xf * *xf));
+            dc.FillRoundedRectangle(&shape, &g.brush(with_alpha(TINT, plate_alpha(glass) * a))?);
+            dc.DrawRoundedRectangle(&shape, &g.rim_gradient(shape.rect.top, shape.rect.bottom, a)?, 1.0, None);
+        }
+        dc.SetTransform(&was);
+    }
+    Ok(())
 }
 
 /// 그래픽 장치가 사라진 오류 (드라이버 업데이트, TDR), 장치부터 새로 만들어야 다시 그려짐

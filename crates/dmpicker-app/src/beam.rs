@@ -2,6 +2,7 @@
 //! - `Kind::Spin`: 흰 빛이 테두리를 돎 (검색창을 열 때 한 바퀴, 곡 목록 인식 중 알림)
 //! - `Kind::Line`: 빛이 아래 테두리를 좌우로 오감 (목록 인식 카드는 흰색, 무작위로 고르기 줄은 여러 색)
 //! - `Kind::Glow`: 판 바깥으로 빛이 번졌다 사라짐 (인식 결과 알림, 완료는 초록, 실패는 빨강)
+//! - `Kind::Sweep`: 비스듬한 틈으로 판 전체를 훑는 색 빛 (성과 등록 중 가운데 창)
 //!
 //! 겹마다 빛 조각 (타원 그라데이션)을 한 칸에 모아 그린 뒤 마스크로 가림
 //! 마스크는 한 번 그려 둔 모양 (테두리 고리, 가장자리 띠)에 빛 자리를 따라 움직이는 가림을 곱한 것
@@ -25,6 +26,7 @@ use windows::Win32::System::WinRT::Graphics::Direct2D::{
 };
 use windows_numerics::{Matrix3x2, Vector2, Vector3};
 
+use crate::anim::Ease;
 use crate::gfx::{self, rect, rounded};
 use crate::scene::Scene;
 
@@ -37,12 +39,21 @@ pub const SPIN_SECS: f32 = 1.96;
 const SPIN_GAIN: f32 = 3.0;
 /// 지금 판 크기 (px), `Beam::place`가 넣음
 const PLATE: &str = "Vector2(p.cw, p.ch)";
+/// 훑는 빛 한 바퀴 (초)와 틈 가운데가 가는 곡선, 처음엔 빠르고 끝에서 천천히
+pub const SWEEP_SECS: f32 = 3.0;
+pub const SWEEP_EASE: Ease = Ease(0.0, 0.0, 0.58, 1.0);
+/// 틈 가운데 (x + y)가 한 바퀴에 지나는 범위, 판 가로 + 세로에 곱함
+/// 양 끝은 틈 꼬리까지 판 밖이라 바퀴가 바뀌어도 안 보임
+const SWEEP_PATH: (f32, f32) = (-0.65, 1.65);
+/// 틈 길이 단위 z, 판 가로 + 세로에 곱함
+pub const SWEEP_REACH: f32 = 0.728;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Kind {
     Spin,
     Line { colorful: bool },
     Glow { failed: bool },
+    Sweep,
 }
 
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -106,6 +117,10 @@ impl Beam {
                 m.glow(&over, &under, radius, failed)?;
                 Some(under)
             }
+            Kind::Sweep => {
+                m.sweep(&over, radius)?;
+                None
+            }
         };
         over.SetIsVisible(false)?;
         scene.over.Children()?.InsertAtTop(&over)?;
@@ -168,6 +183,16 @@ impl Beam {
                 Ok(())
             }
         }
+    }
+
+    /// 서서히 나타나지 않고 바로 다 보이게 켬, 판 밖에서 들어오는 빛이라 나타나는 동안이 안 보임
+    pub fn show(&self) -> Result<()> {
+        self.start()?;
+        let fade = HSTRING::from("fade");
+        self.props.StopAnimation(&fade)?;
+        self.props.InsertScalar(&fade, 1.0)?;
+        self.state.set(State::On);
+        Ok(())
     }
 
     /// 한 번 보여 주기: 나타나서 `hold`초 뒤 사라짐
@@ -235,12 +260,19 @@ impl Beam {
     }
 }
 
-/// 키프레임 사이 곡선: 직선, ease-in-out, 사인 in-out
+/// 키프레임 사이 곡선: 직선, ease-in-out, 사인 in-out, 앱도 같은 값을 계산하는 곡선
 #[derive(Clone, Copy)]
 enum Curve {
     Linear,
     InOut,
     Sine,
+    Bezier(Ease),
+}
+
+/// 훑는 빛을 켜고 `secs`초 뒤 틈 가운데의 (x + y), 판 왼쪽 위 기준 px, 판은 `w`×`h` px
+pub fn sweep_gap(secs: f32, w: f32, h: f32) -> f32 {
+    let t = SWEEP_EASE.apply((secs / SWEEP_SECS).fract());
+    (w + h) * (SWEEP_PATH.0 + (SWEEP_PATH.1 - SWEEP_PATH.0) * t)
 }
 
 /// 초를 합성기 시간 (100 ns 단위)으로
@@ -467,6 +499,7 @@ impl Make<'_> {
             Curve::Linear => self.c.CreateLinearEasingFunction()?.cast(),
             Curve::InOut => bezier(0.42, 0.58),
             Curve::Sine => bezier(0.37, 0.63),
+            Curve::Bezier(Ease(a, b, c, d)) => self.c.CreateCubicBezierEasingFunction(Vector2 { X: a, Y: b }, Vector2 { X: c, Y: d })?.cast(),
         }
     }
 
@@ -590,49 +623,70 @@ impl Make<'_> {
 
     /// 가장자리 띠: 위아래·좌우 28 DIP에서 흐려지는 두 띠를 더함
     fn edges(&self) -> Result<CompositionBrush> {
-        let (w, h, s) = (self.w, self.h, self.s);
-        self.stretched(|dc| unsafe {
-            let e = 28.0 * s;
-            let band = |len: f32| {
-                let a = (e / len).min(1.0);
-                let b = ((len - e) / len).max(a);
-                [(0.0, 1.0), (a, 0.0), (b, 0.0), (1.0, 1.0)].map(|(position, al)| D2D1_GRADIENT_STOP { position, color: gfx::white(al) })
-            };
-            let full = rect(0.0, 0.0, w, h);
-            dc.FillRectangle(&full, &gfx::gradient(dc, &band(h), gfx::pt(0.0, 0.0), gfx::pt(0.0, h))?);
-            dc.SetPrimitiveBlend(D2D1_PRIMITIVE_BLEND_ADD);
-            dc.FillRectangle(&full, &gfx::gradient(dc, &band(w), gfx::pt(0.0, 0.0), gfx::pt(w, 0.0))?);
-            dc.SetPrimitiveBlend(D2D1_PRIMITIVE_BLEND_SOURCE_OVER);
-            Ok(())
-        })
+        self.stretched(|dc| unsafe { self.paint_edges(dc, 28.0 * self.s, D2D1_PRIMITIVE_BLEND_ADD) })
     }
 
-    /// 판 안쪽 그림자, 가장자리 1 DIP 안까지 흰색 `a`로 칠해 흐림 (표준편차 4.5 DIP)
-    unsafe fn inset(&self, dc: &ID2D1DeviceContext, radius: f32, a: f32) -> Result<()> {
-        let (w, h, s) = (self.w, self.h, self.s);
-        let f = dc.GetFactory()?;
-        let big = f.CreateRectangleGeometry(&rect(-40.0 * s, -40.0 * s, w + 40.0 * s, h + 40.0 * s))?;
-        let hole = f.CreateRoundedRectangleGeometry(&rounded(rect(s, s, w - s, h - s), (radius - s).max(0.0)))?;
-        let frame = f.CreatePathGeometry()?;
-        let sink = frame.Open()?;
-        big.CombineWithGeometry(&hole, D2D1_COMBINE_MODE_EXCLUDE, None, 0.25, &sink)?;
-        sink.Close()?;
+    /// 가장자리 띠를 Direct2D로: 위아래·좌우 `e` px에서 흐려지는 두 띠를 `blend`로 겹침
+    unsafe fn paint_edges(&self, dc: &ID2D1DeviceContext, e: f32, blend: D2D1_PRIMITIVE_BLEND) -> Result<()> {
+        let (w, h) = (self.w, self.h);
+        let band = |len: f32| {
+            let a = (e / len).min(1.0);
+            let b = ((len - e) / len).max(a);
+            [(0.0, 1.0), (a, 0.0), (b, 0.0), (1.0, 1.0)].map(|(position, al)| D2D1_GRADIENT_STOP { position, color: gfx::white(al) })
+        };
+        let full = rect(0.0, 0.0, w, h);
+        dc.FillRectangle(&full, &gfx::gradient(dc, &band(h), gfx::pt(0.0, 0.0), gfx::pt(0.0, h))?);
+        dc.SetPrimitiveBlend(blend);
+        dc.FillRectangle(&full, &gfx::gradient(dc, &band(w), gfx::pt(0.0, 0.0), gfx::pt(w, 0.0))?);
+        dc.SetPrimitiveBlend(D2D1_PRIMITIVE_BLEND_SOURCE_OVER);
+        Ok(())
+    }
+
+    /// 그리는 중인 `dc`의 타깃을 잠깐 바꿔 `paint`를 명령 목록에 단위 변환으로 기록
+    unsafe fn listed(&self, dc: &ID2D1DeviceContext, paint: impl FnOnce() -> Result<()>) -> Result<ID2D1CommandList> {
         let cl = dc.CreateCommandList()?;
         let home = dc.GetTarget()?;
         let mut place = Matrix3x2::identity();
         dc.GetTransform(&mut place);
         dc.SetTransform(&Matrix3x2::identity());
         dc.SetTarget(&cl);
-        dc.FillGeometry(&frame, &dc.CreateSolidColorBrush(&gfx::white(a), None)?, None);
+        let r = paint();
         cl.Close()?;
         dc.SetTarget(&home);
         dc.SetTransform(&place);
-        let blur = dc.CreateEffect(&CLSID_D2D1GaussianBlur)?;
-        gfx::set_f32(&blur, D2D1_GAUSSIANBLUR_PROP_STANDARD_DEVIATION.0 as u32, 4.5 * s)?;
-        gfx::set_input_image(&blur, 0, &cl.cast()?);
-        let body: ID2D1Geometry = f.CreateRoundedRectangleGeometry(&rounded(rect(0.0, 0.0, w, h), radius))?.cast()?;
-        dc.PushLayer(&gfx::layer(1.0, Some(&body)), None);
-        dc.DrawImage(&blur.GetOutput()?, None, None, D2D1_INTERPOLATION_MODE_LINEAR, D2D1_COMPOSITE_MODE_SOURCE_OVER);
+        r.map(|()| cl)
+    }
+
+    /// 표준편차 `blur` px로 흐린 그림
+    unsafe fn blurred(&self, dc: &ID2D1DeviceContext, img: &ID2D1Image, blur: f32) -> Result<ID2D1Effect> {
+        let fx = dc.CreateEffect(&CLSID_D2D1GaussianBlur)?;
+        gfx::set_f32(&fx, D2D1_GAUSSIANBLUR_PROP_STANDARD_DEVIATION.0 as u32, blur)?;
+        gfx::set_input_image(&fx, 0, img);
+        Ok(fx)
+    }
+
+    /// 판 모양 (모서리 `radius`)
+    unsafe fn body(&self, dc: &ID2D1DeviceContext, radius: f32) -> Result<ID2D1Geometry> {
+        dc.GetFactory()?.CreateRoundedRectangleGeometry(&rounded(rect(0.0, 0.0, self.w, self.h), radius))?.cast()
+    }
+
+    /// 판 안쪽 그림자, 가장자리 `spread` px 안까지 흰색 `a`로 칠해 표준편차 `blur` px로 흐림
+    unsafe fn inset(&self, dc: &ID2D1DeviceContext, radius: f32, a: f32, spread: f32, blur: f32) -> Result<()> {
+        let (w, h, s) = (self.w, self.h, self.s);
+        let f = dc.GetFactory()?;
+        let big = f.CreateRectangleGeometry(&rect(-40.0 * s, -40.0 * s, w + 40.0 * s, h + 40.0 * s))?;
+        let hole = f.CreateRoundedRectangleGeometry(&rounded(rect(spread, spread, w - spread, h - spread), (radius - spread).max(0.0)))?;
+        let frame = f.CreatePathGeometry()?;
+        let sink = frame.Open()?;
+        big.CombineWithGeometry(&hole, D2D1_COMBINE_MODE_EXCLUDE, None, 0.25, &sink)?;
+        sink.Close()?;
+        let cl = self.listed(dc, || {
+            dc.FillGeometry(&frame, &dc.CreateSolidColorBrush(&gfx::white(a), None)?, None);
+            Ok(())
+        })?;
+        let fx = self.blurred(dc, &cl.cast()?, blur)?;
+        dc.PushLayer(&gfx::layer(1.0, Some(&self.body(dc, radius)?)), None);
+        dc.DrawImage(&fx.GetOutput()?, None, None, D2D1_INTERPOLATION_MODE_LINEAR, D2D1_COMPOSITE_MODE_SOURCE_OVER);
         dc.PopLayer();
         Ok(())
     }
@@ -731,7 +785,7 @@ impl Make<'_> {
             for &(c, x, y, rx, ry) in SPIN_GREYS.iter().rev() {
                 self.paint_spot(dc, [c; 3], 0.225, (x * w, y * h), ((rx * 0.9).round() * s, (ry * 0.9).round() * s))?;
             }
-            self.inset(dc, radius, 0.27)
+            self.inset(dc, radius, 0.27, s, 4.5 * s)
         })?;
         self.clip(root, radius)?;
         self.layer(root, &inner, &self.both(&mask_b, &self.edges()?)?, 0.21 * SPIN_GAIN, false)?;
@@ -768,7 +822,7 @@ impl Make<'_> {
                 })
                 .collect()
         };
-        let shade = self.stretched(|dc| unsafe { self.inset(dc, radius, if colorful { 0.13 } else { 0.1 }) })?;
+        let shade = self.stretched(|dc| unsafe { self.inset(dc, radius, if colorful { 0.13 } else { 0.1 }, s, 4.5 * s) })?;
         let hue = |range, period| colorful.then_some((range, period));
         let inner_src = self.effect(&self.plate_surface(&self.group(&spots(inner), None, Some(&shade))?)?, 0.0, hue(13.0, 12.0))?;
         let stroke_src = self.effect(&self.plate_surface(&self.group(&spots(stroke), None, None)?)?, 0.0, hue(13.0, 12.0))?;
@@ -863,6 +917,168 @@ impl Make<'_> {
             .collect();
         behind(30.0, 22.5, 0.3, bloom_spots)?;
         behind(10.0, 3.0, 0.34, edge_spots(&(w + 20.0 * s).to_string(), &(h + 20.0 * s).to_string()))
+    }
+
+    // ---------------------------------------------------------------- 판 전체를 비스듬히 훑는 빛
+
+    /// 색 층 둘 (테두리, 안쪽)은 판에 고정해 한 번 그려 두고 비스듬한 틈 마스크만 합성기가 움직임
+    /// 틈은 왼쪽 위에서 오른쪽 아래로 (x + y)가 커지는 쪽으로 감
+    fn sweep(&self, root: &ContainerVisual, radius: f32) -> Result<()> {
+        let (w, h) = (self.w, self.h);
+        let u = w + h;
+        let z = SWEEP_REACH * u;
+        self.motion("c", SWEEP_SECS, &[(0.0, SWEEP_PATH.0 * u), (1.0, SWEEP_PATH.1 * u)], Curve::Bezier(SWEEP_EASE), 0.0)?;
+        let edge = self.drawn(w, h, |dc| unsafe { self.sweep_edge(dc, radius) })?;
+        let inner = self.drawn(w, h, |dc| unsafe { self.sweep_inner(dc, radius) })?;
+        let wave = self.wave(z)?;
+        self.clip(root, radius)?;
+        self.layer(root, &inner, &wave, 1.0, false)?;
+        self.layer(root, &edge, &self.gap(&SWEEP_EDGE_GAP, z)?, 1.0, false)
+    }
+
+    /// 안쪽 빛 틈: 대각선 띠를 낮은 주파수 잡음으로 구불구불하게 밀고 흐린 그림, 한 번 그려 두고 `p.c`를 따라 통째로 내려감
+    /// 그림 안에서 틈 가운데는 (x + y)가 `along`인 대각선, 위아래로 잡음과 흐림이 번질 여유를 둠
+    fn wave(&self, z: f32) -> Result<CompositionBrush> {
+        let (w, s, k) = (self.w, self.s, WAVE_RES);
+        let room = WAVE_ROOM * s;
+        let along = 0.8 * z + w + room;
+        let h = along + 0.8 * z + room;
+        let (from, to) = (SWEEP_INNER_GAP[0].0, SWEEP_INNER_GAP[SWEEP_INNER_GAP.len() - 1].0);
+        let img = self.drawn(w * k, h * k, |dc| unsafe {
+            let stops = SWEEP_INNER_GAP.map(|(d, a)| D2D1_GRADIENT_STOP { position: (d - from) / (to - from), color: gfx::white(a) });
+            let (a, b) = ((along + from * z) * k / 2.0, (along + to * z) * k / 2.0);
+            let band = gfx::gradient(dc, &stops, gfx::pt(a, a), gfx::pt(b, b))?;
+            let pad = room * k;
+            let cl = self.listed(dc, || {
+                dc.FillRectangle(&rect(-pad, -pad, (w + room) * k, (h + room) * k), &band);
+                Ok(())
+            })?;
+            let noise = dc.CreateEffect(&CLSID_D2D1Turbulence)?;
+            gfx::set_floats(&noise, D2D1_TURBULENCE_PROP_SIZE.0 as u32, &[(w * k).ceil(), (h * k).ceil()])?;
+            gfx::set_floats(&noise, D2D1_TURBULENCE_PROP_BASE_FREQUENCY.0 as u32, &[WAVE_FREQ.0 / (s * k), WAVE_FREQ.1 / (s * k)])?;
+            gfx::set_u32(&noise, D2D1_TURBULENCE_PROP_NUM_OCTAVES.0 as u32, 2)?;
+            gfx::set_u32(&noise, D2D1_TURBULENCE_PROP_SEED.0 as u32, 7)?;
+            let moved = dc.CreateEffect(&CLSID_D2D1DisplacementMap)?;
+            gfx::set_input_image(&moved, 0, &cl.cast()?);
+            gfx::set_input_effect(&moved, 1, &noise)?;
+            gfx::set_f32(&moved, D2D1_DISPLACEMENTMAP_PROP_SCALE.0 as u32, WAVE_PUSH * s * k)?;
+            gfx::set_u32(&moved, D2D1_DISPLACEMENTMAP_PROP_X_CHANNEL_SELECT.0 as u32, D2D1_CHANNEL_SELECTOR_R.0 as u32)?;
+            gfx::set_u32(&moved, D2D1_DISPLACEMENTMAP_PROP_Y_CHANNEL_SELECT.0 as u32, D2D1_CHANNEL_SELECTOR_G.0 as u32)?;
+            let soft = self.blurred(dc, &moved.GetOutput()?, WAVE_BLUR * s * k)?;
+            dc.DrawImage(&soft.GetOutput()?, None, None, D2D1_INTERPOLATION_MODE_LINEAR, D2D1_COMPOSITE_MODE_SOURCE_OVER);
+            Ok(())
+        })?;
+        self.bind(&img.cast()?, "TransformMatrix", &format!("Matrix3x2({0}, 0, 0, {0}, 0, p.c - {along})", 1.0 / k))?;
+        Ok(img)
+    }
+
+    /// 틈 마스크: (x + y)가 `p.c`인 대각선에서 `stops` (z 단위 거리, 불투명도)대로, 그 밖은 0
+    fn gap(&self, stops: &[(f32, f32)], z: f32) -> Result<CompositionBrush> {
+        let b = self.c.CreateLinearGradientBrush()?;
+        b.SetMappingMode(CompositionMappingMode::Absolute)?;
+        let (from, to) = (stops[0].0 * z, stops[stops.len() - 1].0 * z);
+        for &(d, a) in stops {
+            b.ColorStops()?.Append(&self.c.CreateColorGradientStopWithOffsetAndColor((d * z - from) / (to - from), rgb([255.0; 3], a))?)?;
+        }
+        // 대각선 x = y 위에서 (x + y)가 v인 점은 (v / 2, v / 2)
+        let bo: CompositionObject = b.cast()?;
+        self.bind(&bo, "StartPoint", &format!("Vector2((p.c{f}) / 2, (p.c{f}) / 2)", f = plus(from)))?;
+        self.bind(&bo, "EndPoint", &format!("Vector2((p.c{t}) / 2, (p.c{t}) / 2)", t = plus(to)))?;
+        b.cast()
+    }
+
+    /// 조각 목록을 그림, 앞에 있을수록 위
+    unsafe fn paint_spots(&self, dc: &ID2D1DeviceContext, spots: &[SweepSpot]) -> Result<()> {
+        for &(c, a, center, radius) in spots.iter().rev() {
+            self.paint_spot(dc, c, a, center, radius)?;
+        }
+        Ok(())
+    }
+
+    /// 테두리 색 조각, 반지름에 `k`, 불투명도에 `m`을 곱함 (px)
+    fn edge_spots(&self, k: f32, m: f32) -> Vec<SweepSpot> {
+        let (w, h, s) = (self.w, self.h, self.s);
+        let spot = |x: f32, y: f32, rx: f32, ry: f32, hue: usize, a: f32| {
+            (HUES[hue % 9], (a * m * 100.0).round() / 100.0, (x, y), ((rx * k).round() * s, (ry * k).round() * s))
+        };
+        let mut out: Vec<SweepSpot> = SWEEP_EDGE.iter().map(|&(xf, yf, yd, rx, ry, hue, a)| spot(xf * w, yf * h + yd * s, rx, ry, hue, a)).collect();
+        for &(right, y, first, second) in SWEEP_SIDE.iter().filter(|p| p.1 <= h / s - 80.0) {
+            let (x, y) = (if right { w } else { 8.0 * s }, y * s);
+            let ((rx, ry, a), (rx2, ry2, a2)) = if right { ((32.0, 68.0, 0.5), (62.0, 78.0, 0.56)) } else { ((24.0, 57.0, 0.44), (48.0, 113.0, 0.55)) };
+            out.push(spot(x, y, rx, ry, first, a));
+            out.push(spot(x, y, rx2, ry2, second, a2));
+        }
+        out
+    }
+
+    /// 테두리 층: 1 DIP 선, 2 DIP 흐린 것 (안쪽 88 DIP까지), 40 DIP 흐린 것 (안쪽 52 DIP까지)을 합쳐 0.7
+    unsafe fn sweep_edge(&self, dc: &ID2D1DeviceContext, radius: f32) -> Result<()> {
+        let (w, h, s) = (self.w, self.h, self.s);
+        let body = self.body(dc, radius)?;
+        // 판 모양 안에 그린 것을 흐리고 가장자리 띠만 남김
+        let faded = |paint: &dyn Fn() -> Result<()>, blur: f32, band: f32| -> Result<ID2D1Effect> {
+            let cl = self.listed(dc, || {
+                dc.PushLayer(&gfx::layer(1.0, Some(&body)), None);
+                let r = paint();
+                dc.PopLayer();
+                r
+            })?;
+            let soft = self.blurred(dc, &cl.cast()?, blur)?;
+            let band = self.listed(dc, || self.paint_edges(dc, band, D2D1_PRIMITIVE_BLEND_SOURCE_OVER))?;
+            let masked = dc.CreateEffect(&CLSID_D2D1AlphaMask)?;
+            gfx::set_input_effect(&masked, 0, &soft)?;
+            gfx::set_input_image(&masked, 1, &band.cast()?);
+            Ok(masked)
+        };
+        let far = faded(&|| self.paint_spots(dc, &self.edge_spots(1.31, 0.65)), 40.0 * s, 52.0 * s)?;
+        let near = faded(
+            &|| {
+                self.paint_spots(dc, &self.edge_spots(0.93, 0.55))?;
+                for (x, y) in [(0.0, 0.0), (w, 0.0), (0.0, h), (w, h)] {
+                    self.paint_spot(dc, [255.0; 3], 0.06, (x, y), (50.4 * s, 50.4 * s))?;
+                }
+                self.inset(dc, radius, 0.05, 2.0 * s, 14.0 * s)
+            },
+            2.0 * s,
+            88.0 * s,
+        )?;
+        let f = dc.GetFactory()?;
+        let hole = f.CreateRoundedRectangleGeometry(&rounded(rect(s, s, w - s, h - s), (radius - s).max(0.0)))?;
+        let ring = f.CreatePathGeometry()?;
+        let sink = ring.Open()?;
+        body.CombineWithGeometry(&hole, D2D1_COMBINE_MODE_EXCLUDE, None, 0.25, &sink)?;
+        sink.Close()?;
+        dc.PushLayer(&gfx::layer(0.7, Some(&body)), None);
+        for fx in [&far, &near] {
+            dc.DrawImage(&fx.GetOutput()?, None, None, D2D1_INTERPOLATION_MODE_LINEAR, D2D1_COMPOSITE_MODE_SOURCE_OVER);
+        }
+        dc.PushLayer(&gfx::layer(1.0, Some(&ring.cast()?)), None);
+        let r = self.paint_spots(dc, &self.edge_spots(1.0, 1.0)).and_then(|()| {
+            dc.FillRectangle(&rect(0.0, 0.0, w, h), &dc.CreateSolidColorBrush(&gfx::white(0.12), None)?);
+            Ok(())
+        });
+        dc.PopLayer();
+        dc.PopLayer();
+        r
+    }
+
+    /// 안쪽 층: 판 높이 440 DIP마다 옅은 큰 색 조각 여섯과 흰 0.03
+    unsafe fn sweep_inner(&self, dc: &ID2D1DeviceContext, radius: f32) -> Result<()> {
+        let (w, h, s) = (self.w, self.h, self.s);
+        let mut spots = Vec::new();
+        for k in (0..).take_while(|k| *k as f32 * 440.0 < h / s) {
+            for &(xp, yp, rx, ry, hue, a) in &SWEEP_INNER {
+                let y = (k as f32 * 440.0 + yp * 4.4).round();
+                spots.push((HUES[(hue + 2 * k) % 9], a, (xp / 100.0 * w, y * s), (rx * s, ry * s)));
+            }
+        }
+        dc.PushLayer(&gfx::layer(1.0, Some(&self.body(dc, radius)?)), None);
+        let r = self.paint_spots(dc, &spots).and_then(|()| {
+            dc.FillRectangle(&rect(0.0, 0.0, w, h), &dc.CreateSolidColorBrush(&gfx::white(0.03), None)?);
+            Ok(())
+        });
+        dc.PopLayer();
+        r
     }
 }
 
@@ -960,18 +1176,30 @@ macro_rules! fade_to {
 }
 
 const W: [f32; 3] = [255.0, 255.0, 255.0];
+/// 여러 색 빛의 아홉 색
+const HUES: [[f32; 3]; 9] = [
+    [255.0, 50.0, 100.0],
+    [40.0, 180.0, 220.0],
+    [50.0, 200.0, 80.0],
+    [180.0, 40.0, 240.0],
+    [255.0, 160.0, 30.0],
+    [100.0, 70.0, 255.0],
+    [40.0, 140.0, 255.0],
+    [240.0, 50.0, 180.0],
+    [30.0, 185.0, 170.0],
+];
 /// 테두리 선: 빛 자리 둘레 아홉 색 + 흰 심 (앞에 있을수록 위)
 const LINE_STROKE: [LineSpot; 10] = [
     spot(&[(0.0, W, 0.38), (0.30, W, 0.12), (0.65, W, 0.0)], 24.0, 28.0, "p.w", "p.h", 0.0, false, 2.0),
-    spot(fade_to!([255.0, 50.0, 100.0], 1.0), 36.0, 36.0, "p.w", "p.h", 0.0, false, 2.0),
-    spot(fade_to!([40.0, 180.0, 220.0], 1.0), 30.0, 32.0, "p.w", "p.h", 39.0, false, 0.0),
-    spot(fade_to!([50.0, 200.0, 80.0], 1.0), 33.0, 28.0, "p.w", "p.h", -36.0, false, 2.0),
-    spot(fade_to!([180.0, 40.0, 240.0], 1.0), 29.0, 34.0, "p.w", "p.h", -54.0, false, 0.0),
-    spot(fade_to!([255.0, 160.0, 30.0], 1.0), 27.0, 30.0, "p.w", "p.h", 51.0, false, -1.0),
-    spot(fade_to!([100.0, 70.0, 255.0], 1.0), 36.0, 24.0, "p.w", "p.h", 21.0, false, 1.0),
-    spot(fade_to!([40.0, 140.0, 255.0], 1.0), 30.0, 22.0, "p.w", "p.h", -21.0, false, 0.0),
-    spot(fade_to!([240.0, 50.0, 180.0], 1.0), 25.0, 28.0, "p.w", "p.h", 66.0, false, 1.0),
-    spot(fade_to!([30.0, 185.0, 170.0], 1.0), 23.0, 30.0, "p.w", "p.h", -66.0, false, -1.0),
+    spot(fade_to!(HUES[0], 1.0), 36.0, 36.0, "p.w", "p.h", 0.0, false, 2.0),
+    spot(fade_to!(HUES[1], 1.0), 30.0, 32.0, "p.w", "p.h", 39.0, false, 0.0),
+    spot(fade_to!(HUES[2], 1.0), 33.0, 28.0, "p.w", "p.h", -36.0, false, 2.0),
+    spot(fade_to!(HUES[3], 1.0), 29.0, 34.0, "p.w", "p.h", -54.0, false, 0.0),
+    spot(fade_to!(HUES[4], 1.0), 27.0, 30.0, "p.w", "p.h", 51.0, false, -1.0),
+    spot(fade_to!(HUES[5], 1.0), 36.0, 24.0, "p.w", "p.h", 21.0, false, 1.0),
+    spot(fade_to!(HUES[6], 1.0), 30.0, 22.0, "p.w", "p.h", -21.0, false, 0.0),
+    spot(fade_to!(HUES[7], 1.0), 25.0, 28.0, "p.w", "p.h", 66.0, false, 1.0),
+    spot(fade_to!(HUES[8], 1.0), 23.0, 30.0, "p.w", "p.h", -66.0, false, -1.0),
 ];
 const LINE_STROKE_MONO: [LineSpot; 10] = [
     spot(&[(0.0, W, 0.38), (0.30, W, 0.12), (0.65, W, 0.0)], 24.0, 28.0, "p.w", "p.h", 0.0, false, 2.0),
@@ -987,15 +1215,15 @@ const LINE_STROKE_MONO: [LineSpot; 10] = [
 ];
 /// 안쪽 빛: 같은 자리에 조금 작고 옅게, 아래 끝에서 위로
 const LINE_INNER: [LineSpot; 9] = [
-    spot(fade_to!([255.0, 50.0, 100.0], 0.48), 33.0, 30.0, "p.w", "p.h", 0.0, false, 0.0),
-    spot(fade_to!([40.0, 180.0, 220.0], 0.42), 24.0, 26.0, "p.w", "p.h", 39.0, false, -3.0),
-    spot(fade_to!([50.0, 200.0, 80.0], 0.48), 27.0, 24.0, "p.w", "p.h", -36.0, false, 0.0),
-    spot(fade_to!([180.0, 40.0, 240.0], 0.42), 23.0, 28.0, "p.w", "p.h", -54.0, false, -2.0),
-    spot(fade_to!([255.0, 160.0, 30.0], 0.50), 24.0, 24.0, "p.w", "p.h", 51.0, false, -1.0),
-    spot(fade_to!([100.0, 70.0, 255.0], 0.45), 30.0, 20.0, "p.w", "p.h", 21.0, false, 0.0),
-    spot(fade_to!([40.0, 140.0, 255.0], 0.40), 25.0, 18.0, "p.w", "p.h", -21.0, false, -2.0),
-    spot(fade_to!([240.0, 50.0, 180.0], 0.45), 21.0, 24.0, "p.w", "p.h", 66.0, false, 0.0),
-    spot(fade_to!([30.0, 185.0, 170.0], 0.52), 18.0, 26.0, "p.w", "p.h", -66.0, false, -1.0),
+    spot(fade_to!(HUES[0], 0.48), 33.0, 30.0, "p.w", "p.h", 0.0, false, 0.0),
+    spot(fade_to!(HUES[1], 0.42), 24.0, 26.0, "p.w", "p.h", 39.0, false, -3.0),
+    spot(fade_to!(HUES[2], 0.48), 27.0, 24.0, "p.w", "p.h", -36.0, false, 0.0),
+    spot(fade_to!(HUES[3], 0.42), 23.0, 28.0, "p.w", "p.h", -54.0, false, -2.0),
+    spot(fade_to!(HUES[4], 0.50), 24.0, 24.0, "p.w", "p.h", 51.0, false, -1.0),
+    spot(fade_to!(HUES[5], 0.45), 30.0, 20.0, "p.w", "p.h", 21.0, false, 0.0),
+    spot(fade_to!(HUES[6], 0.40), 25.0, 18.0, "p.w", "p.h", -21.0, false, -2.0),
+    spot(fade_to!(HUES[7], 0.45), 21.0, 24.0, "p.w", "p.h", 66.0, false, 0.0),
+    spot(fade_to!(HUES[8], 0.52), 18.0, 26.0, "p.w", "p.h", -66.0, false, -1.0),
 ];
 const LINE_INNER_MONO: [LineSpot; 9] = [
     spot(fade_to!([200.0; 3], 0.48), 33.0, 30.0, "p.w", "p.h", 0.0, false, 0.0),
@@ -1031,6 +1259,40 @@ const LINE_BLOOM_MONO: [LineSpot; 9] = [
     spot(&[(0.0, W, 0.5), (0.20, W, 0.45), (0.50, W, 0.25), (1.0, W, 0.0)], 21.0, 15.0, "p.spike", "p.spike2", 0.0, false, 1.0),
     spot(&[(0.0, W, 0.15), (0.25, W, 0.06), (0.55, W, 0.015), (0.80, W, 0.0)], 42.0, 40.0, "p.w", "p.h", 0.0, false, 0.0),
 ];
+
+/// 훑는 빛 조각 (색, 불투명도, 가운데, 반지름), px
+type SweepSpot = ([f32; 3], f32, (f32, f32), (f32, f32));
+/// 훑는 빛 테두리 조각 (가로 비율, 세로 비율, 세로 DIP, 반지름 가로·세로 DIP, 색 번호, 불투명도), 앞에 있을수록 위
+const SWEEP_EDGE: [(f32, f32, f32, f32, f32, usize, f32); 5] = [
+    (0.33, 0.0, -21.0, 113.0, 48.0, 0, 0.62),
+    (0.12, 0.0, -14.0, 97.0, 42.0, 6, 0.48),
+    (0.94, 0.0, 0.0, 119.0, 38.0, 4, 0.65),
+    (0.74, 1.0, 0.0, 292.0, 38.0, 5, 0.58),
+    (0.55, 1.0, 0.0, 138.0, 32.0, 6, 0.51),
+];
+/// 옆 테두리 조각 둘씩 (오른쪽 테두리면 참, 위에서 DIP, 색 번호 둘), 판 아래 끝 80 DIP 안쪽 것만
+const SWEEP_SIDE: [(bool, f32, usize, usize); 5] = [(true, 104.0, 7, 3), (false, 262.0, 2, 8), (true, 488.0, 1, 5), (false, 646.0, 4, 0), (true, 872.0, 6, 2)];
+/// 안쪽 조각 (가로 %, 세로 440 DIP의 %, 반지름 가로·세로 DIP, 색 번호, 불투명도), 440 DIP마다 색을 둘씩 밀어 되풀이
+const SWEEP_INNER: [(f32, f32, f32, f32, usize, f32); 6] = [
+    (20.0, 15.0, 216.0, 168.0, 6, 0.14),
+    (65.0, 25.0, 192.0, 144.0, 0, 0.13),
+    (30.0, 55.0, 168.0, 192.0, 2, 0.12),
+    (75.0, 65.0, 216.0, 168.0, 3, 0.13),
+    (45.0, 85.0, 168.0, 144.0, 4, 0.12),
+    (10.0, 85.0, 144.0, 144.0, 8, 0.11),
+];
+/// 테두리 빛 틈 (틈 가운데에서 z 단위 거리, 불투명도), 가는 쪽 (+)은 짧고 또렷, 뒤쪽은 길게 흐림
+const SWEEP_EDGE_GAP: [(f32, f32); 7] = [(-1.4, 0.0), (-1.0, 0.06), (-0.6, 0.18), (-0.25, 0.45), (0.0, 1.0), (0.18, 0.5), (0.35, 0.0)];
+/// 안쪽 빛 틈, 앞뒤 같음
+const SWEEP_INNER_GAP: [(f32, f32); 7] = [(-0.8, 0.0), (-0.45, 0.25), (-0.18, 0.7), (0.0, 1.0), (0.18, 0.7), (0.45, 0.25), (0.8, 0.0)];
+/// 안쪽 틈 물결: 잡음 주파수 (DIP당 가로·세로), 미는 폭 (DIP, 가운데에서 ±절반), 흐림 표준편차 (DIP)
+const WAVE_FREQ: (f32, f32) = (0.003, 0.005);
+const WAVE_PUSH: f32 = 138.0;
+const WAVE_BLUR: f32 = 15.0;
+/// 띠 위아래 여유 (DIP), 미는 폭 절반 + 흐림 3배보다 넉넉히
+const WAVE_ROOM: f32 = 160.0;
+/// 물결 그림을 판 px의 몇 배로 그릴지, 흐린 그림이라 작게 그려 늘려도 티 안 남
+const WAVE_RES: f32 = 0.25;
 
 /// 번지는 빛의 색, 완료 배지 초록 #13A065와 실패 배지 빨강 #F04452 둘레, 밝기 1.9·채도 1.2를 입혀 씀
 const GLOW_DONE: [[f32; 3]; 9] = [

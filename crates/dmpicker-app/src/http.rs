@@ -1,4 +1,4 @@
-//! 크기·시간·이동 횟수를 제한한 받기
+//! 크기·시간·이동 횟수를 제한한 HTTP 요청
 
 use std::cell::UnsafeCell;
 use std::ffi::c_void;
@@ -77,7 +77,7 @@ pub fn first_redirect(
     check(deadline, cancel)?;
     let session = Session::new(DEFAULT_RECEIVE_TIMEOUT_MS)?;
     let parsed = Url::parse(url)?;
-    let request = session.request(&parsed, deadline, cancel)?;
+    let request = session.request(&parsed, deadline, cancel, None)?;
     if request.status()? != 302 {
         return Err(request.status_failure()?);
     }
@@ -118,9 +118,35 @@ pub fn playlist(url: &str) -> Result<Vec<u8>, Failure> {
     )
 }
 
-/// 모드당 약 0.8 MiB인 기록에 여유를 두고 8 MiB·전체 30초로 제한
+// 모드당 약 0.8 MiB인 기록에 여유를 두고 요청마다 8 MiB·전체 30초로 제한
+const RECORD_BYTES: usize = 8_388_608;
+const RECORD_SECS: u64 = 30;
+
 pub fn varchive(url: &str, cancel: &AtomicBool) -> Result<Vec<u8>, Failure> {
-    download_inner(url, 8_388_608, 30, None, DEFAULT_RECEIVE_TIMEOUT_MS, cancel)
+    download_inner(url, RECORD_BYTES, RECORD_SECS, None, DEFAULT_RECEIVE_TIMEOUT_MS, cancel)
+}
+
+// 등록은 같은 주소로 한 건씩 보내서 세션을 계속 씀
+pub(crate) struct JsonPost {
+    session: Session,
+    url: Url,
+}
+
+impl JsonPost {
+    pub fn new(url: &str) -> Result<Self, Failure> {
+        let url = Url::parse(url)?;
+        let session = Session::for_url(&url, DEFAULT_RECEIVE_TIMEOUT_MS)?;
+        Ok(Self { session, url })
+    }
+
+    pub fn send(&self, token: &str, body: String) -> Result<(u16, Vec<u8>), Failure> {
+        // 보낸 기록의 결과까지 받아야 해서 취소는 요청 사이에서만 확인
+        let cancel = &AtomicBool::new(false);
+        let deadline = deadline(RECORD_SECS)?;
+        let request = self.session.request(&self.url, deadline, cancel, Some((token, body)))?;
+        // 인증 헤더가 다른 주소로 넘어가지 않게 이동 응답도 그대로 반환
+        Ok((request.status()?, request.body(RECORD_BYTES, deadline, None, cancel)?))
+    }
 }
 
 fn download_inner(
@@ -133,10 +159,10 @@ fn download_inner(
 ) -> Result<Vec<u8>, Failure> {
     let deadline = deadline(timeout_secs)?;
     check(deadline, cancel)?;
-    let session = Session::new(receive_timeout_ms)?;
     let mut parsed = Url::parse(url)?;
+    let session = Session::for_url(&parsed, receive_timeout_ms)?;
     for redirects in 0..=MAX_REDIRECTS {
-        let request = session.request(&parsed, deadline, cancel)?;
+        let request = session.request(&parsed, deadline, cancel, None)?;
         match request.status()? {
             200 => return request.body(cap, deadline, body_timeout, cancel),
             301 | 302 | 303 | 307 | 308 if redirects < MAX_REDIRECTS => {
@@ -297,6 +323,10 @@ impl Drop for Http {
 struct Session(Http);
 
 impl Session {
+    fn for_url(_url: &Url, receive_timeout_ms: i32) -> Result<Self, Failure> {
+        Self::new(receive_timeout_ms)
+    }
+
     fn new(receive_timeout_ms: i32) -> Result<Self, Failure> {
         unsafe {
             let agent = HSTRING::from(concat!("DmPicker/", env!("CARGO_PKG_VERSION")));
@@ -319,6 +349,7 @@ impl Session {
         url: &Url,
         deadline: Instant,
         cancel: &AtomicBool,
+        post: Option<(&str, String)>,
     ) -> Result<Request, Failure> {
         check(deadline, cancel)?;
         unsafe {
@@ -332,7 +363,7 @@ impl Session {
             };
             let handle = Http::new(WinHttpOpenRequest(
                 connection.0,
-                w!("GET"),
+                if post.is_some() { w!("POST") } else { w!("GET") },
                 &path,
                 PCWSTR::null(),
                 PCWSTR::null(),
@@ -353,8 +384,16 @@ impl Session {
             // 헤더를 조금씩 보내도 전체 응답 헤더 대기는 10초로 제한
             option(&handle, WINHTTP_OPTION_RECEIVE_RESPONSE_TIMEOUT, 10_000)?;
             let (tx, rx) = mpsc::channel();
+            let (headers, payload) = match post {
+                Some((token, body)) => {
+                    let headers = format!("Authorization: {token}\r\nContent-Type: application/json\r\n");
+                    (Some(headers.encode_utf16().collect::<Vec<_>>()), body)
+                }
+                None => (None, String::new()),
+            };
             let context = Arc::new(Context {
                 tx,
+                payload,
                 buffer: UnsafeCell::new([0; BUFFER_BYTES]),
             });
             let raw_context = Arc::into_raw(Arc::clone(&context)) as usize;
@@ -383,7 +422,10 @@ impl Session {
                 rx,
             };
             check(deadline, cancel)?;
-            WinHttpSendRequest(request.handle.0, None, None, 0, 0, raw_context)
+            let payload = &request.context.payload;
+            let data = (!payload.is_empty()).then(|| payload.as_ptr().cast());
+            let len = payload.len() as u32;
+            WinHttpSendRequest(request.handle.0, headers.as_deref(), data, len, len, raw_context)
                 .map_err(Failure::system)?;
             if !matches!(request.wait(deadline, cancel)?, Event::Sent) {
                 return Err(invalid());
@@ -411,6 +453,8 @@ enum Event {
 
 struct Context {
     tx: Sender<Event>,
+    // 전송 중 시간 초과로 요청을 닫아도 닫힘 통지까지 본문 유지
+    payload: String,
     buffer: UnsafeCell<[u8; BUFFER_BYTES]>,
 }
 

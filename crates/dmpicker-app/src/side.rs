@@ -1,0 +1,3374 @@
+//! 성과 등록 카드와 읽기 목록, 확인 창
+
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
+use std::path::PathBuf;
+use std::time::{Duration, Instant};
+
+use dmpicker_engine::music_data::{Cell, Table};
+use dmpicker_engine::SongId;
+use dmpicker_search::{Diff, Mode};
+use windows::core::{w, Interface, Result as WinResult};
+use windows::Win32::Foundation::{HWND, LPARAM, RECT, WPARAM};
+use windows::Win32::Graphics::Direct2D::Common::*;
+use windows::Win32::Graphics::Direct2D::*;
+use windows::Win32::Graphics::DirectWrite::*;
+use windows::Win32::UI::Input::Ime::CPS_CANCEL;
+use windows::Win32::UI::Input::KeyboardAndMouse::{
+    GetKeyState, ReleaseCapture, SetCapture, SetFocus, TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT, VIRTUAL_KEY, VK_BACK, VK_CONTROL, VK_DELETE,
+    VK_DOWN, VK_END, VK_ESCAPE, VK_HOME, VK_LEFT, VK_MENU, VK_RETURN, VK_RIGHT, VK_SHIFT, VK_TAB, VK_UP,
+};
+use windows::Win32::UI::WindowsAndMessaging::*;
+use windows_numerics::Matrix3x2;
+
+use crate::anim::{open_scale, Ease, Spring, Tween, OPEN, OPEN_FADE, OPEN_KICK};
+use crate::beam::{self, Beam};
+use crate::edit::Editor;
+use crate::gfx::{
+    self, alpha_step, rect, rounded, white, with_alpha, Gfx, Plate, BEARING, DISABLED, FAINT, FILL_SELECTED, FILL_STRONG, FILL_TRACK, MARGIN, SUB,
+    TEXT, TINT,
+};
+use crate::icons::Icon;
+use crate::music_data::{CellInk, Position, Scan};
+use crate::popup::{self, lay, Badges, Fonts, Found, Paint, Popup, RowFold};
+use crate::record_filter;
+use crate::sys;
+use crate::toast::{self, BadgeMotion};
+use crate::upload::{self, Chart, Entry, Plan, Problem, Progress};
+use crate::varchive::{Badge, Cache};
+
+pub const TITLE: &str = "성과 등록";
+
+#[derive(Debug, PartialEq, Eq, Clone, Copy)]
+pub enum Card {
+    Account,
+    Loading,
+    Resolution,
+    Start,
+    Resume,
+}
+
+#[derive(Debug, PartialEq, Eq, Default)]
+pub enum Phase {
+    #[default]
+    Hidden,
+    Card(Card),
+    Reading,
+    Confirm,
+    Uploading {
+        done: usize,
+        total: usize,
+    },
+    Done {
+        uploaded: usize,
+        skipped: usize,
+    },
+}
+
+#[derive(Debug, PartialEq, Eq, Default)]
+pub enum Records {
+    #[default]
+    Waiting,
+    Ready,
+    Failed,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Command {
+    File,
+    Start,
+    Resume,
+    Rescan,
+    Tab(usize),
+    /// 보이는 줄 전체 선택 (참) 또는 해제, 누를 때 버튼에 보이던 쪽
+    ToggleAll(bool),
+    Edit(Chart),
+    ToggleMax(Chart),
+    SaveEdit,
+    CancelEdit,
+    Upload,
+    Refresh,
+    Close,
+    Hover(Option<usize>),
+    Toggle(usize),
+    /// 바 오른쪽 보기 전환, 누를 때마다 다음 보기 (`VIEWS`)
+    View,
+    /// 설정 시트 열기·닫기
+    Settings,
+    /// 설정의 계정 파일 고르기·바꾸기
+    Account,
+    /// 설정의 계정 파일 연결 해제
+    Disconnect,
+}
+
+impl Command {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::File => "파일 선택",
+            Self::Start => "읽기 시작",
+            Self::Resume => "이어 읽기",
+            Self::Rescan => "다시 읽기",
+            Self::Upload => "등록",
+            Self::Refresh => "다시 받기",
+            _ => "",
+        }
+    }
+}
+
+pub struct Header {
+    pub title: String,
+    pub note: String,
+    pub primary: Option<Command>,
+}
+
+impl Header {
+    fn new(title: impl Into<String>, note: impl Into<String>, primary: Option<Command>) -> Self {
+        Self { title: title.into(), note: note.into(), primary }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum RowState {
+    Pending,
+    Excluded,
+    Registered,
+    Failed(String),
+}
+
+#[derive(Clone, PartialEq)]
+pub enum Row {
+    Review(Chart),
+    Score { entry: Entry, state: RowState },
+}
+
+impl Row {
+    pub fn chart(&self) -> Chart {
+        match self {
+            Self::Review(chart) => *chart,
+            Self::Score { entry, .. } => entry.chart,
+        }
+    }
+
+    pub fn selected(&self) -> bool {
+        matches!(self, Self::Score { state: RowState::Pending, .. })
+    }
+
+    pub fn badge(&self) -> Option<Badge> {
+        match self {
+            Self::Score { entry, .. } => entry.record().badge(),
+            Self::Review(_) => None,
+        }
+    }
+
+    pub fn rate_text(&self) -> String {
+        let Self::Score { entry, .. } = self else {
+            return "숫자를 확실히 읽지 못해서 뺐어요".into();
+        };
+        let new = entry.record().rate_text();
+        match &entry.previous {
+            Some(old) => format!("{} → {new}", old.rate_text()),
+            None => new,
+        }
+    }
+
+    pub fn gain(&self) -> String {
+        let Self::Score { entry, state } = self else { return String::new() };
+        match state {
+            RowState::Registered => return "등록됨".into(),
+            RowState::Failed(reason) => return reason.clone(),
+            _ => {}
+        }
+        match &entry.previous {
+            None => "첫 기록".into(),
+            Some(old) if old.rate() == entry.rate => "MAX COMBO".into(),
+            Some(old) => format!("+{:.2}", (entry.rate - old.rate()) as f64 / 100.0),
+        }
+    }
+}
+
+pub struct CellEdit {
+    pub chart: Chart,
+    pub editor: Editor,
+    pub max_combo: bool,
+}
+
+impl CellEdit {
+    pub fn insert(&mut self, text: &str) {
+        record_filter::insert_rate(&mut self.editor, text);
+    }
+
+    /// 지운 칸은 Empty, 소수점만 남은 입력은 아직 저장할 수 없음
+    pub fn value(&self) -> Option<Cell> {
+        let text = self.editor.text();
+        if text.is_empty() {
+            return Some(Cell::Empty);
+        }
+        if !record_filter::rate_draft(text) {
+            return None;
+        }
+        let record = crate::varchive::Record { score: text.parse().ok()?, max_combo: self.max_combo };
+        let rate = record.rate();
+        Some(Cell::Verified { score: u32::from(rate) * 100, max_combo: self.max_combo || rate == 10000 })
+    }
+}
+
+/// 가운데 창 바의 곡 찾기: 친 글과 조합 중인 글자, 목록에 건 글과 찾은 곡
+#[derive(Default)]
+pub struct Search {
+    pub edit: Editor,
+    pub preedit: String,
+    /// WM_CHAR로 먼저 온 UTF-16 앞 조각
+    high: Option<u16>,
+    searched: String,
+    found: Option<Found>,
+}
+
+impl Search {
+    /// 친 글, 조합 중인 글자는 캐럿 자리에
+    pub fn text(&self) -> String {
+        popup::with_preedit(&self.edit, &self.preedit)
+    }
+
+    fn keeps(&self, chart: Chart) -> bool {
+        self.found.as_ref().is_none_or(|f| f.chart(chart.song, chart.mode, chart.diff))
+    }
+}
+
+// 표와 순서는 확정 즉시 보관하고 화면에는 곡마다 첫 줄의 위치만 대기시킴
+#[derive(Default)]
+struct Feed {
+    starts: VecDeque<usize>,
+    next: Option<Instant>,
+    interval: Duration,
+    finishing: bool,
+}
+
+impl Feed {
+    fn push(&mut self, first: usize) {
+        self.starts.push_back(first);
+        // 30곡에 약 1.05초, 앞 구간이 남았으면 새 구간과 함께 그 안에 소화
+        self.interval = Duration::from_millis(35).min(Duration::from_millis(1050) / self.starts.len() as u32);
+    }
+
+    fn advance(&mut self, now: Instant) -> bool {
+        let due = self.next.unwrap_or(now);
+        if self.starts.is_empty() || now < due {
+            return false;
+        }
+        self.starts.pop_front();
+        // 프레임마다 남은 시간을 버리지 않되 한참 쉬었을 때 밀린 곡을 한꺼번에 붙이지 않음
+        let next = due + self.interval;
+        self.next = Some(if next <= now { now + self.interval } else { next });
+        true
+    }
+
+    fn finish(&mut self) {
+        self.finishing = true;
+        if !self.starts.is_empty() {
+            self.interval = self.interval.min(Duration::from_millis(950) / self.starts.len() as u32);
+        }
+    }
+
+    fn ready(&self) -> bool {
+        self.finishing && self.starts.is_empty()
+    }
+}
+
+#[derive(Default)]
+pub struct Model {
+    pub phase: Phase,
+    pub records: Records,
+    pub rows: Vec<Row>,
+    pub scan: Scan,
+    tab: usize,
+    /// 바에서 찾는 곡, 탭과 같이 걸림
+    pub search: Search,
+    /// 바 오른쪽 보기 (`VIEWS` 차례), 탭·찾는 곡과 같이 걸림
+    view: usize,
+    position: Option<Position>,
+    // 스크롤하는 동안에도 상세 판의 곡이 바뀌지 않게 칸으로 기억
+    pub hover: Option<Chart>,
+    pub editing: Option<CellEdit>,
+    pub sending: Option<Chart>,
+    resume_confirm: bool,
+    stopped: Option<String>,
+    order: Vec<SongId>,
+    feed: Feed,
+    /// 목록을 대조한 기록 사본의 회원번호
+    owner: Option<u64>,
+}
+
+impl Model {
+    pub fn visible(&self) -> bool {
+        self.phase != Phase::Hidden
+    }
+
+    pub fn busy(&self) -> bool {
+        matches!(self.phase, Phase::Reading | Phase::Uploading { .. })
+    }
+
+    pub fn can_rescan(&self) -> bool {
+        self.phase == Phase::Confirm
+    }
+
+    pub fn can_edit(&self) -> bool {
+        self.phase == Phase::Confirm && self.records == Records::Ready
+    }
+
+    pub fn can_edit_chart(&self, chart: Chart) -> bool {
+        self.can_edit() && !self.rows.iter().any(|r| r.chart() == chart && matches!(r, Row::Score { state: RowState::Registered, .. }))
+    }
+
+    fn candidate(&self, row: &Row) -> bool {
+        row.selected() || self.phase == Phase::Confirm && matches!(row, Row::Score { state: RowState::Failed(_), .. })
+    }
+
+    /// 지금 보이는 줄: 고른 탭, 바에서 찾은 곡, 보기에 다 맞는 줄
+    /// 신규는 V-Archive에 기록이 없던 칸, 갱신은 있던 기록을 넘은 칸, 확인할 칸은 전체에서만
+    fn in_tab(&self, row: &Row) -> bool {
+        let view = match row {
+            _ if self.view == 0 => true,
+            Row::Review(_) => false,
+            Row::Score { entry, .. } => (self.view == 1) == entry.previous.is_none(),
+        };
+        view && (self.tab == 0 || self.tab == row.chart().mode.index() + 1) && self.search.keeps(row.chart())
+    }
+
+    /// 탭과 바로 줄을 골라 볼 수 있음, 등록 중엔 목록이 보내는 줄을 따라가서 안 됨
+    pub fn browsing(&self) -> bool {
+        matches!(self.phase, Phase::Confirm | Phase::Done { .. })
+    }
+
+    /// 설정 시트를 열 수 있음: 확인 창과 버튼을 기다리는 카드
+    /// 기록을 불러오는 카드는 받는 대로 읽기가 시작돼서, 읽는 중·등록 중은 손을 쉬는 동안이라 안 열림
+    pub fn can_open_settings(&self) -> bool {
+        self.browsing() || matches!(self.phase, Phase::Card(Card::Account | Card::Resolution | Card::Start | Card::Resume))
+    }
+
+    pub(crate) fn select_tab(&mut self, tab: usize) {
+        if self.browsing() && self.tab != tab {
+            self.tab = tab;
+            self.hover = None;
+        }
+    }
+
+    /// 다음 보기, 마지막 다음은 전체
+    pub(crate) fn cycle_view(&mut self) {
+        if self.browsing() {
+            self.view = (self.view + 1) % VIEWS.len();
+            self.hover = None;
+        }
+    }
+
+    /// 바에 친 글 `q`로 찾은 곡을 목록에 걺, 글이 비었으면 `found`도 None
+    pub(crate) fn find(&mut self, q: String, found: Option<Found>) {
+        if self.browsing() && self.search.searched != q {
+            self.search.searched = q;
+            self.search.found = found;
+            self.hover = None;
+        }
+    }
+
+    /// 고치는 칸을 읽은 게임 화면의 글자, 내용 없는 조각만 있으면 None
+    fn ink(&self, chart: Chart) -> Option<CellInk> {
+        let (m, d) = (chart.mode.index(), chart.diff.index());
+        let ink = self.scan.ink(chart.song, m, d);
+        ink.filter(|ink| [&ink.score, &ink.rate, &ink.combo].iter().any(|part| part.w > 0))
+    }
+
+    fn bulk_select(&self) -> Option<bool> {
+        let mut excluded = false;
+        for row in self.rows.iter().filter(|r| self.in_tab(r)) {
+            if self.candidate(row) {
+                return Some(false);
+            }
+            excluded |= matches!(row, Row::Score { state: RowState::Excluded, .. });
+        }
+        excluded.then_some(true)
+    }
+
+    /// 값을 고치던 중에 누르면 저장으로 줄이 바뀐 뒤라도 버튼에 보이던 쪽으로만
+    pub(crate) fn toggle_all(&mut self, select: bool) {
+        if !self.can_edit() {
+            return;
+        }
+        for i in 0..self.rows.len() {
+            let row = &self.rows[i];
+            if self.in_tab(row) && self.candidate(row) != select {
+                self.toggle(i);
+            }
+        }
+    }
+
+    pub fn selected_count(&self) -> usize {
+        self.rows.iter().filter(|r| self.candidate(r)).count()
+    }
+
+    /// 고치던 값을 저장하고 등록해도 되는지, 저장으로 올릴 줄이나 값이 바뀌었으면 바뀐 목록부터 보여 주고 다시 누르게 함
+    pub(crate) fn save_for_upload(&mut self, cache: &Cache) -> bool {
+        let before: Vec<Row> = self.rows.iter().filter(|r| self.candidate(r)).cloned().collect();
+        self.save_edit(cache) && self.rows.iter().filter(|r| self.candidate(r)).eq(before.iter())
+    }
+
+
+    pub fn detail(&self) -> Option<(Chart, &Table)> {
+        let chart = self.editing.as_ref().map(|e| e.chart).or(self.hover)?;
+        Some((chart, self.scan.songs.get(&chart.song)?))
+    }
+
+    pub(crate) fn read_count(&self) -> usize {
+        if self.position.is_some() { 0 } else { self.order.len() }
+    }
+
+    pub fn header(&self, last: usize, hotkey: &str) -> Header {
+        use Command::*;
+        let n = self.order.len();
+        let total = self.selected_count();
+        let register = (total > 0).then_some(Upload);
+        match &self.phase {
+            Phase::Card(card) => match card {
+                Card::Account => {
+                    Header::new("V-Archive 계정을 연결해 주세요", "account.txt 파일을 고르면 성과를 올릴 수 있어요", Some(File))
+                }
+                Card::Loading if self.records == Records::Failed => {
+                    Header::new("기록을 불러오지 못했어요", "다시 받은 뒤 읽기를 시작할 수 있어요", Some(Refresh))
+                }
+                Card::Loading => Header::new("기록을 불러오고 있어요", "다 받으면 읽기를 시작해요", None),
+                Card::Resolution => Header::new("해상도를 높여 주세요", "1280×720 이상에서 기록을 읽을 수 있어요", None),
+                Card::Start => {
+                    let prev = if last == 0 { String::new() } else { format!("지난번 {last}곡 · ") };
+                    Header::new("기록을 읽어올게요", format!("{prev}읽는 동안 잠시 손을 쉬어 주세요"), Some(Start))
+                }
+                Card::Resume => Header::new(format!("{n}곡까지 읽었어요"), "이어서 읽을 수 있어요", Some(Resume)),
+            },
+            Phase::Reading => {
+                let title = match self.position {
+                    Some(Position::Resume) => "이어 읽을 곡을 찾고 있어요".into(),
+                    Some(Position::Burst) => "ALL 찾는 중".into(),
+                    Some(Position::All(n)) if n > 0 => format!("ALL 찾는 중 {n}회"),
+                    _ => {
+                        let n = self.read_count();
+                        let count = if n > last || last == 0 { format!("{n}곡") } else { format!("{n} / {last}") };
+                        format!("기록 읽는 중 {count}")
+                    }
+                };
+                Header::new(title, format!("만지면 혼나요! 멈추려면 {hotkey}"), None)
+            }
+            Phase::Confirm if self.records == Records::Waiting => Header::new("기록을 불러오고 있어요", "", None),
+            Phase::Confirm if self.records == Records::Failed => {
+                Header::new("기록을 불러오지 못했어요", "", Some(Refresh))
+            }
+            Phase::Confirm => match &self.stopped {
+                Some(reason) => Header::new("등록을 멈췄어요", reason, register),
+                None => {
+                    // 못 알아본 곡이 있으면 쓰는 법 안내 대신 그 사실을 알림, 곡 데이터를 받은 뒤 다시 읽으면 들어옴
+                    let unknown = self.scan.unknown_count();
+                    let note = if self.tab == 0 && self.search.found.is_none() && self.view == 0 {
+                        if unknown > 0 { format!("{unknown}곡은 곡 데이터가 없어 뺐어요") } else { "우클릭한 기록은 올리지 않아요".to_owned() }
+                    } else {
+                        let count = self.rows.iter().filter(|r| self.in_tab(r) && self.candidate(r)).count();
+                        format!("{count}개 · 올릴 기록 {total}개")
+                    };
+                    Header::new(format!("{n}곡을 읽었어요"), note, register)
+                }
+            },
+            Phase::Uploading { done, total } => Header::new(format!("기록 등록 중 {done} / {total}"), format!("멈추려면 {hotkey}"), None),
+            Phase::Done { uploaded, skipped } => {
+                let note = if *skipped == 0 {
+                    "V-Archive 성과표에 반영됐어요".into()
+                } else {
+                    format!("{skipped}개는 등록하지 못해 남겨 뒀어요")
+                };
+                Header::new(format!("기록 {uploaded}개를 등록했어요"), note, None)
+            }
+            Phase::Hidden => Header::new("", "", None),
+        }
+    }
+
+    pub(crate) fn card(&mut self, connected: bool, enough: bool, cache: &Cache) {
+        self.phase = if !connected {
+            Phase::Card(Card::Account)
+        } else if !enough {
+            Phase::Card(Card::Resolution)
+        } else if self.resume_confirm {
+            Phase::Confirm
+        } else if self.scan.songs.is_empty() {
+            Phase::Card(Card::Start)
+        } else {
+            Phase::Card(Card::Resume)
+        };
+        // 닫아 둔 사이에 새로고침이 시작되거나 끝났을 수 있음
+        self.records_arrived(cache);
+    }
+
+    pub(crate) fn close(&mut self) {
+        if matches!(self.phase, Phase::Done { .. }) {
+            *self = Self::default();
+            return;
+        }
+        // 안내 카드를 거쳐도 확인하던 목록은 그대로 남김, 탭·찾던 글·보기는 처음으로
+        self.resume_confirm |= self.phase == Phase::Confirm;
+        self.feed = Feed::default();
+        self.phase = Phase::Hidden;
+        self.hover = None;
+        self.editing = None;
+        self.tab = 0;
+        self.view = 0;
+        self.search = Search::default();
+    }
+
+    pub(crate) fn start(&mut self) {
+        if self.can_rescan() {
+            *self = Self::default();
+        }
+        self.phase = Phase::Card(Card::Loading);
+        self.records = Records::Waiting;
+        self.position = self.scan.last.map(|_| Position::Resume);
+        self.feed = Feed::default();
+        self.rows.clear();
+        // 읽는 동안엔 전체 보기, 작은 판은 올릴 줄이 있으면 열려서 보기로 거르면 빈 판이 됨
+        self.tab = 0;
+        self.view = 0;
+        self.search = Search::default();
+        self.hover = None;
+    }
+
+    pub(crate) fn positioned(&mut self, position: Position, cache: &Cache) {
+        if position == Position::Resume {
+            // 실제로 이어 읽을 때만 앞서 읽은 줄을 되살림
+            self.position = None;
+            self.recompare(cache);
+        } else {
+            // 모르는 곡만 있으면 곡별 진행 메시지는 한 번도 오지 않음
+            if position == Position::First {
+                self.scan.start_pass();
+                self.order.clear();
+                self.position = None;
+            } else {
+                self.position = Some(position);
+            }
+            self.feed = Feed::default();
+            self.rows.clear();
+            self.hover = None;
+        }
+    }
+
+    pub(crate) fn queue_read(&mut self, song: SongId, table: Table, cache: &Cache) {
+        let first = self.rows.len();
+        if self.read(song, table, cache) {
+            self.feed.push(first);
+        }
+    }
+
+    fn shown_rows(&self) -> &[Row] {
+        &self.rows[..self.feed.starts.front().copied().unwrap_or(self.rows.len())]
+    }
+
+    pub(crate) fn read(&mut self, song: SongId, table: Table, cache: &Cache) -> bool {
+        self.scan.last = Some(song);
+        let old = self.scan.songs.insert(song, table);
+        if old.is_some() {
+            if old != Some(table) {
+                self.recompare(cache);
+            }
+            return false;
+        }
+        self.order.push(song);
+        if let Ok(plan) = upload::compare_tables([(&song, &table)], cache) {
+            let from = self.rows.len();
+            self.append(plan);
+            self.rows[from..].sort_by_key(Row::chart);
+        }
+        true
+    }
+
+    fn append(&mut self, plan: Plan) {
+        self.rows.extend(plan.entries.into_iter().map(|entry| Row::Score { entry, state: RowState::Pending }));
+        self.rows.extend(plan.review.into_iter().map(Row::Review));
+    }
+
+    /// 옛 사본이 완전하면 읽기와 조회를 같이 시작하고 등록은 조회가 끝난 뒤에만 허용
+    pub(crate) fn records_arrived(&mut self, cache: &Cache) -> bool {
+        let waiting = self.phase == Phase::Card(Card::Loading);
+        // 닉네임과 파일 경로가 같아도 먼저 읽은 기록을 다른 회원에게 넘기면 안 됨
+        if cache.member_changed(self.owner) {
+            let phase = match self.phase {
+                Phase::Reading | Phase::Hidden => Phase::Hidden,
+                Phase::Card(card) if card != Card::Resume => Phase::Card(card),
+                _ => Phase::Card(Card::Start),
+            };
+            *self = Self { phase, ..Self::default() };
+        }
+        if !waiting && !matches!(self.phase, Phase::Reading | Phase::Confirm) {
+            return false;
+        }
+        self.records = if cache.loading {
+            Records::Waiting
+        } else if cache.refreshed() {
+            Records::Ready
+        } else {
+            Records::Failed
+        };
+        if waiting && (self.records == Records::Ready || cache.loading && cache.complete()) {
+            // 갱신을 기다리지 않고 읽을 때도 첫 대조에 쓴 회원번호로 고정
+            self.owner = cache.user_no();
+            self.phase = Phase::Reading;
+            return true;
+        }
+        if self.records == Records::Ready && (self.phase == Phase::Confirm || self.position.is_none()) {
+            if self.phase == Phase::Confirm {
+                self.hover = None;
+            }
+            self.recompare(cache);
+        }
+        false
+    }
+
+    fn compare(&self, cache: &Cache) -> Result<Plan, Problem> {
+        // 등록도 처음 읽은 곡부터 목록 순서대로
+        upload::compare_tables(self.order.iter().filter_map(|id| self.scan.songs.get_key_value(id)), cache)
+    }
+
+    fn recompare(&mut self, cache: &Cache) {
+        let Ok(plan) = self.compare(cache) else { return };
+        let mut old: BTreeMap<_, _> = self.rows.drain(..).map(|row| (row.chart(), row)).collect();
+        self.append(plan);
+        for row in &mut self.rows {
+            let Some(prev) = old.remove(&row.chart()) else { continue };
+            if matches!(prev, Row::Score { state: RowState::Registered, .. }) {
+                *row = prev;
+            } else if let (Row::Score { entry, state }, Row::Score { entry: new, state: next }) = (prev, row) {
+                if state == RowState::Excluded || (entry.rate, entry.max_combo) == (new.rate, new.max_combo) {
+                    *next = state;
+                }
+            }
+        }
+        // 이미 올린 칸은 사본에 들어가 대조에서 빠져도 원래 줄을 남김
+        if self.stopped.is_some() {
+            self.rows.extend(old.into_values().filter(|r| matches!(r, Row::Score { state: RowState::Registered, .. })));
+        }
+        // 확인할 칸과 남긴 등록 줄은 끝에 따로 붙어서 읽은 곡 차례로 다시 세움, 안 그러면 보이던 줄이 바뀜
+        let rank: HashMap<_, _> = self.order.iter().enumerate().map(|(i, &id)| (id, i)).collect();
+        self.rows.sort_by_key(|r| (rank[&r.chart().song], r.chart()));
+        if self.phase == Phase::Reading {
+            // 대기 중인 곡 수는 그대로 두고, 새 사본에서 달라진 줄 번호만 다시 찾음
+            let start = self.order.len() - self.feed.starts.len();
+            for (i, first) in self.feed.starts.iter_mut().enumerate() {
+                *first = self.rows.partition_point(|row| rank[&row.chart().song] < start + i);
+            }
+        }
+        // 값을 고쳐 줄이 빠지면 강조는 따라 사라지는데 상세 판만 남음
+        if self.hover.is_some_and(|chart| !self.shown_rows().iter().any(|r| r.chart() == chart && self.in_tab(r))) {
+            self.hover = None;
+        }
+    }
+
+    pub(crate) fn toggle(&mut self, index: usize) {
+        if self.can_edit() {
+            if let Some(Row::Score { state, .. }) = self.rows.get_mut(index) {
+                *state = match state {
+                    RowState::Registered => return,
+                    RowState::Excluded => RowState::Pending,
+                    _ => RowState::Excluded,
+                };
+            }
+        }
+    }
+
+    pub fn begin_edit(&mut self, chart: Chart, cache: &Cache) {
+        if !self.can_edit_chart(chart) || self.editing.as_ref().is_some_and(|e| e.chart == chart) || !self.save_edit(cache) {
+            return;
+        }
+        let Some(table) = self.scan.songs.get(&chart.song) else { return };
+        let mut editor = Editor::default();
+        let mut max = false;
+        // 검산이 안 된 숫자를 그대로 확정하지 않게 빈 칸으로 시작
+        if let Cell::Verified { score, max_combo } = table[chart.mode.index()][chart.diff.index()] {
+            let rate = score / 100;
+            editor.insert(&format!("{}.{:02}", rate / 100, rate % 100));
+            editor.select_all();
+            max = max_combo;
+        }
+        self.editing = Some(CellEdit { chart, editor, max_combo: max });
+    }
+
+    pub fn toggle_max(&mut self, chart: Chart, cache: &Cache) {
+        let active = self.editing.as_ref().is_some_and(|e| e.chart == chart);
+        self.begin_edit(chart, cache);
+        if let Some(edit) = self.editing.as_mut().filter(|e| e.chart == chart) {
+            edit.max_combo = !edit.max_combo;
+            if !active && !edit.editor.text().is_empty() {
+                self.save_edit(cache);
+            }
+        }
+    }
+
+    pub fn cancel_edit(&mut self) {
+        self.editing = None;
+    }
+
+    pub fn save_edit(&mut self, cache: &Cache) -> bool {
+        let Some(edit) = &self.editing else { return true };
+        if !self.can_edit() {
+            return false;
+        }
+        let Some(mut value) = edit.value() else { return false };
+        let chart = edit.chart;
+        let table = self.scan.songs.get_mut(&chart.song).unwrap();
+        let cell = &mut table[chart.mode.index()][chart.diff.index()];
+        // 배지만 고쳤을 때는 읽어 둔 원점수의 끝 두 자리도 보존
+        if let (Cell::Verified { score: old, .. }, Cell::Verified { score, .. }) = (*cell, &mut value) {
+            if old / 100 == *score / 100 {
+                *score = old;
+            }
+        }
+        // 확인이 필요한 칸은 처음부터 빈 입력이라 열었다 닫은 것만으로 빠지면 안 됨
+        if matches!((*cell, value), (Cell::Review { .. }, Cell::Empty)) {
+            self.editing = None;
+            return true;
+        }
+        *cell = value;
+        self.editing = None;
+        self.recompare(cache);
+        true
+    }
+
+    pub(crate) fn begin_upload(&mut self, cache: &Cache) -> Result<Plan, Problem> {
+        if !self.can_edit() || !cache.refreshed() {
+            return Err(Problem::Refresh);
+        }
+        if self.owner != cache.user_no() {
+            return Err(Problem::AccountMismatch);
+        }
+        let selected: BTreeSet<_> = self.rows.iter().filter(|r| self.candidate(r)).map(Row::chart).collect();
+        let mut plan = self.compare(cache)?;
+        plan.retain(|chart| selected.contains(&chart));
+        for row in &mut self.rows {
+            if let Row::Score { state: state @ RowState::Failed(_), .. } = row {
+                *state = RowState::Pending;
+            }
+        }
+        // 목록이 보내는 줄을 따라 내려가서 다 보이게 탭·찾던 글·보기를 풂
+        self.tab = 0;
+        self.search = Search::default();
+        self.view = 0;
+        self.hover = None;
+        self.stopped = None;
+        self.sending = plan.entries().first().map(|entry| entry.chart);
+        self.phase = Phase::Uploading { done: 0, total: plan.entries().len() };
+        Ok(plan)
+    }
+
+    fn set_result(&mut self, chart: Chart, result: RowState) {
+        if let Some(Row::Score { state, .. }) = self.rows.iter_mut().find(|r| r.chart() == chart) {
+            *state = result;
+        }
+    }
+
+    pub(crate) fn sent(&mut self, done: usize, total: usize, progress: Progress) {
+        self.phase = Phase::Uploading { done, total };
+        self.sending = progress.next;
+        let result = match progress.skipped {
+            None => RowState::Registered,
+            Some(201) => RowState::Failed("V-Archive에 아직 없는 곡".into()),
+            Some(202) => RowState::Failed("같은 제목의 곡을 구분하지 못했어요".into()),
+            Some(211) => RowState::Failed("없는 패턴".into()),
+            Some(_) => RowState::Failed("등록 실패".into()),
+        };
+        self.set_result(progress.chart, result);
+    }
+
+    pub(crate) fn stop_upload(&mut self, reason: String) {
+        self.sending = None;
+        self.stopped = Some(reason);
+        self.phase = Phase::Confirm;
+    }
+
+    pub(crate) fn finish_upload(&mut self, report: &upload::Report) {
+        let current = self.sending.take();
+        if let Some(problem) = &report.stopped {
+            let message = reason(problem);
+            if let Some(chart) = current.filter(|_| *problem != Problem::Cancelled) {
+                self.set_result(chart, RowState::Failed(message.clone()));
+            }
+            self.stop_upload(message);
+        } else {
+            let uploaded = self.rows.iter().filter(|r| matches!(r, Row::Score { state: RowState::Registered, .. })).count();
+            self.phase = Phase::Done { uploaded, skipped: report.skipped.len() };
+        }
+    }
+}
+
+pub(crate) fn reason(problem: &Problem) -> String {
+    match problem {
+        Problem::AccountMismatch => "연결한 계정과 기록의 회원번호가 달라요".into(),
+        Problem::MissingMode(_) | Problem::Refresh => "기록을 불러오지 못했어요".into(),
+        Problem::MissingSong(_) => "곡 목록에서 곡을 찾지 못했어요".into(),
+        Problem::Cancelled => "남은 기록은 다시 올릴 수 있어요".into(),
+        Problem::Response(status) => format!("서버 응답을 확인해 주세요 ({status})"),
+        Problem::Network(_) => "연결을 확인해 주세요".into(),
+    }
+}
+
+// ---------------------------------------------------------------- 그리기
+
+/// 움직임 값, 기조를 바꿀 땐 여기만 고침
+mod motion {
+    use crate::anim::{Ease, Spring};
+    use crate::popup::{QUICK_SECS, SEL_SPRING};
+
+    /// 읽기와 등록 중 목표가 계속 멀어져도 되튀지 않게 임계 감쇠
+    pub const SCROLL: (f32, f32) = (121.0, 22.0);
+    /// 새 줄·상세 판·머리 줄 버튼·게임 글자 줄이 또렷해지는 시간과 곡선
+    pub const FADE_IN: (f32, Ease) = (QUICK_SECS, Ease::OUT);
+    /// 강조 칸과 상세 판이 다른 줄로 옮겨 감
+    pub const FOLLOW: Spring = SEL_SPRING;
+    /// 상세 판이 나타날 때 시작 배율, 목록과 닿는 쪽이 제자리인 채로 커짐
+    pub const DETAIL_FROM: f32 = 0.94;
+    /// 사라질 땐 이 시간에 이 배율로 줄며 흐려짐
+    pub const DETAIL_OUT: (f32, f32) = (0.12, 0.99);
+    /// 등록 빛 마지막 바퀴는 이 위상부터 끝까지 옅어짐
+    pub const SWEEP_FADE: f32 = 0.7;
+}
+
+const PREVIEW_ROWS: usize = 3;
+/// 가운데 창이 기록하는 판 차례: 바, 줄 목록 판, 상세 판
+const DETAIL_PLATE: usize = 2;
+/// 세 줄 판은 지나간 줄이 있으면 맨 윗줄이 절반쯤 흐려져 줄이 흘러가는 창처럼 보임
+const PREVIEW_FADE: f32 = 28.0;
+const CONFIRM_ROWS: usize = 7;
+const TABS: [&str; 5] = ["전체", "4B", "5B", "6B", "8B"];
+/// 바 오른쪽 보기 전환: 전체, 첫 기록만, 오른 기록만
+const VIEWS: [&str; 3] = ["전체", "신규", "갱신"];
+const SELECT_ALL: &str = "전체 선택";
+const EXCLUDE_ALL: &str = "전체 해제";
+/// 상세 판 표: 라벨 열 32에 칸 96 x 4, 칸 높이·모서리·사이는 키워드 칩과 같음
+const LABEL_W: f32 = 32.0;
+const CELL_W: f32 = 96.0;
+/// 표는 첫 줄 띠 아래 8부터, 머리 행 16과 칸 사이 8
+const GRID_TOP: f32 = lay::PAD * 2.0 + lay::ROW_H;
+const HEAD_ROW_H: f32 = 16.0;
+const HEAD_GAP: f32 = 8.0;
+/// 칸 안 배지, 칸 오른쪽·위·아래 6
+const CELL_BADGE: f32 = 16.0;
+const DETAIL_W: f32 = lay::INSET * 2.0 + LABEL_W + (CELL_W + lay::CHIP_GAP) * 4.0;
+const DETAIL_H: f32 = GRID_TOP + HEAD_ROW_H + HEAD_GAP + lay::CHIP_H * 4.0 + lay::CHIP_GAP * 3.0 + lay::INSET;
+/// 값을 고치는 동안 표 아래에 한 줄 더 붙는 게임 글자 줄, 표의 다섯째 줄 자리
+const INK_ROW: usize = 4;
+const EMPTY_TEXT: &str = "아직 기록이 없어요";
+/// 보기마다 줄이 없을 때 목록 자리 문구
+const VIEW_EMPTY: [&str; 3] = [EMPTY_TEXT, "첫 기록이 없어요", "오른 기록이 없어요"];
+const NO_MATCH: &str = "찾는 곡이 없어요";
+const SEARCH_HINT: &str = "곡 제목으로 찾기";
+/// 설정 시트 (시트 위 기준 DIP): 검색창 설정 시트의 리듬 그대로
+/// 계정 제목은 첫 라벨 자리 52, 버튼은 제목 +2 (두 줄 묶음의 가운데), 설명은 제목 +20, 맨 아래 버튼 아래 16 (= 오른쪽 여백)
+const SET_ACCOUNT: f32 = 52.0;
+const SETTINGS_H: f32 = SET_ACCOUNT + 2.0 + lay::BUTTON_H + 16.0;
+
+/// 곡 id마다 (제목, 작곡가)
+type Names = HashMap<SongId, (String, String)>;
+
+/// 줄 하나에 그릴 것, 모델에서 빠진 줄도 접히는 동안 마지막 모습 그대로
+struct RowLook {
+    song: SongId,
+    title: String,
+    sub: String,
+    /// `sub` 끝에서 제목 색으로 그릴 바이트, 새 레이트
+    lit: usize,
+    chart: String,
+    gain: String,
+    badge: Option<Badge>,
+    dim: bool,
+}
+
+impl RowLook {
+    fn new(row: &Row, names: &Names) -> Self {
+        let chart = row.chart();
+        let lit = match row {
+            Row::Score { entry, .. } => entry.record().rate_text().len(),
+            Row::Review(_) => 0,
+        };
+        Self {
+            song: chart.song,
+            title: names.get(&chart.song).map_or_else(String::new, |n| n.0.clone()),
+            sub: row.rate_text(),
+            lit,
+            chart: format!("{} · {}", chart.mode.label(), chart.diff.label()),
+            gain: row.gain(),
+            badge: row.badge(),
+            dim: matches!(row, Row::Review(_) | Row::Score { state: RowState::Excluded, .. }),
+        }
+    }
+}
+
+struct Item {
+    row: Row,
+    look: RowLook,
+    /// 가운데 끼는 줄만 틈을 벌림
+    grow: Spring,
+    fade: Tween,
+    /// 0 올림 .. 1 뺌
+    dim: Tween,
+    /// 목록에서 빠지는 중
+    fold: Option<RowFold>,
+    /// 서버 결과는 왔지만 빛이 아직 안 지나가 예전 모습으로 그리는 줄의 새 모습
+    next: Option<RowLook>,
+}
+
+impl Item {
+    fn new(row: &Row, names: &Names, enter: bool) -> Self {
+        let look = RowLook::new(row, names);
+        let mut grow = Spring::new(1.0, popup::PANEL_SPRING.0, popup::PANEL_SPRING.1);
+        let mut fade = Tween::new(1.0);
+        if enter {
+            grow.snap(0.0);
+            grow.target = 1.0;
+            fade.snap(0.0);
+            fade.go(1.0, motion::FADE_IN.0, motion::FADE_IN.1);
+        }
+        let dim = Tween::new(look.dim as u8 as f32);
+        Self { row: row.clone(), look, grow, fade, dim, fold: None, next: None }
+    }
+
+    fn reveal(&mut self) {
+        if let Some(look) = self.next.take() {
+            self.look = look;
+        }
+    }
+
+    fn height(&self) -> f32 {
+        self.grow.value.max(0.0) * self.fold.map_or(1.0, RowFold::height)
+    }
+
+    /// 들어오며 또렷해지고 빠지며 흐려짐, 뺀 줄은 고를 수 없는 줄 글자만큼
+    fn alpha(&self) -> f32 {
+        let dim = 1.0 - (1.0 - DISABLED.a) * self.dim.value();
+        self.fade.value() * self.fold.map_or(1.0, |f| f.alpha) * dim
+    }
+}
+
+struct Band {
+    index: usize,
+    y: f32,
+    top: f32,
+    bottom: f32,
+}
+
+struct List {
+    items: Vec<Item>,
+    reading: bool,
+    /// 실제 줄에서 강조까지의 거리, 스크롤이 밀어낸 거리는 빼고 따라감
+    hl: Option<Spring>,
+    /// 마우스가 올라간 줄은 스크롤 중에도 같은 칸을 따라감
+    hovered: Option<Chart>,
+    /// 목표만 줄 높이의 배수
+    scroll: Spring,
+    wheel: i32,
+}
+
+impl List {
+    fn new() -> Self {
+        let scroll = Spring::new(0.0, popup::SCROLL_SPRING.0, popup::SCROLL_SPRING.1);
+        Self {
+            items: Vec::new(),
+            reading: false,
+            hl: None,
+            hovered: None,
+            scroll,
+            wheel: 0,
+        }
+    }
+
+    /// 읽을 때는 제 높이로 붙이고 확인 중에만 가운데 틈을 벌림
+    /// 빠지는 줄은 옛 자리에 두고 남은 줄은 모델 차례대로, `hold`면 등록 결과는 빛이 지나갈 때까지 예전 모습
+    fn sync(&mut self, model: &Model, names: &Names, enter: bool, row_h: f32, page: usize, hold: bool) {
+        let reading = model.phase == Phase::Reading;
+        if reading && model.position.is_some() {
+            // 처음부터 다시 훑을 때 지난 목록을 거꾸로 스크롤하지 않음
+            if !self.items.is_empty() {
+                *self = Self::new();
+            }
+            return;
+        }
+        let mut snap_end = !enter || !self.reading;
+        self.reading = reading;
+        let prev_hl = self.hl_top(row_h);
+        let first = (self.scroll.target / row_h).round() as usize;
+        let anchor = if first > 0 && model.phase == Phase::Confirm && model.sending.is_none() {
+            self.items.iter().filter(|it| it.fold.is_none()).nth(first).map(|it| it.row.chart())
+        } else {
+            None
+        };
+        let rows: Vec<_> = model.shown_rows().iter().filter(|r| model.in_tab(r)).collect();
+        let present: BTreeSet<Chart> = rows.iter().map(|r| r.chart()).collect();
+        // 새 사본에서 화면 위쪽 줄이 빠지거나 생겨도 보이던 첫 곡의 자리는 유지
+        if reading && !self.items.is_empty() {
+            let top = self.scroll.value / row_h;
+            let mut visible = self.items.iter().enumerate().take(top.ceil() as usize + page).skip(top as usize);
+            if let Some((i, it)) = visible.find(|(_, it)| present.contains(&it.row.chart())) {
+                if rows.get(i).map(|r| r.chart()) != Some(it.row.chart()) {
+                    let new = rows.iter().position(|r| r.chart() == it.row.chart()).unwrap();
+                    self.scroll.value = (self.scroll.value + (new as f32 - i as f32) * row_h).max(0.0);
+                }
+            } else {
+                snap_end = true;
+            }
+        }
+        for it in &mut self.items {
+            if !hold {
+                it.reveal();
+            }
+            if it.fold.is_none() && !present.contains(&it.row.chart()) {
+                it.fold = Some(RowFold::new());
+            }
+        }
+        if !enter || reading {
+            self.items.retain(|it| it.fold.is_none());
+        }
+        let mut old: Vec<Option<Item>> = std::mem::take(&mut self.items).into_iter().map(Some).collect();
+        let live: BTreeMap<Chart, usize> =
+            old.iter().enumerate().filter_map(|(i, it)| it.as_ref().filter(|it| it.fold.is_none()).map(|it| (it.row.chart(), i))).collect();
+        let mut i = 0;
+        for &row in &rows {
+            let kept = live.get(&row.chart()).and_then(|&k| {
+                while i < k {
+                    if old[i].as_ref().is_some_and(|it| it.fold.is_some()) {
+                        self.items.extend(old[i].take());
+                    }
+                    i += 1;
+                }
+                old[k].take()
+            });
+            self.items.push(match kept {
+                Some(it) if it.row == *row => it,
+                Some(mut it) => {
+                    let look = RowLook::new(row, names);
+                    if it.look.dim != look.dim {
+                        it.dim.go(look.dim as u8 as f32, popup::QUICK_SECS, popup::QUICK_EASE);
+                    }
+                    let result = matches!(row, Row::Score { state: RowState::Registered | RowState::Failed(_), .. });
+                    if hold && result {
+                        it.next = Some(look);
+                    } else {
+                        it.look = look;
+                        it.next = None;
+                    }
+                    it.row = row.clone();
+                    it
+                }
+                None => Item::new(row, names, enter && !reading),
+            });
+        }
+        self.items.extend(old.into_iter().flatten().filter(|it| it.fold.is_some()));
+
+        if self.hovered != model.hover {
+            self.hovered = model.hover;
+            self.hl = self.hover_top(row_h).map(|y| {
+                let mut s = self.hl.unwrap_or(motion::FOLLOW);
+                s.value = prev_hl.map_or(0.0, |old| old - y);
+                s
+            });
+        }
+
+        if model.busy() {
+            self.wheel = 0;
+        }
+        let end = self.scroll_max(row_h, page);
+        if reading {
+            // 다음 곡이 오기 전에 멎었으면 휠처럼, 계속 밀리면 등록처럼 따라감
+            if self.scroll.target != end {
+                self.scroll.tune(if self.scroll.settled() { popup::SCROLL_SPRING } else { motion::SCROLL });
+            }
+            if snap_end {
+                // 이어 읽기나 새 사본에서 보이던 줄이 하나도 안 남으면 앞줄을 훑지 않음
+                self.scroll.snap(end);
+            } else {
+                self.scroll.target = end;
+            }
+        } else if let Some(chart) = model.sending {
+            if let Some(i) = model.rows.iter().position(|row| row.chart() == chart) {
+                // 보내는 줄 밑에 세 줄을 남김
+                let target = i.saturating_sub(page.saturating_sub(4)) as f32 * row_h;
+                self.scroll_to(target.min(end), motion::SCROLL);
+            }
+        } else if let Some(i) = anchor.and_then(|c| rows.iter().position(|r| r.chart() == c)) {
+            // 보이는 자리 위에서 열린 틈만큼 같은 스프링으로 밀어 줌
+            if i != first {
+                self.scroll.tune(popup::PANEL_SPRING);
+                self.scroll.target = i as f32 * row_h;
+            }
+        }
+        self.scroll.target = self.scroll.target.min(end);
+    }
+
+    fn step(&mut self, dt: f32) {
+        for it in &mut self.items {
+            if !it.grow.settled_to(1e-3) {
+                it.grow.step(dt);
+                if it.grow.settled_to(1e-3) {
+                    it.grow.snap(1.0);
+                }
+            }
+            if let Some(fold) = &mut it.fold {
+                fold.step(dt);
+            }
+        }
+        self.items.retain(|it| !it.fold.is_some_and(RowFold::done));
+        if let Some(hl) = &mut self.hl {
+            hl.step(dt);
+            if hl.settled() {
+                hl.snap(hl.target);
+            }
+        }
+        self.scroll.step(dt);
+        if self.scroll.settled() {
+            self.scroll.snap(self.scroll.target);
+        }
+    }
+
+    fn moving(&self) -> bool {
+        self.hl.is_some_and(|s| !s.settled())
+            || !self.scroll.settled()
+            || self.items.iter().any(|it| !it.grow.settled_to(1e-3) || !it.fade.done() || !it.dim.done() || it.fold.is_some())
+    }
+
+    /// 남는 줄 수
+    fn rows(&self) -> usize {
+        self.items.iter().filter(|it| it.fold.is_none()).count()
+    }
+
+    /// 그리는 자리와 가려지지 않은 범위, 마우스 판정도 같은 띠를 씀
+    fn bands(&self, top: f32, row_h: f32) -> impl Iterator<Item = Band> + '_ {
+        let mut y = top;
+        self.items.iter().enumerate().map(move |(index, it)| {
+            let h = row_h * it.height();
+            let line = y + (it.grow.value - 1.0) * row_h;
+            let band = Band { index, y: line, top: y, bottom: y + h };
+            y += h;
+            band
+        })
+    }
+
+    fn hover_top(&self, row_h: f32) -> Option<f32> {
+        let chart = self.hovered?;
+        self.bands(0.0, row_h).find_map(|b| {
+            let it = &self.items[b.index];
+            (it.row.chart() == chart && it.fold.is_none()).then_some(b.y)
+        })
+    }
+
+    fn hl_top(&self, row_h: f32) -> Option<f32> {
+        Some(self.hover_top(row_h)? + self.hl?.value)
+    }
+
+    fn scroll_to(&mut self, target: f32, spring: (f32, f32)) {
+        self.scroll.tune(spring);
+        self.scroll.target = target;
+    }
+
+    /// 휠 한 칸에 한 줄, 정밀 휠은 모아서
+    fn wheel(&mut self, model: &Model, delta: i32, row_h: f32, page: usize) -> bool {
+        if model.busy() {
+            return false;
+        }
+        let rows = popup::wheel_steps(&mut self.wheel, delta);
+        if rows == 0 {
+            return false;
+        }
+        let from = self.scroll.target;
+        let target = (from - rows as f32 * row_h).clamp(0.0, self.scroll_max(row_h, page));
+        self.scroll_to(target, popup::SCROLL_SPRING);
+        true
+    }
+
+    /// 한 번에 `page`줄이 보일 때 가장 많이 올린 자리
+    fn scroll_max(&self, row_h: f32, page: usize) -> f32 {
+        self.rows().saturating_sub(page) as f32 * row_h
+    }
+}
+
+/// 상세 판: 마우스가 올라간 줄의 곡 표, 사라지는 동안엔 마지막 곡 그대로
+/// 값을 고치는 동안 그 칸의 게임 글자가 있으면 표 아래에 한 줄이 붙고 판이 그만큼 늘어남
+struct Detail {
+    /// 칸, 표, 제목, 작곡가
+    shown: Option<(Chart, Table, String, String)>,
+    drawn_song: Option<SongId>,
+    alpha: Tween,
+    scale: Tween,
+    /// 판 위쪽 (창 px), 강조 칸이 없어진 뒤엔 마지막 자리
+    top: f32,
+    /// 판 높이 (창 px)
+    h: Spring,
+    /// 게임 글자 (가져온 차례, 그림), 줄이 접히는 동안엔 마지막 그림 그대로
+    ink: Option<(u32, CellInk)>,
+    /// 게임 글자를 가져온 고치는 칸, 칸이 바뀔 때만 다시 풂
+    ink_for: Option<Chart>,
+    ink_alpha: Tween,
+}
+
+impl Detail {
+    fn new(s: f32) -> Self {
+        Self {
+            shown: None,
+            drawn_song: None,
+            alpha: Tween::new(0.0),
+            scale: Tween::new(motion::DETAIL_FROM),
+            top: 0.0,
+            h: Spring::new(detail_h(s, false), popup::PANEL_SPRING.0, popup::PANEL_SPRING.1),
+            ink: None,
+            ink_for: None,
+            ink_alpha: Tween::new(0.0),
+        }
+    }
+
+    fn sync(&mut self, model: &Model, names: &Names, s: f32) {
+        match model.detail() {
+            Some((chart, table)) => {
+                if self.alpha.target() < 1.0 {
+                    if self.alpha.value() <= 0.0 {
+                        self.scale.snap(motion::DETAIL_FROM);
+                    }
+                    let (secs, ease) = motion::FADE_IN;
+                    self.alpha.go(1.0, secs, ease);
+                    self.scale.go(1.0, secs, ease);
+                }
+                let (title, composer) = names.get(&chart.song).cloned().unwrap_or_default();
+                self.shown = Some((chart, *table, title, composer));
+            }
+            None if self.alpha.target() > 0.0 => {
+                let (secs, to) = motion::DETAIL_OUT;
+                self.alpha.go(0.0, secs, Ease::OUT);
+                self.scale.go(to, secs, Ease::OUT);
+            }
+            None => {}
+        }
+        let editing = model.editing.as_ref().map(|e| e.chart);
+        if editing != self.ink_for {
+            self.ink_for = editing;
+            let ink = editing.and_then(|chart| model.ink(chart));
+            let (secs, ease) = motion::FADE_IN;
+            self.ink_alpha.go(ink.is_some() as u8 as f32, secs, ease);
+            self.h.target = detail_h(s, ink.is_some());
+            // 다른 칸으로 옮겨도 줄이 있으면 그림만 바로 바뀜
+            if let Some(ink) = ink {
+                let next = self.ink.as_ref().map_or(0, |(n, _)| n + 1);
+                self.ink = Some((next, ink));
+            }
+        }
+    }
+
+    fn plate(&self, r: D2D_RECT_F, radius: f32) -> Plate {
+        let (k, cy) = (self.scale.value(), (r.top + r.bottom) / 2.0);
+        let xf = Matrix3x2 { M11: k, M12: 0.0, M21: 0.0, M22: k, M31: r.left * (1.0 - k), M32: cy * (1.0 - k) };
+        Plate { rect: r, radius, xf, alpha: self.alpha.value() }
+    }
+
+    fn cell_at(&self, plate: &Plate, s: f32, at: (f32, f32), editing: Option<Chart>, badges: bool) -> Option<Command> {
+        let (shown, table, ..) = self.shown.as_ref()?;
+        // 다음 프레임을 기다리는 사이에 다른 곡으로 호버가 옮겨 갔을 수 있음
+        if self.drawn_song != Some(shown.song) {
+            return None;
+        }
+        // 다음 프레임까지 배율이 달라져도 마지막으로 그린 판 기준
+        let xf = plate.xf;
+        let at = ((at.0 - xf.M31) / xf.M11, (at.1 - xf.M32) / xf.M22);
+        let spot = (s * CELL_BADGE).round() + (s * (lay::CHIP_H - CELL_BADGE) / 2.0).round();
+        for mode in Mode::ALL {
+            for diff in Diff::ALL {
+                let c = cell_rect(plate.rect, s, mode.index(), diff.index());
+                if inside(&c, at) {
+                    let chart = Chart { song: shown.song, mode, diff };
+                    let max = cell_badge(table[mode.index()][diff.index()]) == Some(Badge::MaxCombo);
+                    let toggle = badges && (max || editing == Some(chart)) && at.0 >= c.right - spot;
+                    return Some(if toggle { Command::ToggleMax(chart) } else { Command::Edit(chart) });
+                }
+            }
+        }
+        None
+    }
+
+    fn moving(&self) -> bool {
+        !self.alpha.done() || !self.scale.done() || !self.ink_alpha.done() || !self.h.settled_to(popup::PANEL_REST)
+    }
+}
+
+/// 상세 판 높이, 게임 글자 줄이 있으면 표 다섯째 줄 자리만큼 더
+fn detail_h(s: f32, ink: bool) -> f32 {
+    (DETAIL_H * s).round() + if ink { ink_row(s) } else { 0.0 }
+}
+
+/// 게임 글자 줄 하나 (칸 높이와 칸 사이), 가운데 창은 아래에 이만큼 더 잡아 둠
+fn ink_row(s: f32) -> f32 {
+    let px = |v: f32| (v * s).round();
+    px(lay::CHIP_H) + px(lay::CHIP_GAP)
+}
+
+/// 다시 읽기·전체 해제·등록 버튼은 함께 나타나고, 등록 개수가 바뀌면 등록 버튼 폭만 따라감
+struct HeadButton {
+    cmd: Option<Command>,
+    label: String,
+    w: Spring,
+    bulk_w: f32,
+    /// 전체 선택 (참)·해제 버튼, 할 게 없으면 None
+    bulk: Option<bool>,
+    alpha: Tween,
+}
+
+impl HeadButton {
+    fn new() -> Self {
+        Self { cmd: None, bulk: None, bulk_w: 0.0, label: String::new(), w: Spring::new(0.0, popup::PANEL_SPRING.0, popup::PANEL_SPRING.1), alpha: Tween::new(0.0) }
+    }
+
+    fn sync(&mut self, model: &Model, header: &Header, snap: bool, measure: impl Fn(&str) -> f32) {
+        let visible = model.can_rescan();
+        if visible {
+            self.bulk = model.bulk_select();
+            if self.bulk_w == 0.0 {
+                self.bulk_w = measure(SELECT_ALL).max(measure(EXCLUDE_ALL));
+            }
+            self.cmd = header.primary;
+            self.label = match self.cmd {
+                Some(Command::Refresh) => Command::Refresh.label().to_owned(),
+                _ => format!("{}개 등록", model.selected_count()),
+            };
+            let w = measure(&self.label);
+            if snap || self.alpha.target() == 0.0 && self.alpha.value() <= 0.0 {
+                self.w.snap(w);
+            }
+            self.w.target = w;
+        }
+        let target = if visible { 1.0 } else if matches!(model.phase, Phase::Uploading { .. }) { DISABLED.a } else { 0.0 };
+        if snap {
+            self.alpha.snap(target);
+        } else {
+            self.alpha.go(target, motion::FADE_IN.0, motion::FADE_IN.1);
+        }
+    }
+
+    fn step(&mut self, dt: f32) {
+        self.w.step(dt);
+        if self.w.settled() {
+            self.w.snap(self.w.target);
+        }
+    }
+
+    fn moving(&self) -> bool {
+        !self.alpha.done() || !self.w.settled()
+    }
+}
+
+/// 그래픽 장치에 딸린 것, 장치를 잃거나 배율·창 크기가 바뀌면 다 버리고 새로 만듦
+struct Res {
+    gfx: Gfx,
+    fonts: Fonts,
+    shadow: gfx::Shadow,
+    row_badges: Option<Badges>,
+    cell_badges: Option<Badges>,
+    jackets: HashMap<SongId, Option<ID2D1Bitmap1>>,
+    /// 등록 빛과 만든 판 크기 (px), 처음 켤 때 만들고 판 크기가 바뀌면 새로
+    sweep: Option<(Beam, (f32, f32))>,
+    /// 바를 도는 빛과 시작 카드 가장자리 빛
+    card_beams: Option<(Beam, Beam)>,
+    /// 상세 판 게임 글자 그림 (가져온 차례, 점수·레이트·콤보), 내용 없는 조각은 None
+    ink: Option<(u32, [Option<ID2D1Bitmap1>; 3])>,
+    size: (i32, i32),
+    scale: f32,
+}
+
+impl Res {
+    fn new(hwnd: HWND, size: (i32, i32), scale: f32) -> WinResult<Self> {
+        let fps = gfx::TOAST_MAX_FPS;
+        let gfx = Gfx::new(hwnd, size.0 as u32, size.1 as u32, fps)?;
+        let fonts = Fonts::new(&gfx, scale)?;
+        let shadow = gfx::Shadow::new(&gfx, scale)?;
+        let row_badges = popup::badge_bitmaps(&gfx, lay::BADGE, scale);
+        let cell_badges = popup::badge_bitmaps(&gfx, CELL_BADGE, scale);
+        Ok(Self { gfx, fonts, shadow, row_badges, cell_badges, jackets: HashMap::new(), sweep: None, card_beams: None, ink: None, size, scale })
+    }
+
+    fn paint(&self) -> Paint<'_> {
+        Paint { g: &self.gfx, f: &self.fonts, s: self.scale }
+    }
+
+    fn jacket(&self, song: SongId) -> Option<&ID2D1Bitmap1> {
+        self.jackets.get(&song).and_then(Option::as_ref)
+    }
+}
+
+/// 그릴 글, 모델이 바뀔 때 맞춰 둠 (움직이는 프레임은 모델 없이 그림)
+#[derive(Default)]
+struct Texts {
+    title: String,
+    note: String,
+    nickname: String,
+    /// 설정 계정 줄 설명: 닉네임과 연결한 파일, 없거나 파일이 사라졌으면 그 안내
+    account: String,
+    /// 고른 계정 파일이 있음 (참이면 그 자리에 파일도 있음)
+    linked: Option<bool>,
+    /// 설정 머리 줄 오른쪽: 마지막으로 등록한 때
+    uploaded: String,
+    /// 카드 버튼
+    button: Option<Command>,
+    /// 보이는 줄이 없을 때 목록 자리 문구
+    empty: &'static str,
+}
+
+/// 설정 시트 자리 (창 px): 클릭 영역과 각 글줄의 위쪽, 그리기와 누르기 판정이 같이 씀
+struct SettingsLayout {
+    /// 왼쪽 16 정렬선
+    left: f32,
+    title: f32,
+    account_title: f32,
+    /// 계정 줄 오른쪽 버튼과 그 왼쪽 버튼 (연결 해제)
+    account: D2D_RECT_F,
+    disconnect: D2D_RECT_F,
+    account_note: f32,
+}
+
+/// 등록 빛 한 차례: 켠 때, 지난 프레임의 바퀴 수 (소수), 다 보여서 옅어지며 끝낼 바퀴
+struct Sweep {
+    at: Instant,
+    seen: f32,
+    last: Option<f32>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Kind {
+    /// 검색창 자리의 바와 시작 카드
+    Card,
+    Preview,
+    /// 검색창 자리의 곡 찾기 바와 그 아래 확인 판, 판 오른쪽에 상세 판
+    Panel,
+}
+
+pub(crate) struct Window {
+    pub hwnd: HWND,
+    pub model: Model,
+    pub enough: bool,
+    res: Option<Res>,
+    scale: f32,
+    size: (i32, i32),
+    kind: Kind,
+    page: usize,
+    /// 창이 보임, 나가는 중에도 참
+    shown: bool,
+    closing: bool,
+    /// 지금 카드에 가장자리 빛을 켬, 닫히는 동안에도 마지막 값 그대로
+    card_lit: bool,
+    open: Spring,
+    opened_at: Instant,
+    close: Tween,
+    /// 바 아래 판 (작은 판이면 판 하나) 높이 px, 줄 수를 따라 늘고 줆
+    card_h: Spring,
+    /// 바 아래 판이 보이는 정도, 검색창 시트처럼 창과 같이 한 번에 뜨며 나타남
+    card_shown: Tween,
+    list: List,
+    tabs: popup::SegThumb,
+    contents: popup::Crossfade,
+    detail: Detail,
+    head: BadgeMotion,
+    tab_alpha: Tween,
+    button: HeadButton,
+    texts: Texts,
+    /// 열 때 만듦, 창이 떠 있는 동안엔 곡 목록 교체를 미룸
+    names: Names,
+    jacket_dir: PathBuf,
+    glass: bool,
+    /// 마우스가 올라간 버튼
+    lit: Option<Command>,
+    mouse: Option<(f32, f32)>,
+    tracking: bool,
+    /// 모델과 상관없이 다시 그릴 것 (버튼 호버, 휠)
+    dirty: bool,
+    moving: bool,
+    last: Instant,
+    /// 마지막으로 그린 판과 내용, 나가는 동안 그대로 씀
+    drawn: Vec<(Plate, ID2D1Image)>,
+    sweep: Option<Sweep>,
+    /// 고치는 칸과 캐럿 깜빡임을 다시 시작한 때
+    editing: Option<Chart>,
+    caret_t0: Instant,
+    /// 바 입력 칸에 글을 칠 수 있었음, 못 쓰게 되는 순간 조합 중이던 글자를 버림
+    typing: bool,
+    /// 바 입력 칸 글을 가로로 민 거리, 그릴 때 정함
+    text_scroll: std::cell::Cell<f32>,
+    /// 목록을 만든 검색어, 바뀌면 목록을 새로 만듦
+    searched: String,
+    /// 가운데 창 머리 줄에 마지막으로 보인 배지, 다시 열 때 이미 본 결과면 움직임 없이
+    head_seen: toast::Badge,
+    /// 작은 판 아래 흐림이 들어오는 줄을 따라 넓어진 정도 0 .. 1
+    entering: Spring,
+    /// 목록을 만든 보기, 바뀌면 목록을 새로 만듦
+    viewed: usize,
+    /// 바 오른쪽 톱니 버튼, 누를 때의 보기는 설정이 열림
+    beads: popup::Beads<1, bool>,
+    /// 커서가 버튼을 드러내는 영역에 있음
+    in_zone: bool,
+    /// 바 입력 칸을 누른 채 끄는 중 (선택)
+    dragging: bool,
+    /// 가운데 판에 설정 시트가 열림
+    settings: bool,
+    /// 목록과 설정 시트를 겹쳐 바꿈
+    sheet_swap: popup::Crossfade,
+    /// 설정 계정 줄 버튼의 키보드 포커스 (`account_buttons` 차례), 화살표를 쓴 뒤에만 보임
+    account_focus: Option<usize>,
+}
+
+impl Window {
+    pub fn new(wndproc: WNDPROC) -> WinResult<Self> {
+        let style = WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_NOREDIRECTIONBITMAP;
+        let hwnd = sys::create_popup(w!("DmPickerMusic"), CS_DBLCLKS, TITLE, style, wndproc)?;
+        Ok(Self::from_handle(hwnd))
+    }
+
+    fn from_handle(hwnd: HWND) -> Self {
+        Self {
+            hwnd,
+            model: Model::default(),
+            enough: false,
+            res: None,
+            scale: 1.0,
+            size: (0, 0),
+            kind: Kind::Card,
+            page: 1,
+            shown: false,
+            closing: false,
+            card_lit: false,
+            open: Spring::new(0.0, OPEN.0, OPEN.1),
+            opened_at: Instant::now(),
+            close: Tween::new(0.0),
+            card_h: Spring::new(0.0, popup::PANEL_SPRING.0, popup::PANEL_SPRING.1),
+            card_shown: Tween::new(0.0),
+            list: List::new(),
+            tabs: popup::SegThumb::new(),
+            contents: popup::Crossfade::new(),
+            detail: Detail::new(1.0),
+            head: BadgeMotion::new(),
+            tab_alpha: Tween::new(1.0),
+            button: HeadButton::new(),
+            texts: Texts::default(),
+            names: Names::new(),
+            jacket_dir: PathBuf::new(),
+            glass: false,
+            lit: None,
+            mouse: None,
+            tracking: false,
+            dirty: false,
+            moving: false,
+            last: Instant::now(),
+            drawn: Vec::new(),
+            sweep: None,
+            editing: None,
+            caret_t0: Instant::now(),
+            typing: false,
+            text_scroll: std::cell::Cell::new(0.0),
+            searched: String::new(),
+            head_seen: toast::Badge::None,
+            entering: Spring::new(0.0, popup::SCROLL_SPRING.0, popup::SCROLL_SPRING.1),
+            viewed: 0,
+            beads: popup::Beads::new(),
+            in_zone: false,
+            dragging: false,
+            settings: false,
+            sheet_swap: popup::Crossfade::new(),
+            account_focus: None,
+        }
+    }
+
+    pub fn card(&mut self, popup: &Popup) {
+        self.model.card(account_ready(popup), self.enough, &popup.records);
+        self.show(popup);
+    }
+
+    pub fn show(&mut self, popup: &Popup) {
+        let opening = !self.shown;
+        self.render(popup);
+        if self.model.phase == Phase::Reading {
+            return;
+        }
+        unsafe {
+            if opening {
+                let _ = ShowWindow(self.hwnd, SW_SHOW);
+            }
+            let _ = SetForegroundWindow(self.hwnd);
+            let _ = SetFocus(Some(self.hwnd));
+        }
+    }
+
+    /// 다 사라진 카드 빛의 움직임을 멈춤 (주기 타이머에서 부름)
+    pub fn settle(&self) {
+        if let Some((open, line)) = self.res.as_ref().and_then(|r| r.card_beams.as_ref()) {
+            open.settle();
+            line.settle();
+        }
+    }
+
+    fn hide(&mut self) {
+        self.shown = false;
+        self.closing = false;
+        self.drawn.clear();
+        self.tracking = false;
+        self.lit = None;
+        self.mouse = None;
+        self.stop_sweep();
+        if let Some((open, line)) = self.res.as_ref().and_then(|r| r.card_beams.as_ref()) {
+            open.stop();
+            line.stop();
+        }
+        self.editing = None;
+        self.typing = false;
+        unsafe {
+            let _ = KillTimer(Some(self.hwnd), popup::TIMER_CARET);
+            let _ = KillTimer(Some(self.hwnd), popup::TIMER_SEARCH);
+            let _ = ShowWindow(self.hwnd, SW_HIDE);
+        }
+    }
+
+    pub fn leave(&mut self) {
+        if !self.shown || self.closing {
+            return;
+        }
+        self.closing = true;
+        self.beads.release();
+        self.end_drag();
+        // 조합 중이던 글자는 숨겨질 때까지 그려 둔 그대로
+        if self.typing {
+            popup::notify_composition(self.hwnd, CPS_CANCEL);
+        }
+        if self.kind == Kind::Preview {
+            self.open.tune(toast::CLOSE);
+            self.open.target = 0.0;
+        } else {
+            self.close.go(1.0, popup::CLOSE_SECS, Ease::DECEL);
+        }
+    }
+
+    /// 닫히는 중이면 바로 숨김, 그사이 다시 단축키로 화면을 읽을 때 섞이지 않게 (검색창 `hide_now`와 같음)
+    pub fn hide_now(&mut self) -> bool {
+        if !self.shown {
+            return false;
+        }
+        self.hide();
+        true
+    }
+
+    /// 창이 포커스를 가짐, 등록 중엔 다른 창으로 가도 안 닫혀서 끝난 뒤 이걸로 정함
+    pub fn focused(&self) -> bool {
+        unsafe { GetForegroundWindow() == self.hwnd }
+    }
+
+    /// 모델은 바로 닫고 창은 마지막 그림 그대로 나감
+    pub fn close(&mut self) {
+        self.model.close();
+        self.leave();
+    }
+
+    pub fn header(&self, popup: &Popup) -> Header {
+        self.model.header(popup.music_count, &popup.hotkey.label())
+    }
+
+    pub fn render(&mut self, popup: &Popup) {
+        let header = self.header(popup);
+        self.draw(popup, &header);
+    }
+
+    /// 모델이 닫혔으면 나가는 움직임만 이어서 그림 (`frame`)
+    fn draw(&mut self, popup: &Popup, header: &Header) {
+        if !self.model.visible() {
+            return;
+        }
+        let kind = match self.model.phase {
+            Phase::Card(_) => Kind::Card,
+            Phase::Reading => {
+                if self.closing {
+                    return;
+                }
+                if self.model.position.is_some() || !self.model.shown_rows().iter().any(Row::selected) {
+                    self.leave();
+                    return;
+                }
+                Kind::Preview
+            }
+            _ => Kind::Panel,
+        };
+        let opening = !self.shown || self.closing || self.kind != kind;
+        if opening {
+            self.open_look(kind, popup);
+        }
+        self.sync(popup, header, opening);
+        // 움직이는 중이면 다음 프레임에 같이 그림, 바로 그리면 한 화면 사이에 두 번 내보내 한 프레임을 더 기다림
+        if self.moving && !opening {
+            self.dirty = true;
+        } else {
+            self.paint();
+            if opening && kind == Kind::Preview {
+                unsafe { let _ = ShowWindow(self.hwnd, SW_SHOWNOACTIVATE); }
+            }
+        }
+    }
+
+    pub(crate) fn finish_read(&mut self) {
+        self.model.feed.finish();
+    }
+
+    /// 다 읽고 남은 줄을 보이는 중에 단축키, 닫기로 받아 결과만 남김
+    pub(crate) fn finish_pending(&mut self) {
+        if self.model.feed.finishing {
+            self.keep_results();
+        }
+    }
+
+    /// 다 읽은 결과는 남기고 창 없이 닫음, 다음에 열면 확인 창
+    fn keep_results(&mut self) {
+        self.model.phase = Phase::Confirm;
+        self.close();
+    }
+
+    fn confirm(&mut self, popup: &Popup, cache: &Cache) {
+        self.model.feed = Feed::default();
+        self.model.phase = Phase::Confirm;
+        self.model.records_arrived(cache);
+        self.show(popup);
+    }
+
+    /// 움직이는 동안 메시지 루프가 프레임마다 부름, 빛만 도는 동안엔 줄 모습이 바뀔 때만 그림
+    /// `notice`는 알림이 자동으로 숨는 시간을 재는 기준 (`Toast::since`), 다 읽은 알림과 같이 나감
+    pub fn frame(&mut self, popup: &Popup, cache: &Cache, notice: Option<Instant>) {
+        let feed = &mut self.model.feed;
+        // 첫 읽기는 고리가 덜 찬 채 끝나서 다 찬 뒤 체크로 바뀌기 시작한 때부터 잼
+        let shown = notice.is_some_and(|at| at.elapsed().as_secs_f32() * 1000.0 >= toast::MORPH_MS);
+        if feed.ready() && shown {
+            // 완료 알림 사이에 다른 앱으로 갔으면 창을 띄워 포커스를 뺏지 않음
+            if !self.shown && game_front() {
+                self.confirm(popup, cache);
+                return;
+            }
+            if !self.shown {
+                self.keep_results();
+                return;
+            }
+            self.leave();
+        } else if !self.closing && feed.advance(Instant::now()) {
+            self.render(popup);
+            if !self.dirty {
+                return;
+            }
+        }
+        let paint = self.shown && (self.sweep_step() || self.dirty || self.motion_left());
+        if paint {
+            self.paint();
+            // 시작 카드가 닫히는 동안 이어 읽을 줄이 먼저 도착할 수 있음
+            if !self.shown && self.model.phase == Phase::Reading && !self.model.feed.ready() {
+                self.render(popup);
+            }
+        }
+    }
+
+    pub fn animating(&self) -> bool {
+        self.shown && (self.dirty || self.sweep.is_some() || self.motion_left())
+            || !self.model.feed.starts.is_empty() || self.model.feed.finishing
+    }
+
+    /// 캐럿 깜빡임 타이머
+    pub fn blink(&mut self) {
+        self.dirty = true;
+        self.paint();
+    }
+
+    fn px(&self, v: f32) -> f32 {
+        (v * self.scale).round()
+    }
+
+    fn open_look(&mut self, kind: Kind, popup: &Popup) {
+        let (anchor, scale) = toast::anchor();
+        // 확인 창은 상세 판 오른쪽 칸까지 고칠 수 있게 작업 영역에 맞춰 줄임, 검색창 배율 규칙은 그대로
+        let area = sys::monitor_work_area(sys::monitor_for_rect(&anchor));
+        let scale = if kind == Kind::Panel { panel_scale(scale, area) } else { scale };
+        self.names = popup.songs().iter().map(|s| (s.id, (s.name.clone(), s.composer.clone()))).collect();
+        // 다시 열면 보던 자리 그대로, 탭·찾던 글·보기가 처음으로 돌아가서 걸러 보던 목록이었으면 자리가 안 맞음
+        let same = self.searched.is_empty() && self.tabs.target() == self.model.tab as f32 && self.viewed == self.model.view;
+        let kept = kind == Kind::Panel && self.kind == kind && same;
+        let first = if kept { self.list.scroll.target / self.px(lay::ROW_H) } else { 0.0 };
+        self.scale = scale;
+        self.kind = kind;
+        self.page = if kind == Kind::Preview { PREVIEW_ROWS } else { CONFIRM_ROWS };
+        let center = (anchor.left + anchor.right) / 2;
+        let top = popup::window_top(&anchor, scale);
+        let margin = self.px(MARGIN);
+        let (x, y, w, h) = match kind {
+            // 설정 시트도 카드 자리에서 열려서 둘 중 높은 쪽
+            Kind::Card => {
+                let w = self.px(lay::W + MARGIN * 2.0) as i32;
+                (center - w / 2, top, w, self.px(2.0 * MARGIN + lay::BAR_H + lay::GAP + lay::CARD_H.max(SETTINGS_H)) as i32)
+            }
+            Kind::Preview => {
+                let w = ((toast::W + 2.0 * MARGIN) * scale) as i32;
+                let y = anchor.top + ((toast::EDGE - MARGIN) * scale).floor() as i32 + self.px(toast::H + lay::GAP) as i32;
+                (center - w / 2, y, w, (margin * 2.0 + self.panel_height(self.page)) as i32)
+            }
+            Kind::Panel => {
+                // 상세 판이 작업 영역 밖으로 나갈 때만 작업 영역 안에 들 만큼 왼쪽으로 당김
+                // 아래는 게임 글자 줄 하나를 더 잡아 둠, 맨 아래 줄을 고칠 때도 늘어나는 줄이 아래로 붙음 (`detail_top`)
+                let main = (self.px(lay::W) + margin * 2.0) as i32;
+                let w = main + (self.px(lay::GAP) + self.px(DETAIL_W)) as i32;
+                let h = (self.px(MARGIN + lay::BAR_H + lay::GAP) + self.panel_height(self.page) + ink_row(scale) + margin) as i32;
+                let x = (center - main / 2).min(area.right - w + margin as i32).max(area.left - margin as i32);
+                let y = top.min(area.bottom - h + margin as i32).max(area.top - margin as i32);
+                (x, y, w, h)
+            }
+        };
+        self.size = (w, h);
+        unsafe {
+            let _ = SetWindowPos(self.hwnd, Some(HWND_TOPMOST), x, y, w, h, SWP_NOACTIVATE);
+        }
+        if self.res.as_ref().is_some_and(|r| r.size != self.size || r.scale != scale) {
+            self.res = None;
+        }
+        self.ensure_res();
+        if let Some(r) = &self.res {
+            r.gfx.retune(self.hwnd);
+        }
+        self.glass = popup.glass && sys::glass_supported() && sys::glass_paused().is_none();
+        self.open = Spring::new(0.0, OPEN.0, OPEN.1);
+        self.open.target = 1.0;
+        self.open.velocity = OPEN_KICK;
+        self.close.snap(0.0);
+        self.stop_sweep();
+        let s = self.scale;
+        if let Some(res) = self.res.as_mut() {
+            // 새 상세 판은 게임 글자 차례를 0부터 다시 셈
+            res.ink = None;
+            if kind != Kind::Preview && res.card_beams.is_none() {
+                res.card_beams = res.gfx.scene().and_then(|sc| popup::bar_card_beams(sc, s).inspect_err(|e| eprintln!("beams: {e:?}")).ok());
+            }
+            if let Some((open, line)) = &res.card_beams {
+                // 작은 판은 다른 자리에 떠서 바에 남은 빛이 따라갈 판이 없음
+                if kind == Kind::Preview {
+                    open.stop();
+                    line.stop();
+                } else {
+                    let _ = open.once(beam::SPIN_SECS);
+                }
+            }
+        }
+        if kind != Kind::Preview {
+            // 검색창의 안내 카드·시트처럼 바 아래 판은 창과 같이 한 번에 뜸
+            if kind == Kind::Card {
+                self.card_h.snap(self.px(lay::CARD_H));
+            }
+            self.card_shown.snap(0.0);
+            self.card_shown.go(1.0, popup::SHEET_IN_SECS, Ease::DECEL);
+        }
+        self.opened_at = Instant::now();
+        self.list = List::new();
+        self.list.scroll.snap(first.round() * self.px(lay::ROW_H));
+        self.tabs.snap(self.model.tab as f32);
+        self.contents.reset();
+        self.detail = Detail::new(self.scale);
+        self.head = BadgeMotion::new();
+        self.button = HeadButton::new();
+        self.searched.clone_from(&self.model.search.searched);
+        self.viewed = self.model.view;
+        self.text_scroll.set(0.0);
+        self.entering.snap(0.0);
+        self.beads.reset();
+        self.in_zone = false;
+        self.dragging = false;
+        self.settings = false;
+        self.sheet_swap.reset();
+        self.account_focus = None;
+        self.lit = None;
+        self.closing = false;
+        self.shown = true;
+        self.drawn.clear();
+        self.last = Instant::now();
+    }
+
+    fn ensure_res(&mut self) {
+        if self.res.is_none() && self.size.0 > 0 {
+            // 버튼 경로는 그 장치에서 만든 것만 씀
+            self.beads.drop_path();
+            self.res = Res::new(self.hwnd, self.size, self.scale).inspect_err(|e| eprintln!("side gfx: {e:?}")).ok();
+        }
+    }
+
+    /// 모델과 검색창 설정에서 그릴 것을 맞춤, `opening`이면 움직임 없이 그 자리에
+    fn sync(&mut self, popup: &Popup, header: &Header, opening: bool) {
+        self.jacket_dir = popup.jacket_dir().to_path_buf();
+        let t = &mut self.texts;
+        t.title.clone_from(&header.title);
+        t.note.clone_from(&header.note);
+        t.nickname = if popup.records.connected() { popup.records.nickname.clone() } else { String::new() };
+        // 연결 버튼 자리에 바꾸기가 생기고 같은 순번은 연결 해제가 됨
+        if t.linked.is_some() != popup.account_path.is_some() {
+            self.account_focus = None;
+            if matches!(self.lit, Some(Command::Account | Command::Disconnect)) {
+                self.lit = None;
+            }
+        }
+        t.linked = popup.account_path.as_ref().map(|p| p.is_file());
+        t.account = match (&popup.account_path, t.linked) {
+            (None, _) => "연결된 계정이 없어요".into(),
+            (_, Some(false)) => "계정 파일을 찾을 수 없어요".into(),
+            (Some(path), _) => {
+                let file = path.file_name().map_or_else(String::new, |n| n.to_string_lossy().into_owned());
+                [t.nickname.as_str(), &file].into_iter().filter(|t| !t.is_empty()).collect::<Vec<_>>().join(" · ")
+            }
+        };
+        t.uploaded = match popup.music_uploaded_at {
+            0 => "아직 등록하지 않았어요".into(),
+            at => sys::local_label(at).map_or_else(String::new, |when| format!("마지막 등록 {when}")),
+        };
+        t.button = header.primary;
+        self.sync_caret();
+        if self.kind == Kind::Card {
+            self.card_h.target = self.px(if self.settings { SETTINGS_H } else { lay::CARD_H });
+            return;
+        }
+        let row_h = self.px(lay::ROW_H);
+        let switching = self.tabs.target() != self.model.tab as f32;
+        // 찾는 글이나 보기가 바뀌면 검색창 결과처럼 줄은 바로 바뀌고 판 높이만 따라감
+        let refind = self.searched != self.model.search.searched || self.viewed != self.model.view;
+        self.searched.clone_from(&self.model.search.searched);
+        self.viewed = self.model.view;
+        if switching {
+            self.tabs.go(self.model.tab as f32);
+            self.contents.swap();
+        }
+        if switching || refind {
+            self.list = List::new();
+        }
+        // 등록이 끝난 뒤 탭을 바꿔도 빛은 마지막 바퀴를 마저 돌고 옅어짐
+        if self.model.phase == Phase::Confirm {
+            self.stop_sweep();
+        }
+        self.list.sync(&self.model, &self.names, !opening && !switching && !refind, row_h, self.page, self.sweep.is_some());
+        let rows = self.list.rows().clamp(1, self.page);
+        self.card_h.target = if self.settings { self.px(SETTINGS_H) } else { self.panel_height(rows) };
+        if opening {
+            self.card_h.snap(self.card_h.target);
+            self.list.scroll.snap(self.list.scroll.target);
+        }
+        if self.kind == Kind::Preview {
+            return;
+        }
+        self.texts.empty = if self.model.search.found.is_some() { NO_MATCH } else { VIEW_EMPTY[self.model.view] };
+        if matches!(self.model.phase, Phase::Uploading { done: 0, .. }) && self.sweep.is_none() {
+            self.start_sweep();
+        }
+        let tabs = if matches!(self.model.phase, Phase::Uploading { .. }) { DISABLED.a } else { 1.0 };
+        if opening {
+            self.tab_alpha.snap(tabs);
+        } else {
+            self.tab_alpha.go(tabs, motion::FADE_IN.0, motion::FADE_IN.1);
+        }
+        // 상세 판이 다 사라지기 전에 다른 줄로 돌아오면 마지막 중심에서 이어감
+        if self.detail.alpha.target() == 0.0 && self.detail.alpha.value() > 0.0 {
+            if let Some(y) = self.list.hover_top(row_h) {
+                let from = self.detail.top - self.detail_offset();
+                if let Some(s) = &mut self.list.hl {
+                    s.value = from - y;
+                }
+            }
+        }
+        self.detail.sync(&self.model, &self.names, self.scale);
+        let badge = head_badge(&self.model);
+        // 다시 열 때만 바뀌는 움직임 없이 끝 모습, 체크는 다 읽은 알림이 이미 보여 줘서 처음에도
+        let rest = opening && (badge != toast::Badge::Failed || self.head_seen == badge);
+        sync_head(&mut self.head, badge, opening, rest);
+        self.head_seen = badge;
+        self.button.sync(&self.model, header, opening, |label| {
+            self.res.as_ref().map_or(0.0, |r| {
+                let p = r.paint();
+                popup::head_button_width(p.measure(label, &p.f.item_bold), p.s)
+            })
+        });
+    }
+
+    /// 지난번 맞춘 때 바 입력 칸에 칠 수 있었음
+    pub fn typing(&self) -> bool {
+        self.typing
+    }
+
+    /// 바 입력 칸에 칠 수 있음, 등록 중이거나 닫히는 중이면 탭처럼 못 씀
+    fn typeable(&self) -> bool {
+        self.kind == Kind::Panel && self.model.browsing() && self.shown && !self.closing
+    }
+
+    /// 고치는 칸이나 바 입력 칸이 있으면 캐럿을 깜빡임, 바를 못 쓰게 되면 조합 중이던 글자를 버림
+    fn sync_caret(&mut self) {
+        let (editing, typing) = (self.model.editing.as_ref().map(|e| e.chart), self.typeable());
+        let blinked = self.editing.is_some() || self.typing;
+        if editing != self.editing {
+            self.caret_t0 = Instant::now();
+        }
+        if self.typing && !typing {
+            popup::notify_composition(self.hwnd, CPS_CANCEL);
+        }
+        (self.editing, self.typing) = (editing, typing);
+        let blink = editing.is_some() || typing;
+        if blink != blinked {
+            unsafe {
+                if blink {
+                    self.caret_t0 = Instant::now();
+                    SetTimer(Some(self.hwnd), popup::TIMER_CARET, popup::CARET_BLINK_MS, None);
+                } else {
+                    let _ = KillTimer(Some(self.hwnd), popup::TIMER_CARET);
+                }
+            }
+        }
+    }
+
+    // ------------------------------------------------ 등록 빛
+
+    /// 빛을 처음부터 켬, 합성기가 없으면 안 켜고 결과를 바로 보임
+    fn start_sweep(&mut self) {
+        let mut side = self.side_rect();
+        side.bottom = side.top + self.card_h.target;
+        let (radius, s) = (self.px(lay::PANEL_R), self.scale);
+        let Some(res) = self.res.as_mut() else { return };
+        // 등록을 멈췄다가 줄 수가 바뀐 뒤 다시 올리면 판 크기가 달라서 빛 그림과 도는 거리도 새로
+        let size = (side.right - side.left, side.bottom - side.top);
+        if res.sweep.as_ref().is_some_and(|(_, made)| *made != size) {
+            res.sweep = None;
+        }
+        if res.sweep.is_none() {
+            res.sweep = res.gfx.scene().and_then(|sc| {
+                Beam::new(sc, beam::Kind::Sweep, size.0, size.1, radius, s).inspect_err(|e| eprintln!("sweep: {e:?}")).ok().map(|b| (b, size))
+            });
+        }
+        if let Some((b, _)) = &res.sweep {
+            b.stop();
+            if b.show().is_ok() {
+                self.sweep = Some(Sweep { at: Instant::now(), seen: 0.0, last: None });
+            }
+        }
+    }
+
+    fn stop_sweep(&mut self) {
+        if self.sweep.take().is_none() {
+            return;
+        }
+        if let Some((b, _)) = self.res.as_ref().and_then(|r| r.sweep.as_ref()) {
+            b.stop();
+        }
+        for it in &mut self.list.items {
+            it.reveal();
+        }
+        // 장치를 잃은 프레임이 마지막이면 다시 그릴 기회가 없음
+        self.dirty = true;
+    }
+
+    /// 빛 위상을 따라 줄 결과를 보이고 판을 따라 놓음, 다 보인 뒤 바퀴 끝 30 %에서 옅어지며 끝냄
+    /// 줄 모습이 바뀌어 다시 그려야 하면 참
+    fn sweep_step(&mut self) -> bool {
+        let Some(sw) = &self.sweep else { return false };
+        let t = sw.at.elapsed().as_secs_f32() / beam::SWEEP_SECS;
+        let seen = sw.seen;
+        let side = self.side_rect();
+        let (w, h) = (side.right - side.left, side.bottom - side.top);
+        let shown = self.reveal(beam::sweep_gap(t * beam::SWEEP_SECS, w, h));
+        let uploading = matches!(self.model.phase, Phase::Uploading { .. });
+        let done = !uploading && self.list.items.iter().all(|it| it.next.is_none());
+        let Some(sw) = &mut self.sweep else { return shown };
+        sw.seen = t;
+        // 옅어지기 시작하는 순간에 다 보였어야 그 바퀴가 마지막, 옅어지는 중에 멈추면 밝기가 튐
+        let fade_turn = (t - motion::SWEEP_FADE).floor();
+        if sw.last.is_none() && done && fade_turn > (seen - motion::SWEEP_FADE).floor() {
+            sw.last = Some(fade_turn);
+        }
+        let turn = t.floor();
+        let alpha = match sw.last {
+            Some(last) if turn > last => None,
+            Some(last) if turn == last => Some(((1.0 - t.fract()) / (1.0 - motion::SWEEP_FADE)).clamp(0.0, 1.0)),
+            _ => Some(1.0),
+        };
+        let beam = self.res.as_ref().and_then(|r| r.sweep.as_ref()).map(|(b, _)| b);
+        if let (Some(a), Some(b)) = (alpha, beam) {
+            let (xf, opacity, _) = self.window_motion();
+            if let Err(e) = b.place(moved(&xf, side), a * opacity) {
+                eprintln!("sweep: {e:?}");
+                self.stop_sweep();
+            }
+        } else {
+            self.stop_sweep();
+        }
+        shown
+    }
+
+    /// 빛 틈 (판 기준 x + y가 `gap`) 안에 든 줄의 등록 결과를 보임
+    /// 목록 위로 밀려 나간 줄은 빛을 못 받으니 바로, 등록이 끝난 뒤엔 아래에 숨은 줄도 바로
+    fn reveal(&mut self, gap: f32) -> bool {
+        if self.list.items.iter().all(|it| it.next.is_none()) {
+            return false;
+        }
+        let side = self.side_rect();
+        let (w, h, row_h) = (side.right - side.left, side.bottom - side.top, self.px(lay::ROW_H));
+        let reach = beam::SWEEP_REACH * (w + h);
+        let area = self.list_rect();
+        let (above, below) = (area.top - side.top - row_h / 2.0, area.bottom - side.top + row_h / 2.0);
+        let settled = !matches!(self.model.phase, Phase::Uploading { .. });
+        let lit: Vec<usize> = self
+            .list
+            .bands(self.rows_top() - self.list.scroll.value, row_h)
+            .filter(|b| self.list.items[b.index].next.is_some())
+            .filter(|b| {
+                let y = b.y + row_h / 2.0 - side.top;
+                y < above || settled && y > below || (gap - reach..=gap).contains(&(w / 2.0 + y))
+            })
+            .map(|b| b.index)
+            .collect();
+        for &i in &lit {
+            self.list.items[i].reveal();
+        }
+        !lit.is_empty()
+    }
+
+    // ------------------------------------------------ 배치 (창 px, 그리기와 마우스 판정이 같이 씀)
+
+    fn panel_height(&self, rows: usize) -> f32 {
+        let top = if self.kind == Kind::Panel { self.px(lay::EXCLUDE_TOP) } else { 0.0 };
+        top + self.px(lay::PAD) * 2.0 + self.px(lay::ROW_H) * rows as f32
+    }
+
+    /// 줄 목록 판, 가운데 창은 바 아래
+    fn side_rect(&self) -> D2D_RECT_F {
+        let m = self.px(MARGIN);
+        let w = if self.kind == Kind::Preview { toast::W } else { lay::W };
+        let top = if self.kind == Kind::Preview { m } else { self.card_rest().top };
+        rect(m, top, m + self.px(w), top + self.card_h.value)
+    }
+
+    fn list_rect(&self) -> D2D_RECT_F {
+        let mut r = self.side_rect();
+        if self.kind == Kind::Panel {
+            r.top = popup::sheet_tabs_rect(r, self.scale).bottom;
+        }
+        r
+    }
+
+    /// 첫 줄 위쪽 (스크롤 전)
+    fn rows_top(&self) -> f32 {
+        self.list_rect().top + self.px(lay::PAD)
+    }
+
+    fn detail_rect(&self, top: f32) -> D2D_RECT_F {
+        let x = self.side_rect().right + self.px(lay::GAP);
+        rect(x, top, x + self.px(DETAIL_W), top + self.detail.h.value)
+    }
+
+    /// 강조 줄 가운데에 맞춘 상세 판 위쪽, 게임 글자 줄은 아래로 붙어서 표 높이로만 맞춤
+    fn detail_offset(&self) -> f32 {
+        self.rows_top() - self.list.scroll.value + (self.px(lay::ROW_H) / 2.0).floor() - (self.px(DETAIL_H) / 2.0).floor()
+    }
+
+    /// 창 밖으로 안 나가게, 표가 아래 끝에 닿으면 그만큼 위로 올라감
+    /// 창 아래에 잡아 둔 게임 글자 줄 자리는 빼고 맞춰서 고치는 동안 붙는 줄은 늘 제자리에서 아래로 늘어남
+    fn detail_top(&self, hl: f32) -> f32 {
+        let e = self.px(MARGIN);
+        (self.detail_offset() + hl).min(self.size.1 as f32 - e - ink_row(self.scale) - self.px(DETAIL_H)).max(e)
+    }
+
+    fn head_button_rect(&self) -> D2D_RECT_F {
+        let r = self.side_rect();
+        popup::head_button_rect(r.top, r.right - self.px(lay::PAD) * 2.0, self.button.w.value, self.scale)
+    }
+
+    fn bulk_rect(&self) -> D2D_RECT_F {
+        popup::head_button_rect(self.side_rect().top, self.head_button_rect().left - self.px(lay::GAP), self.button.bulk_w, self.scale)
+    }
+
+    fn rescan_rect(&self) -> D2D_RECT_F {
+        let b = self.bulk_rect();
+        let right = b.left - self.px(lay::GAP);
+        rect(right - (b.bottom - b.top), b.top, right, b.bottom)
+    }
+
+    fn bar_rest(&self) -> D2D_RECT_F {
+        let m = self.px(MARGIN);
+        rect(m, m, m + self.px(lay::W), m + self.px(lay::BAR_H))
+    }
+
+    /// 지금 바: 검색창처럼 톱니 버튼에 내준 만큼 줄고, 열리는 동안 가운데 기준으로 커짐
+    fn bar_now(&self) -> D2D_RECT_F {
+        let r = self.bar_rest();
+        let w = r.right - r.left - self.beads.bar_cut(self.scale);
+        let (sx, sy) = open_scale(self.open.value);
+        let (cx, cy, h) = (r.left + w / 2.0, (r.top + r.bottom) / 2.0, r.bottom - r.top);
+        rect(cx - w * sx / 2.0, cy - h * sy / 2.0, cx + w * sx / 2.0, cy + h * sy / 2.0)
+    }
+
+    fn view_rect(&self) -> D2D_RECT_F {
+        view_slot(self.bar_now(), self.scale)
+    }
+
+    /// 바 입력 칸을 누르는 자리: 바 안 보기 전환 왼쪽 8까지 (검색창 입력 칸과 같음)
+    fn on_text(&self, at: (f32, f32)) -> bool {
+        self.typing && inside(&self.bar_now(), at) && at.0 < self.view_rect().left - self.px(8.0)
+    }
+
+    /// 설정 시트 자리, 다 편 시트 위 기준
+    fn settings_layout(&self) -> SettingsLayout {
+        let top = self.card_rest().top;
+        let side = self.side_rect();
+        let (l, r) = (side.left + self.px(lay::INSET), side.right - self.px(lay::INSET));
+        let y = |v: f32| top + self.px(v);
+        SettingsLayout {
+            left: l,
+            title: y(lay::PAD + 6.67),
+            account_title: y(SET_ACCOUNT),
+            // 검색창 설정 내 곡 목록 줄처럼 다시 인식 버튼과 같은 폭, 왼쪽 버튼은 그 왼쪽 8에 같은 폭
+            account: rect(r - self.px(88.0), y(SET_ACCOUNT + 2.0), r, y(SET_ACCOUNT + 2.0 + lay::BUTTON_H)),
+            disconnect: rect(r - self.px(184.0), y(SET_ACCOUNT + 2.0), r - self.px(96.0), y(SET_ACCOUNT + 2.0 + lay::BUTTON_H)),
+            account_note: y(SET_ACCOUNT + 20.0),
+        }
+    }
+
+    /// 설정 계정 줄 버튼 (명령, 글, 자리), 왼쪽부터 (키보드 포커스 차례)
+    /// 고른 파일이 없으면 고르기만, 있으면 파일이 사라졌어도 연결 해제와 바꾸기
+    fn account_buttons(&self) -> Vec<(Command, &'static str, D2D_RECT_F)> {
+        let sl = self.settings_layout();
+        match self.texts.linked {
+            None => vec![(Command::Account, "연결", sl.account)],
+            Some(_) => vec![(Command::Disconnect, "연결 해제", sl.disconnect), (Command::Account, "바꾸기", sl.account)],
+        }
+    }
+
+    fn card_rest(&self) -> D2D_RECT_F {
+        let (m, top) = (self.px(MARGIN), self.px(MARGIN + lay::BAR_H + lay::GAP));
+        rect(m, top, m + self.px(lay::W), top + self.px(lay::CARD_H))
+    }
+
+    /// 카드 버튼 (명령, 자리), 오른쪽 16 정렬선에 112
+    fn card_button(&self) -> Option<(Command, D2D_RECT_F)> {
+        let card = self.card_rest();
+        let (right, cy, half) = (card.right - self.px(lay::INSET), card.top + self.px(lay::CARD_H) / 2.0, self.px(lay::BUTTON_H) / 2.0);
+        self.texts.button.map(|cmd| (cmd, rect(right - self.px(lay::CARD_BTN_W), cy - half, right, cy + half)))
+    }
+
+    // ------------------------------------------------ 그리기
+
+    fn paint(&mut self) {
+        let r = self.paint_frame();
+        if let Err(e) = r {
+            eprintln!("side render: {e:?}");
+            if gfx::device_lost(&e) {
+                self.res = None;
+                self.drawn.clear();
+                self.contents.reset();
+                self.stop_sweep();
+            }
+        }
+    }
+
+    fn paint_frame(&mut self) -> WinResult<()> {
+        let now = Instant::now();
+        let dt = if self.moving { (now - self.last).as_secs_f32() } else { 1.0 / gfx::TOAST_MAX_FPS as f32 };
+        self.last = now;
+        self.step(dt);
+        if self.closing && self.closed() {
+            self.hide();
+            return Ok(());
+        }
+        if !self.shown {
+            return Ok(());
+        }
+        self.ensure_res();
+        let Some(mut res) = self.res.take() else { return Ok(()) };
+        let r = unsafe { self.paint_with(&mut res, now) };
+        self.res = Some(res);
+        self.dirty = false;
+        self.moving = self.motion_left();
+        r
+    }
+
+    fn step(&mut self, dt: f32) {
+        self.open.step(dt);
+        if self.open.settled() {
+            self.open.snap(self.open.target);
+        }
+        if self.closing {
+            return;
+        }
+        self.card_h.step(dt);
+        if self.card_h.settled_to(popup::PANEL_REST) {
+            self.card_h.snap(self.card_h.target);
+        }
+        // 톱니 버튼은 설정이 열려 있으면 늘 나오고 목록을 고를 수 없으면 들어감, 아니면 머무름을 따라감
+        let force = if self.settings {
+            Some(true)
+        } else {
+            (!self.model.can_open_settings()).then_some(false)
+        };
+        self.beads.update(Instant::now(), force, false);
+        self.beads.step_reveal(dt);
+        self.beads.step(dt, self.settings, self.scale);
+        self.beads.rest();
+        self.sheet_swap.retire();
+        self.tabs.step(dt);
+        self.contents.retire();
+        self.list.step(dt);
+        self.head.step(dt);
+        self.button.step(dt);
+        self.detail.h.step(dt);
+        if self.detail.h.settled_to(popup::PANEL_REST) {
+            self.detail.h.snap(self.detail.h.target);
+        }
+        if let Some(hl) = self.list.hl_top(self.px(lay::ROW_H)) {
+            self.detail.top = self.detail_top(hl);
+        }
+        if self.kind == Kind::Preview {
+            // 새 줄이 오면 목표만 한 줄 밀려서 남은 거리로 바로 넓히면 한 프레임에 튐, 스크롤과 같은 스프링으로 따라감
+            let s = self.list.scroll;
+            self.entering.tune((s.stiffness, s.damping));
+            self.entering.target = ((s.target - s.value) / self.px(lay::ROW_H)).clamp(0.0, 1.0);
+            self.entering.step(dt);
+            if self.entering.settled() {
+                self.entering.snap(self.entering.target);
+            }
+        }
+    }
+
+    fn closed(&self) -> bool {
+        if self.kind == Kind::Preview { self.open.value < toast::CLOSED } else { self.close.done() }
+    }
+
+    fn motion_left(&self) -> bool {
+        self.closing
+            || !self.open.settled()
+            || self.opened_at.elapsed().as_secs_f32() < OPEN_FADE
+            || !self.card_h.settled_to(popup::PANEL_REST)
+            || !self.card_shown.done()
+            || !self.tabs.settled() || !self.tab_alpha.done() || self.contents.animating()
+            || self.beads.moving() || self.sheet_swap.animating()
+            || self.list.moving()
+            || !self.entering.settled()
+            || self.detail.moving()
+            || self.button.moving()
+            || self.head.needs_draw(false)
+    }
+
+    unsafe fn paint_with(&mut self, res: &mut Res, now: Instant) -> WinResult<()> {
+        let drawn = if self.closing && !self.drawn.is_empty() {
+            self.drawn.clone()
+        } else {
+            if self.kind != Kind::Card {
+                let rows = self.visible_rows().map(|b| self.list.items[b.index].look.song);
+                for song in rows.chain(self.detail.shown.as_ref().map(|d| d.0.song)) {
+                    res.jackets.entry(song).or_insert_with(|| popup::load_jacket(&res.gfx, &self.jacket_dir, song));
+                }
+            }
+            if let Some((n, ink)) = &self.detail.ink {
+                if res.ink.as_ref().is_none_or(|(made, _)| made != n) {
+                    let make = |part: &crate::music_data::Ink| (part.w > 0).then(|| res.gfx.bitmap_from_bgra(part.w, part.h, &part.bgra).ok()).flatten();
+                    res.ink = Some((*n, [make(&ink.score), make(&ink.rate), make(&ink.combo)]));
+                }
+            }
+            self.record(res, now)?
+        };
+        // 가운데 창 바는 검색창처럼 톱니 버튼과 녹여 붙인 모양
+        let blob = if self.kind != Kind::Preview {
+            let bar = self.bar_now();
+            Some(self.beads.geometry(&res.gfx, bar, self.scale)?.cast()?)
+        } else {
+            None
+        };
+        let r = self.compose(res, &drawn, blob.as_ref());
+        self.drawn = drawn;
+        self.detail.drawn_song = self.detail.shown.as_ref().map(|(chart, ..)| chart.song);
+        r.and_then(|()| res.gfx.present())
+    }
+
+    /// 판마다 쉬는 자리 기준으로 내용을 기록, 판을 움직이는 변환은 합칠 때 씀
+    unsafe fn record(&mut self, res: &Res, now: Instant) -> WinResult<Vec<(Plate, ID2D1Image)>> {
+        let p = res.paint();
+        let dc = &res.gfx.dc;
+        let _home = gfx::Retarget(dc, dc.GetTarget()?);
+        let identity = Matrix3x2::identity();
+        let radius = self.px(lay::PANEL_R);
+        let mut out = Vec::new();
+        if self.kind != Kind::Preview {
+            let bar = self.bar_now();
+            let img = popup::record(dc, || if self.kind == Kind::Card { self.draw_bar(&p, bar) } else { self.draw_search(&p, bar, now) })?.cast()?;
+            out.push((Plate { rect: bar, radius: (bar.bottom - bar.top) / 2.0, xf: identity, alpha: 1.0 }, img));
+        }
+        match self.kind {
+            Kind::Card => {
+                let card = self.side_rect();
+                // 읽기를 시작하는 카드에만, 안내만 하는 카드와 설정 시트에는 없음 (꺼질 땐 옅어짐)
+                self.card_lit = !self.settings && matches!(self.model.phase, Phase::Card(Card::Start | Card::Resume));
+                // 펼쳐지기 시작할 땐 1 px도 안 되는 판은 안 그림
+                if card.bottom - card.top >= 1.0 {
+                    let img = popup::record(dc, || if self.settings { self.draw_settings(&p) } else { self.draw_card(&p) })?;
+                    let (img, parts) = self.sheet_swap.compose(&res.gfx, img)?;
+                    self.sheet_swap.last = parts;
+                    let r = radius.min((card.bottom - card.top) / 2.0);
+                    out.push((Plate { rect: card, radius: r, xf: identity, alpha: self.card_shown.value() }, img));
+                }
+            }
+            Kind::Preview | Kind::Panel => {
+                let panel = self.side_rect();
+                let img = if self.settings {
+                    popup::record(dc, || self.draw_settings(&p))?
+                } else {
+                    let rows = popup::record(dc, || self.draw_rows(&p, res))?;
+                    let (rows, parts) = self.contents.compose(&res.gfx, rows)?;
+                    self.contents.last = parts;
+                    popup::record(dc, || {
+                        if self.kind == Kind::Panel {
+                            self.draw_head(&p)?;
+                        }
+                        self.draw_list(&p, &rows)
+                    })?
+                };
+                let img = if self.kind == Kind::Panel {
+                    let (img, parts) = self.sheet_swap.compose(&res.gfx, img)?;
+                    self.sheet_swap.last = parts;
+                    img
+                } else {
+                    img.cast()?
+                };
+                let alpha = if self.kind == Kind::Panel { self.card_shown.value() } else { 1.0 };
+                out.push((Plate { rect: panel, radius, xf: identity, alpha }, img));
+                if self.detail.alpha.value() > 0.0 && self.detail.shown.is_some() {
+                    let r = self.detail_rect(self.detail.top);
+                    let img = popup::record(dc, || self.draw_detail(&p, res, r, now))?.cast()?;
+                    out.push((self.detail.plate(r, radius), img));
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    /// 창 전체를 움직이는 변환, 불투명도, 판 안 내용 불투명도
+    fn window_motion(&self) -> (Matrix3x2, f32, f32) {
+        let fade = 1.0 - self.close.value();
+        let mut alpha = Ease::OUT.apply((self.opened_at.elapsed().as_secs_f32() / OPEN_FADE).min(1.0)) * fade;
+        if self.kind == Kind::Preview && self.closing {
+            alpha = alpha.min(self.open.value.clamp(0.0, 1.0));
+        }
+        // 바가 있는 창은 바만 열기 배율로 커지고 (`bar_now`) 아래 판은 제자리에서 나타남, 닫을 땐 바 가운데 쪽으로 줆
+        let bar = self.kind != Kind::Preview;
+        let r = if bar { self.bar_rest() } else { self.side_rect() };
+        let (cx, cy) = ((r.left + r.right) / 2.0, (r.top + r.bottom) / 2.0);
+        let (sx, sy) = if bar { (1.0, 1.0) } else { open_scale(self.open.value) };
+        let k = 1.0 - (1.0 - popup::CLOSE_SCALE) * (1.0 - fade);
+        let (sx, sy) = (sx * k, sy * k);
+        let win = Matrix3x2 { M11: sx, M12: 0.0, M21: 0.0, M22: sy, M31: cx * (1.0 - sx), M32: cy * (1.0 - sy) };
+        let text = ((fade - popup::CLOSE_TEXT_GONE) / (1.0 - popup::CLOSE_TEXT_GONE)).clamp(0.0, 1.0);
+        (win, alpha, text)
+    }
+
+    /// 그림자, 판, 판 모양으로 자른 내용, 유리 효과 마스크 (내보내기는 부른 쪽)
+    /// `blob`이 있으면 첫 판 (바)은 그 모양 (`Beads::geometry`)
+    unsafe fn compose(&self, res: &Res, drawn: &[(Plate, ID2D1Image)], blob: Option<&ID2D1Geometry>) -> WinResult<()> {
+        let (win, alpha, content_a) = self.window_motion();
+        if let (true, Some((open, line))) = (self.kind != Kind::Preview, &res.card_beams) {
+            // 닫히는 동안에는 마지막 그림만 다시 합치므로 빛도 여기서 판을 따라 줄고 흐려짐
+            let bar = drawn.first().map_or(Ok(()), |(p, _)| open.place(moved(&win, p.rect), alpha));
+            // 가장자리 빛은 시작 카드에만, 꺼지는 중에도 카드 판을 따라감
+            let card = drawn.get(1).filter(|_| self.kind == Kind::Card);
+            let placed = bar
+                .and_then(|()| card.map_or(Ok(()), |(p, _)| line.place(moved(&win, p.rect), alpha * p.alpha)))
+                .and_then(|()| line.set(card.is_some() && self.card_lit));
+            if let Err(e) = placed {
+                eprintln!("beams: {e:?}");
+            }
+        }
+        let g = &res.gfx;
+        let dc = &g.dc;
+        let glass = if self.glass && g.has_glass() { 1.0 } else { 0.0 };
+        let plates: Vec<Plate> = drawn.iter().map(|(p, _)| *p).collect();
+        // 녹여 붙인 바는 둥근 판 목록에서 빼고 같은 마스크에 그 모양을 더함
+        let rest = if blob.is_some() { &plates[1..] } else { &plates[..] };
+        let mut mask = res.shadow.cast(g, rest, &win)?;
+        if let Some(blob) = blob {
+            let (base, _home) = (mask, gfx::Retarget(dc, dc.GetTarget()?));
+            mask = popup::record(dc, || {
+                dc.DrawImage(&base, None, None, D2D1_INTERPOLATION_MODE_LINEAR, D2D1_COMPOSITE_MODE_SOURCE_OVER);
+                dc.SetTransform(&win);
+                dc.FillGeometry(blob, &g.brush(white(1.0))?, None);
+                Ok(())
+            })?;
+            res.shadow.set_input_image(&mask.cast()?);
+        }
+        let identity = Matrix3x2::identity();
+        let d = gfx::Drawing::begin(dc, &identity);
+        g.begin_content();
+        dc.PushLayer(&gfx::layer(alpha, None), None);
+        gfx::draw_plates(g, &res.shadow, rest, &win, glass)?;
+        if let (Some(blob), Some(bar)) = (blob, plates.first()) {
+            // 둥근 판과 같은 바탕, 테두리 선은 2 px 선을 모양 안으로 잘라 안쪽 1 px 띠만
+            dc.SetTransform(&win);
+            dc.FillGeometry(blob, &g.brush(with_alpha(TINT, gfx::plate_alpha(glass)))?, None);
+            dc.PushLayer(&gfx::layer(1.0, Some(blob)), None);
+            dc.DrawGeometry(blob, &g.rim_gradient(bar.rect.top, bar.rect.bottom, 1.0)?, 2.0, None);
+            dc.PopLayer();
+        }
+        for (i, (plate, img)) in drawn.iter().enumerate() {
+            let a = alpha_step(plate.alpha * content_a);
+            if a <= 0.0 {
+                continue;
+            }
+            dc.SetTransform(&(plate.xf * win));
+            // 펼쳐지는 판은 그 모양으로 내용을 자름, 마스크는 PopLayer 뒤 이 블록이 끝날 때 해제
+            // 녹여 붙인 바는 톱니 버튼이 바 자리 밖이라 경로만으로 자름
+            let melted = blob.filter(|_| i == 0);
+            let clip: ID2D1Geometry = match melted {
+                Some(blob) => blob.clone(),
+                None => g.factory.CreateRoundedRectangleGeometry(&rounded(plate.rect, plate.radius))?.cast()?,
+            };
+            let layer = gfx::layer(a, Some(&clip));
+            dc.PushLayer(&D2D1_LAYER_PARAMETERS1 { contentBounds: if melted.is_some() { layer.contentBounds } else { plate.rect }, ..layer }, None);
+            dc.DrawImage(img, None, None, D2D1_INTERPOLATION_MODE_LINEAR, D2D1_COMPOSITE_MODE_SOURCE_OVER);
+            dc.PopLayer();
+        }
+        dc.SetTransform(&identity);
+        dc.PopLayer();
+        g.end_content();
+        if glass > 0.0 {
+            let mut key = vec![alpha, win.M11, win.M31, win.M32];
+            key.extend(self.beads.key(self.scale));
+            for p in &plates {
+                key.extend([p.rect.left, p.rect.top, p.rect.right, p.rect.bottom, p.radius, alpha_step(p.alpha), p.xf.M11, p.xf.M31, p.xf.M32]);
+            }
+            g.paint_mask(&key, || {
+                dc.PushLayer(&gfx::layer(alpha, None), None);
+                dc.DrawImage(&mask, None, None, D2D1_INTERPOLATION_MODE_LINEAR, D2D1_COMPOSITE_MODE_SOURCE_OVER);
+                dc.PopLayer();
+                Ok(())
+            })?;
+        }
+        d.end()?;
+        if let Some(Err(e)) = g.scene().map(|sc| sc.set_glass(glass)) {
+            eprintln!("side glass: {e:?}");
+        }
+        Ok(())
+    }
+
+    /// 바: 검색창 바와 같은 판에 입력 칸 대신 이름표, 오른쪽 채보 자리에 연결한 닉네임, 녹아 붙은 톱니 버튼
+    /// 닉네임은 바 오른쪽 끝에 붙어서 톱니가 나오는 만큼 바와 같이 비켜남
+    fn draw_bar(&self, p: &Paint, bar: D2D_RECT_F) -> WinResult<()> {
+        let (g, f) = (p.g, p.f);
+        let (h, cy) = (bar.bottom - bar.top, (bar.top + bar.bottom) / 2.0);
+        g.fill_icon(Icon::Upload, bar.left + p.px(lay::LEAD_X), cy, p.px(lay::ICON), &g.brush(SUB)?)?;
+        self.beads.draw(g, 0, Some(Icon::Settings), (self.lit == Some(Command::Settings), self.settings), p.s)?;
+        let right = bar.right - p.px(lay::INSET);
+        let nick_w = p.measure(&self.texts.nickname, &f.small).ceil().min(p.px(200.0));
+        let x = bar.left + p.px(lay::TEXT_X);
+        unsafe {
+            let tl = g.layout(TITLE, &f.input, (right - nick_w - p.px(8.0) - x).max(0.0), h)?;
+            tl.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER)?;
+            g.dc.DrawTextLayout(gfx::pt(x, bar.top), &tl, &g.brush(TEXT)?, D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT);
+            if nick_w > 0.0 {
+                let nl = g.layout(&self.texts.nickname, &f.small, nick_w, h)?;
+                nl.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER)?;
+                g.dc.DrawTextLayout(gfx::pt(right - nick_w, bar.top), &nl, &g.brush(SUB)?, D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT);
+            }
+        }
+        Ok(())
+    }
+
+    /// 가운데 창 바: 검색창 바처럼 돋보기와 입력 칸, 채보 칸 자리에 보기 전환 (글 버튼), 녹아 붙은 톱니 버튼
+    /// 등록 중엔 탭처럼 흐림
+    fn draw_search(&self, p: &Paint, bar: D2D_RECT_F, now: Instant) -> WinResult<()> {
+        let g = p.g;
+        unsafe { g.dc.PushLayer(&gfx::layer(self.tab_alpha.value(), None), None) };
+        let drawn = (|| {
+            g.fill_icon(Icon::Search, bar.left + p.px(lay::LEAD_X), (bar.top + bar.bottom) / 2.0, p.px(lay::ICON), &g.brush(SUB)?)?;
+            let view = view_slot(bar, p.s);
+            popup::draw_pill_button(g, &p.f.small, view, VIEWS[self.model.view], self.lit == Some(Command::View))?;
+            self.beads.draw(g, 0, Some(Icon::Settings), (self.lit == Some(Command::Settings), self.settings), p.s)?;
+            let x = bar.left + p.px(lay::TEXT_X);
+            let s = &self.model.search;
+            let caret = self.typing && self.editing.is_none() && popup::caret_on(self.caret_t0, now);
+            let fit = |caret_x, end, room| popup::fit_scroll(self.text_scroll.get(), caret_x, end, room);
+            p.draw_input(bar, (x, view.left - p.px(8.0) - x), SEARCH_HINT, (&s.edit, &s.preedit), caret, fit)
+        })();
+        unsafe { g.dc.PopLayer() };
+        self.text_scroll.set(drawn?);
+        Ok(())
+    }
+
+    /// 설정 시트: 검색창 설정 시트와 같은 제목과 두 줄 묶음
+    fn draw_settings(&self, p: &Paint) -> WinResult<()> {
+        let g = p.g;
+        let sl = self.settings_layout();
+        unsafe {
+            let t = g.layout("성과 등록 설정", &p.f.title, p.px(200.0), p.px(19.0))?;
+            g.dc.DrawTextLayout(gfx::pt(sl.left - BEARING, sl.title), &t, &g.brush(TEXT)?, D2D1_DRAW_TEXT_OPTIONS_NONE);
+            // 머리 줄 오른쪽은 검색창 설정의 곡 데이터 상태 자리, 오른쪽 정렬선에 붙이고 글자 기준선은 제목과 같음
+            let left = sl.left - BEARING + p.measure("성과 등록 설정", &p.f.title) + p.px(12.0);
+            let st = g.layout(&self.texts.uploaded, &p.f.sub, (sl.account.right - left).max(0.0), p.px(18.0))?;
+            st.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_TRAILING)?;
+            g.dc.DrawTextLayout(gfx::pt(left, sl.title + popup::baseline(&t) - popup::baseline(&st)), &st, &g.brush(FAINT)?, D2D1_DRAW_TEXT_OPTIONS_NONE);
+        }
+        // 계정: 검색창 설정 내 곡 목록 줄과 같은 두 줄 묶음, 설명은 왼쪽 버튼 왼쪽 12까지
+        let buttons = self.account_buttons();
+        let note_right = buttons.first().map_or(sl.account.left, |b| b.2.left) - p.px(12.0);
+        unsafe {
+            let at = g.layout("V-Archive 계정", &p.f.item_bold, p.px(200.0), p.px(20.0))?;
+            g.dc.DrawTextLayout(gfx::pt(sl.left - BEARING, sl.account_title), &at, &g.brush(TEXT)?, D2D1_DRAW_TEXT_OPTIONS_NONE);
+            let an = g.layout(&self.texts.account, &p.f.sub, (note_right - sl.left).max(0.0), p.px(18.0))?;
+            g.dc.DrawTextLayout(gfx::pt(sl.left - BEARING, sl.account_note), &an, &g.brush(FAINT)?, D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT);
+        }
+        for (i, (cmd, label, r)) in buttons.into_iter().enumerate() {
+            popup::draw_button(g, &p.f.item, r, label, self.lit == Some(cmd) || self.account_focus == Some(i), p.s)?;
+        }
+        Ok(())
+    }
+
+    /// 안내 카드: 검색창 안내 카드와 같은 글 배치와 버튼
+    fn draw_card(&self, p: &Paint) -> WinResult<()> {
+        let card = self.card_rest();
+        let button = self.card_button();
+        let used = button.map_or(0.0, |(_, r)| card.right - p.px(lay::INSET) - r.left + p.px(12.0));
+        let tw = card.right - card.left - p.px(lay::INSET) * 2.0 - used;
+        p.draw_card_text(card.left + p.px(lay::INSET) - BEARING, card.top, tw, &self.texts.title, &self.texts.note)?;
+        match button {
+            Some((cmd, r)) => popup::draw_button(p.g, &p.f.item_bold, r, cmd.label(), self.lit == Some(cmd), p.s),
+            None => Ok(()),
+        }
+    }
+
+    fn draw_head(&self, p: &Paint) -> WinResult<()> {
+        let g = p.g;
+        let side = self.side_rect();
+        let (left, y) = (side.left + p.px(lay::PAD), side.top + p.px(lay::PAD));
+        let slot = popup::jacket_slot(p.s, left, y).rect;
+        self.head.draw(g, ((slot.left + slot.right) / 2.0, (slot.top + slot.bottom) / 2.0), p.s, &Matrix3x2::identity(), false)?;
+        let (button, rescan) = (self.head_button_rect(), self.rescan_rect());
+        let alpha = alpha_step(self.button.alpha.value());
+        let text_r = if alpha > 0.0 { rescan.left - p.px(lay::GAP) } else { button.right };
+        let (text_b, sub_b) = (g.brush(TEXT)?, g.brush(SUB)?);
+        p.draw_row_text(left, y, text_r, &self.texts.title, &self.texts.note, None, (&text_b, &sub_b))?;
+        if alpha > 0.0 {
+            unsafe { g.dc.PushLayer(&gfx::layer(alpha, None), None) };
+            let lit = self.lit.filter(|_| self.model.can_rescan());
+            let drawn = popup::draw_button_fill(g, rescan, lit == Some(Command::Rescan), p.s).and_then(|()| {
+                g.fill_icon(Icon::Rescan, (rescan.left + rescan.right) / 2.0, (rescan.top + rescan.bottom) / 2.0, p.px(lay::ICON), &text_b)?;
+                let bulk = self.bulk_rect();
+                let label = if self.button.bulk == Some(true) { SELECT_ALL } else { EXCLUDE_ALL };
+                if self.button.bulk.is_some() && self.model.records == Records::Ready {
+                    popup::draw_button(g, &p.f.item_bold, bulk, label, matches!(lit, Some(Command::ToggleAll(_))), p.s)?;
+                } else {
+                    popup::draw_button_off(g, &p.f.item_bold, bulk, label, p.s)?;
+                }
+                match self.button.cmd {
+                    Some(cmd) => popup::draw_button(g, &p.f.item_bold, button, &self.button.label, lit == Some(cmd), p.s),
+                    None => popup::draw_button_off(g, &p.f.item_bold, button, &self.button.label, p.s),
+                }
+            });
+            unsafe { g.dc.PopLayer() };
+            drawn?;
+        }
+        unsafe { g.dc.PushLayer(&gfx::layer(self.tab_alpha.value(), None), None) };
+        let tabs = popup::draw_segments(g, p.f, popup::sheet_tabs_rect(side, p.s), &TABS, self.tabs.ends(), lay::PANEL_R - lay::PAD, p.s);
+        unsafe { g.dc.PopLayer() };
+        tabs
+    }
+
+    /// 탭을 바꿔 판이 줄어드는 동안 옛 목록도 지금 판의 가장자리에서 흐려짐
+    fn draw_list(&self, p: &Paint, rows: &ID2D1Image) -> WinResult<()> {
+        let g = p.g;
+        let dc = &g.dc;
+        let area = self.list_rect();
+        unsafe {
+            let gap = p.px(lay::PAD) / (area.bottom - area.top);
+            // 첫 줄이 한 줄 높이만큼 올라가는 동안 흐림이 같이 넓어져서 갑자기 생기지 않음
+            let passed = if self.kind == Kind::Preview { (self.list.scroll.value / p.px(lay::ROW_H)).clamp(0.0, 1.0) } else { 0.0 };
+            let wide = p.px(PREVIEW_FADE) / (area.bottom - area.top) - gap;
+            let top = gap + wide * passed;
+            // 아래는 줄이 들어오는 동안만 넓어지고 멈추면 새 줄이 또렷함
+            let entering = if self.kind == Kind::Preview { self.entering.value.clamp(0.0, 1.0) } else { 0.0 };
+            let stops = [(0.0, 0.0), (top, 1.0), (1.0 - gap - wide * entering, 1.0), (1.0, 0.0)].map(|(position, a)| D2D1_GRADIENT_STOP { position, color: white(a) });
+            let edge = gfx::gradient(dc, &stops, gfx::pt(0.0, area.top), gfx::pt(0.0, area.bottom))?;
+            let mut lp = D2D1_LAYER_PARAMETERS1 {
+                contentBounds: area,
+                opacityBrush: std::mem::ManuallyDrop::new(Some(edge.into())),
+                ..gfx::layer(1.0, None)
+            };
+            dc.PushLayer(&lp, None);
+            dc.DrawImage(rows, None, None, D2D1_INTERPOLATION_MODE_LINEAR, D2D1_COMPOSITE_MODE_SOURCE_OVER);
+            dc.PopLayer();
+            drop(std::mem::ManuallyDrop::into_inner(std::mem::replace(&mut lp.opacityBrush, std::mem::ManuallyDrop::new(None))));
+        }
+        Ok(())
+    }
+
+    fn visible_rows(&self) -> impl Iterator<Item = Band> + '_ {
+        let mut area = self.list_rect();
+        area.top += self.px(lay::PAD);
+        area.bottom -= self.px(lay::PAD);
+        self.list.bands(self.rows_top() - self.list.scroll.value, self.px(lay::ROW_H))
+            .take_while(move |b| b.top < area.bottom)
+            .filter(move |b| b.bottom > b.top && b.bottom > area.top)
+    }
+
+    fn draw_rows(&self, p: &Paint, res: &Res) -> WinResult<()> {
+        let g = p.g;
+        let dc = &g.dc;
+        let side = self.side_rect();
+        let row_h = p.px(lay::ROW_H);
+        let top = self.rows_top() - self.list.scroll.value;
+        let area = self.list_rect();
+        if self.kind == Kind::Panel && self.list.items.is_empty() {
+            let l = g.layout_centered(self.texts.empty, &p.f.item, area.right - area.left, area.bottom - area.top)?;
+            unsafe { dc.DrawTextLayout(gfx::pt(area.left, area.top), &l, &g.brush(SUB)?, D2D1_DRAW_TEXT_OPTIONS_NONE); }
+        }
+        let (left, right) = (side.left + p.px(lay::PAD), side.right - p.px(lay::PAD));
+        let band_r = p.px(lay::PANEL_R - lay::PAD);
+        if let Some(hl) = self.list.hl_top(row_h) {
+            let y = top + hl;
+            unsafe { dc.FillRoundedRectangle(&gfx::rrect(left, y, right, y + row_h, band_r), &g.brush(white(FILL_SELECTED))?) };
+        }
+        for b in self.visible_rows() {
+            let it = &self.list.items[b.index];
+            let y = b.y;
+            // 스크롤이 멎으면 바로 앞뒤 줄의 재킷과 배지도 여백에 남지 않게 함
+            let edge = (b.bottom - self.rows_top()).min(area.bottom - p.px(lay::PAD) - b.top);
+            let a = alpha_step(it.alpha() * (edge / p.px(lay::PAD)).clamp(0.0, 1.0));
+            if a <= 0.0 {
+                continue;
+            }
+            let clip = (b.top > y || b.bottom < y + row_h).then(|| rect(side.left, b.top, side.right, b.bottom));
+            if let Some(c) = &clip {
+                unsafe { dc.PushAxisAlignedClip(c, D2D1_ANTIALIAS_MODE_ALIASED) };
+            }
+            let drawn = draw_row(p, left, y, right - p.px(8.0), &it.look, a, res.jacket(it.look.song), res.row_badges.as_ref());
+            if clip.is_some() {
+                unsafe { dc.PopAxisAlignedClip() };
+            }
+            drawn?;
+        }
+        Ok(())
+    }
+
+    /// 상세 판: 결과 줄과 같은 첫 줄 띠에 재킷·제목·작곡가, 그 아래 4 x 4 칸 상자 표
+    /// 고치는 칸은 입력 칸 (진한 채움, 캐럿, MAX COMBO 배지는 꺼지면 흐리게), 그 아래 게임 글자 줄
+    fn draw_detail(&self, p: &Paint, res: &Res, r: D2D_RECT_F, now: Instant) -> WinResult<()> {
+        let Some((chart, table, title, composer)) = &self.detail.shown else { return Ok(()) };
+        let (g, f, s) = (p.g, p.f, p.s);
+        let (left, y) = (r.left + p.px(lay::PAD), r.top + p.px(lay::PAD));
+        if let Some(bmp) = res.jacket(chart.song) {
+            popup::draw_jacket(g, bmp, &popup::jacket_slot(s, left, y), 1.0)?;
+        }
+        let (text_b, sub_b) = (g.brush(TEXT)?, g.brush(SUB)?);
+        p.draw_row_text(left, y, r.right - p.px(lay::INSET), title, composer, None, (&text_b, &sub_b))?;
+        unsafe {
+            let corner = g.layout("모드", &f.sub, p.px(LABEL_W), p.px(HEAD_ROW_H))?;
+            corner.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER)?;
+            g.dc.DrawTextLayout(gfx::pt(r.left + p.px(lay::INSET) - BEARING, r.top + p.px(GRID_TOP)), &corner, &sub_b, D2D1_DRAW_TEXT_OPTIONS_NONE);
+            for mode in Mode::ALL {
+                let c = cell_rect(r, s, mode.index(), 0);
+                let l = g.layout_centered(mode.label(), &f.sub, c.right - c.left, p.px(HEAD_ROW_H))?;
+                g.dc.DrawTextLayout(gfx::pt(c.left, r.top + p.px(GRID_TOP)), &l, &sub_b, D2D1_DRAW_TEXT_OPTIONS_NONE);
+            }
+            let inset = p.px((lay::CHIP_H - CELL_BADGE) / 2.0);
+            let editing = self.model.editing.as_ref().filter(|e| e.chart.song == chart.song);
+            for diff in Diff::ALL {
+                let row = cell_rect(r, s, 0, diff.index());
+                let l = g.layout(diff.label(), &f.sub, p.px(LABEL_W), row.bottom - row.top)?;
+                l.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER)?;
+                g.dc.DrawTextLayout(gfx::pt(r.left + p.px(lay::INSET) - BEARING, row.top), &l, &sub_b, D2D1_DRAW_TEXT_OPTIONS_NONE);
+                for mode in Mode::ALL {
+                    let c = cell_rect(r, s, mode.index(), diff.index());
+                    if let Some(edit) = editing.filter(|e| e.chart.mode == mode && e.chart.diff == diff) {
+                        g.dc.FillRoundedRectangle(&rounded(c, p.px(lay::BUTTON_R)), &g.brush(white(FILL_STRONG))?);
+                        p.draw_field(c, &edit.editor, popup::caret_on(self.caret_t0, now))?;
+                        if let Some(b) = &res.cell_badges {
+                            let a = if edit.max_combo { 1.0 } else { DISABLED.a };
+                            popup::draw_badge_at(g, b, Badge::MaxCombo, c.right - inset, c.bottom - inset, a);
+                        }
+                        continue;
+                    }
+                    let up = chart.mode == mode && chart.diff == diff;
+                    g.dc.FillRoundedRectangle(&rounded(c, p.px(lay::BUTTON_R)), &g.brush(white(if up { FILL_SELECTED } else { FILL_TRACK }))?);
+                    let cell = table[mode.index()][diff.index()];
+                    let (text, ink) = match cell {
+                        Cell::Verified { score, .. } => {
+                            let rate = score / 100;
+                            (format!("{}.{:02}", rate / 100, rate % 100), TEXT)
+                        }
+                        _ => ("–".to_owned(), DISABLED),
+                    };
+                    let l = g.layout_centered(&text, &f.item, c.right - c.left, c.bottom - c.top)?;
+                    g.dc.DrawTextLayout(gfx::pt(c.left, c.top), &l, &g.brush(ink)?, D2D1_DRAW_TEXT_OPTIONS_NONE);
+                    if let (Some(b), Some(badge)) = (&res.cell_badges, cell_badge(cell)) {
+                        popup::draw_badge_at(g, b, badge, c.right - inset, c.bottom - inset, 1.0);
+                    }
+                }
+            }
+        }
+        let a = alpha_step(self.detail.ink_alpha.value());
+        match &res.ink {
+            Some((_, parts)) if a > 0.0 => self.draw_ink(p, r, parts, a),
+            _ => Ok(()),
+        }
+    }
+
+    /// 게임 글자 줄: 라벨 열에 "게임", 네 칸을 합친 자리에 칸 바탕과 같은 채움
+    /// 그 안에 점수·레이트·콤보 그림을 왼쪽부터 차례로, 왼쪽은 칸 안 배지와 같은 6
+    /// 그림에 게임 칸의 위아래 여백이 들어 있어서 위아래 3씩 뺀 높이로 줄이면 게임 숫자가 표 글자와 같은 크기
+    /// 그림 사이는 바와 판 사이와 같은 8, 다 안 들어가면 같이 더 줄임
+    fn draw_ink(&self, p: &Paint, r: D2D_RECT_F, parts: &[Option<ID2D1Bitmap1>; 3], a: f32) -> WinResult<()> {
+        let g = p.g;
+        let (first, last) = (cell_rect(r, p.s, 0, INK_ROW), cell_rect(r, p.s, Mode::ALL.len() - 1, INK_ROW));
+        let row = rect(first.left, first.top, last.right, last.bottom);
+        let (pad, gap) = (p.px((lay::CHIP_H - CELL_BADGE) / 2.0), p.px(lay::GAP));
+        let h = row.bottom - row.top - p.px(3.0) * 2.0;
+        unsafe {
+            let l = g.layout("게임", &p.f.sub, p.px(LABEL_W), row.bottom - row.top)?;
+            l.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER)?;
+            g.dc.DrawTextLayout(gfx::pt(r.left + p.px(lay::INSET) - BEARING, row.top), &l, &g.brush(white(alpha_step(SUB.a * a)))?, D2D1_DRAW_TEXT_OPTIONS_NONE);
+            g.dc.FillRoundedRectangle(&rounded(row, p.px(lay::BUTTON_R)), &g.brush(white(FILL_TRACK * a))?);
+            let sizes: Vec<(&ID2D1Bitmap1, f32)> = parts.iter().flatten().map(|b| {
+                let px = b.GetPixelSize();
+                (b, px.width as f32 * h / px.height as f32)
+            }).collect();
+            let room = row.right - row.left - pad * 2.0 - gap * (sizes.len().max(1) - 1) as f32;
+            let k = (room / sizes.iter().map(|(_, w)| w).sum::<f32>()).min(1.0);
+            let (mut x, cy) = (row.left + pad, (row.top + row.bottom) / 2.0);
+            for (b, w) in sizes {
+                let (w, bh) = ((w * k).round(), (h * k).round());
+                let top = (cy - bh / 2.0).round();
+                g.dc.DrawBitmap(b, Some(&rect(x, top, x + w, top + bh)), a, D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC, None, None);
+                x += w + gap;
+            }
+        }
+        Ok(())
+    }
+
+    // ------------------------------------------------ 마우스
+
+    pub fn pointer(&mut self, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<Command> {
+        self.pointer_at(msg, wp, ((lp.0 & 0xFFFF) as i16 as f32, ((lp.0 >> 16) & 0xFFFF) as i16 as f32))
+    }
+
+    /// 창 px `point`에 온 마우스 메시지
+    fn pointer_at(&mut self, msg: u32, wp: WPARAM, point: (f32, f32)) -> Option<Command> {
+        // 다른 데로 캡처를 뺏기면 끌던 선택은 거기서 멈추고 누른 버튼은 안 바꾸고 놓음
+        if msg == WM_CAPTURECHANGED {
+            self.dragging = false;
+            self.beads.lost_capture();
+            return None;
+        }
+        if !self.shown || self.closing || self.kind == Kind::Preview {
+            return None;
+        }
+        let at = self.panel_point(point);
+        match msg {
+            WM_MOUSEMOVE => {
+                if !self.tracking {
+                    let mut tme = TRACKMOUSEEVENT { cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32, dwFlags: TME_LEAVE, hwndTrack: self.hwnd, dwHoverTime: 0 };
+                    unsafe {
+                        let _ = TrackMouseEvent(&mut tme);
+                    }
+                    self.tracking = true;
+                }
+                self.mouse = Some(point);
+                if self.dragging {
+                    self.place_caret(at, true);
+                    return None;
+                }
+                self.beads.drag(at, self.scale);
+                self.set_lit(self.button_at(at));
+                // 판 위에 있으면 버튼 영역 밖이어도 그대로, 검색창과 같음
+                // 보기 전환은 숨은 톱니 자리와 겹쳐서 그 위에선 안 나옴, 나오면 누르려던 글 버튼이 비켜남
+                // 카드의 닉네임은 누르는 글이 아니라 그 위에서도 나옴
+                let zone = self.beads.zone(self.bar_now(), at, self.scale) && !(self.kind == Kind::Panel && inside(&self.view_rect(), at));
+                let on_plate = inside(&self.bar_rest(), at) || inside(&self.side_rect(), at) || self.on_detail(at);
+                self.in_zone = self.model.can_open_settings() && zone;
+                self.beads.track(self.in_zone, on_plate);
+                self.hover_at(at, self.list.scroll.value)
+            }
+            popup::WM_MOUSELEAVE => {
+                self.tracking = false;
+                self.mouse = None;
+                self.set_lit(None);
+                self.in_zone = false;
+                self.beads.left();
+                (self.kind == Kind::Panel && self.model.editing.is_none()).then_some(Command::Hover(None))
+            }
+            WM_LBUTTONDOWN | WM_LBUTTONDBLCLK => {
+                if let Some(cmd) = self.button_at(at) {
+                    // 보기는 누를 때 바로 바뀌고 버튼은 뗄 때까지 부푼 채, 바뀔 보기를 기억해야 바로 안 놓임
+                    if cmd == Command::Settings {
+                        self.beads.press(0, at, !self.settings, self.hwnd);
+                    }
+                    return Some(cmd);
+                }
+                if let Some(cmd) = self.cell_at(at) {
+                    return Some(cmd);
+                }
+                match self.kind {
+                    Kind::Preview => None,
+                    // 검색창처럼 판 밖을 누르면 닫힘
+                    Kind::Card => (!inside(&self.bar_rest(), at) && !inside(&self.side_rect(), at)).then_some(Command::Close),
+                    // 창은 상세 판 자리와 그 아래 게임 글자 줄 자리까지 잡고 있어서 빈 곳을 눌러도 게임으로 안 넘어감
+                    // 바·판 밖이면 검색창처럼 닫음, 고치던 값은 게임 창을 누를 때처럼 저장해 본 뒤 닫음
+                    Kind::Panel if !inside(&self.bar_rest(), at) && !inside(&self.side_rect(), at) && !self.on_detail(at) => Some(Command::Close),
+                    // 고치는 중에 판 안에서 칸 밖을 누르면 저장
+                    Kind::Panel if self.model.editing.is_some() => Some(Command::SaveEdit),
+                    Kind::Panel if self.on_text(at) => {
+                        self.start_drag(at);
+                        None
+                    }
+                    Kind::Panel => None,
+                }
+            }
+            WM_LBUTTONUP => {
+                self.end_drag();
+                self.beads.release();
+                None
+            }
+            // 검색창의 줄 메뉴처럼 뗄 때 반응, 탭이나 시트를 바꾸는 동안 옛 목록이 더 진하면 안 받음
+            WM_RBUTTONUP if self.kind == Kind::Panel && !self.settings && self.sheet_swap.fresh() && self.contents.fresh() => {
+                self.row_at(at, self.list.scroll.value).map(Command::Toggle)
+            }
+            WM_MOUSEWHEEL if self.kind == Kind::Panel && !self.settings => {
+                let row_h = self.px(lay::ROW_H);
+                if !self.list.wheel(&self.model, ((wp.0 >> 16) as i16) as i32, row_h, self.page) {
+                    return None;
+                }
+                self.dirty = true;
+                // 멈췄을 때 커서 아래 오는 줄
+                self.mouse.and_then(|m| self.hover_at(self.panel_point(m), self.list.scroll.target))
+            }
+            _ => None,
+        }
+    }
+
+    /// 상세 판 위, 판 옆 틈부터 판 오른쪽 끝까지
+    fn on_detail(&self, at: (f32, f32)) -> bool {
+        let (side, detail) = (self.side_rect(), self.detail_rect(self.detail.top));
+        self.detail.alpha.target() > 0.0 && at.0 >= side.right && at.0 < detail.right && at.1 >= detail.top && at.1 < detail.bottom
+    }
+
+    /// 입력 칸을 누름: 조합 중인 글자는 확정하고 Shift를 누른 채면 선택을 넓힘, 떼기 전까지 끌면 선택
+    fn start_drag(&mut self, at: (f32, f32)) {
+        let s = &mut self.model.search;
+        if popup::finish_composition(self.hwnd, &mut s.edit, &mut s.preedit) {
+            self.queue_search();
+        }
+        let shift = unsafe { GetKeyState(VK_SHIFT.0 as i32) } < 0;
+        self.place_caret(at, shift);
+        self.dragging = true;
+        unsafe {
+            SetCapture(self.hwnd);
+        }
+    }
+
+    fn end_drag(&mut self) {
+        if std::mem::take(&mut self.dragging) {
+            unsafe {
+                let _ = ReleaseCapture();
+            }
+        }
+    }
+
+    /// 누른 자리에 가장 가까운 글자 경계로 캐럿을 옮김, `extend`면 선택을 넓힘
+    fn place_caret(&mut self, at: (f32, f32), extend: bool) {
+        let x = at.0 - self.bar_now().left - self.px(lay::TEXT_X) + self.text_scroll.get();
+        let Some(res) = &self.res else { return };
+        let i = res.paint().input_index(&self.model.search.text(), x);
+        self.model.search.edit.move_to(i, extend);
+        self.caret_t0 = Instant::now();
+        self.dirty = true;
+    }
+
+    /// 바 입력 칸 커서 모양 (I 빔): 끄는 중이거나 입력 칸 위
+    pub fn wants_ibeam(&self) -> bool {
+        self.shown && !self.closing && (self.dragging || self.mouse.is_some_and(|m| self.on_text(self.panel_point(m))))
+    }
+
+    /// 설정 시트를 열고 닫음, 반 넘게 보이던 판은 겹쳐 바꾸고 높이는 판 스프링으로 따라감 (`sync`)
+    /// 열 수 없는 동안엔 안 열림 (`Model::can_open_settings`), 키로 닫았는데 커서가 버튼 영역 밖이면 떠날 때처럼 버튼이 들어감
+    pub(crate) fn toggle_settings(&mut self) {
+        if !self.settings && !self.model.can_open_settings() {
+            return;
+        }
+        self.settings = !self.settings;
+        self.account_focus = None;
+        if self.card_shown.value() >= 0.5 {
+            self.sheet_swap.swap();
+        } else {
+            self.sheet_swap.reset();
+        }
+        if !self.settings && !self.in_zone {
+            self.beads.left();
+        }
+    }
+
+    /// 열린 설정 시트를 닫음 (연결 해제 뒤 카드로 돌아갈 때)
+    pub(crate) fn close_settings(&mut self) {
+        if self.settings {
+            self.toggle_settings();
+        }
+    }
+
+    fn panel_point(&self, (x, y): (f32, f32)) -> (f32, f32) {
+        let (xf, _, _) = self.window_motion();
+        ((x - xf.M31) / xf.M11, (y - xf.M32) / xf.M22)
+    }
+
+    fn set_lit(&mut self, lit: Option<Command>) {
+        if self.lit != lit {
+            self.lit = lit;
+            self.dirty = true;
+        }
+    }
+
+    /// 누를 수 있는 버튼
+    fn button_at(&self, at: (f32, f32)) -> Option<Command> {
+        if self.kind == Kind::Preview || self.model.busy() {
+            return None;
+        }
+        if self.beads.hit(at, self.scale).is_some() {
+            return Some(Command::Settings);
+        }
+        if self.kind == Kind::Panel && inside(&self.view_rect(), at) {
+            return Some(Command::View);
+        }
+        // 목록·카드와 설정 시트를 바꾸는 동안엔 반 넘게 보이기 전까지 시트 안 컨트롤을 못 누름
+        if !self.sheet_swap.fresh() {
+            return None;
+        }
+        if self.settings {
+            return self.account_buttons().into_iter().find(|b| inside(&b.2, at)).map(|b| b.0);
+        }
+        if self.kind == Kind::Card {
+            return self.card_button().filter(|(_, r)| inside(r, at)).map(|(cmd, _)| cmd);
+        }
+        let tabs = popup::sheet_tabs_rect(self.side_rect(), self.scale);
+        if inside(&tabs, at) {
+            return Some(Command::Tab(popup::segment_at(&tabs, at.0, TABS.len())));
+        }
+        if !self.model.can_rescan() {
+            return None;
+        }
+        if inside(&self.head_button_rect(), at) {
+            return self.button.cmd;
+        }
+        if inside(&self.bulk_rect(), at) && self.model.can_edit() {
+            return self.button.bulk.map(Command::ToggleAll);
+        }
+        inside(&self.rescan_rect(), at).then_some(Command::Rescan)
+    }
+
+    fn cell_at(&self, at: (f32, f32)) -> Option<Command> {
+        if self.kind != Kind::Panel || !self.model.can_edit() || self.detail.alpha.target() <= 0.0 {
+            return None;
+        }
+        let (plate, _) = self.drawn.get(DETAIL_PLATE)?;
+        let badges = self.res.as_ref()?.cell_badges.is_some();
+        self.detail.cell_at(plate, self.scale, at, self.editing, badges)
+    }
+
+    /// 상세 판으로 건너가거나 칸을 고치는 동안은 휠을 굴려도 강조 유지
+    fn hover_at(&self, at: (f32, f32), scroll: f32) -> Option<Command> {
+        if self.kind != Kind::Panel || self.model.editing.is_some() || self.settings || !self.sheet_swap.fresh() || self.on_detail(at) {
+            return None;
+        }
+        Some(Command::Hover(self.row_at(at, scroll)))
+    }
+
+    /// 목록이 `scroll`만큼 올라갔을 때 (`x`, `y`)의 모델 줄, 빠지는 줄은 빼고
+    fn row_at(&self, (x, y): (f32, f32), scroll: f32) -> Option<usize> {
+        let (side, area) = (self.side_rect(), self.list_rect());
+        if x < side.left || x >= side.right || y < self.rows_top() || y >= area.bottom - self.px(lay::PAD) {
+            return None;
+        }
+        let top = self.rows_top() - scroll;
+        let band = self.list.bands(top, self.px(lay::ROW_H)).find(|b| self.list.items[b.index].fold.is_none() && y >= b.top && y < b.bottom)?;
+        let chart = self.list.items[band.index].row.chart();
+        self.model.rows.iter().position(|r| r.chart() == chart)
+    }
+
+    /// `repeat`은 누르고 있어 되풀이된 키, 칸을 고치거나 바에 칠 때만 받음
+    pub fn key(&mut self, popup: &Popup, key: VIRTUAL_KEY, repeat: bool) -> Option<Command> {
+        if let Some(edit) = &mut self.model.editing {
+            let down = |k: VIRTUAL_KEY| unsafe { GetKeyState(k.0 as i32) } < 0;
+            match key {
+                VK_RETURN => return (!repeat).then_some(Command::SaveEdit),
+                VK_ESCAPE => return (!repeat).then_some(Command::CancelEdit),
+                _ if record_filter::rate_key(&mut edit.editor, self.hwnd, key, down(VK_CONTROL), down(VK_SHIFT)) => {
+                    self.caret_t0 = Instant::now();
+                    self.render(popup);
+                }
+                _ => {}
+            }
+            return None;
+        }
+        // 설정은 검색창처럼 Tab으로 열고 닫음, 누르고 있어 되풀이된 키는 버림
+        if key == VK_TAB && (self.settings || self.model.can_open_settings()) {
+            return (!repeat).then_some(Command::Settings);
+        }
+        if self.settings {
+            if let Some(cmd) = self.settings_key(key, repeat) {
+                return cmd;
+            }
+        }
+        if self.typing {
+            if !self.settings && matches!(key, VK_LEFT | VK_RIGHT) && self.model.search.text().is_empty() {
+                // 바가 비었으면 탭을 넘김, 검색창 히스토리 탭처럼 끝에서 멈춤
+                let tab = if key == VK_RIGHT { (self.model.tab + 1).min(TABS.len() - 1) } else { self.model.tab.saturating_sub(1) };
+                return Some(Command::Tab(tab));
+            }
+            if self.edit_key(popup, key) {
+                return None;
+            }
+        }
+        match key {
+            _ if repeat => None,
+            VK_ESCAPE if !self.model.busy() => Some(Command::Close),
+            VK_RETURN => self.header(popup).primary,
+            _ => None,
+        }
+    }
+
+    // 설정에서 쳐도 바로 검색할 수 있게 시트가 쓰지 않는 키는 바에 넘김
+    fn settings_key(&mut self, key: VIRTUAL_KEY, repeat: bool) -> Option<Option<Command>> {
+        let last = self.account_buttons().len() - 1;
+        let cmd = match key {
+            VK_ESCAPE => (!repeat).then_some(Command::Settings),
+            VK_UP | VK_DOWN | VK_LEFT | VK_RIGHT => {
+                let d = match key {
+                    VK_UP => -1,
+                    VK_DOWN => 1,
+                    _ => 0,
+                };
+                self.account_focus = Some(self.account_focus.map_or(0, |i| i.saturating_add_signed(d).min(last)));
+                self.dirty = true;
+                None
+            }
+            VK_RETURN if !repeat => self.account_focus.and_then(|i| self.account_buttons().get(i).map(|b| b.0)),
+            VK_RETURN => None,
+            _ => return None,
+        };
+        Some(cmd)
+    }
+
+    /// 바 입력 칸 편집 키 (검색창 입력 칸과 같은 규칙), 처리했으면 참
+    // 조합 중인 글자까지 편집 범위에 들어가도록 먼저 확정
+    fn edit_key(&mut self, popup: &Popup, key: VIRTUAL_KEY) -> bool {
+        let down = |k: VIRTUAL_KEY| unsafe { GetKeyState(k.0 as i32) } < 0;
+        let (ctrl, shift) = (down(VK_CONTROL), down(VK_SHIFT));
+        let letter = Some(key.0 as u8).filter(|c| ctrl && !shift && !down(VK_MENU) && b"ACXV".contains(c));
+        // 조합 중 Backspace는 IME가 자모를 지움
+        let erasing = key == VK_DELETE || key == VK_BACK && self.model.search.preedit.is_empty();
+        if letter.is_none() && !erasing && !matches!(key, VK_LEFT | VK_RIGHT | VK_HOME | VK_END) {
+            return false;
+        }
+        let s = &mut self.model.search;
+        let mut typed = popup::finish_composition(self.hwnd, &mut s.edit, &mut s.preedit);
+        let cut = match letter {
+            Some(c) => popup::clipboard_key(self.hwnd, &mut s.edit, c) == Some(true),
+            None if erasing => popup::erase(&mut s.edit, key, ctrl),
+            None => {
+                popup::move_caret(&mut s.edit, key, ctrl, shift);
+                false
+            }
+        };
+        typed |= cut;
+        if typed {
+            self.requery(popup);
+        } else {
+            self.caret_t0 = Instant::now();
+            self.render(popup);
+        }
+        // 키로 다 지웠으면 기다리지 않고 바로 다 보임
+        if cut && self.model.search.text().is_empty() {
+            self.search_now(popup);
+        }
+        true
+    }
+
+    /// 고치는 칸이나 바 입력 칸에 글자를 넣음, 그 칸이 받았으면 참
+    pub fn char(&mut self, popup: &Popup, code: u32) -> bool {
+        if let Some(edit) = &mut self.model.editing {
+            if let Some(ch) = char::from_u32(code).filter(|c| !c.is_control()) {
+                edit.insert(ch.encode_utf8(&mut [0; 4]));
+                self.caret_t0 = Instant::now();
+                self.render(popup);
+            }
+            return true;
+        }
+        if !self.typing {
+            return false;
+        }
+        let s = &mut self.model.search;
+        if let Some(ch) = popup::typed_char(&mut s.high, code) {
+            s.edit.insert(ch.encode_utf8(&mut [0; 4]));
+            self.requery(popup);
+        }
+        true
+    }
+
+    /// 바 입력 칸의 한글 조합, 바에 칠 수 있을 때만 부름
+    pub fn ime(&mut self, popup: &Popup, msg: u32, lp: LPARAM) {
+        let s = &mut self.model.search;
+        match msg {
+            WM_IME_STARTCOMPOSITION => {
+                // 선택이 있으면 먼저 지우고 그 자리에서 조합, 찾기는 이어 오는 조합 메시지가 함
+                s.edit.delete_selection();
+                self.caret_t0 = Instant::now();
+            }
+            WM_IME_COMPOSITION => {
+                popup::take_composition(self.hwnd, lp.0 as u32, &mut s.edit, &mut s.preedit);
+                self.requery(popup);
+            }
+            WM_IME_ENDCOMPOSITION if !s.preedit.is_empty() => {
+                s.preedit.clear();
+                self.requery(popup);
+                return;
+            }
+            _ => return,
+        }
+        if let Some(res) = &self.res {
+            let (bar, s) = (self.bar_rest(), &self.model.search);
+            let x = bar.left + self.px(lay::TEXT_X) - self.text_scroll.get() + res.paint().input_x(&s.text(), s.edit.caret());
+            popup::place_ime(self.hwnd, x, bar.top, self.px(lay::BAR_H));
+        }
+    }
+
+    /// 조합 중인 글자를 확정, Enter·Esc처럼 조합을 끝내는 키가 왔을 때
+    pub fn complete_composition(&mut self, popup: &Popup) {
+        let s = &mut self.model.search;
+        if self.typing && popup::finish_composition(self.hwnd, &mut s.edit, &mut s.preedit) {
+            self.requery(popup);
+        }
+    }
+
+    /// 친 글이 바뀜: 글은 바로 보이고 목록은 검색창처럼 입력이 멈춘 뒤에 바뀜 (`queue_search`)
+    /// 설정에서 치면 검색창 설정처럼 바로 찾고 그 글로 목록으로 돌아감
+    fn requery(&mut self, popup: &Popup) {
+        self.queue_search();
+        if self.settings {
+            self.search_now(popup);
+            if !self.model.search.searched.is_empty() {
+                self.toggle_settings();
+            }
+        }
+        self.render(popup);
+    }
+
+    /// 입력이 멈춘 뒤에 찾음 (`TIMER_SEARCH`), 찾아 둔 글과 같아지면 기다리지 않음
+    /// 검색어가 비어도 기다림, 조합 중 Enter·Esc로 확정하면 IME가 글자를 뺐다가 다시 넘겨줘서
+    fn queue_search(&mut self) {
+        self.caret_t0 = Instant::now();
+        let same = self.model.search.text() == self.model.search.searched;
+        unsafe {
+            if same {
+                let _ = KillTimer(Some(self.hwnd), popup::TIMER_SEARCH);
+            } else {
+                SetTimer(Some(self.hwnd), popup::TIMER_SEARCH, popup::SEARCH_DELAY_MS, None);
+            }
+        }
+    }
+
+    /// 목록을 친 글에 맞춤, 입력이 멈출 때 (`TIMER_SEARCH`)
+    pub fn search_now(&mut self, popup: &Popup) {
+        unsafe {
+            let _ = KillTimer(Some(self.hwnd), popup::TIMER_SEARCH);
+        }
+        let q = self.model.search.text();
+        if q == self.model.search.searched {
+            return;
+        }
+        // 읽은 곡 안에서만, 고친 값으로 줄이 새로 생겨도 그 곡이면 걸림
+        let found = (!q.trim().is_empty()).then(|| popup.find_ids(&q, &self.model.scan.songs.keys().copied().collect::<HashSet<_>>()));
+        self.model.find(q, found);
+        self.render(popup);
+    }
+}
+
+/// 닉네임을 연결했고 고른 계정 파일이 그 자리에 있음, 아니면 시작 카드가 파일을 다시 고르게 함
+fn account_ready(popup: &Popup) -> bool {
+    popup.records.connected() && popup.account_path.as_ref().is_some_and(|p| p.is_file())
+}
+
+/// 게임이 앞에 있음, 다 읽은 뒤 확인 창을 띄워도 되는지
+fn game_front() -> bool {
+    dmpicker_engine::capture::find_game_window().is_some_and(dmpicker_engine::input::is_foreground)
+}
+
+/// 가운데 창 배율, 바·판·상세 판과 아래에 잡아 둔 게임 글자 줄이 작업 영역 `area`에 다 들어가는 데까지만
+/// 창 여백 (그림자 자리)은 작업 영역 밖으로 나가도 됨
+fn panel_scale(scale: f32, area: RECT) -> f32 {
+    let w = lay::W + lay::GAP + DETAIL_W;
+    let h = lay::BAR_H + lay::GAP + lay::EXCLUDE_TOP + lay::PAD * 2.0 + lay::ROW_H * CONFIRM_ROWS as f32 + lay::CHIP_H + lay::CHIP_GAP;
+    scale.min((area.right - area.left) as f32 / w).min((area.bottom - area.top) as f32 / h)
+}
+
+/// 바 오른쪽 보기 전환 자리, 폭은 검색창 채보 칸과 같음
+/// 위·아래·오른쪽을 바에서 같은 8만큼 들여 잡음
+/// 가운데 기준으로 잡으면 높이가 홀수인 바(1.5배)에서 위·아래만 반 픽셀 어긋나 가장자리가 번짐
+fn view_slot(bar: D2D_RECT_F, s: f32) -> D2D_RECT_F {
+    let px = |v: f32| (v * s).round();
+    D2D_RECT_F { left: bar.right - px(8.0) - px(lay::COND_W), top: bar.top + px(8.0), right: bar.right - px(8.0), bottom: bar.bottom - px(8.0) }
+}
+
+fn inside(r: &D2D_RECT_F, (x, y): (f32, f32)) -> bool {
+    x >= r.left && x < r.right && y >= r.top && y < r.bottom
+}
+
+/// 판 자리 `r`을 창 변환 `win`으로 옮긴 자리, 합성기 빛을 판에 맞출 때 씀
+fn moved(win: &Matrix3x2, r: D2D_RECT_F) -> D2D_RECT_F {
+    rect(r.left * win.M11 + win.M31, r.top * win.M22 + win.M32, r.right * win.M11 + win.M31, r.bottom * win.M22 + win.M32)
+}
+
+fn head_badge(model: &Model) -> toast::Badge {
+    match &model.phase {
+        Phase::Uploading { done, total } => toast::Badge::progress(*done, *total),
+        Phase::Confirm if model.records == Records::Failed || model.stopped.is_some() => toast::Badge::Failed,
+        _ => toast::Badge::Done,
+    }
+}
+
+/// 첫 스캔만 전체 곡 수로 어림하고, 연달아 들어오는 진행률은 목표만 갱신함
+/// `rest`면 이미 본 결과라 바뀌는 움직임 없이 끝 모습
+fn sync_head(head: &mut BadgeMotion, badge: toast::Badge, opening: bool, rest: bool) {
+    let snap = opening || !matches!(head.badge, toast::Badge::Progress(_));
+    head.set(badge, snap);
+    if rest {
+        head.rest();
+    }
+}
+
+fn cell_badge(cell: Cell) -> Option<Badge> {
+    match cell {
+        Cell::Verified { score: 1_000_000, .. } => Some(Badge::Perfect),
+        Cell::Verified { max_combo: true, .. } => Some(Badge::MaxCombo),
+        _ => None,
+    }
+}
+
+/// 상세 판의 그리기와 클릭 판정에 같은 칸 간격을 씀
+fn cell_rect(r: D2D_RECT_F, s: f32, mode: usize, diff: usize) -> D2D_RECT_F {
+    let px = |v: f32| (v * s).round();
+    let x = r.left + px(lay::INSET + LABEL_W + lay::CHIP_GAP) + (px(CELL_W) + px(lay::CHIP_GAP)) * mode as f32;
+    let y = r.top + px(GRID_TOP + HEAD_ROW_H + HEAD_GAP) + (px(lay::CHIP_H) + px(lay::CHIP_GAP)) * diff as f32;
+    rect(x, y, x + px(CELL_W), y + px(lay::CHIP_H))
+}
+
+/// 줄 하나: 재킷·배지, 제목과 이전·새 레이트, 오른쪽 칸에 패턴과 오른 만큼
+/// `left`는 줄 강조 왼쪽, `right`는 오른쪽 칸 오른쪽 끝
+fn draw_row(p: &Paint, left: f32, y: f32, right: f32, look: &RowLook, a: f32, jacket: Option<&ID2D1Bitmap1>, badges: Option<&Badges>) -> WinResult<()> {
+    let g = p.g;
+    let slot = popup::jacket_slot(p.s, left, y);
+    if let Some(bmp) = jacket {
+        popup::draw_jacket(g, bmp, &slot, a)?;
+    }
+    if let (Some(b), Some(badge)) = (badges, look.badge) {
+        popup::draw_row_badge(g, b, badge, &slot, p.s, a);
+    }
+    let ink = |c: D2D1_COLOR_F| g.brush(white(alpha_step(c.a * a)));
+    let (text_b, sub_b, faint_b) = (ink(TEXT)?, ink(SUB)?, ink(FAINT)?);
+    // 못 올린 이유가 오른쪽 칸보다 길면 그만큼 글 자리를 줄임
+    let end_w = p.px(lay::PLAYLIST_LEVEL_W).max(p.measure(&look.gain, &p.f.sub).ceil());
+    let text_r = right - end_w - p.px(8.0);
+    let (sub, tail) = if look.lit > 0 { ("", Some((look.sub.as_str(), look.lit))) } else { (look.sub.as_str(), None) };
+    let gain = Some(look.gain.as_str()).filter(|g| !g.is_empty());
+    let bases = p.draw_row_text(left, y, text_r, &look.title, sub, tail, (&text_b, &sub_b))?;
+    p.draw_row_end(right, end_w, bases, &look.chart, gain, (&text_b, &faint_b))
+}
