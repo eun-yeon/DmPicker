@@ -5,7 +5,11 @@ use std::cmp::Ordering;
 use dmpicker_search::{Diff, Mode, Song};
 use serde_json::{json, Value};
 
+use windows::Win32::Foundation::HWND;
+use windows::Win32::UI::Input::KeyboardAndMouse::{VIRTUAL_KEY, VK_BACK, VK_DELETE, VK_END, VK_HOME, VK_LEFT, VK_RIGHT};
+
 use crate::edit::Editor;
+use crate::sys;
 use crate::varchive::{valid_rate, Cache};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -336,17 +340,8 @@ impl FilterInput {
     }
 
     pub fn insert_rate(&mut self, text: &str) {
-        if !text.chars().all(|c| c.is_ascii_digit() || c == '.') {
-            return;
-        }
-        let Some(field) = &mut self.rate_edit else {
-            return;
-        };
-        let old = field.edit.text();
-        let (a, b) = field.edit.selection().unwrap_or((field.edit.caret(), field.edit.caret()));
-        let candidate = format!("{}{text}{}", &old[..a], &old[b..]);
-        if rate_draft(&candidate) {
-            field.edit.insert(text);
+        if let Some(field) = &mut self.rate_edit {
+            insert_rate(&mut field.edit, text);
         }
     }
 
@@ -393,9 +388,53 @@ impl FilterInput {
     }
 }
 
-/// 치는 중인 레이트 칸 글이 아직 레이트가 될 수 있음, 정수 세 자리·소수 두 자리까지에 100 이하
-/// 넘는 글자는 안 받아서 숫자 칸 폭 56 밖으로 안 넘침
-fn rate_draft(text: &str) -> bool {
+pub(crate) fn insert_rate(edit: &mut Editor, text: &str) {
+    // 공백만 붙여넣어도 선택한 숫자가 지워지지 않게 함
+    if text.is_empty() {
+        return;
+    }
+    let old = edit.text();
+    let (a, b) = edit.selection().unwrap_or((edit.caret(), edit.caret()));
+    let candidate = format!("{}{text}{}", &old[..a], &old[b..]);
+    if rate_draft(&candidate) {
+        edit.insert(text);
+    }
+}
+
+pub(crate) fn rate_key(edit: &mut Editor, hwnd: HWND, vk: VIRTUAL_KEY, ctrl: bool, shift: bool) -> bool {
+    match vk {
+        VK_LEFT => edit.left(ctrl, shift),
+        VK_RIGHT => edit.right(ctrl, shift),
+        VK_HOME => edit.home(shift),
+        VK_END => edit.end(shift),
+        VK_BACK => {
+            edit.backspace(ctrl);
+        }
+        VK_DELETE => {
+            edit.delete(ctrl);
+        }
+        _ if ctrl && !shift => match vk.0 as u8 {
+            b'A' => edit.select_all(),
+            b'C' | b'X' => {
+                if !edit.selected().is_empty() && sys::set_clipboard_text(hwnd, edit.selected()) && vk.0 as u8 == b'X' {
+                    edit.delete_selection();
+                }
+            }
+            b'V' => {
+                if let Some(text) = sys::clipboard_text(hwnd) {
+                    insert_rate(edit, text.trim());
+                }
+            }
+            _ => return false,
+        },
+        _ => return false,
+    }
+    true
+}
+
+/// 입력 도중엔 빈 칸이나 점 하나도 허용
+pub(crate) fn rate_draft(text: &str) -> bool {
     let (int, frac) = text.split_once('.').unwrap_or((text, ""));
-    int.len() <= 3 && frac.len() <= 2 && !frac.contains('.') && (text.is_empty() || text == "." || text.parse::<f64>().is_ok_and(|v| v <= 100.0))
+    int.len() <= 3 && frac.len() <= 2 && int.bytes().chain(frac.bytes()).all(|b| b.is_ascii_digit())
+        && (text.is_empty() || text == "." || text.parse::<f64>().is_ok_and(valid_rate))
 }

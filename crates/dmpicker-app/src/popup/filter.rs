@@ -280,28 +280,6 @@ impl Popup {
         if vk == VK_TAB {
             return None;
         }
-        if ctrl && !shift {
-            match vk.0 as u8 {
-                b'A' => {
-                    field.edit.select_all();
-                    return Some(Action::None);
-                }
-                b'C' | b'X' => {
-                    let editor = &mut field.edit;
-                    if !editor.selected().is_empty() && sys::set_clipboard_text(self.hwnd, editor.selected()) && vk.0 as u8 == b'X' {
-                        editor.delete_selection();
-                    }
-                    return Some(Action::None);
-                }
-                b'V' => {
-                    if let Some(text) = sys::clipboard_text(self.hwnd) {
-                        self.filter_sheet.insert_rate(text.trim());
-                    }
-                    return Some(Action::None);
-                }
-                _ => {}
-            }
-        }
         let action = match vk {
             VK_ESCAPE => {
                 self.filter_sheet.rate_edit = None;
@@ -318,19 +296,7 @@ impl Popup {
                 self.filter_changed(changed)
             }
             _ => {
-                match vk {
-                    VK_LEFT => field.edit.left(ctrl, shift),
-                    VK_RIGHT => field.edit.right(ctrl, shift),
-                    VK_HOME => field.edit.home(shift),
-                    VK_END => field.edit.end(shift),
-                    VK_BACK => {
-                        field.edit.backspace(ctrl);
-                    }
-                    VK_DELETE => {
-                        field.edit.delete(ctrl);
-                    }
-                    _ => {}
-                }
+                record_filter::rate_key(&mut field.edit, self.hwnd, vk, ctrl, shift);
                 Action::None
             }
         };
