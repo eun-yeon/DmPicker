@@ -326,13 +326,17 @@ pub(crate) fn luma_feature(v: RgbView, out_w: usize, out_h: usize) -> Vec<f32> {
     let sigma = 0.75 * v.width as f32 / out_w as f32;
     let rgb = resample(v, out_w, out_h, sigma);
     let mut f: Vec<f32> = rgb.chunks_exact(3).map(|p| (p[0] + p[1] + p[2]) / 3.0).collect();
+    normalize_luma(&mut f);
+    f
+}
+
+pub(crate) fn normalize_luma(f: &mut [f32]) {
     let mean = f.iter().sum::<f32>() / f.len() as f32;
     f.iter_mut().for_each(|v| *v -= mean);
     let norm = f.iter().map(|v| v * v).sum::<f32>().sqrt();
     if norm > 0.0 {
         f.iter_mut().for_each(|v| *v /= norm);
     }
-    f
 }
 
 /// RGB view에 분리형 연산 적용 (`ox`는 x 방향, `oy`는 y 방향)

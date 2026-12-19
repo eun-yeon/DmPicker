@@ -23,6 +23,7 @@
 pub mod features;
 pub mod geom;
 pub mod img;
+pub mod music_data;
 pub mod panel;
 pub mod read;
 pub mod room;

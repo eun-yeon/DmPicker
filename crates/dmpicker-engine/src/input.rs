@@ -2,7 +2,8 @@
 //!
 //! [`Key`]에는 선곡 화면에서 눌러도 안전한 키만 있음
 //! Enter(곡 시작, 온라인에선 채팅), Esc(메뉴), F5(온라인 준비/시작), F7, F10(설정),
-//! Space(온라인 옵션), 숫자(온라인 이모트), Alt(창 메뉴)는 아예 표현 불가
+//! 숫자(온라인 이모트), Alt(창 메뉴)는 아예 표현 불가
+//! Space는 선곡 화면에서 온라인 옵션이 열려 MUSIC DATA 필터 전용으로 분리
 //! 정렬 창(F4)은 Enter로 적용하고 Esc로 닫음
 //! 이 둘은 따로 [`PopupKey`]로 두고 정렬 창이 화면에 보인 뒤에만 [`press_popup`]으로 누름
 //!
@@ -252,7 +253,7 @@ pub const fn key_flags(key: Key, up: bool) -> u32 {
     f
 }
 
-/// 정렬 창 키 이벤트의 `KEYBDINPUT` 플래그 (둘 다 확장 키 아님)
+/// 정렬 창과 필터 키는 확장 키가 아님
 pub const fn popup_flags(up: bool) -> u32 {
     if up {
         KEYEVENTF_SCANCODE.0 | KEYEVENTF_KEYUP.0
@@ -313,12 +314,22 @@ pub fn press(game: Hwnd, key: Key, hold_ms: u64, gap_ms: u64) -> Result<(), Focu
 /// 정렬 창 키용 [`press`]
 /// 호출 쪽이 방금 화면에서 정렬 창을 확인했어야 함, 이 키들은 곡 목록에서도 먹힘
 pub fn press_popup(game: Hwnd, key: PopupKey, hold_ms: u64, gap_ms: u64) -> Result<(), FocusLost> {
-    tap(
-        game,
-        |up| send_scan(key.scan(), popup_flags(up)),
-        hold_ms,
-        gap_ms,
-    )
+    tap(game, |up| send_scan(key.scan(), popup_flags(up)), hold_ms, gap_ms)
+}
+
+/// 캡처가 오래 걸려도 키를 제때 떼도록 누른 시점만 판독 쪽에 알림
+pub fn press_music_down(game: Hwnd, hold_ms: u32, pressed: impl Fn()) -> Result<(), FocusLost> {
+    tap(game, |up| {
+        send(Key::Down, up);
+        if !up {
+            pressed();
+        }
+    }, hold_ms.into(), 0)
+}
+
+/// MUSIC DATA 화면을 확인한 뒤에만 Space를 누름
+pub fn press_music_filter(game: Hwnd, hold_ms: u64) -> Result<(), FocusLost> {
+    tap(game, |up| send_scan(0x39, popup_flags(up)), hold_ms, 0)
 }
 
 fn tap(game: Hwnd, send: impl Fn(bool), hold_ms: u64, gap_ms: u64) -> Result<(), FocusLost> {

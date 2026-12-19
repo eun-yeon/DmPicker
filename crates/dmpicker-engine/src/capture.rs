@@ -120,11 +120,14 @@ pub fn client_rect_screen(hwnd: Hwnd) -> Option<Rect> {
 }
 
 /// 인식용 프레임([`capture`])이 화면에서 차지하는 사각형
-/// 16:9보다 세로로 길면 [`crop_game_frame`]처럼 가운데 띠만
+/// 16:9보다 세로로 길면 가운데 띠만 사용
 pub fn frame_rect_screen(hwnd: Hwnd) -> Option<Rect> {
-    let r = client_rect_screen(hwnd)?;
+    client_rect_screen(hwnd).map(game_frame)
+}
+
+fn game_frame(r: Rect) -> Rect {
     let h = ((r.w as f32 * 9.0 / 16.0).round() as i32).min(r.h);
-    Some(Rect::new(r.x, r.y + (r.h - h) / 2, r.w, h))
+    Rect::new(r.x, r.y + (r.h - h) / 2, r.w, h)
 }
 
 /// drop될 때 클로저 실행 (Win32 리소스 정리)
@@ -141,6 +144,7 @@ unsafe fn with_dib(
     ref_dc: HDC,
     w: i32,
     h: i32,
+    region: Rect,
     draw: impl FnOnce(HDC) -> Result<(), CaptureError>,
 ) -> Result<Rgb, CaptureError> {
     unsafe {
@@ -184,17 +188,31 @@ unsafe fn with_dib(
         });
         draw(mdc)?;
         let _ = GdiFlush();
-        let stride = w as usize * 4;
-        let px = std::slice::from_raw_parts(bits as *const u8, stride * h as usize);
-        Ok(Rgb::from_bgra(w as usize, h as usize, stride, px))
+        let px = std::slice::from_raw_parts(bits as *const u8, w as usize * 4 * h as usize);
+        dib_region(px, w, h, region)
     }
+}
+
+// 창 전체가 그려진 뒤 필요한 행과 열만 RGB로 옮김
+fn dib_region(px: &[u8], w: i32, h: i32, r: Rect) -> Result<Rgb, CaptureError> {
+    if r.intersect(&Rect::new(0, 0, w, h)) != Some(r) {
+        return Err(CaptureError::Empty);
+    }
+    let stride = w as usize * 4;
+    let start = r.y as usize * stride + r.x as usize * 4;
+    Ok(Rgb::from_bgra(r.w as usize, r.h as usize, stride, &px[start..]))
 }
 
 /// `PrintWindow(PW_CLIENTONLY | PW_RENDERFULLCONTENT)`로 게임 클라이언트 영역 캡처
 /// 창 모드 / 테두리 없는 창이면 창이 가려져 있거나 포커스가 없어도 됨
 /// 창이 있는지·최소화됐는지는 [`capture`]에서 봄
 pub fn capture_window(hwnd: Hwnd) -> Result<Rgb, CaptureError> {
+    capture_window_part(hwnd, |r| r)
+}
+
+fn capture_window_part(hwnd: Hwnd, part: impl FnOnce(Rect) -> Rect) -> Result<Rgb, CaptureError> {
     let (w, h) = client_size(hwnd).ok_or(CaptureError::Empty)?;
+    let region = part(Rect::new(0, 0, w as i32, h as i32));
     unsafe {
         let wdc = GetDC(Some(hwnd.raw()));
         if wdc.is_invalid() {
@@ -206,7 +224,7 @@ pub fn capture_window(hwnd: Hwnd) -> Result<Rgb, CaptureError> {
         let _wdc_guard = Defer(|| {
             ReleaseDC(Some(hwnd.raw()), wdc);
         });
-        with_dib(wdc, w as i32, h as i32, |mdc| {
+        with_dib(wdc, w as i32, h as i32, region, |mdc| {
             let flags = PRINT_WINDOW_FLAGS(PW_CLIENTONLY.0 | PW_RENDERFULLCONTENT);
             if PrintWindow(hwnd.raw(), mdc, flags).as_bool() {
                 Ok(())
@@ -237,7 +255,7 @@ pub fn capture_screen_rect(rect: Rect) -> Result<Rgb, CaptureError> {
         let _sdc_guard = Defer(|| {
             ReleaseDC(None, sdc);
         });
-        with_dib(sdc, rect.w, rect.h, |mdc| {
+        with_dib(sdc, rect.w, rect.h, Rect::new(0, 0, rect.w, rect.h), |mdc| {
             BitBlt(
                 mdc,
                 0,
@@ -265,29 +283,22 @@ pub enum CaptureMethod {
 }
 
 /// 고른 방법으로 게임 클라이언트 영역을 캡처한 인식용 프레임
-/// 16:9보다 세로로 길면 가운데 16:9 띠만 (`crop_game_frame`), 좌표는 이 프레임 기준
+/// 16:9보다 세로로 길면 가운데 16:9 띠만 사용, 좌표는 이 프레임 기준
 pub fn capture(hwnd: Hwnd, method: CaptureMethod) -> Result<Rgb, CaptureError> {
+    capture_region(hwnd, method, |r| r)
+}
+
+/// 세로 여백을 뺀 프레임에서 읽을 부분만 캡처
+pub fn capture_region(hwnd: Hwnd, method: CaptureMethod, part: fn(Rect) -> Rect) -> Result<Rgb, CaptureError> {
     if !hwnd.is_window() {
         return Err(CaptureError::WindowGone);
     }
     if hwnd.is_minimized() {
         return Err(CaptureError::Minimized);
     }
+    let region = |r| part(game_frame(r));
     match method {
-        CaptureMethod::PrintWindow => capture_window(hwnd),
-        CaptureMethod::ScreenBlt => capture_screen_rect(client_rect_screen(hwnd).ok_or(CaptureError::Empty)?),
+        CaptureMethod::PrintWindow => capture_window_part(hwnd, region),
+        CaptureMethod::ScreenBlt => capture_screen_rect(region(client_rect_screen(hwnd).ok_or(CaptureError::Empty)?)),
     }
-    .map(crop_game_frame)
-}
-
-/// 게임은 16:9보다 세로로 긴 화면에 16:9 화면을 폭에 맞춰 가운데 그리고 위아래를 배경으로 채움
-/// 그 가운데 띠 (높이는 폭의 9/16을 반올림)만 잘라 냄, 16:9이거나 가로로 더 길면 복사 없이 그대로
-fn crop_game_frame(img: Rgb) -> Rgb {
-    let h = (img.width as f32 * 9.0 / 16.0).round() as usize;
-    if h >= img.height {
-        return img;
-    }
-    // 여백이 홀수면 남는 1 px는 아래쪽
-    let top = (img.height - h) / 2;
-    img.crop(Rect::new(0, top as i32, img.width as i32, h as i32))
 }
