@@ -63,6 +63,13 @@ fn has_verified(table: &Table) -> bool {
 struct Song {
     selection: Selection,
     table: Table,
+    counts: Vec<u8>,
+}
+
+impl Song {
+    fn read(v: RgbView<'_>, selection: Selection) -> Self {
+        Self { selection, table: md::read_table(v), counts: md::counts(v) }
+    }
 }
 
 // 이어 읽기를 작업 스레드에 넘길 때 그림은 다시 복사하지 않음
@@ -72,18 +79,19 @@ type TableInk = [[Option<std::sync::Arc<md::StoredInk>>; 4]; 4];
 struct Reading {
     table: Table,
     ink: TableInk,
+    counts: Vec<u8>,
 }
 
 impl Reading {
     fn anchor(table: Table) -> Self {
-        Self { table, ink: TableInk::default() }
+        Self { table, ink: TableInk::default(), counts: Vec::new() }
     }
 
     fn capture(v: RgbView<'_>, table: Table) -> Self {
         let ink = std::array::from_fn(|m| std::array::from_fn(|d| {
             (table[m][d] != Cell::Empty).then(|| std::sync::Arc::new(md::StoredInk::capture(v, m, d)))
         }));
-        Self { table, ink }
+        Self { table, ink, counts: md::counts(v) }
     }
 }
 
@@ -150,7 +158,7 @@ impl Scan {
     }
 
     fn record(&mut self, id: SongId, reading: Reading, progress: &mut impl FnMut(SongId, &Table, usize)) {
-        let Reading { mut table, mut ink } = reading;
+        let Reading { mut table, mut ink, .. } = reading;
         self.page_verified |= has_verified(&table);
         // 같은 읽기에서 다시 본 칸은 검산에 성공한 값과 그때의 그림을 함께 보존
         if let Some(old) = self.songs.get(&id) {
@@ -362,7 +370,7 @@ fn start_position(scan: &Scan, v: RgbView<'_>, refs: &RefSet) -> Start {
             if scan.last == Some(selection.id) {
                 let table = md::read_table(v);
                 if scan.songs.get(&selection.id) == Some(&table) && visible(v, &table) {
-                    return Start::Resume(Song { selection, table });
+                    return Start::Resume(Song { selection, table, counts: md::counts(v) });
                 }
             }
             if let Some(steps) = md::steps_to_first(v, &selection) {
@@ -489,8 +497,8 @@ fn empty_ready(
     false
 }
 
-fn updated(before: Option<&Table>, table: &Table) -> bool {
-    *table != EMPTY && before.is_none_or(|t| md::table_changed(t, table))
+fn updated(before: (&Table, &[u8]), now: (&Table, &[u8])) -> bool {
+    *now.0 != EMPTY && (md::table_changed(before.0, now.0) || md::counts_changed(before.1, now.1))
 }
 
 fn has_review(table: &Table) -> bool {
@@ -500,12 +508,13 @@ fn has_review(table: &Table) -> bool {
 fn table_ready(
     waiting: &mut Option<Duration>,
     elapsed: Duration,
-    prev: &Table,
-    skipped: Option<&Table>,
+    prev: &Song,
+    skipped: Option<&Song>,
     table: &Table,
+    counts: &[u8],
 ) -> Result<bool, Stop> {
     // 두 칸 이동에서 돌아오면 건너뛴 직후의 표도 걸러야 함
-    let changed = updated(Some(prev), table) && skipped.is_none_or(|s| md::table_changed(s, table));
+    let changed = [Some(prev), skipped].into_iter().flatten().all(|s| updated((&s.table, &s.counts), (table, counts)));
     if changed && skipped.is_none() && !has_review(table) {
         return Ok(true);
     }
@@ -519,15 +528,22 @@ fn table_ready(
     Ok(true)
 }
 
-fn before_move(v: RgbView<'_>, refs: &RefSet) -> (SongId, Table) {
-    (md::selected(v, refs).map_or(md::UNKNOWN, |s| s.id), md::read_table(v))
+struct Before {
+    id: SongId,
+    table: Table,
+    counts: Vec<u8>,
 }
 
-fn first_ready(previous: &mut Option<(SongId, Table)>, id: SongId, table: Table, elapsed: Duration, before: Option<&(SongId, Table)>) -> bool {
+fn before_move(v: RgbView<'_>, refs: &RefSet) -> Before {
+    Before { id: md::selected(v, refs).map_or(md::UNKNOWN, |s| s.id), table: md::read_table(v), counts: md::counts(v) }
+}
+
+fn first_ready(previous: &mut Option<(SongId, Table)>, song: &Song, elapsed: Duration, before: Option<&Before>) -> bool {
+    let (id, table) = (song.selection.id, song.table);
     // 탭 전환 직후엔 이전 표가 남을 수 있음
     // 첫 곡이 같으면 표도 같지만 번호 없는 두 곡은 구별할 수 없음
-    let other = before.filter(|(old, _)| id == md::UNKNOWN || *old != id);
-    if elapsed < WAIT_TABLE || !updated(other.map(|(_, t)| t), &table) {
+    let other = before.filter(|b| id == md::UNKNOWN || b.id != id);
+    if elapsed < WAIT_TABLE || table == EMPTY || other.is_some_and(|b| !updated((&b.table, &b.counts), (&table, &song.counts))) {
         *previous = None;
         return false;
     }
@@ -797,9 +813,9 @@ impl Reader<'_> {
             let current = self.selected(v, elapsed).filter(|s| md::is_first_row(v, s)).map(|s| self.vouch(v, s));
             let ready = selection_ready(&mut unknown, current.as_ref(), v, elapsed);
             if let Some(selection) = current.filter(|_| ready) {
-                let table = md::read_table(v);
-                if empty_ready(&mut empty_since, v, selection.id, &table, elapsed)
-                    || first_ready(&mut previous, selection.id, table, elapsed, before.as_ref())
+                let first = Song::read(v, selection);
+                if empty_ready(&mut empty_since, v, first.selection.id, &first.table, elapsed)
+                    || first_ready(&mut previous, &first, elapsed, before.as_ref())
                 {
                     self.check()?;
                     if self.pointer.discard {
@@ -808,7 +824,6 @@ impl Reader<'_> {
                         unknown = None;
                         continue;
                     }
-                    let first = Song { selection, table };
                     if let Some(count) = learned {
                         scan.tabs = count;
                     }
@@ -933,13 +948,14 @@ impl Reader<'_> {
                 if md::same_jacket(&now, &prev.selection) {
                     return Err(unreadable());
                 }
-                let table = md::read_table(v);
-                let ready = if empty_ready(&mut empty_since, v, now.id, &table, elapsed) {
+                let next = Song::read(v, now);
+                let table = next.table;
+                let ready = if empty_ready(&mut empty_since, v, next.selection.id, &table, elapsed) {
                     Ok(true)
                 } else if empty_since.is_some() && elapsed < READ_LIMIT {
                     continue;
                 } else {
-                    table_ready(&mut waiting, elapsed, &prev.table, skipped.as_ref().map(|s| &s.table), &table)
+                    table_ready(&mut waiting, elapsed, prev, skipped.as_ref(), &table, &next.counts)
                 };
                 if !ready? {
                     continue;
@@ -951,7 +967,6 @@ impl Reader<'_> {
                     unknown = None;
                     continue;
                 }
-                let next = Song { selection: now, table };
                 if steps == 2 {
                     // 표가 뒤늦게 바뀌어 복귀한 곡의 기록으로 붙지 않게 갱신을 확인한 뒤에만 올라감
                     scan.unfinished = None;

@@ -139,6 +139,34 @@ pub fn table_changed(prev: &Table, now: &Table) -> bool {
     })
 }
 
+/// 점수 말고도 곡마다 다른 숫자들, 모든 패턴의 플레이 수와 콤보와 DJ POWER
+/// 만점이 많으면 이웃한 두 곡의 점수가 모두 같기도 해서 이걸로 가름
+pub fn counts(area: RgbView<'_>) -> Vec<u8> {
+    let mut out = Vec::new();
+    for i in 0..16 {
+        let r = cell_rect(area, i / 4, i % 4);
+        for section in [-1, 2, 3] {
+            // 콤보 칸은 오른쪽 MAX 배지 앞까지
+            let v = area.sub(Rect {
+                y: r.y + ((SECTION * section) as f32 * scale(area)).round() as i32,
+                w: r.w * 100 / 160,
+                h: (FIELD_H as f32 * scale(area)).round() as i32,
+                ..r
+            });
+            for y in 0..v.height {
+                out.extend(v.row(y).chunks_exact(3).map(|p| p[0].min(p[1]).min(p[2])));
+            }
+        }
+    }
+    out
+}
+
+/// 배경이 움직여도 어두운 채라 흰 획이 생기거나 없어진 픽셀만 셈
+/// 숫자 하나만 달라도 720p에서 4픽셀은 바뀜
+pub fn counts_changed(prev: &[u8], now: &[u8]) -> bool {
+    prev.len() == now.len() && prev.iter().zip(now).filter(|(a, b)| a.abs_diff(**b) > 100).nth(3).is_some()
+}
+
 struct Label {
     image: &'static [u8],
     feature: OnceLock<(i32, i32, Vec<f32>)>,

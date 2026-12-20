@@ -103,7 +103,8 @@ pub(super) struct Block {
 
 impl Block {
     fn new(song: &Song) -> Self {
-        Self { ids: vec![song.selection.id], tables: vec![Reading::anchor(song.table)], presses: 0, clean: true }
+        let start = Reading { counts: song.counts.clone(), ..Reading::anchor(song.table) };
+        Self { ids: vec![song.selection.id], tables: vec![start], presses: 0, clean: true }
     }
 
     pub(super) fn one_step(song: &Song) -> Self {
@@ -148,7 +149,8 @@ impl Block {
         if has_review(table) {
             return Err(Issue::Review);
         }
-        if !md::table_changed(&self.tables.last().unwrap().table, table) {
+        let last = self.tables.last().unwrap();
+        if !updated((&last.table, &last.counts), (table, &reading.counts)) {
             return Err(Issue::Same);
         }
         // 순간적으로 재킷이 끊겨도 멈춘 뒤 대조할 마지막 표는 필요함
@@ -397,7 +399,7 @@ impl Reader<'_> {
             let selected = self.selected(v, elapsed);
             if let Some(selection) = selected {
                 let last = md::is_last_row(v, &selection);
-                let song = Song { selection, table: md::read_table(v) };
+                let song = Song::read(v, selection);
                 let empty = empty_ready(&mut empty_since, v, song.selection.id, &song.table, elapsed);
                 if checkpoint_ready(&mut previous, &song, last, wait_end, elapsed) && (song.table != EMPTY || empty) {
                     let rows = md::tail_slots(v, self.refs, Some(&song.selection));
@@ -427,9 +429,9 @@ impl Reader<'_> {
         if !block.resume_path(scan, &end) {
             return Ok(None);
         }
-        let table = block.tables[0].table;
+        let Reading { table, counts, .. } = block.tables.swap_remove(0);
         let selection = self.rewind(end.song.selection, &block.ids, &table)?;
-        Ok(selection.map(|selection| Song { selection, table }))
+        Ok(selection.map(|selection| Song { selection, table, counts }))
     }
 
     fn rewind(&mut self, mut from: Selection, ids: &[SongId], anchor: &Table) -> Result<Option<Selection>, Stop> {
@@ -543,6 +545,7 @@ impl Reader<'_> {
                         if why == Issue::Unknown {
                             block.keep_known(scan, &end, progress);
                             current.table = block.tables[0].table;
+                            current.counts.clone_from(&block.tables[0].counts);
                         }
                         if let Some(selection) = self.rewind(end.song.selection, &block.ids, &current.table)? {
                             current.selection = selection;
