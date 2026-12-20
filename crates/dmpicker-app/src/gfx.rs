@@ -135,7 +135,8 @@ impl Gfx {
                 None,
                 D3D_DRIVER_TYPE_HARDWARE,
                 Default::default(),
-                D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+                // 드라이버 보조 스레드를 막음, NVIDIA와 Intel에서 재 보니 프레임 간격은 같고 그리기 CPU가 3~4할 줄어듦
+                D3D11_CREATE_DEVICE_BGRA_SUPPORT | D3D11_CREATE_DEVICE_PREVENT_INTERNAL_THREADING_OPTIMIZATIONS,
                 None,
                 D3D11_SDK_VERSION,
                 Some(&mut d3d),
