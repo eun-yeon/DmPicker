@@ -11,7 +11,8 @@ use windows::Win32::UI::WindowsAndMessaging::*;
 
 use crate::driver::{music_data, Stop};
 use crate::popup::Popup;
-use crate::side::{Command, Model, Phase};
+use crate::link;
+use crate::side::{Card, Command, Model, Phase};
 use crate::toast::{self, Badge};
 use crate::upload::{self, Chart, Progress, Report};
 use crate::varchive::Cache;
@@ -212,7 +213,7 @@ fn upload_done(a: &mut App, result: Result<Report, String>) {
 }
 
 fn upload_notice(model: &crate::side::Model, save_failed: bool) -> (String, Badge, f32) {
-    let mut header = model.header(0, "");
+    let mut header = model.header("");
     // 알림은 하나만 남고 완료 창을 닫으면 건너뛴 줄도 사라짐
     if save_failed {
         header.note = "받아 둔 기록은 저장하지 못했어요".into();
@@ -270,7 +271,7 @@ pub fn receive(a: &mut App) {
 
 pub fn records_arrived(a: &mut App) {
     // 창 비활성화 메시지보다 조회 결과가 먼저 도착해도 포커스를 뺏지 않음
-    if a.side.model.phase == Phase::Card(crate::side::Card::Loading) && unsafe { GetForegroundWindow() } != a.side.hwnd {
+    if a.side.model.phase == Phase::Card(Card::Loading) && unsafe { GetForegroundWindow() } != a.side.hwnd {
         close(a);
         return;
     }
@@ -322,23 +323,20 @@ fn command(a: &mut App, cmd: Command) -> Option<After> {
                 model.cycle_view();
             }
         }
-        Command::Settings => {
-            if model.save_edit(cache) {
+        Command::Settings | Command::Connect => {
+            // 계정 파일 없이는 시트 뒤에 보여 줄 게 없어서 톱니는 눌리기만 함
+            if model.phase != Phase::Card(Card::Account) && model.save_edit(cache) {
                 model.hover = None;
-                a.side.toggle_settings();
+                a.popup.link_rejected = None;
+                a.side.toggle_settings(&a.popup);
             }
         }
-        // 시작 카드의 파일 고르기와 같음, 다른 파일이면 읽은 목록을 버림 (`set_account_path`)
-        Command::Account => {
-            if model.can_open_settings() {
-                return Some(crate::choose_account(a));
+        Command::Link(button) => {
+            let after = crate::press_link(a, button);
+            if button != link::Button::File {
+                a.side.account_changed(&a.popup);
             }
-        }
-        Command::Disconnect => {
-            if model.can_open_settings() {
-                crate::disconnect_account(a);
-            }
-            return None;
+            return after;
         }
         Command::ToggleAll(select) => {
             if model.save_edit(cache) {
@@ -369,7 +367,6 @@ fn command(a: &mut App, cmd: Command) -> Option<After> {
                 return None;
             }
             match cmd {
-                Command::File => return Some(crate::choose_account(a)),
                 Command::Start | Command::Resume | Command::Rescan | Command::Refresh => {
                     if cmd != Command::Refresh {
                         a.side.model.start();

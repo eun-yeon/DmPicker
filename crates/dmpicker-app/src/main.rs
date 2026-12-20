@@ -18,6 +18,7 @@ mod hotkey;
 mod http;
 mod icons;
 mod keywords;
+mod link;
 mod live_text;
 mod music;
 mod pace;
@@ -467,10 +468,8 @@ fn on_action(a: &mut App, act: Action) -> Option<After> {
             request_records(a);
             let _ = a.popup.render();
         }
-        Action::Token => {
-            save_settings(a);
-            save_records(a);
-            request_records(a);
+        Action::Link(button) => {
+            after = press_link(a, button);
             let _ = a.popup.render();
         }
         Action::Choice => {
@@ -677,49 +676,79 @@ fn quit(a: &mut App) {
     unsafe { PostQuitMessage(0) };
 }
 
-/// 성과 등록 창 위에 파일 대화상자, 고르는 동안 창이 포커스를 잃어도 안 닫힘
-fn choose_account(a: &mut App) -> After {
-    a.choosing_file = true;
-    After::Account(a.side.hwnd)
+/// V-Archive 연결 버튼, 필터 시트와 성과 등록 창 어디서 눌러도 같음, 누른 창은 부른 쪽이 다시 그림
+pub(crate) fn press_link(a: &mut App, button: link::Button) -> Option<After> {
+    a.popup.link_rejected = None;
+    match button {
+        link::Button::Paste => match sys::clipboard_text(a.popup.hwnd).as_deref().and_then(link::token) {
+            Some(token) => set_token(a, token),
+            None => a.popup.link_rejected = Some(button),
+        },
+        link::Button::DropToken => set_token(a, ""),
+        link::Button::DropFile => set_account(a, None),
+        link::Button::File => {
+            // 고르는 동안 창이 포커스를 잃어도 안 닫힘
+            a.choosing_file = true;
+            return Some(After::Account(a.side.hwnd));
+        }
+    }
+    None
+}
+
+/// 같은 토큰이면 다시 받기만 함
+fn set_token(a: &mut App, token: &str) {
+    if a.popup.records.token != token {
+        a.popup.set_token(token);
+        save_settings(a);
+        save_records(a);
+    }
+    request_records(a);
+    // 해제하면 올 응답이 없어서 성과 등록 목록도 여기서 바로 맞춤
+    music::records_arrived(a);
+}
+
+fn set_account(a: &mut App, path: Option<PathBuf>) {
+    set_account_path(&mut a.popup, &mut a.side.model, path, &a.store);
+    save_settings(a);
+}
+
+/// 성과 등록 창을 열 때, 닫아 둔 사이 계정 파일이 바뀌거나 사라졌을 수 있음
+fn recheck_account(a: &mut App) {
+    a.popup.link_rejected = None;
+    let path = a.popup.account_path.clone();
+    if set_account_path(&mut a.popup, &mut a.side.model, path, &a.store) {
+        save_settings(a);
+    }
 }
 
 /// 계정이 바뀌었으면 참
 fn set_account_path(popup: &mut Popup, model: &mut side::Model, path: Option<PathBuf>, store: &std::path::Path) -> bool {
-    let moved = popup.account_path != path;
+    // 전에 누구 것이었는지 모르면 다른 파일은 다른 계정으로 침
+    let moved = popup.account_path != path && popup.uploaded.user_no().is_none();
     popup.account_path = path;
-    // 같은 자리 파일도 다른 회원 것으로 바뀌었으면 읽은 목록을 넘기지 않음
+    // 같은 자리 파일도 다른 회원 것으로 바뀌었으면 읽은 목록을 넘기지 않음, 같은 회원이면 자리가 달라도 그대로
     let changed = music::read_member(popup, store) || moved;
     if changed {
         *model = side::Model::default();
         popup.music_uploaded_at = 0;
+        // 계정마다 가진 곡이 달라서 진행 고리를 앞 계정 곡 수로 어림하면 안 맞음
+        popup.music_count = 0;
     }
     changed
 }
 
-/// 성과 등록 설정의 연결 해제, 다른 파일로 바꿀 때처럼 읽어 둔 목록도 버리고 계정 연결 안내 카드로
-/// 조회 토큰은 검색창 필터 설정이라 그대로
-pub(crate) fn disconnect_account(a: &mut App) {
-    set_account_path(&mut a.popup, &mut a.side.model, None, &a.store);
-    a.side.close_settings();
-    a.side.card(&a.popup);
-    save_settings(a);
-}
-
 fn account_chosen(a: &mut App, path: Option<PathBuf>) {
     a.choosing_file = false;
+    let first = a.side.model.phase == side::Phase::Card(side::Card::Account);
     if let Some(path) = path {
-        set_account_path(&mut a.popup, &mut a.side.model, Some(path), &a.store);
-        save_settings(a);
-        if a.popup.uploaded.user_no().is_none() {
-            a.toast.show("계정 파일 확인 필요\nV-Archive 폴더의 account.txt를 골라 주세요", Badge::None, Some(4.0));
+        // 다른 파일을 골랐으면 쓰던 연결을 그대로 둠
+        if upload::read_account(&path).is_ok() {
+            set_account(a, Some(path));
+        } else {
+            a.popup.link_rejected = Some(link::Button::File);
         }
     }
-    // 확인하던 목록의 설정에서 같은 파일을 고르거나 그만두면 목록 그대로, 다른 파일이면 목록이 비어 시작 카드
-    if a.side.model.browsing() {
-        a.side.render(&a.popup);
-    } else {
-        a.side.card(&a.popup);
-    }
+    a.side.account_chosen(&a.popup, first);
 }
 
 /// 모달 대화상자에서도 창 메시지가 들어와 앱 빌림을 먼저 놓아야 함
@@ -872,11 +901,7 @@ fn on_message(a: &mut App, hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> (Opt
                 driver::Peek::Music { enough } => {
                     a.open_kind = None;
                     a.side.enough = enough;
-                    // 닫아 둔 사이 계정 파일이 바뀌거나 사라졌을 수 있음
-                    let path = a.popup.account_path.clone();
-                    if set_account_path(&mut a.popup, &mut a.side.model, path, &a.store) {
-                        save_settings(a);
-                    }
+                    recheck_account(a);
                     a.side.card(&a.popup);
                     return (Some(LRESULT(0)), None);
                 }

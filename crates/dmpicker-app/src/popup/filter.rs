@@ -146,6 +146,8 @@ impl Popup {
         } else {
             self.finish_input();
             self.search_now();
+            // 창째 닫거나 성과 등록에서 돌아오면 시트 닫기를 거치지 않음
+            self.link_rejected = None;
             self.set_view(View::Filter);
             self.filter_sheet.focus = None;
         }
@@ -177,62 +179,22 @@ impl Popup {
 
     pub(super) fn finish_filter_input(&mut self) {
         let changed = self.commit_rate();
-        self.cancel_token();
         self.filter_changed(changed);
     }
 
-    pub(super) fn cancel_token(&mut self) {
-        let Some(saved) = self.token_edit.take() else {
-            return;
-        };
-        self.preedit.clear();
-        self.notify_composition(CPS_CANCEL);
-        self.restore_saved_query(saved);
-        // 치는 동안 켜진 키 포커스 표시를 풂, 안 풀면 입력을 끝낸 뒤에도 버튼이 눌린 채로 보임
-        self.filter_keyed = false;
-    }
-
-    fn start_token(&mut self) {
-        if self.token_edit.is_some() {
-            return;
-        }
-        self.finish_input();
-        self.token_edit = Some(SavedQuery {
-            edit: std::mem::take(&mut self.edit),
-            searched: std::mem::take(&mut self.searched),
-            // 결과 목록은 그대로 두고 입력 칸만 빌려서 되돌릴 줄이 없음
-            row: None,
-        });
-        self.clear_input();
-        self.edit.insert(&self.records.token);
-        self.edit.select_all();
-        // 바가 입력 칸으로 바뀐 걸 알게 검색창 열 때의 빛을 한 바퀴 더 돌림
-        if let Some(Err(e)) = self.beams.as_ref().map(|b| b.open.once(SPIN_SECS)) {
-            eprintln!("beams: {e:?}");
-        }
-    }
-
-    fn save_token(&mut self) -> Action {
-        self.complete_composition();
-        let token = self.query().trim().to_owned();
-        self.cancel_token();
-        if token == self.records.token {
-            return Action::RefreshRecords;
-        }
-        self.records.set_token(&token);
+    /// 앱이 조회 토큰을 바꿈, 빈 글이면 연결 해제
+    pub fn set_token(&mut self, token: &str) {
+        self.records.set_token(token);
         self.refresh_record_rows();
-        Action::Token
     }
 
     pub(super) fn filter_control(&mut self, control: Control) -> Action {
         if !self.filter_enabled(control) {
             return Action::None;
         }
-        if control != Control::Token {
-            self.cancel_token();
-        }
         let committed = self.commit_rate();
         self.wheel_acc = 0;
+        self.link_rejected = None;
         self.filter_sheet.focus = Some(control);
         let changed = match control {
             Control::Reset => self.record_filter.reset(),
@@ -243,14 +205,11 @@ impl Popup {
                 self.record_filter.select_sort(sort);
                 true
             }
-            // 입력 중에 다시 누르면 취소
-            Control::Token if self.token_edit.is_some() => {
-                self.cancel_token();
-                false
-            }
             Control::Token => {
-                self.start_token();
-                false
+                self.filter_changed(committed);
+                // 포커스가 남으면 붙여넣기를 누르고 있거나 다시 누른 Enter가 바뀐 버튼 (연결 해제)을 누름
+                self.filter_sheet.focus = None;
+                return Action::Link(if self.records.connected() { link::Button::DropToken } else { link::Button::Paste });
             }
             Control::Refresh => {
                 self.filter_changed(committed);
@@ -308,18 +267,6 @@ impl Popup {
 
     pub(super) fn filter_key(&mut self, vk: VIRTUAL_KEY, ctrl: bool, alt: bool, shift: bool) -> Option<Action> {
         self.wheel_acc = 0;
-        if self.token_edit.is_some() {
-            return match vk {
-                VK_ESCAPE => {
-                    self.cancel_token();
-                    Some(Action::None)
-                }
-                VK_RETURN => Some(self.save_token()),
-                VK_TAB | VK_UP | VK_DOWN | VK_PRIOR | VK_NEXT => Some(Action::None),
-                _ if alt || matches!(vk, VK_F2 | VK_APPS | VK_F10) => Some(Action::None),
-                _ => None,
-            };
-        }
         if alt {
             let changed = self.commit_rate();
             self.filter_changed(changed);
@@ -372,13 +319,16 @@ impl Popup {
             }
             VK_RETURN | VK_SPACE => {
                 if let Some(control) = self.filter_sheet.focus {
-                    // 조회 토큰 칸이 열려도 누르고 있는 Space의 반복과 공백 글자가 조회 토큰을 안 덮음
                     if vk == VK_SPACE {
                         self.space_held = true;
                     }
                     return Some(self.filter_control(control));
                 }
                 Action::None
+            }
+            VIRTUAL_KEY(0x56) if ctrl => {
+                self.filter_changed(changed);
+                return Some(Action::Link(link::Button::Paste));
             }
             _ => Action::None,
         };
@@ -390,9 +340,6 @@ impl Popup {
     }
 
     pub(super) fn filter_wheel(&mut self, delta: i32, x: f32, y: f32) -> Action {
-        if self.token_edit.is_some() {
-            return Action::None;
-        }
         let Hit::FilterControl(Control::Rate(bound)) = self.hit(x, y) else {
             self.wheel_acc = 0;
             return Action::None;
@@ -423,6 +370,9 @@ impl Popup {
     }
 
     pub(super) fn filter_status(&self) -> String {
+        if self.link_rejected.is_some() {
+            return link::NO_TOKEN.into();
+        }
         self.records.status(self.mode_choice, varchive::now())
     }
 

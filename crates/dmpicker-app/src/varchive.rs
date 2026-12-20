@@ -209,6 +209,25 @@ impl Cache {
         !self.token.is_empty()
     }
 
+    /// 연결 시트의 조회 토큰 줄 설명, `account`는 계정 파일의 회원번호
+    pub(crate) fn link_note(&self, account: Option<u64>) -> String {
+        if !self.connected() {
+            return "마이페이지에서 복사 후 등록".into();
+        }
+        if self.loading && (self.denied || self.nickname.is_empty()) {
+            return "확인하는 중".into();
+        }
+        if self.denied {
+            return "사용할 수 없는 토큰".into();
+        }
+        if self.nickname.is_empty() {
+            return "기록을 불러올 수 없음".into();
+        }
+        // 막지는 않음, 필터는 이 토큰으로 되고 등록은 계정 파일의 회원으로 감
+        let other = account.zip(self.user_no).is_some_and(|(a, b)| a != b);
+        if other { "계정 파일과 조회 토큰 불일치".into() } else { self.nickname.clone() }
+    }
+
     /// 회원번호 `user_no`로 올릴 기록을 이 사본과 견줄 수 있음, 아직 안 받아서 누구 것인지 모르면 받아 봐야 앎
     pub(crate) fn covers(&self, user_no: Option<u64>) -> bool {
         self.connected() && !self.denied && (self.user_no.is_none() || self.user_no == user_no)
@@ -271,7 +290,7 @@ impl Cache {
 
     pub fn status(&self, mode: Mode, now: u64) -> String {
         if !self.connected() {
-            return "조회 토큰을 넣으면 기록 필터 사용 가능".into();
+            return "마이페이지에서 조회 토큰 복사 후 등록".into();
         }
         if self.loading {
             return LOADING.into();
@@ -286,8 +305,8 @@ impl Cache {
         let Some(snapshot) = snapshot else {
             return "새로고침으로 기록 불러오기".into();
         };
-        // 받은 때만, 닉네임은 옆 버튼에 있고 모드는 검색어에 따라 여럿일 수 있어서 안 붙임
-        ago(snapshot.received_at, now)
+        // 모드는 검색어에 따라 여럿일 수 있어서 안 붙임
+        format!("{} · {}", self.nickname, ago(snapshot.received_at, now))
     }
 }
 

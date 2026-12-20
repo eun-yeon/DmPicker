@@ -290,13 +290,8 @@ impl FilterInput {
 
     pub fn rows(&self, options: &Options, cache: &Cache) -> Vec<SheetRow> {
         let choice = |control, text: String, selected| Choice { control, text, selected, enabled: Self::enabled(control, options, cache) };
-        // 닉네임은 기록과 같이 와서 첫 조회가 끝나야 앎
-        let member = match (cache.connected(), cache.nickname.as_str()) {
-            (false, _) => "기록 연동",
-            (true, "") => "조회 토큰",
-            (true, nickname) => nickname,
-        };
-        let mut archive = vec![choice(Control::Token, member.into(), false)];
+        let token = if cache.connected() { "연결 해제" } else { "붙여넣기" };
+        let mut archive = vec![choice(Control::Token, token.into(), false)];
         if cache.connected() {
             archive.push(choice(Control::Refresh, "새로고침".into(), false));
         }

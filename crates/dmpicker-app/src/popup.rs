@@ -28,6 +28,7 @@ use crate::gfx::{
 use crate::hotkey::Hotkey;
 use crate::live_text::{self, Align, LiveText, Pen, SWAP};
 use crate::icons::Icon;
+use crate::link;
 use crate::playlist::{self, Entry, Failure, Library, Pattern, Playlist, Recent, Reply};
 use crate::sys;
 use crate::update::{DataNotice, OUTDATED_TEXT};
@@ -271,8 +272,8 @@ pub enum Action {
     Choice,
     /// 연결한 조회 토큰의 기록을 다시 받음
     RefreshRecords,
-    /// 조회 토큰을 저장하고 기록을 받거나 연결을 끊음
-    Token,
+    /// 필터 시트에서 조회 토큰을 연결하거나 해제함
+    Link(link::Button),
     /// 새 단축키를 받음, 등록해 보고 [`Popup::hotkey_result`]로 알려야 함
     Hotkey(Hotkey),
 }
@@ -743,7 +744,7 @@ pub(crate) struct Beads<const N: usize, T> {
     out: bool,                           // 버튼들을 내보내는 중 (스프링은 시차를 두고 따라감)
     follow: [Option<(Instant, f32)>; N], // 버튼별로 시차 뒤에 움직일 때와 목표
     press: [Spring; N],                  // 버튼별 배율, 마우스로 누르는 동안 부풂
-    down: Option<(usize, T)>,            // 마우스로 누르고 있는 버튼과 그때 보기, 보기가 바뀌면 놓음
+    pub(crate) down: Option<(usize, T)>,            // 마우스로 누르고 있는 버튼과 그때 보기, 보기가 바뀌면 놓음
     letgo: [bool; N],                    // 짧게 눌렀다 뗀 버튼, 누름이 75 %까지 보인 뒤 돌아감
     at: Option<(f32, f32)>,              // 버튼을 누른 채인 커서 자리 (px), 버튼이 움직여도 원 안인지 다시 봄
     stretch: [Spring; N],                // 버튼별 가로로 늘어난 정도, 가로 속도를 따라감
@@ -1548,7 +1549,7 @@ struct FilterLayout {
     sort: D2D_RECT_F,
     archive_title: f32,
     archive_note: f32,
-    /// 조회 토큰을 넣는 버튼 (연결 전엔 기록 연동, 뒤엔 닉네임)과 연결 뒤에만 있는 새로고침
+    /// 조회 토큰 버튼 (연결 전엔 붙여넣기, 뒤엔 연결 해제)과 연결 뒤에만 있는 새로고침
     token: D2D_RECT_F,
     refresh: Option<D2D_RECT_F>,
     rate_title: f32,
@@ -1617,7 +1618,7 @@ impl RowFold {
 }
 
 /// 떠 있는 동안 내용이 바뀌는 글줄, 그리는 자리에서 그 프레임의 내용을 넘기고 바로 그림
-/// 목록 부분이 통째로 겹쳐 바뀌는 검색 제외 탭·조회 토큰 연결은 상태마다 따로 둬서 글이 또 움직이지 않음
+/// 목록 부분이 통째로 겹쳐 바뀌는 검색 제외 탭은 상태마다 따로 둬서 글이 또 움직이지 않음
 struct Live {
     card: [LiveText; 2],
     /// 검색 제외 요약, 탭마다
@@ -1626,8 +1627,8 @@ struct Live {
     notes: [LiveText; 3],
     /// 설정 시트 머리 줄 오른쪽 곡 데이터 상태
     status: LiveText,
-    /// 필터 시트 기록 상태, 조회 토큰 연결 전후
-    archive: [LiveText; 2],
+    /// 필터 시트 기록 상태
+    archive: LiveText,
     rate: [LiveText; 2],
     rolls: LiveText,
 }
@@ -1635,12 +1636,12 @@ struct Live {
 impl Live {
     fn new() -> Self {
         let t = || LiveText::new(SWAP);
-        Live { card: [t(), t()], exclude: [t(), t()], notes: [t(), t(), t()], status: t(), archive: [t(), t()], rate: [t(), t()], rolls: t() }
+        Live { card: [t(), t()], exclude: [t(), t()], notes: [t(), t(), t()], status: t(), archive: t(), rate: [t(), t()], rolls: t() }
     }
 
     fn all(&mut self) -> impl Iterator<Item = &mut LiveText> {
         let Live { card, exclude, notes, status, archive, rate, rolls } = self;
-        card.iter_mut().chain(exclude.iter_mut()).chain(notes.iter_mut()).chain([status]).chain(archive.iter_mut()).chain(rate.iter_mut()).chain([rolls])
+        card.iter_mut().chain(exclude.iter_mut()).chain(notes.iter_mut()).chain([status, archive]).chain(rate.iter_mut()).chain([rolls])
     }
 }
 
@@ -1713,7 +1714,10 @@ pub struct Popup {
     pub music_tabs: usize,
     filter_sheet: record_filter::FilterInput,
     filter_dirty: bool,
-    token_edit: Option<SavedQuery>,
+    /// 붙여넣은 글이 조회 토큰이 아니거나 고른 파일이 계정 파일이 아니었음, 시트를 닫거나 다른 버튼을 누를 때까지 알림
+    pub link_rejected: Option<link::Button>,
+    /// 지난 프레임의 조회 토큰 연결 여부, 바뀌면 필터 시트의 버튼이 달라져서 겹쳐 바꿈
+    filter_connected: bool,
     /// 결과가 BPM 조건 검색이라 아랫줄에 DLC 표시와 상관없이 BPM
     bpm_rows: bool,
     /// 히스토리의 마지막 탭, 다시 열어도 그대로
@@ -1777,7 +1781,6 @@ pub struct Popup {
     cond_shown: Presence,   // 바 채보 칸, 나타나고 사라질 때 번지며 줄어듦 (아이콘 바꾸기와 같은 빠르기)
     cond_text: String,      // 바 채보 칸 글, 사라지는 동안엔 마지막 글 그대로
     lead_swap: IconSwap,    // 입력 칸 앞 아이콘, 바뀌면 번지며 바뀜
-    filter_connected: bool, // 지난 프레임 필터 시트가 조회 토큰을 연결한 모양, 바뀌면 버튼 하나가 둘로 바뀌는 것까지 겹쳐 바꿈
     sort_arrow: SortArrows, // 정렬 방향 화살표, 방향을 바꾸면 옛 것은 줄며 빠지고 새 것이 커지며 들어옴
     live: std::cell::RefCell<Live>,
     /// 그린 프레임 번호, 글줄이 바로 앞 프레임에도 보였는지 앎 (`LiveText::show`)
@@ -1792,7 +1795,7 @@ pub struct Popup {
     seg: [SegThumb; 6],     // 세그먼트 손잡이 [모드, 난이도, 히스토리 탭, 검색 제외 탭, 정렬, 기록 상태]
     sheet_swap: Crossfade,  // 시트 내용, 보기나 카드가 바뀌면 겹쳐 바꿈
     exclude_hl: Option<Spring>, // 검색 제외 줄 강조 위쪽 (목록 맨 위에서), 줄을 옮기면 다른 목록 선택 강조처럼 미끄러짐
-    list_swap: Crossfade,   // 히스토리·검색 제외 줄 목록, 탭이 바뀌면 겹쳐 바꿈 (탭은 제자리), 필터 시트에선 기록 부분
+    list_swap: Crossfade,   // 히스토리·검색 제외 줄 목록, 탭이 바뀌면 겹쳐 바꿈 (탭은 제자리)
     star: Option<StarMotion>, // 키워드 시트 별 버튼 모션, 시트를 닫으면 버림
     toggles: [ToggleMotion; 3], // 검색어 유지, DLC 표시, 유리 효과
     glass_fade: Tween, // 유리 효과가 보이는 정도, 설정에서 바꾸면 토글 색과 같이 바뀜
@@ -2043,7 +2046,8 @@ impl Popup {
             music_tabs: 0,
             filter_sheet: record_filter::FilterInput::default(),
             filter_dirty: false,
-            token_edit: None,
+            link_rejected: None,
+            filter_connected: false,
             bpm_rows: false,
             history_tab: HistoryTab::Recent,
             history: Vec::new(),
@@ -2089,7 +2093,6 @@ impl Popup {
             cond_shown: Presence::new(1.0),
             cond_text: String::new(),
             lead_swap: IconSwap::new(Icon::Search),
-            filter_connected: false,
             sort_arrow: SortArrows::new(record_filter::Sort::Title as usize, Icon::SortUp),
             live: std::cell::RefCell::new(Live::new()),
             frame_no: 0,
@@ -2192,8 +2195,8 @@ impl Popup {
         self.kept_row = None;
         self.rolls_after_swap(&rolls);
         self.jackets.clear();
-        // 히스토리·검색 제외 시트나 조회 토큰 입력 뒤에 숨은 원래 검색도 돌아갈 때 새 목록으로 다시 찾음
-        for saved in [&mut self.list_edit, &mut self.token_edit].into_iter().flatten() {
+        // 히스토리·검색 제외 시트 뒤에 숨은 원래 검색도 돌아갈 때 새 목록으로 다시 찾음
+        if let Some(saved) = &mut self.list_edit {
             saved.searched.clear();
         }
         self.fill_history();
@@ -2770,14 +2773,13 @@ impl Popup {
         cond_rect(self.bar_rect(), self.scale)
     }
 
-    /// 바에 채보 "4B · HD"가 보임, 키워드·프리셋 이름·조회 토큰 입력 중·뽑은 기록과 결과 화면의 플레이리스트 주소엔 안 보임
+    /// 바에 채보 "4B · HD"가 보임, 키워드·프리셋 이름 입력 중·뽑은 기록과 결과 화면의 플레이리스트 주소엔 안 보임
     /// 주소는 검색을 기다리지 않고 지금 글로 봄, 붙여 넣는 순간 입력 칸도 같이 넓어져 글이 나중에 안 튐
     /// 모드를 적은 검색어는 같은 정보가 두 번 보이지 않게 채보 칸을 숨김
     fn shows_cond(&self) -> bool {
         match self.view {
             View::Keywords | View::Rolls | View::Preset => false,
             View::Results if playlist::id(self.edit.text()).is_some() => false,
-            View::Filter if self.token_edit.is_some() => false,
             View::Results | View::History | View::Filter | View::Settings => !self.cond_label().is_empty(),
             View::Exclude => true,
         }
@@ -2941,17 +2943,16 @@ impl Popup {
     }
 
     /// 필터 시트: 제목 줄은 설정 시트 제목 자리, 초기화는 다른 시트 맨 위 줄의 글 버튼
-    /// 기록 줄 버튼은 설정의 다시 인식·검색 제외 자리 (88 두 개), 숫자 칸은 버튼과 같은 30 높이
+    /// 기록 줄 버튼은 설정의 다시 인식과 같은 88, 새로고침은 정사각형, 숫자 칸은 버튼과 같은 30 높이
     fn filter_layout(&self) -> FilterLayout {
         let top = self.panel_top();
         let (l, r) = (self.px(lay::MARGIN + lay::INSET), self.px(lay::MARGIN + lay::W - lay::INSET));
         let y = |v: f32| top + self.px(v);
         let connected = self.records.connected();
         let (token, refresh) = if connected {
-            (rect(r - self.px(184.0), y(128.0), r - self.px(96.0), y(158.0)), Some(rect(r - self.px(88.0), y(128.0), r, y(158.0))))
+            (rect(r - self.px(126.0), y(128.0), r - self.px(38.0), y(158.0)), Some(rect(r - self.px(30.0), y(128.0), r, y(158.0))))
         } else {
-            let w = (self.measure("기록 연동", |f| &f.item) + self.px(28.0)).max(self.px(88.0)).round();
-            (rect(r - w, y(128.0), r, y(158.0)), None)
+            (rect(r - self.px(88.0), y(128.0), r, y(158.0)), None)
         };
         let field = |right: f32| rect(right - self.px(56.0), y(182.0), right, y(212.0));
         FilterLayout {
@@ -3319,6 +3320,10 @@ impl Popup {
             return Hit::Inside;
         }
         if self.view == View::Filter {
+            // 연결하거나 해제하면 아직 보이는 버튼 자리에 다른 버튼이 있음
+            if !self.sheet_swap.fresh() {
+                return Hit::Inside;
+            }
             return self.filter_hit(x, y).map_or(Hit::Inside, Hit::FilterControl);
         }
         if let Some(card) = self.card() {
@@ -3778,8 +3783,9 @@ impl Popup {
     /// 히스토리에선 입력 칸으로 그 탭을 찾고, 나가면 원래 입력·결과·고른 줄로 돌아감
     fn set_view(&mut self, v: View) {
         let from_filter = self.view == View::Filter;
-        if from_filter && v != View::Filter {
+        if self.view == View::Filter && v != View::Filter {
             self.finish_filter_input();
+            self.link_rejected = None;
             // 시트 컨트롤 호버가 남으면 같은 컨트롤을 쓰는 결과 쪽 [필터 초기화]가 커서 없이 밝음
             // 필터 버튼 호버는 남김, 버튼으로 닫는 동안 채움이 빠지면 안 됨
             if matches!(self.hover, Hit::FilterControl(_)) {
@@ -4002,9 +4008,9 @@ impl Popup {
         self.view == View::Settings && self.kb_focus.is_some()
     }
 
-    /// 필터 시트에서 Space는 포커스가 있는 컨트롤을 누름, 조회 토큰을 쓰는 동안엔 글자
+    /// 필터 시트에서 Space는 포커스가 있는 컨트롤을 누름
     fn space_presses_filter(&self) -> bool {
-        self.view == View::Filter && self.token_edit.is_none() && self.filter_sheet.focus.is_some()
+        self.view == View::Filter && self.filter_sheet.focus.is_some()
     }
 
     /// 처리하지 않은 편집 키는 입력 칸의 공통 처리로 넘김
@@ -4607,7 +4613,6 @@ impl Popup {
 
     /// 시트·히스토리에서 찾던 글을 다 버리고 원래 입력·검색어로 되돌림
     fn restore_queries(&mut self) {
-        self.cancel_token();
         self.filter_sheet.rate_edit = None;
         // 히스토리에서 연 시트가 보관한 건 히스토리에서 찾던 글이라 먼저 되돌려야 원래 검색어가 남음
         self.restore_roll_query();
@@ -5487,32 +5492,36 @@ impl Popup {
     }
 
     /// 정렬 화살표를 지금 칸과 방향으로 보냄
-    /// 조회 토큰을 넣거나 지우면 기록 줄 버튼 수와 기록 칸 흐림이 한꺼번에 바뀌어서 기록 부분을 겹쳐 바꿈
-    /// 정렬이 레이트와 제목 사이로 바뀌어도 정렬 줄은 칸을 누를 때와 같은 손잡이·화살표 모션
+    /// 조회 토큰을 연결하거나 해제하면 버튼이 달라져서 시트를 겹쳐 바꿈
     fn retarget_filter_motion(&mut self) {
         self.sort_arrow.go(self.record_filter.effective_sort(&self.records).0 as usize, self.sort_arrow_icon());
         let connected = self.records.connected();
         if connected != self.filter_connected {
             self.filter_connected = connected;
+            // 붙여넣기와 연결 해제는 같은 컨트롤이라 이전 버튼의 강조와 키 입력이 따라감
+            use record_filter::Control::{Refresh, Token};
+            if matches!(self.hover, Hit::FilterControl(Token | Refresh)) {
+                self.hover = Hit::None;
+            }
+            if matches!(self.filter_sheet.focus, Some(Token | Refresh)) {
+                self.filter_sheet.focus = None;
+            }
             if self.sheet == Sheet::Filter && self.sheet_geom().alpha >= 0.5 {
-                self.list_swap.swap();
+                self.sheet_swap.swap();
             }
         }
     }
 
     fn snap_filter_motion(&mut self) {
         self.sort_arrow = SortArrows::new(self.record_filter.effective_sort(&self.records).0 as usize, self.sort_arrow_icon());
-        self.filter_connected = self.records.connected();
     }
 
-    /// 입력 칸 앞 아이콘: 검색은 돋보기, 키워드 입력은 같은 자리에 #, 프리셋 이름은 책갈피, 조회 토큰 입력은 사람
+    /// 입력 칸 앞 아이콘: 검색은 돋보기, 키워드 입력은 같은 자리에 #, 프리셋 이름은 책갈피
     fn lead_icon(&self) -> Icon {
         if self.view == View::Keywords {
             Icon::Keyword
         } else if self.view == View::Preset {
             Icon::Bookmark
-        } else if self.token_edit.is_some() {
-            Icon::User
         } else {
             Icon::Search
         }
@@ -5613,7 +5622,6 @@ impl Popup {
 
     fn input_hint(&self) -> &'static str {
         match self.view {
-            View::Filter if self.token_edit.is_some() => "V-Archive 마이페이지의 조회 토큰",
             View::Exclude => match self.exclude_tab {
                 ExcludeTab::Dlc => "DLC 찾기",
                 ExcludeTab::Songs => "숨길 곡 찾기",
@@ -5676,7 +5684,7 @@ impl Popup {
 
     /// 메시지를 처리했으면 Some(action)
     pub fn handle(&mut self, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<(isize, Action)> {
-        if self.view == View::Filter && self.token_edit.is_none() && cancel_rate_ime(self.hwnd, msg, lp) {
+        if self.view == View::Filter && cancel_rate_ime(self.hwnd, msg, lp) {
             return Some((0, Action::None));
         }
         match msg {
@@ -5702,7 +5710,7 @@ impl Popup {
                 Some((0, Action::None))
             }
             WM_CHAR => {
-                if self.view == View::Filter && self.token_edit.is_none() {
+                if self.view == View::Filter {
                     if let Some(ch) = char::from_u32(wp.0 as u32).filter(|c| c.is_ascii_digit() || *c == '.') {
                         self.filter_char(ch);
                     }
@@ -5776,6 +5784,10 @@ impl Popup {
                     self.space_held = false;
                 }
                 if self.view == View::Filter {
+                    // 붙여넣기를 누른 채로 첫 조회가 끝나도 다시 받지 않음
+                    if repeat && ctrl && vk == VIRTUAL_KEY(0x56) && self.filter_sheet.rate_edit.is_none() {
+                        return Some((0, Action::None));
+                    }
                     // 숫자 칸 캐럿도 입력 칸처럼 치는 동안엔 켜진 채
                     self.filter_keyed = true;
                     self.caret_t0 = Instant::now();
@@ -5890,8 +5902,11 @@ impl Popup {
             WM_LBUTTONDOWN | WM_LBUTTONDBLCLK => {
                 let (x, y) = (lp.0 as i16 as f32, (lp.0 >> 16) as i16 as f32);
                 // 첫 누름으로 목록이 바뀌면 (프리셋 적용, 필터 초기화) 두 번째 누름이 새 줄을 골라 곡 이동까지 감
-                // 줄이 아닌 자리는 보통 누름이라 토글·입력 칸·버튼은 그대로
-                if msg == WM_LBUTTONDBLCLK && matches!(self.hit(x, y), Hit::Row(_)) {
+                // 조회 토큰을 연결하면 붙여넣기 자리에 연결 해제와 새로고침이 옴
+                // 다른 자리는 보통 누름이라 토글·입력 칸·버튼은 그대로
+                use record_filter::Control::{Refresh, Reset, Token};
+                let acts = matches!(self.hit(x, y), Hit::Row(_) | Hit::FilterControl(Reset | Token | Refresh));
+                if msg == WM_LBUTTONDBLCLK && acts {
                     return Some((0, Action::None));
                 }
                 Some((0, self.on_click(x, y)))
@@ -6180,7 +6195,7 @@ impl Popup {
             }
             Hit::Text => {
                 // 필터 시트에선 바가 글을 안 받아서 누르면 시트를 닫고 검색으로 돌아감, 치던 레이트는 닫을 때 확정
-                if self.view == View::Filter && self.token_edit.is_none() {
+                if self.view == View::Filter {
                     self.toggle_filter();
                     self.filter_keyed = false;
                 }
@@ -6511,9 +6526,7 @@ impl Popup {
 
     /// 필터 시트 (다 편 시트 자리), `l0`·`r0`은 패널 안쪽 16 정렬선
     /// 조회 토큰이 없으면 기록 칸 (정렬의 레이트, 레이트, 기록 상태)이 흐리고 안 눌림
-    /// `records`면 기록 줄부터 아래만, 아니면 머리와 정렬 줄만
-    /// 조회 토큰을 넣거나 지우면 기록 부분만 따로 겹쳐 바꿈 (`filter_connected`), 정렬 줄까지 섞으면 손잡이가 옮겨 간 칸 글이 두 겹으로 보임
-    fn draw_filter(&self, (l0, r0): (f32, f32), now: Instant, records: bool) -> Result<()> {
+    fn draw_filter(&self, (l0, r0): (f32, f32), now: Instant) -> Result<()> {
         use record_filter::{Bound, Control, Play, Sort};
         let (g, f) = (self.gfx.as_ref().unwrap(), self.fonts.as_ref().unwrap());
         let dc = &g.dc;
@@ -6548,47 +6561,36 @@ impl Popup {
             }
         };
         unsafe {
-            if !records {
-                label(rows[Control::Reset.row()].label, &f.title, fl.title, r0, &text_b)?;
-                if self.filter_enabled(Control::Reset) {
-                    draw_button(g, &f.item, fl.reset, "초기화", lit(Control::Reset), s)?;
-                } else {
-                    draw_button_off(g, &f.item, fl.reset, "초기화", s)?;
-                }
-
-                label(sort_row.label, &f.sub, fl.sort_label, r0, &g.brush(row_label(sort_control))?)?;
-                let sort = Segments {
-                    cells: sort_row.choices.iter().map(|c| (c.text.as_str(), if c.control == Control::Sort(Sort::Rate) { on } else { 1.0 })).collect(),
-                    thumb: self.seg[SEG_SORT].ends(),
-                    thumb_a: 1.0,
-                    arrows: Some(&self.sort_arrow),
-                };
-                return draw_segment_set(g, f, fl.sort, &sort, lay::SEG_R, s);
+            label(rows[Control::Reset.row()].label, &f.title, fl.title, r0, &text_b)?;
+            if self.filter_enabled(Control::Reset) {
+                draw_button(g, &f.item, fl.reset, "초기화", lit(Control::Reset), s)?;
+            } else {
+                draw_button_off(g, &f.item, fl.reset, "초기화", s)?;
             }
 
-            // 기록 줄: 설정의 내 곡 목록 줄과 같은 두 줄 묶음, 조회 토큰을 고치는 동안 조회 토큰 버튼은 눌린 채
+            label(sort_row.label, &f.sub, fl.sort_label, r0, &g.brush(row_label(sort_control))?)?;
+            let sort = Segments {
+                cells: sort_row.choices.iter().map(|c| (c.text.as_str(), if c.control == Control::Sort(Sort::Rate) { on } else { 1.0 })).collect(),
+                thumb: self.seg[SEG_SORT].ends(),
+                thumb_a: 1.0,
+                arrows: Some(&self.sort_arrow),
+            };
+            draw_segment_set(g, f, fl.sort, &sort, lay::SEG_R, s)?;
+
+            // 기록 줄: 설정의 내 곡 목록 줄과 같은 두 줄 묶음
             label(archive_row.label, &f.item_bold, fl.archive_title, r0, &text_b)?;
             let (status, note_right) = (self.filter_status(), fl.token.left - self.px(12.0));
             {
                 // 받는 동안 빛 띠가 지나감
                 let mut live = self.live.borrow_mut();
-                let line = &mut live.archive[self.records.connected() as usize];
+                let line = &mut live.archive;
                 line.show(&status, self.records.loading, 0, self.frame_no);
                 let pen = Pen { g, font: &f.sub, size: 12.0 * s, scale: s, tones: &[FAINT], width: (note_right - l0).max(0.0), align: Align::Left };
                 line.draw(&pen, gfx::pt(l0t, fl.archive_note))?;
             }
-            let member = &archive_row.choices[0].text;
-            draw_button_fill(g, fl.token, lit(Control::Token) || self.token_edit.is_some(), s)?;
-            // 긴 닉네임은 양옆 10 안에서 말줄임
-            let pad = self.px(10.0);
-            let nl = g.layout_centered(member, &f.item, fl.token.right - fl.token.left - pad * 2.0, fl.token.bottom - fl.token.top)?;
-            dc.DrawTextLayout(gfx::pt(fl.token.left + pad, fl.token.top), &nl, &text_b, D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT);
+            draw_button(g, &f.item, fl.token, &archive_row.choices[0].text, lit(Control::Token), s)?;
             if let Some(r) = fl.refresh {
-                if self.filter_enabled(Control::Refresh) {
-                    draw_button(g, &f.item, r, "새로고침", lit(Control::Refresh), s)?;
-                } else {
-                    draw_button_off(g, &f.item, r, "새로고침", s)?;
-                }
+                draw_refresh_button(g, r, self.filter_enabled(Control::Refresh).then(|| lit(Control::Refresh)), s)?;
             }
 
             label(rate_row.label, &f.item_bold, fl.rate_title, r0, &ink(TEXT)?)?;
@@ -6735,8 +6737,8 @@ impl Popup {
     /// 버튼이 들어가는 동안엔 글이 바와 같이 돌아오고 (`return_scroll`), 다 들어가 멈추면 원래대로
     fn draw_input(&self, bar: D2D_RECT_F, now: Instant) -> Result<f32> {
         let (tx, _) = self.text_origin();
-        // 필터 시트에선 글자가 입력 칸에 안 들어가서 조회 토큰을 넣을 때만, 숫자 칸 캐럿은 그 칸에
-        let typing = self.view != View::Filter || self.token_edit.is_some();
+        // 필터 시트에선 글자가 입력 칸에 안 들어감, 숫자 칸 캐럿은 그 칸에
+        let typing = self.view != View::Filter;
         let caret = self.caret_visible(now) && typing && !self.closing;
         let fit = |caret_x, end, room| match self.text_return {
             Some((s0, r0)) => return_scroll(s0, r0, self.bar_reveal(), caret_x, room),
@@ -7062,15 +7064,11 @@ impl Popup {
                 Ok(())
             };
             // 시트 내용 (다 편 시트 자리), 히스토리·검색 제외는 제자리 탭 아래에 겹쳐 바꾸는 줄 목록 `list`
-            // 필터는 제자리 정렬 줄 아래에 겹쳐 바꾸는 기록 부분 `list`
             let draw_sheet = |list: Option<&ID2D1Image>| -> Result<()> {
                 if self.sheet == Sheet::Settings {
                     self.draw_settings((l0, r0))?;
                 } else if self.sheet == Sheet::Filter {
-                    self.draw_filter((l0, r0), now, false)?;
-                    if let Some(list) = list {
-                        dc.DrawImage(list, None, None, D2D1_INTERPOLATION_MODE_LINEAR, D2D1_COMPOSITE_MODE_SOURCE_OVER);
-                    }
+                    self.draw_filter((l0, r0), now)?;
                 } else if self.sheet == Sheet::Exclude {
                     self.draw_exclude_head()?;
                     if let Some(list) = list {
@@ -7113,12 +7111,11 @@ impl Popup {
             };
 
             // 3) 패널 내용 기록: 바꾸는 중이면 옛 그림과 섞어서 7)에서 그리고, 다음 프레임에 보기·카드·탭이 바뀌면 이게 옛 그림이 됨 (`Crossfade`)
-            // 히스토리·검색 제외 줄 목록은 탭만 바뀔 때, 필터 기록 부분은 조회 토큰을 넣거나 지울 때 혼자 섞으려고 먼저 따로 기록
+            // 히스토리·검색 제외 줄 목록은 탭만 바뀔 때 혼자 섞으려고 먼저 따로 기록
             if has_panel {
                 let list = match self.sheet {
                     Sheet::History => Some(self.list_swap.compose(g, record(dc, draw_list)?)?),
                     Sheet::Exclude => Some(self.list_swap.compose(g, record(dc, || self.draw_exclude_list(&exclude_shown))?)?),
-                    Sheet::Filter => Some(self.list_swap.compose(g, record(dc, || self.draw_filter((l0, r0), now, true))?)?),
                     _ => None,
                 };
                 // 줄인 설정 시트는 보이는 칸만 기록, 더 긴 시트로 바뀌며 판이 커질 때 가려졌던 줄이 드러나지 않게
@@ -7733,6 +7730,21 @@ pub(crate) fn draw_button_off(g: &Gfx, font: &IDWriteTextFormat, r: D2D_RECT_F, 
     Ok(())
 }
 
+/// 정사각형 새로고침 버튼, `lit`이 None이면 누를 수 없는 모양
+pub(crate) fn draw_refresh_button(g: &Gfx, r: D2D_RECT_F, lit: Option<bool>, s: f32) -> Result<()> {
+    let ink = match lit {
+        Some(lit) => {
+            draw_button_fill(g, r, lit, s)?;
+            TEXT
+        }
+        None => {
+            unsafe { g.dc.FillRoundedRectangle(&rounded(r, (lay::BUTTON_R * s).round()), &g.brush(white(FILL_TRACK))?) };
+            DISABLED
+        }
+    };
+    g.fill_icon(Icon::Rescan, (r.left + r.right) / 2.0, (r.top + r.bottom) / 2.0, (lay::ICON * s).round(), &g.brush(ink)?)
+}
+
 /// 캐럿 깜빡임에서 `since`부터 `now`까지 지났을 때 보이는 차례인지
 pub(crate) fn caret_on(since: Instant, now: Instant) -> bool {
     ((now - since).as_millis() / CARET_BLINK_MS as u128).is_multiple_of(2)
@@ -7936,6 +7948,10 @@ pub(crate) fn clipboard_key(hwnd: HWND, edit: &mut Editor, letter: u8) -> Option
         b'X' => (copy(edit) && edit.delete_selection()).then_some(true),
         _ => {
             let t = clean_paste(&sys::clipboard_text(hwnd)?);
+            // 조회 토큰은 어느 입력 칸에도 글자로 안 보이게, 다른 글과 같이 복사했어도
+            if t.contains(link::TOKEN_HEAD) {
+                return None;
+            }
             if t.is_empty() && edit.selection().is_none() {
                 return None;
             }

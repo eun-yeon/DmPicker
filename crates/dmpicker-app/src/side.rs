@@ -15,7 +15,7 @@ use windows::Win32::Graphics::DirectWrite::*;
 use windows::Win32::UI::Input::Ime::CPS_CANCEL;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetKeyState, ReleaseCapture, SetCapture, SetFocus, TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT, VIRTUAL_KEY, VK_BACK, VK_CONTROL, VK_DELETE,
-    VK_DOWN, VK_END, VK_ESCAPE, VK_HOME, VK_LEFT, VK_MENU, VK_RETURN, VK_RIGHT, VK_SHIFT, VK_TAB, VK_UP,
+    VK_END, VK_ESCAPE, VK_HOME, VK_LEFT, VK_MENU, VK_RETURN, VK_RIGHT, VK_SHIFT, VK_TAB,
 };
 use windows::Win32::UI::WindowsAndMessaging::*;
 use windows_numerics::Matrix3x2;
@@ -28,6 +28,7 @@ use crate::gfx::{
     TEXT, TINT,
 };
 use crate::icons::Icon;
+use crate::link;
 use crate::live_text::{Align, LiveText, Pen, Shine, SWAP, SWAP_LIT};
 use crate::music;
 use crate::music_data::{CellInk, Position, Scan};
@@ -76,7 +77,6 @@ pub enum Records {
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Command {
-    File,
     Start,
     Resume,
     Rescan,
@@ -94,18 +94,16 @@ pub enum Command {
     Toggle(usize),
     /// 바 오른쪽 보기 전환, 누를 때마다 다음 보기 (`VIEWS`)
     View,
-    /// 설정 시트 열기·닫기
+    /// V-Archive 연결 시트 열기·닫기 (톱니)
     Settings,
-    /// 설정의 계정 파일 고르기·바꾸기
-    Account,
-    /// 설정의 계정 파일 연결 해제
-    Disconnect,
+    /// 조회 토큰으로 견주지 못할 때 보기 전환 자리에서 연결 시트를 엶
+    Connect,
+    Link(link::Button),
 }
 
 impl Command {
     pub fn label(self) -> &'static str {
         match self {
-            Self::File => "파일 선택",
             Self::Start => "읽기 시작",
             Self::Resume => "이어 읽기",
             Self::Rescan => "다시 읽기",
@@ -299,6 +297,8 @@ pub struct Model {
     /// 이번 등록에서 올린 수, 끊겼다 이어서 보내면 앞서 올린 것까지
     uploaded: usize,
     order: Vec<SongId>,
+    /// 대조에서 빠진 줄이 돌아와도 직접 뺐거나 서버가 거절한 기록은 다시 고르기 전까지 안 보냄
+    left_out: BTreeMap<Chart, Row>,
     feed: Feed,
     /// 목록을 대조한 기록 사본의 회원번호
     owner: Option<u64>,
@@ -349,10 +349,15 @@ impl Model {
         matches!(self.phase, Phase::Confirm | Phase::Done { .. })
     }
 
-    /// 설정 시트를 열 수 있음: 확인 창과 버튼을 기다리는 카드
+    /// 연결 시트를 열 수 있음: 확인 창과 버튼을 기다리는 카드
     /// 기록을 불러오는 카드는 받는 대로 읽기가 시작돼서, 읽는 중·등록 중은 손을 쉬는 동안이라 안 열림
+    /// 못 불러왔으면 열림, 토큰을 빼고 계정 파일만으로 읽을 수 있어야 함
     pub fn can_open_settings(&self) -> bool {
-        self.browsing() || matches!(self.phase, Phase::Card(Card::Account | Card::Resolution | Card::Start | Card::Resume))
+        match self.phase {
+            Phase::Card(Card::Loading) => self.records == Records::Failed,
+            Phase::Card(_) => true,
+            _ => self.browsing(),
+        }
     }
 
     pub(crate) fn select_tab(&mut self, tab: usize) {
@@ -431,25 +436,22 @@ impl Model {
         if self.position.is_some() { 0 } else { self.order.len() }
     }
 
-    pub fn header(&self, last: usize, hotkey: &str) -> Header {
+    pub fn header(&self, hotkey: &str) -> Header {
         use Command::*;
         let n = self.order.len();
         let total = if self.phase == Phase::Confirm { self.selected_count() } else { 0 };
-        let register = (total > 0).then_some(Upload);
+        // 등록 뒤 새로 받는 동안에도 목록은 보이지만 다 받아야 올릴 수 있음
+        let register = (total > 0 && self.records == Records::Ready).then_some(Upload);
         match &self.phase {
             Phase::Card(card) => match card {
-                Card::Account => {
-                    Header::new("V-Archive 계정 연결 필요", "account.txt 파일을 고르면 성과를 올릴 수 있어요", Some(File))
-                }
+                // 카드 대신 연결 시트가 보임
+                Card::Account => Header::new("", "", None),
                 Card::Loading if self.records == Records::Failed => {
                     Header::new("기록을 불러올 수 없음", "다시 받은 뒤 읽기를 시작할 수 있어요", Some(Refresh))
                 }
                 Card::Loading => Header::new("기록 불러오는 중", "다 받으면 읽기를 시작해요", None),
                 Card::Resolution => Header::new("높은 해상도 필요", "1280×720 이상에서 기록을 읽을 수 있어요", None),
-                Card::Start => {
-                    let prev = if last == 0 { String::new() } else { format!("지난번 {last}곡 · ") };
-                    Header::new("기록 읽기", format!("{prev}읽는 동안 잠시 손을 쉬어 주세요"), Some(Start))
-                }
+                Card::Start => Header::new("기록 읽기", "읽는 동안 잠시 손을 쉬어 주세요", Some(Start)),
                 Card::Resume => Header::new(format!("{n}곡에서 읽기 중단"), "이어서 읽을 수 있어요", Some(Resume)),
             },
             Phase::Reading => {
@@ -478,7 +480,7 @@ impl Model {
                         } else if unknown > 0 {
                             format!("{unknown}곡은 곡 데이터가 없어 뺐어요")
                         } else if self.blind {
-                            "이 계정의 조회 토큰을 넣으면 새 기록만 골라요".to_owned()
+                            "조회 토큰을 연결하면 새 기록만 나와요".to_owned()
                         } else {
                             "우클릭한 기록은 올리지 않아요".to_owned()
                         }
@@ -677,7 +679,8 @@ impl Model {
 
     fn recompare(&mut self, cache: &Cache) {
         let Ok(plan) = self.compare(cache) else { return };
-        let mut old: BTreeMap<_, _> = self.rows.drain(..).map(|row| (row.chart(), row)).collect();
+        let mut old = std::mem::take(&mut self.left_out);
+        old.extend(self.rows.drain(..).map(|row| (row.chart(), row)));
         self.append(plan);
         for row in &mut self.rows {
             let Some(prev) = old.remove(&row.chart()) else { continue };
@@ -689,9 +692,15 @@ impl Model {
                 }
             }
         }
-        // 이미 올린 칸은 사본에 들어가 대조에서 빠져도 원래 줄을 남김
-        if self.stopped.is_some() || self.outcome.is_some() {
-            self.rows.extend(old.into_values().filter(|r| matches!(r, Row::Score { state: RowState::Registered, .. })));
+        for (chart, row) in old {
+            match &row {
+                // 이미 올린 칸은 사본에 들어가 대조에서 빠져도 원래 줄을 남김
+                Row::Score { state: RowState::Registered, .. } if self.stopped.is_some() || self.outcome.is_some() => self.rows.push(row),
+                Row::Score { state: RowState::Excluded | RowState::Failed(_), .. } if !self.candidate(&row) => {
+                    self.left_out.insert(chart, row);
+                }
+                _ => {}
+            }
         }
         // 확인할 칸과 남긴 등록 줄은 끝에 따로 붙어서 읽은 곡 차례로 다시 세움, 안 그러면 보이던 줄이 바뀜
         let rank: HashMap<_, _> = self.order.iter().enumerate().map(|(i, &id)| (id, i)).collect();
@@ -919,10 +928,9 @@ const EMPTY_TEXT: &str = "아직 기록 없음";
 const VIEW_EMPTY: [&str; 3] = [EMPTY_TEXT, "첫 기록 없음", "오른 기록 없음"];
 const NO_MATCH: &str = "찾는 곡 없음";
 const SEARCH_HINT: &str = "곡 제목으로 찾기";
-/// 설정 시트 (시트 위 기준 DIP): 검색창 설정 시트의 리듬 그대로
-/// 계정 제목은 첫 라벨 자리 52, 버튼은 제목 +2 (두 줄 묶음의 가운데), 설명은 제목 +20, 맨 아래 버튼 아래 16 (= 오른쪽 여백)
-const SET_ACCOUNT: f32 = 52.0;
-const SETTINGS_H: f32 = SET_ACCOUNT + 2.0 + lay::BUTTON_H + 16.0;
+/// 보기 전환 자리의 연결 버튼, 토큰이 없을 때와 있어도 못 쓸 때, 두 글의 폭이 같음
+const CONNECT: [&str; 2] = ["토큰 연결", "연결 확인"];
+const CONNECT_W: f32 = 72.0;
 
 /// 곡 id마다 (제목, 작곡가)
 type Names = HashMap<SongId, (String, String)>;
@@ -1519,28 +1527,11 @@ struct Texts {
     title: String,
     note: String,
     nickname: String,
-    /// 설정 계정 줄 설명: 닉네임과 연결한 파일, 없거나 파일이 사라졌으면 그 안내
-    account: String,
-    /// 고른 계정 파일이 있음 (참이면 그 자리에 파일도 있음)
-    linked: Option<bool>,
-    /// 설정 머리 줄 오른쪽: 마지막으로 등록한 때
-    uploaded: String,
+    link: link::Look,
     /// 카드 버튼
     button: Option<Command>,
     /// 보이는 줄이 없을 때 목록 자리 문구
     empty: &'static str,
-}
-
-/// 설정 시트 자리 (창 px): 클릭 영역과 각 글줄의 위쪽, 그리기와 누르기 판정이 같이 씀
-struct SettingsLayout {
-    /// 왼쪽 16 정렬선
-    left: f32,
-    title: f32,
-    account_title: f32,
-    /// 계정 줄 오른쪽 버튼과 그 왼쪽 버튼 (연결 해제)
-    account: D2D_RECT_F,
-    disconnect: D2D_RECT_F,
-    account_note: f32,
 }
 
 /// 등록 빛 한 차례: 켠 때, 지난 프레임의 바퀴 수 (소수), 다 보여서 옅어지며 끝낼 바퀴
@@ -1629,12 +1620,11 @@ pub(crate) struct Window {
     in_zone: bool,
     /// 바 입력 칸을 누른 채 끄는 중 (선택)
     dragging: bool,
-    /// 가운데 판에 설정 시트가 열림
+    /// 판에 V-Archive 연결 시트가 열림, 계정 파일이 없으면 늘 열려 있음
     settings: bool,
     /// 목록과 설정 시트를 겹쳐 바꿈
     sheet_swap: popup::Crossfade,
-    /// 설정 계정 줄 버튼의 키보드 포커스 (`account_buttons` 차례), 화살표를 쓴 뒤에만 보임
-    account_focus: Option<usize>,
+    link_focus: Option<link::Button>,
 }
 
 impl Window {
@@ -1697,13 +1687,37 @@ impl Window {
             dragging: false,
             settings: false,
             sheet_swap: popup::Crossfade::new(),
-            account_focus: None,
+            link_focus: None,
         }
     }
 
     pub fn card(&mut self, popup: &Popup) {
-        self.model.card(popup.uploaded.user_no().is_some(), self.enough, music::base(popup));
+        self.reset_card(popup);
         self.show(popup);
+    }
+
+    fn reset_card(&mut self, popup: &Popup) {
+        self.model.card(popup.uploaded.user_no().is_some(), self.enough, music::base(popup));
+    }
+
+    /// 연결 시트에서 계정 파일이나 조회 토큰을 바꾼 뒤, 시트는 열린 채
+    /// 같은 회원이면 확인하던 목록 그대로, 읽어 둔 목록을 버렸으면 카드부터
+    pub(crate) fn account_changed(&mut self, popup: &Popup) {
+        if self.model.browsing() {
+            self.render(popup);
+        } else {
+            self.card(popup);
+        }
+    }
+
+    /// 계정 파일을 고른 뒤, `first`는 파일이 없어서 시트가 첫 화면이었음
+    /// 그땐 되돌아갈 버튼을 누를 것 없이 읽기 카드로 넘어감
+    pub(crate) fn account_chosen(&mut self, popup: &Popup, first: bool) {
+        self.account_changed(popup);
+        if first && self.model.phase != Phase::Card(Card::Account) {
+            self.toggle_settings(popup);
+            self.render(popup);
+        }
     }
 
     pub fn show(&mut self, popup: &Popup) {
@@ -1801,7 +1815,7 @@ impl Window {
     }
 
     pub fn header(&self, popup: &Popup) -> Header {
-        self.model.header(popup.music_count, &popup.hotkey.label())
+        self.model.header(&popup.hotkey.label())
     }
 
     pub fn render(&mut self, popup: &Popup) {
@@ -1828,10 +1842,19 @@ impl Window {
             }
             _ => Kind::Panel,
         };
+        // 연결 시트에서 계정을 바꿔 읽은 목록이 없어져도 시트는 그대로 떠 있음
+        // 창을 새로 열면 여는 움직임이 다시 돌고, 보이는 창은 크기만 바꿔도 버퍼가 비어서 한 번 깜빡임
+        let linking = self.settings && self.shown && !self.closing;
+        if linking && self.kind == Kind::Panel && kind == Kind::Card {
+            self.kind = kind;
+            self.reset_contents(0.0);
+        }
         let opening = !self.shown || self.closing || self.kind != kind;
         if opening {
             self.open_look(kind, popup);
+            self.settings = linking;
         }
+        self.settings |= self.model.phase == Phase::Card(Card::Account);
         self.sync(popup, header, opening);
         // 움직이는 중이면 다음 프레임에 같이 그림, 바로 그리면 한 화면 사이에 두 번 내보내 한 프레임을 더 기다림
         if self.moving && !opening {
@@ -1916,6 +1939,23 @@ impl Window {
         (v * self.scale).round()
     }
 
+    /// 목록과 상세 판을 처음 모습으로, `first`는 맨 위에 보일 줄
+    fn reset_contents(&mut self, first: f32) {
+        // 같은 창에서 계정만 바꿔도 이전 목록의 등록 빛은 남기지 않음
+        self.stop_sweep();
+        self.list = List::new();
+        self.list.scroll.snap(first.round() * self.px(lay::ROW_H));
+        self.tabs.snap(self.model.tab as f32);
+        self.contents.reset();
+        self.detail = Detail::new(self.scale);
+        self.head = BadgeMotion::new();
+        self.button = HeadButton::new();
+        self.searched.clone_from(&self.model.search.searched);
+        self.viewed = self.model.view;
+        self.text_scroll.set(0.0);
+        self.entering.snap(0.0);
+    }
+
     fn open_look(&mut self, kind: Kind, popup: &Popup) {
         let (anchor, scale) = toast::anchor();
         // 확인 창은 상세 판 오른쪽 칸까지 고칠 수 있게 작업 영역에 맞춰 줄임, 검색창 배율 규칙은 그대로
@@ -1936,7 +1976,7 @@ impl Window {
             // 설정 시트도 카드 자리에서 열려서 둘 중 높은 쪽
             Kind::Card => {
                 let w = self.px(lay::W + MARGIN * 2.0) as i32;
-                (center - w / 2, top, w, self.px(2.0 * MARGIN + lay::BAR_H + lay::GAP + lay::CARD_H.max(SETTINGS_H)) as i32)
+                (center - w / 2, top, w, self.px(2.0 * MARGIN + lay::BAR_H + lay::GAP + lay::CARD_H.max(link::HEIGHT)) as i32)
             }
             Kind::Preview => {
                 let w = ((toast::W + 2.0 * MARGIN) * scale) as i32;
@@ -1972,7 +2012,6 @@ impl Window {
         self.open.target = 1.0;
         self.open.velocity = OPEN_KICK;
         self.close.snap(0.0);
-        self.stop_sweep();
         if let Some(res) = self.res.as_mut() {
             // 새 상세 판은 게임 글자 차례를 0부터 다시 셈
             res.ink = None;
@@ -1995,23 +2034,13 @@ impl Window {
             self.card_shown.go(1.0, popup::SHEET_IN_SECS, Ease::DECEL);
         }
         self.opened_at = Instant::now();
-        self.list = List::new();
-        self.list.scroll.snap(first.round() * self.px(lay::ROW_H));
-        self.tabs.snap(self.model.tab as f32);
-        self.contents.reset();
-        self.detail = Detail::new(self.scale);
-        self.head = BadgeMotion::new();
-        self.button = HeadButton::new();
-        self.searched.clone_from(&self.model.search.searched);
-        self.viewed = self.model.view;
-        self.text_scroll.set(0.0);
-        self.entering.snap(0.0);
+        self.reset_contents(first);
         self.beads.reset();
         self.in_zone = false;
         self.dragging = false;
         self.settings = false;
         self.sheet_swap.reset();
-        self.account_focus = None;
+        self.link_focus = None;
         self.lit = None;
         self.closing = false;
         self.shown = true;
@@ -2033,26 +2062,18 @@ impl Window {
         t.title.clone_from(&header.title);
         t.note.clone_from(&header.note);
         t.nickname.clone_from(&music::base(popup).nickname);
-        // 연결 버튼 자리에 바꾸기가 생기고 같은 순번은 연결 해제가 됨
-        if t.linked.is_some() != popup.account_path.is_some() {
-            self.account_focus = None;
-            if matches!(self.lit, Some(Command::Account | Command::Disconnect)) {
+        let link = link::Look::new(popup);
+        if self.settings && t.link.linked != link.linked {
+            // 연결 뒤에는 같은 자리의 버튼이 달라짐
+            self.link_focus = None;
+            if matches!(self.lit, Some(Command::Link(_))) {
                 self.lit = None;
             }
-        }
-        t.linked = popup.account_path.as_ref().map(|_| popup.uploaded.user_no().is_some());
-        t.account = match (&popup.account_path, t.linked) {
-            (None, _) => "연결된 계정 없음".into(),
-            (_, Some(false)) => "계정 파일을 읽을 수 없음".into(),
-            (Some(path), _) => {
-                let file = path.file_name().map_or_else(String::new, |n| n.to_string_lossy().into_owned());
-                [t.nickname.as_str(), &file].into_iter().filter(|t| !t.is_empty()).collect::<Vec<_>>().join(" · ")
+            if self.shown && self.card_shown.value() >= 0.5 {
+                self.sheet_swap.swap();
             }
-        };
-        t.uploaded = match popup.music_uploaded_at {
-            0 => "등록 기록 없음".into(),
-            at => sys::local_label(at).map_or_else(String::new, |when| format!("마지막 등록 {when}")),
-        };
+        }
+        t.link = link;
         t.button = header.primary;
     }
 
@@ -2064,7 +2085,10 @@ impl Window {
         }
         self.sync_caret();
         if self.kind == Kind::Card {
-            self.card_h.target = self.px(if self.settings { SETTINGS_H } else { lay::CARD_H });
+            self.card_h.target = self.px(if self.settings { link::HEIGHT } else { lay::CARD_H });
+            if opening {
+                self.card_h.snap(self.card_h.target);
+            }
             return;
         }
         let row_h = self.px(lay::ROW_H);
@@ -2086,7 +2110,7 @@ impl Window {
         }
         self.list.sync(&self.model, &self.names, !opening && !switching && !refind, row_h, self.page, self.sweep.is_some());
         let rows = self.list.rows().clamp(1, self.page);
-        self.card_h.target = if self.settings { self.px(SETTINGS_H) } else { self.panel_height(rows) };
+        self.card_h.target = if self.settings { self.px(link::HEIGHT) } else { self.panel_height(rows) };
         if opening {
             self.card_h.snap(self.card_h.target);
             self.list.scroll.snap(self.list.scroll.target);
@@ -2145,6 +2169,7 @@ impl Window {
             self.caret_t0 = Instant::now();
         }
         if self.typing && !typing {
+            self.end_drag();
             popup::notify_composition(self.hwnd, CPS_CANCEL);
         }
         (self.editing, self.typing) = (editing, typing);
@@ -2348,45 +2373,29 @@ impl Window {
         rect(cx - w * sx / 2.0, cy - h * sy / 2.0, cx + w * sx / 2.0, cy + h * sy / 2.0)
     }
 
-    /// 조회 토큰 없이는 신규·갱신을 못 가려서 보기 전환이 없음
-    fn view_rect(&self) -> Option<D2D_RECT_F> {
-        (!self.model.blind).then(|| view_slot(self.bar_now(), self.scale))
+    /// 바 오른쪽 글 버튼: 보기 전환, 조회 토큰 없이는 신규·갱신을 못 가려서 연결 버튼
+    fn pill(&self) -> (Command, &'static str, D2D_RECT_F) {
+        let slot = |w| view_slot(self.bar_now(), w, self.scale);
+        if self.model.blind {
+            (Command::Connect, CONNECT[self.texts.link.linked[0] as usize], slot(CONNECT_W))
+        } else {
+            (Command::View, VIEWS[self.model.view], slot(lay::COND_W))
+        }
     }
 
-    fn on_view(&self, at: (f32, f32)) -> bool {
-        self.kind == Kind::Panel && self.view_rect().is_some_and(|r| inside(&r, at))
+    fn on_pill(&self, at: (f32, f32)) -> bool {
+        self.kind == Kind::Panel && inside(&self.pill().2, at)
     }
 
     /// 바 입력 칸을 누르는 자리: 바 안 보기 전환 왼쪽 8까지 (검색창 입력 칸과 같음)
     fn on_text(&self, at: (f32, f32)) -> bool {
-        self.typing && inside(&self.bar_now(), at) && at.0 < self.view_rect().map_or(self.bar_now().right, |r| r.left) - self.px(8.0)
+        self.typing && inside(&self.bar_now(), at) && at.0 < self.pill().2.left - self.px(8.0)
     }
 
-    /// 설정 시트 자리, 다 편 시트 위 기준
-    fn settings_layout(&self) -> SettingsLayout {
-        let top = self.card_rest().top;
-        let side = self.side_rect();
-        let (l, r) = (side.left + self.px(lay::INSET), side.right - self.px(lay::INSET));
-        let y = |v: f32| top + self.px(v);
-        SettingsLayout {
-            left: l,
-            title: y(lay::PAD + 6.67),
-            account_title: y(SET_ACCOUNT),
-            // 검색창 설정 내 곡 목록 줄처럼 다시 인식 버튼과 같은 폭, 왼쪽 버튼은 그 왼쪽 8에 같은 폭
-            account: rect(r - self.px(88.0), y(SET_ACCOUNT + 2.0), r, y(SET_ACCOUNT + 2.0 + lay::BUTTON_H)),
-            disconnect: rect(r - self.px(184.0), y(SET_ACCOUNT + 2.0), r - self.px(96.0), y(SET_ACCOUNT + 2.0 + lay::BUTTON_H)),
-            account_note: y(SET_ACCOUNT + 20.0),
-        }
-    }
-
-    /// 설정 계정 줄 버튼 (명령, 글, 자리), 왼쪽부터 (키보드 포커스 차례)
-    /// 고른 파일이 없으면 고르기만, 있으면 파일이 사라졌어도 연결 해제와 바꾸기
-    fn account_buttons(&self) -> Vec<(Command, &'static str, D2D_RECT_F)> {
-        let sl = self.settings_layout();
-        match self.texts.linked {
-            None => vec![(Command::Account, "연결", sl.account)],
-            Some(_) => vec![(Command::Disconnect, "연결 해제", sl.disconnect), (Command::Account, "바꾸기", sl.account)],
-        }
+    /// 다 편 연결 시트 자리
+    fn link_rect(&self) -> D2D_RECT_F {
+        let (top, side) = (self.card_rest().top, self.side_rect());
+        rect(side.left, top, side.right, top + self.px(link::HEIGHT))
     }
 
     fn card_rest(&self) -> D2D_RECT_F {
@@ -2575,7 +2584,7 @@ impl Window {
                 self.card_lit = !self.settings && matches!(self.model.phase, Phase::Card(Card::Start | Card::Resume));
                 // 펼쳐지기 시작할 땐 1 px도 안 되는 판은 안 그림
                 if card.bottom - card.top >= 1.0 {
-                    let img = popup::record(dc, || if self.settings { self.draw_settings(&p) } else { self.draw_card(&p) })?;
+                    let img = popup::record(dc, || if self.settings { self.draw_link(&p) } else { self.draw_card(&p) })?;
                     let (img, parts) = self.sheet_swap.compose(&res.gfx, img)?;
                     self.sheet_swap.last = parts;
                     let r = radius.min((card.bottom - card.top) / 2.0);
@@ -2585,7 +2594,7 @@ impl Window {
             Kind::Preview | Kind::Panel => {
                 let panel = self.side_rect();
                 let img = if self.settings {
-                    popup::record(dc, || self.draw_settings(&p))?
+                    popup::record(dc, || self.draw_link(&p))?
                 } else {
                     let rows = popup::record(dc, || self.draw_rows(&p, res, visible))?;
                     let (rows, parts) = self.contents.compose(&res.gfx, rows)?;
@@ -2775,7 +2784,7 @@ impl Window {
         Ok(())
     }
 
-    /// 가운데 창 바: 검색창 바처럼 돋보기와 입력 칸, 채보 칸 자리에 보기 전환 (글 버튼), 녹아 붙은 톱니 버튼
+    /// 가운데 창 바: 검색창 바처럼 돋보기와 입력 칸, 채보 칸 자리에 글 버튼 (`pill`), 녹아 붙은 톱니 버튼
     /// 등록 중엔 탭처럼 흐림
     fn draw_search(&self, p: &Paint, bar: D2D_RECT_F, now: Instant) -> WinResult<()> {
         let g = p.g;
@@ -2784,48 +2793,22 @@ impl Window {
         unsafe { g.dc.PushLayer(&D2D1_LAYER_PARAMETERS1 { contentBounds: bounds, ..gfx::layer(self.tab_alpha.value(), None) }, None) };
         let drawn = (|| {
             g.fill_icon(Icon::Search, bar.left + p.px(lay::LEAD_X), (bar.top + bar.bottom) / 2.0, p.px(lay::ICON), &g.brush(SUB)?)?;
-            let view = (!self.model.blind).then(|| view_slot(bar, p.s));
-            if let Some(view) = view {
-                popup::draw_pill_button(g, &p.f.small, view, VIEWS[self.model.view], self.lit == Some(Command::View))?;
-            }
+            let (cmd, label, pill) = self.pill();
+            popup::draw_pill_button(g, &p.f.small, pill, label, self.lit == Some(cmd) || cmd == Command::Connect && self.settings)?;
             self.beads.draw(g, 0, Some(Icon::Settings), (self.lit == Some(Command::Settings), self.settings), p.s)?;
             let x = bar.left + p.px(lay::TEXT_X);
             let s = &self.model.search;
             let caret = self.typing && self.editing.is_none() && popup::caret_on(self.caret_t0, now);
             let fit = |caret_x, end, room| popup::fit_scroll(self.text_scroll.get(), caret_x, end, room);
-            p.draw_input(bar, (x, view.map_or(bar.right, |r| r.left) - p.px(8.0) - x), SEARCH_HINT, (&s.edit, &s.preedit), caret, fit)
+            p.draw_input(bar, (x, pill.left - p.px(8.0) - x), SEARCH_HINT, (&s.edit, &s.preedit), caret, fit)
         })();
         unsafe { g.dc.PopLayer() };
         self.text_scroll.set(drawn?);
         Ok(())
     }
 
-    /// 설정 시트: 검색창 설정 시트와 같은 제목과 두 줄 묶음
-    fn draw_settings(&self, p: &Paint) -> WinResult<()> {
-        let g = p.g;
-        let sl = self.settings_layout();
-        unsafe {
-            let t = g.layout("성과 등록 설정", &p.f.title, p.px(200.0), p.px(19.0))?;
-            g.dc.DrawTextLayout(gfx::pt(sl.left - BEARING, sl.title), &t, &g.brush(TEXT)?, D2D1_DRAW_TEXT_OPTIONS_NONE);
-            // 머리 줄 오른쪽은 검색창 설정의 곡 데이터 상태 자리, 오른쪽 정렬선에 붙이고 글자 기준선은 제목과 같음
-            let left = sl.left - BEARING + p.measure("성과 등록 설정", &p.f.title) + p.px(12.0);
-            let st = g.layout(&self.texts.uploaded, &p.f.sub, (sl.account.right - left).max(0.0), p.px(18.0))?;
-            st.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_TRAILING)?;
-            g.dc.DrawTextLayout(gfx::pt(left, sl.title + popup::baseline(&t) - popup::baseline(&st)), &st, &g.brush(FAINT)?, D2D1_DRAW_TEXT_OPTIONS_NONE);
-        }
-        // 계정: 검색창 설정 내 곡 목록 줄과 같은 두 줄 묶음, 설명은 왼쪽 버튼 왼쪽 12까지
-        let buttons = self.account_buttons();
-        let note_right = buttons.first().map_or(sl.account.left, |b| b.2.left) - p.px(12.0);
-        unsafe {
-            let at = g.layout("V-Archive 계정", &p.f.item_bold, p.px(200.0), p.px(20.0))?;
-            g.dc.DrawTextLayout(gfx::pt(sl.left - BEARING, sl.account_title), &at, &g.brush(TEXT)?, D2D1_DRAW_TEXT_OPTIONS_NONE);
-            let an = g.layout(&self.texts.account, &p.f.sub, (note_right - sl.left).max(0.0), p.px(18.0))?;
-            g.dc.DrawTextLayout(gfx::pt(sl.left - BEARING, sl.account_note), &an, &g.brush(FAINT)?, D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT);
-        }
-        for (i, (cmd, label, r)) in buttons.into_iter().enumerate() {
-            popup::draw_button(g, &p.f.item, r, label, self.lit == Some(cmd) || self.account_focus == Some(i), p.s)?;
-        }
-        Ok(())
+    fn draw_link(&self, p: &Paint) -> WinResult<()> {
+        self.texts.link.draw(p, &self.link_rect(), |b| self.lit == Some(Command::Link(b)) || self.link_focus == Some(b))
     }
 
     /// 안내 카드: 검색창 안내 카드와 같은 글 배치와 버튼
@@ -2863,7 +2846,6 @@ impl Window {
         self.head.draw(g, ((slot.left + slot.right) / 2.0, (slot.top + slot.bottom) / 2.0), p.s, &Matrix3x2::identity(), false)?;
         let (button, rescan) = (self.head_button_rect(), self.rescan_rect());
         let alpha = alpha_step(self.button.alpha.value());
-        let text_b = g.brush(TEXT)?;
         // 읽거나 올리는 동안 제목에 빛 띠
         {
             let lit = matches!(self.model.phase, Phase::Reading | Phase::Uploading { .. });
@@ -2879,8 +2861,7 @@ impl Window {
         if alpha > 0.0 {
             unsafe { g.dc.PushLayer(&gfx::layer(alpha, None), None) };
             let lit = self.lit.filter(|_| self.model.can_rescan());
-            let drawn = popup::draw_button_fill(g, rescan, lit == Some(Command::Rescan), p.s).and_then(|()| {
-                g.fill_icon(Icon::Rescan, (rescan.left + rescan.right) / 2.0, (rescan.top + rescan.bottom) / 2.0, p.px(lay::ICON), &text_b)?;
+            let drawn = popup::draw_refresh_button(g, rescan, Some(lit == Some(Command::Rescan)), p.s).and_then(|()| {
                 let bulk = self.bulk_rect();
                 let label = if self.button.bulk == Some(true) { SELECT_ALL } else { EXCLUDE_ALL };
                 if self.button.bulk.is_some() && self.model.records == Records::Ready {
@@ -3152,7 +3133,7 @@ impl Window {
                 // 판 위에 있으면 버튼 영역 밖이어도 그대로, 검색창과 같음
                 // 보기 전환은 숨은 톱니 자리와 겹쳐서 그 위에선 안 나옴, 나오면 누르려던 글 버튼이 비켜남
                 // 카드의 닉네임은 누르는 글이 아니라 그 위에서도 나옴
-                let zone = self.beads.zone(self.bar_now(), at, self.scale) && !self.on_view(at);
+                let zone = self.beads.zone(self.bar_now(), at, self.scale) && !self.on_pill(at);
                 let on_plate = inside(&self.bar_rest(), at) || inside(&self.side_rect(), at) || self.on_detail(at);
                 self.in_zone = self.model.can_open_settings() && zone;
                 self.beads.track(self.in_zone, on_plate);
@@ -3168,9 +3149,18 @@ impl Window {
             }
             WM_LBUTTONDOWN | WM_LBUTTONDBLCLK => {
                 if let Some(cmd) = self.button_at(at) {
+                    if matches!(cmd, Command::Link(_)) {
+                        // 연결하면 붙여넣기 자리에 연결 해제가 와서 두 번 누르면 바로 풀림
+                        if msg == WM_LBUTTONDBLCLK {
+                            return None;
+                        }
+                        self.link_focus = None;
+                    }
                     // 보기는 누를 때 바로 바뀌고 버튼은 뗄 때까지 부푼 채, 바뀔 보기를 기억해야 바로 안 놓임
                     if cmd == Command::Settings {
-                        self.beads.press(0, at, !self.settings, self.hwnd);
+                        // 계정 파일이 없으면 시트가 안 닫혀서 보기도 그대로
+                        let stays = self.model.phase == Phase::Card(Card::Account);
+                        self.beads.press(0, at, stays || !self.settings, self.hwnd);
                     }
                     return Some(cmd);
                 }
@@ -3260,12 +3250,16 @@ impl Window {
 
     /// 설정 시트를 열고 닫음, 반 넘게 보이던 판은 겹쳐 바꾸고 높이는 판 스프링으로 따라감 (`sync`)
     /// 열 수 없는 동안엔 안 열림 (`Model::can_open_settings`), 키로 닫았는데 커서가 버튼 영역 밖이면 떠날 때처럼 버튼이 들어감
-    pub(crate) fn toggle_settings(&mut self) {
+    pub(crate) fn toggle_settings(&mut self, popup: &Popup) {
         if !self.settings && !self.model.can_open_settings() {
             return;
         }
+        if self.model.phase == Phase::Card(Card::Loading) {
+            // 시트를 보는 동안 늦게 온 기록으로 읽기가 시작되지 않게 시작 카드로 돌림
+            self.reset_card(popup);
+        }
         self.settings = !self.settings;
-        self.account_focus = None;
+        self.link_focus = None;
         if self.card_shown.value() >= 0.5 {
             self.sheet_swap.swap();
         } else {
@@ -3273,13 +3267,6 @@ impl Window {
         }
         if !self.settings && !self.in_zone {
             self.beads.left();
-        }
-    }
-
-    /// 열린 설정 시트를 닫음 (연결 해제 뒤 카드로 돌아갈 때)
-    pub(crate) fn close_settings(&mut self) {
-        if self.settings {
-            self.toggle_settings();
         }
     }
 
@@ -3303,15 +3290,15 @@ impl Window {
         if self.beads.hit(at, self.scale).is_some() {
             return Some(Command::Settings);
         }
-        if self.on_view(at) {
-            return Some(Command::View);
+        if self.on_pill(at) {
+            return Some(self.pill().0);
         }
         // 목록·카드와 설정 시트를 바꾸는 동안엔 반 넘게 보이기 전까지 시트 안 컨트롤을 못 누름
         if !self.sheet_swap.fresh() {
             return None;
         }
         if self.settings {
-            return self.account_buttons().into_iter().find(|b| inside(&b.2, at)).map(|b| b.0);
+            return self.texts.link.hit(&self.link_rect(), self.scale, at).map(Command::Link);
         }
         if self.kind == Kind::Card {
             return self.card_button().filter(|(_, r)| inside(r, at)).map(|(cmd, _)| cmd);
@@ -3385,8 +3372,15 @@ impl Window {
             return (!repeat).then_some(Command::Settings);
         }
         if self.settings {
-            if let Some(cmd) = self.settings_key(key, repeat) {
-                return cmd;
+            let ctrl = unsafe { GetKeyState(VK_CONTROL.0 as i32) } < 0;
+            // 시트가 쓰지 않는 키는 바에 넘김, 시트에서 쳐도 바로 검색할 수 있음
+            if let Some(button) = self.texts.link.key(&mut self.link_focus, key, (ctrl, repeat)) {
+                self.dirty = true;
+                return button.map(Command::Link);
+            }
+            // 톱니처럼 시트만 닫음, 계정 파일이 없으면 뒤에 보여 줄 게 없어서 아래에서 창을 닫음
+            if key == VK_ESCAPE && self.model.phase != Phase::Card(Card::Account) {
+                return (!repeat).then_some(Command::Settings);
             }
         }
         if self.typing {
@@ -3405,28 +3399,6 @@ impl Window {
             VK_RETURN => self.header(popup).primary,
             _ => None,
         }
-    }
-
-    // 설정에서 쳐도 바로 검색할 수 있게 시트가 쓰지 않는 키는 바에 넘김
-    fn settings_key(&mut self, key: VIRTUAL_KEY, repeat: bool) -> Option<Option<Command>> {
-        let last = self.account_buttons().len() - 1;
-        let cmd = match key {
-            VK_ESCAPE => (!repeat).then_some(Command::Settings),
-            VK_UP | VK_DOWN | VK_LEFT | VK_RIGHT => {
-                let d = match key {
-                    VK_UP => -1,
-                    VK_DOWN => 1,
-                    _ => 0,
-                };
-                self.account_focus = Some(self.account_focus.map_or(0, |i| i.saturating_add_signed(d).min(last)));
-                self.dirty = true;
-                None
-            }
-            VK_RETURN if !repeat => self.account_focus.and_then(|i| self.account_buttons().get(i).map(|b| b.0)),
-            VK_RETURN => None,
-            _ => return None,
-        };
-        Some(cmd)
     }
 
     /// 바 입력 칸 편집 키 (검색창 입력 칸과 같은 규칙), 처리했으면 참
@@ -3476,6 +3448,10 @@ impl Window {
         }
         if !self.typing {
             return false;
+        }
+        // 연결 시트의 Space는 포커스한 버튼을 누르는 키, 붙여넣기 키는 글자가 안 생김
+        if self.settings && code == 0x20 {
+            return true;
         }
         let s = &mut self.model.search;
         if let Some(ch) = popup::typed_char(&mut s.high, code) {
@@ -3527,7 +3503,7 @@ impl Window {
         if self.settings {
             self.search_now(popup);
             if !self.model.search.searched.is_empty() {
-                self.toggle_settings();
+                self.toggle_settings(popup);
             }
         }
         self.render(popup);
@@ -3576,12 +3552,12 @@ fn panel_scale(scale: f32, area: RECT) -> f32 {
     scale.min((area.right - area.left) as f32 / w).min((area.bottom - area.top) as f32 / h)
 }
 
-/// 바 오른쪽 보기 전환 자리, 폭은 검색창 채보 칸과 같음
+/// 바 오른쪽 폭 `w`인 글 버튼 자리, 보기 전환은 검색창 채보 칸과 같은 폭
 /// 위·아래·오른쪽을 바에서 같은 8만큼 들여 잡음
 /// 가운데 기준으로 잡으면 높이가 홀수인 바(1.5배)에서 위·아래만 반 픽셀 어긋나 가장자리가 번짐
-fn view_slot(bar: D2D_RECT_F, s: f32) -> D2D_RECT_F {
+fn view_slot(bar: D2D_RECT_F, w: f32, s: f32) -> D2D_RECT_F {
     let px = |v: f32| (v * s).round();
-    D2D_RECT_F { left: bar.right - px(8.0) - px(lay::COND_W), top: bar.top + px(8.0), right: bar.right - px(8.0), bottom: bar.bottom - px(8.0) }
+    D2D_RECT_F { left: bar.right - px(8.0) - px(w), top: bar.top + px(8.0), right: bar.right - px(8.0), bottom: bar.bottom - px(8.0) }
 }
 
 fn inside(r: &D2D_RECT_F, (x, y): (f32, f32)) -> bool {

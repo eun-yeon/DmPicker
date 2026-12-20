@@ -12,7 +12,7 @@ use windows::Win32::UI::Shell::{
 pub fn choose(hwnd: HWND) -> Option<PathBuf> {
     unsafe {
         let dialog: IFileOpenDialog = CoCreateInstance(&FileOpenDialog, None, CLSCTX_INPROC_SERVER).ok()?;
-        // 계정 파일은 최근 항목에 남기지 않고 등록할 때만 읽음
+        // 계정 파일은 최근 항목에 남기지 않음
         let options = dialog.GetOptions().ok()? | FOS_FORCEFILESYSTEM | FOS_DONTADDTORECENT | FOS_NOCHANGEDIR;
         dialog.SetOptions(options).ok()?;
         dialog.SetFileName(w!("account.txt")).ok()?;

@@ -1,0 +1,158 @@
+//! V-Archive 연결 시트: 조회 토큰 (내 기록을 봄)과 계정 파일 (기록을 올림), 성과 등록 창의 톱니로 여닫음
+//! 바꾼 건 바로 적용돼서 완료 버튼이 없음
+
+use windows::core::Result;
+use windows::Win32::Graphics::Direct2D::Common::D2D_RECT_F;
+use windows::Win32::Graphics::Direct2D::D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT;
+use windows::Win32::UI::Input::KeyboardAndMouse::*;
+
+use crate::gfx::{self, BEARING, FAINT, TEXT};
+use crate::popup::{self, lay, Paint, Popup};
+use crate::sys;
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Button {
+    /// 복사해 둔 조회 토큰으로 연결하거나 바꿈
+    Paste,
+    DropToken,
+    /// 계정 파일을 고르거나 바꿈
+    File,
+    DropFile,
+}
+
+/// 조회 토큰은 모두 이 글로 시작함
+pub const TOKEN_HEAD: &str = "varc_";
+pub const NO_TOKEN: &str = "복사한 조회 토큰이 없어요";
+const LABELS: [&str; 2] = ["조회 토큰", "계정 파일"];
+/// 줄마다 (연결 해제, 연결) 버튼
+const BUTTONS: [(Button, Button); 2] = [(Button::DropToken, Button::Paste), (Button::DropFile, Button::File)];
+/// 묶음 제목 위쪽 (시트 위 기준 DIP), 위아래 여백은 양옆과 같은 16, 묶음 사이는 필터 시트와 같은 54
+const ROWS: [f32; 2] = [lay::INSET, lay::INSET + 54.0];
+pub const HEIGHT: f32 = ROWS[1] + 2.0 + lay::BUTTON_H + lay::INSET;
+
+/// 시트에 보일 글과 연결 여부, 조회 토큰과 계정 파일 차례
+#[derive(Clone, Default, PartialEq, Eq, Debug)]
+pub struct Look {
+    pub notes: [String; 2],
+    pub linked: [bool; 2],
+}
+
+impl Look {
+    pub fn new(popup: &Popup) -> Self {
+        let token = match popup.link_rejected {
+            Some(Button::Paste) => NO_TOKEN.into(),
+            _ => popup.records.link_note(popup.uploaded.user_no()),
+        };
+        let file = match &popup.account_path {
+            _ if popup.link_rejected == Some(Button::File) => "account.txt 파일이 아니에요".into(),
+            None => "account.txt 등록".into(),
+            Some(_) if popup.uploaded.user_no().is_none() => "파일을 읽을 수 없음".into(),
+            Some(path) => {
+                let name = path.file_name().unwrap_or_default().to_string_lossy();
+                match sys::local_label(popup.music_uploaded_at).filter(|_| popup.music_uploaded_at > 0) {
+                    Some(when) => format!("{name} · 마지막 등록 {when}"),
+                    None => name.into_owned(),
+                }
+            }
+        };
+        Self { notes: [token, file], linked: [popup.records.connected(), popup.account_path.is_some()] }
+    }
+
+    /// 줄 `i`의 버튼, 왼쪽부터
+    fn row(&self, i: usize) -> Vec<Button> {
+        let (drop, set) = BUTTONS[i];
+        if self.linked[i] { vec![drop, set] } else { vec![set] }
+    }
+
+    fn label(&self, button: Button) -> &'static str {
+        match button {
+            Button::DropToken | Button::DropFile => "연결 해제",
+            Button::Paste if !self.linked[0] => "붙여넣기",
+            Button::File if !self.linked[1] => "파일 선택",
+            Button::Paste | Button::File => "변경",
+        }
+    }
+
+    /// 버튼과 자리, `sheet`는 다 편 시트 자리
+    /// 하나뿐인 버튼과 연결 해제는 설정의 내 곡 목록 줄과 같은 88, 두 글자인 변경은 52
+    pub fn buttons(&self, sheet: &D2D_RECT_F, s: f32) -> Vec<(Button, D2D_RECT_F)> {
+        let px = |v: f32| (v * s).round();
+        let right = sheet.right - px(lay::INSET);
+        let mut out = Vec::new();
+        for (i, top) in ROWS.into_iter().enumerate() {
+            let (top, bottom) = (sheet.top + px(top + 2.0), sheet.top + px(top + 2.0 + lay::BUTTON_H));
+            let mut right = right;
+            for button in self.row(i).into_iter().rev() {
+                let change = self.linked[i] && button == BUTTONS[i].1;
+                let left = right - if change { px(52.0) } else { px(88.0) };
+                out.push((button, D2D_RECT_F { left, top, right, bottom }));
+                right = left - px(8.0);
+            }
+        }
+        out
+    }
+
+    pub fn hit(&self, sheet: &D2D_RECT_F, s: f32, (x, y): (f32, f32)) -> Option<Button> {
+        self.buttons(sheet, s).into_iter().find(|(_, r)| x >= r.left && x < r.right && y >= r.top && y < r.bottom).map(|b| b.0)
+    }
+
+    /// 시트가 열린 동안의 키, 시트가 쓰는 키면 Some(누른 버튼)
+    /// 포커스는 화살표를 쓴 뒤에만 있고 필터 시트처럼 위아래는 줄, 좌우는 줄 안에서 옮김
+    pub fn key(&self, focus: &mut Option<Button>, vk: VIRTUAL_KEY, (ctrl, repeat): (bool, bool)) -> Option<Option<Button>> {
+        let at = (0..2).find_map(|i| Some((i, self.row(i).iter().position(|b| Some(*b) == *focus)?)));
+        let pressed = match vk {
+            VK_UP | VK_DOWN | VK_LEFT | VK_RIGHT => {
+                let (i, k) = at.unwrap_or((0, usize::MAX));
+                let next = match vk {
+                    _ if at.is_none() => 0,
+                    VK_UP => 0,
+                    VK_DOWN => 1,
+                    _ => i,
+                };
+                let row = self.row(next);
+                let k = match vk {
+                    VK_LEFT if at.is_some() => k.saturating_sub(1),
+                    VK_RIGHT if at.is_some() => k + 1,
+                    // 줄을 옮기면 오른쪽 끝 버튼, 연결 해제에서 시작하지 않음
+                    _ if next != i || at.is_none() => row.len() - 1,
+                    _ => k,
+                };
+                *focus = Some(row[k.min(row.len() - 1)]);
+                return Some(None);
+            }
+            // 바에 넘기면 토큰이 글자로 보임
+            VIRTUAL_KEY(0x56) if ctrl => Some(Button::Paste),
+            VK_RETURN | VK_SPACE => at.and(*focus),
+            _ => return None,
+        };
+        Some(pressed.filter(|_| !repeat))
+    }
+
+    pub fn draw(&self, p: &Paint, sheet: &D2D_RECT_F, lit: impl Fn(Button) -> bool) -> Result<()> {
+        let g = p.g;
+        let buttons = self.buttons(sheet, p.s);
+        let x = sheet.left + p.px(lay::INSET) - BEARING;
+        let text = |text: &str, font, top: f32, right: f32, color| -> Result<()> {
+            let l = g.layout(text, font, (right - x).max(0.0), p.px(20.0))?;
+            unsafe { g.dc.DrawTextLayout(gfx::pt(x, sheet.top + p.px(top)), &l, &g.brush(color)?, D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT) };
+            Ok(())
+        };
+        for (i, top) in ROWS.into_iter().enumerate() {
+            let first = self.row(i)[0];
+            let right = buttons.iter().find(|b| b.0 == first).map_or(sheet.right, |b| b.1.left) - p.px(12.0);
+            text(LABELS[i], &p.f.item_bold, top, right, TEXT)?;
+            text(&self.notes[i], &p.f.sub, top + 20.0, right, FAINT)?;
+        }
+        for (button, r) in buttons {
+            popup::draw_button(g, &p.f.item, r, self.label(button), lit(button), p.s)?;
+        }
+        Ok(())
+    }
+}
+
+/// 복사한 글에서 조회 토큰, 앞뒤 공백은 빼고 다른 글이 섞였으면 None
+pub fn token(text: &str) -> Option<&str> {
+    let text = text.trim();
+    let rest = text.strip_prefix(TOKEN_HEAD)?;
+    (!rest.is_empty() && rest.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')).then_some(text)
+}
