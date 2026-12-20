@@ -480,7 +480,7 @@ impl Model {
                         } else if unknown > 0 {
                             format!("{unknown}곡은 곡 데이터가 없어 뺐어요")
                         } else if self.blind {
-                            "조회 토큰을 연결하면 새 기록만 나와요".to_owned()
+                            ASK_TOKEN.to_owned()
                         } else {
                             "우클릭한 기록은 올리지 않아요".to_owned()
                         }
@@ -928,6 +928,7 @@ const EMPTY_TEXT: &str = "아직 기록 없음";
 const VIEW_EMPTY: [&str; 3] = [EMPTY_TEXT, "첫 기록 없음", "오른 기록 없음"];
 const NO_MATCH: &str = "찾는 곡 없음";
 const SEARCH_HINT: &str = "곡 제목으로 찾기";
+const ASK_TOKEN: &str = "조회 토큰을 연결하면 새 기록만 나와요";
 /// 보기 전환 자리의 연결 버튼, 토큰이 없을 때와 있어도 못 쓸 때, 두 글의 폭이 같음
 const CONNECT: [&str; 2] = ["토큰 연결", "연결 확인"];
 const CONNECT_W: f32 = 72.0;
@@ -1815,7 +1816,12 @@ impl Window {
     }
 
     pub fn header(&self, popup: &Popup) -> Header {
-        self.model.header(&popup.hotkey.label())
+        let mut header = self.model.header(&popup.hotkey.label());
+        // 연결해 둔 토큰으로 못 견주는데 연결하라고 하면 안 맞음, 연결 시트와 같은 까닭을 보임
+        if popup.records.connected() && header.note == ASK_TOKEN {
+            header.note = popup.records.link_note(popup.uploaded.user_no());
+        }
+        header
     }
 
     pub fn render(&mut self, popup: &Popup) {
