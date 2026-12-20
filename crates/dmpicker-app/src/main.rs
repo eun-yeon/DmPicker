@@ -364,7 +364,7 @@ fn hand_over(a: &mut App) -> Option<driver::Ctx> {
         a.toast.show("준비 중\n잠시 뒤 다시 시도해 주세요", Badge::None, Some(2.0));
         return None;
     };
-    Some(driver::Ctx { refs, store: a.store.clone(), titles: a.titles.clone(), hotkey: a.popup.hotkey })
+    Some(driver::Ctx { refs, jackets: a.popup.jacket_dir().to_path_buf(), store: a.store.clone(), titles: a.titles.clone(), hotkey: a.popup.hotkey })
 }
 
 /// `playlist_id`는 플레이리스트 결과에서 골랐을 때 그 플레이리스트

@@ -88,6 +88,7 @@ fn run_reader(a: &mut App) {
     spawn_job(a, move |cancel, _| {
         let result = music_data::run(
             &ctx.refs,
+            &ctx.jackets,
             ctx.hotkey,
             &mut scan,
             cancel,

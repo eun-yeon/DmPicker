@@ -148,11 +148,6 @@ pub fn jacket_feature_gray(v: RgbView) -> GrayFeature {
     out
 }
 
-/// 색이 (거의) 없는 크롭인지, 기준은 [`crate::read::read_crop`]과 같음
-pub(crate) fn is_grey(v: RgbView) -> bool {
-    inset_view(v).mean_chroma() < crate::read::GREY_CHROMA
-}
-
 /// 내적 (정규화된 특징이면 코사인 유사도), 자동 벡터화되게 8개씩 나눠 누적
 #[inline]
 pub fn dot(a: &[f32], b: &[f32]) -> f32 {
@@ -175,8 +170,6 @@ pub struct RefSet {
     color: Vec<f32>,
     gray: Vec<f32>,
     by_id: HashMap<SongId, Vec<u32>>,
-    /// 재킷 그림이 원래 회색인 곡 (이런 곡은 크롭이 회색이어도 LOCKED 표시가 아님)
-    grey_art: HashSet<SongId>,
 }
 
 impl std::fmt::Debug for RefSet {
@@ -224,14 +217,6 @@ impl RefSet {
     /// 재킷이나 RANDOM 칸 그림으로 기준 추가
     pub fn add_image(&mut self, id: SongId, v: RgbView) {
         self.add_features(id, &jacket_feature(v), &jacket_feature_gray(v));
-        if is_grey(v) {
-            self.grey_art.insert(id);
-        }
-    }
-
-    /// 곡의 재킷 그림이 원래 회색인지 (화면 크롭과 같은 기준, [`crate::read::GREY_CHROMA`])
-    pub fn grey_art(&self, id: SongId) -> bool {
-        self.grey_art.contains(&id)
     }
 
     /// 내장 RANDOM(?) 재킷 템플릿을 [`RANDOM_ID`]로 추가 (이미 있으면 그대로 둠)
@@ -270,7 +255,6 @@ impl RefSet {
                                 id,
                                 Box::new(jacket_feature(image.view())),
                                 Box::new(jacket_feature_gray(image.view())),
-                                is_grey(image.view()),
                             ));
                         }
                         Ok(rows)
@@ -289,11 +273,8 @@ impl RefSet {
         });
         let mut set = Self::new();
         for rows in results {
-            for (id, color, gray, grey_art) in rows? {
+            for (id, color, gray) in rows? {
                 set.add_features(id, &color, &gray);
-                if grey_art {
-                    set.grey_art.insert(id);
-                }
             }
         }
         set.add_builtin_templates();
@@ -375,9 +356,6 @@ impl RefSet {
                 .ok_or_else(|| invalid_cache("invalid feature row"))?;
             self.add_features(id, color, gray);
         }
-        if source.grey_art(id) {
-            self.grey_art.insert(id);
-        }
         Ok(!rows.is_empty())
     }
 
@@ -404,11 +382,6 @@ impl RefSet {
         let mut gray = Box::new([0.0; GRAY_LEN]);
         for _ in 0..count {
             let id = u32::from_le_bytes(take(&mut cursor)?);
-            let grey_art = match take::<1>(&mut cursor)? {
-                [0] => false,
-                [1] => true,
-                _ => return Err(invalid_cache("invalid feature flag")),
-            };
             for value in color.iter_mut().chain(gray.iter_mut()) {
                 *value = f32::from_le_bytes(take(&mut cursor)?);
                 if !value.is_finite() {
@@ -416,9 +389,6 @@ impl RefSet {
                 }
             }
             set.add_features(id, &color, &gray);
-            if grey_art {
-                set.grey_art.insert(id);
-            }
         }
         set.add_builtin_templates();
         Ok(set)
@@ -450,7 +420,6 @@ impl RefSet {
             .zip(self.gray.chunks_exact(GRAY_LEN))
         {
             bytes.extend_from_slice(&id.to_le_bytes());
-            bytes.push(u8::from(self.grey_art(*id)));
             for value in color.iter().chain(gray) {
                 if !value.is_finite() {
                     return Err(invalid_cache("invalid feature value"));
@@ -494,13 +463,13 @@ impl RefSet {
     }
 }
 
-type RefRow = (SongId, Box<Feature>, Box<GrayFeature>, bool);
+type RefRow = (SongId, Box<Feature>, Box<GrayFeature>);
 
 /// 재킷 4096곡과 내장 재킷의 특징이 들어가는 상한
 pub const MAX_CACHE_BYTES: usize = 64 * 1024 * 1024;
-const CACHE_MAGIC: &[u8; 8] = b"PKREFS03";
+const CACHE_MAGIC: &[u8; 8] = b"PKREFS04";
 const CACHE_HEADER_BYTES: usize = 80;
-const CACHE_ROW_BYTES: usize = 5 + 4 * (FEAT_LEN + GRAY_LEN);
+const CACHE_ROW_BYTES: usize = 4 + 4 * (FEAT_LEN + GRAY_LEN);
 
 fn invalid_cache(message: &'static str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, message)

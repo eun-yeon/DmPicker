@@ -1,10 +1,11 @@
-//! 보이는 목록 11줄 읽기, 재킷 식별과 RANDOM / 회색조(잠김) 표시 확인
+//! 보이는 목록 11줄 읽기, 재킷 식별과 RANDOM / 잠김 표시 확인
 
 use crate::features::{
     inset_view, jacket_feature, jacket_feature_gray, Candidate, Feature, RefSet, RANDOM_ID,
 };
 use crate::geom::ListGeom;
 use crate::img::{Rgb, RgbView};
+use crate::padlock::has_padlock;
 use crate::NROWS;
 
 /// `sure` 조건, 1위 유사도 하한
@@ -12,7 +13,7 @@ pub const SURE_SCORE: f32 = 0.7;
 /// `sure` 조건, 1위와 2위 차이 하한
 pub const SURE_MARGIN: f32 = 0.12;
 /// 재킷을 회색조로 치는 평균 채도 기준 (채널 최댓값 - 최솟값, 8비트 단위)
-/// 온라인에서 잠긴 곡은 회색으로 나옴, 원래 회색조인 재킷도 있음 (3:33, Carrot Carrot 등)
+/// 잠긴 곡은 회색으로 나옴, 원래 회색조인 재킷도 있음 (3:33, Carrot Carrot 등)
 pub const GREY_CHROMA: f32 = 6.0;
 /// 줄마다 남기는 후보 수
 pub const TOPK: usize = 3;
@@ -28,10 +29,9 @@ pub struct RowRead {
     pub sure: bool,
     /// 1위가 내장 RANDOM(?) 템플릿
     pub is_random: bool,
-    /// 재킷이 (거의) 회색조, 온라인의 LOCKED 곡이거나 그냥 회색 그림
-    pub is_greyscale: bool,
-    /// (가장자리 잘라낸) 크롭의 평균 채도
-    pub chroma: f32,
+    /// 어느 곡으로도 잘 안 읽히고 자물쇠가 그려져 있음, 아직 안 푼 곡
+    /// 곡 목록의 줄에서만 봄 ([`read_row`])
+    pub padlock: bool,
     /// 크롭의 원래 컬러 특징, 학습한 목록의 줄과 맞춰 볼 때 씀
     pub feature: Box<Feature>,
 }
@@ -60,10 +60,8 @@ impl RowRead {
 /// 재킷 크롭 하나 식별
 pub fn read_crop(crop: RgbView, refs: &RefSet) -> RowRead {
     let feature = Box::new(jacket_feature(crop));
-    let chroma = inset_view(crop).mean_chroma();
-    let is_greyscale = chroma < GREY_CHROMA;
     let mut cands = refs.topk(&feature, TOPK);
-    if is_greyscale {
+    if inset_view(crop).mean_chroma() < GREY_CHROMA {
         let g = refs.topk_gray(&jacket_feature_gray(crop), TOPK);
         if g.first().map(|c| c.score) > cands.first().map(|c| c.score) {
             cands = g;
@@ -74,8 +72,7 @@ pub fn read_crop(crop: RgbView, refs: &RefSet) -> RowRead {
         cands,
         sure: false,
         is_random: false,
-        is_greyscale,
-        chroma,
+        padlock: false,
         feature,
     };
     let top = r.top().map_or(0.0, |c| c.score);
@@ -86,8 +83,11 @@ pub fn read_crop(crop: RgbView, refs: &RefSet) -> RowRead {
 
 /// 보이는 `k`번 줄 식별
 pub fn read_row(img: &Rgb, geom: &ListGeom, refs: &RefSet, k: usize) -> RowRead {
-    let mut r = read_crop(img.sub(geom.jacket_box(k)), refs);
+    let crop = img.sub(geom.jacket_box(k));
+    let mut r = read_crop(crop, refs);
     r.row = k;
+    // 잠긴 그림은 어느 곡과도 0.6을 못 넘음, 잘 읽힌 줄까지 보면 읽기가 느려짐
+    r.padlock = r.top().is_none_or(|c| c.score < SURE_SCORE) && has_padlock(crop);
     r
 }
 

@@ -9,6 +9,7 @@ use std::sync::OnceLock;
 
 use crate::features::{dot, jacket_feature};
 use crate::img::{luma_feature, Rect, Rgb, RgbView};
+use crate::proof::Place;
 use crate::read::{read_crop, RowRead, SURE_MARGIN};
 use crate::{Feature, RefSet, SongId, RANDOM_ID, REF_H};
 
@@ -345,6 +346,16 @@ pub fn jacket_rows(area: RgbView<'_>) -> impl Iterator<Item = Rect> + '_ {
     })
 }
 
+/// 다시 대조할 때 쓰는 재킷 자리, [`jacket_rows`]의 칸 기준
+pub fn jacket_place(frame: Rect) -> Place {
+    let s = frame.h as f32 / REF_H;
+    let area = area_rect(Rect::new(0, 0, frame.w, frame.h));
+    let scale = area.w as f32 / 1690.0;
+    // 재킷 왼쪽 끝은 화면 가운데에서 오른쪽으로 700px
+    let left = frame.w as f32 / 2.0 + 700.0 * s + 0.25;
+    Place { width: (80.0 * scale).round() as usize, size: 80.0 * s, left: left - (area.x as f32 + (1190.0 * scale).round()) }
+}
+
 fn sure_id(read: &RowRead) -> Option<SongId> {
     read.top_id().filter(|&id| read.sure && id != RANDOM_ID)
 }
@@ -377,17 +388,23 @@ pub fn tail(area: RgbView<'_>, refs: &RefSet, end: Option<&Selection>) -> Option
     (!rows.contains(&UNKNOWN)).then_some(rows)
 }
 
-/// 번호가 없는 줄은 구간을 되짚을 때만 한 자리로 셈
-pub fn tail_slots(area: RgbView<'_>, refs: &RefSet, end: Option<&Selection>) -> Vec<SongId> {
+/// [`tail`]이 읽는 줄들의 재킷 칸
+pub fn tail_rows(area: RgbView<'_>, end: Option<&Selection>) -> Vec<Rect> {
     // 표보다 네 곡 늦었다가 한 번에 따라와도 직전 끝 줄이 하나 겹쳐야 함
-    let rows: Vec<_> = jacket_rows(area)
+    let mut rows: Vec<_> = jacket_rows(area)
         .take_while(|r| match end {
             Some(sel) => r.y <= sel.jacket.y,
             // 첫 스크롤 전에는 아홉째 재킷이 y 874까지 내려옴
             None => r.y + r.h <= (874.0 * scale(area)).round() as i32,
         })
         .collect();
-    rows[rows.len().saturating_sub(TAIL_ROWS)..].iter().map(|&r| {
+    rows.drain(..rows.len().saturating_sub(TAIL_ROWS));
+    rows
+}
+
+/// 번호가 없는 줄은 구간을 되짚을 때만 한 자리로 셈
+pub fn tail_slots(area: RgbView<'_>, refs: &RefSet, end: Option<&Selection>) -> Vec<SongId> {
+    tail_rows(area, end).into_iter().map(|r| {
         if let Some(sel) = end.filter(|sel| sel.jacket == r) {
             return sel.id;
         }
@@ -429,8 +446,35 @@ pub fn selected_row(area: RgbView<'_>, refs: &RefSet) -> Option<Selection> {
         }
     }
     let jacket = chosen.filter(|r| banner(area, r.y as usize))?;
+    Some(selection(area, jacket, refs))
+}
+
+/// 선택된 줄만 원본만큼 뚜렷하고 나머지는 흐리게 깔림, 원본과의 명암 비로 찾은 선택 줄
+/// 밝은 곳도 검은 곳도 없는 재킷은 [`selected_row`]가 못 찾음, `art`는 곡의 원본 재킷
+/// 실측으로 선택된 줄은 0.84 이상, 나머지는 0.67 이하
+pub fn vivid_row(area: RgbView<'_>, refs: &RefSet, art: impl Fn(SongId) -> Option<Rgb>) -> Option<Selection> {
+    let mut rows = jacket_rows(area).filter_map(|r| {
+        let found = selection(area, r, refs);
+        let original = contrast(art(found.id)?.view());
+        // 거의 한 가지 색인 재킷은 뒤에 비친 배경이 더 뚜렷함
+        (original >= 12.0 && contrast(area.sub(r)) >= original * 0.75).then_some(found)
+    });
+    rows.next().filter(|_| rows.next().is_none())
+}
+
+/// 재킷 안쪽 밝기의 표준편차, 크기가 달라도 견줄 수 있게 잘게 줄여서 잼
+fn contrast(jacket: RgbView<'_>) -> f32 {
+    let edge = jacket.width as i32 / 12;
+    let inner = Rect::new(edge, edge, jacket.width as i32 - 2 * edge, jacket.height as i32 - 2 * edge);
+    let small = jacket.sub(inner).resize(16, 16);
+    let luma: Vec<f32> = small.data.chunks_exact(3).map(|p| 0.299 * p[0] as f32 + 0.587 * p[1] as f32 + 0.114 * p[2] as f32).collect();
+    let mean = luma.iter().sum::<f32>() / luma.len() as f32;
+    (luma.iter().map(|v| (v - mean).powi(2)).sum::<f32>() / luma.len() as f32).sqrt()
+}
+
+fn selection(area: RgbView<'_>, jacket: Rect, refs: &RefSet) -> Selection {
     let read = read_crop(area.sub(jacket), refs);
-    Some(Selection { id: sure_id(&read).unwrap_or(UNKNOWN), jacket, feature: read.feature })
+    Selection { id: sure_id(&read).unwrap_or(UNKNOWN), jacket, feature: read.feature }
 }
 
 pub fn same_jacket(prev: &Selection, now: &Selection) -> bool {

@@ -360,10 +360,14 @@ pub(crate) fn normalize_luma(f: &mut [f32]) {
 
 /// RGB view에 분리형 연산 적용 (`ox`는 x 방향, `oy`는 y 방향)
 pub fn apply_rgb(v: RgbView, ox: &Op1d, oy: &Op1d) -> Vec<f32> {
-    debug_assert_eq!(ox.in_len, v.width);
     debug_assert_eq!(oy.in_len, v.height);
+    apply_vertical(&apply_horizontal(v, ox), ox.out_len() * 3, oy)
+}
+
+/// 가로 처리, `v.height` x `ox.out_len()` x 3
+pub(crate) fn apply_horizontal(v: RgbView, ox: &Op1d) -> Vec<f32> {
+    debug_assert_eq!(ox.in_len, v.width);
     let ow = ox.out_len();
-    // 가로 처리, v.height x ow x 3
     let mut tmp = vec![0f32; v.height * ow * 3];
     for y in 0..v.height {
         let src = v.row(y);
@@ -381,7 +385,7 @@ pub fn apply_rgb(v: RgbView, ox: &Op1d, oy: &Op1d) -> Vec<f32> {
             dst[j * 3 + 2] = b;
         }
     }
-    apply_vertical(&tmp, ow * 3, oy)
+    tmp
 }
 
 /// 행 우선 `f32` 평면에 쓰는 [`apply_rgb`]의 단일 채널 버전
@@ -403,7 +407,7 @@ pub fn apply_plane(src: &[f32], w: usize, h: usize, ox: &Op1d, oy: &Op1d) -> Vec
 }
 
 /// 세로 처리, RGB와 단일 채널 평면이 같이 씀
-fn apply_vertical(tmp: &[f32], row_len: usize, oy: &Op1d) -> Vec<f32> {
+pub(crate) fn apply_vertical(tmp: &[f32], row_len: usize, oy: &Op1d) -> Vec<f32> {
     let mut out = vec![0f32; oy.out_len() * row_len];
     for (i, (start, wt)) in oy.rows.iter().enumerate() {
         let dst = &mut out[i * row_len..(i + 1) * row_len];

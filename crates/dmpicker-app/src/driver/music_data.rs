@@ -8,8 +8,10 @@ use std::time::{Duration, Instant};
 
 pub use dmpicker_engine::music_data::{CellInk, Ink};
 use dmpicker_engine::music_data::{self as md, Cell, Direction, Selection, Table};
+use dmpicker_engine::proof::Place;
 use dmpicker_engine::{capture, input, RefSet, Rgb, RgbView, SongId};
 
+use super::prover::{original, Prover};
 use super::{focused_screen, movement_tuner, press_engine, Abort, Freeze, HandsOff, Hwnd, NKey, Screen, Stop, TimingTuner, FROZEN_MAX};
 use crate::hotkey::Hotkey;
 use crate::pace::{MAX_MS, SAFE_MS};
@@ -217,6 +219,13 @@ struct Reader<'a> {
     tuner: TimingTuner,
     next_press: Option<Instant>,
     last_capture: Duration,
+    prover: Prover,
+    jackets: &'a Path,
+    place: Place,
+    /// 빠른 구간 첫 줄의 자리 번호, 구간마다 겹치지 않게 늘림
+    spot: i64,
+    /// 구간 끝에서 멈춘 화면의 재킷들
+    settled: Vec<Rgb>,
 }
 
 pub(super) fn inspect(frame: &Rgb) -> Option<RgbView<'_>> {
@@ -526,6 +535,24 @@ fn first_ready(previous: &mut Option<(SongId, Table)>, id: SongId, table: Table,
 }
 
 impl Reader<'_> {
+    /// 원래 어두운 재킷은 선택돼도 밝은 곳이 없음, 화면이 멈출 만큼 지나도 못 찾으면 원본 재킷과 견줌
+    fn selected(&self, v: RgbView<'_>, elapsed: Duration) -> Option<Selection> {
+        let row = md::selected_row(v, self.refs);
+        if row.is_some() || elapsed < WAIT_TABLE {
+            return row;
+        }
+        md::vivid_row(v, self.refs, |id| original(self.jackets, id))
+    }
+
+    /// 선택한 곡이 기준 재킷과도 맞는지 이 장면에서 확인, 안 맞으면 번호 없는 줄로 봄
+    /// 목록이 아직 움직이는 장면이면 제 곡도 안 맞아서 다음 장에서 다시 봄
+    fn vouch(&mut self, v: RgbView<'_>, mut selection: Selection) -> Selection {
+        if selection.id != md::UNKNOWN && !self.prover.vouch(selection.id, self.place, v.sub(selection.jacket)) {
+            selection.id = md::UNKNOWN;
+        }
+        selection
+    }
+
     fn check(&mut self) -> Result<(), Stop> {
         loop {
             if self.cancel.load(Ordering::Relaxed) {
@@ -767,7 +794,7 @@ impl Reader<'_> {
                 unknown = None;
             }
             let v = md::area(&frame).unwrap();
-            let current = selected_first(v, self.refs);
+            let current = self.selected(v, elapsed).filter(|s| md::is_first_row(v, s)).map(|s| self.vouch(v, s));
             let ready = selection_ready(&mut unknown, current.as_ref(), v, elapsed);
             if let Some(selection) = current.filter(|_| ready) {
                 let table = md::read_table(v);
@@ -838,7 +865,7 @@ impl Reader<'_> {
                 }
                 let v = md::area(&frame).unwrap();
                 let from = skipped.as_ref().unwrap_or(prev);
-                let selected = md::selected_row(v, self.refs);
+                let selected = self.selected(v, elapsed).map(|s| self.vouch(v, s));
                 if !selection_ready(&mut unknown, selected.as_ref(), v, elapsed) {
                     if elapsed >= READ_LIMIT {
                         return Err(unreadable());
@@ -978,6 +1005,7 @@ impl Reader<'_> {
 /// 중간에 멈춰도 마지막으로 읽은 곡과 표는 그대로 남김
 pub fn run(
     refs: &RefSet,
+    jackets: &Path,
     stop: Hotkey,
     scan: &mut Scan,
     cancel: &AtomicBool,
@@ -1006,6 +1034,11 @@ pub fn run(
         tuner: TIMING.lock().unwrap().clone(),
         next_press: None,
         last_capture: Duration::ZERO,
+        prover: Prover::new(jackets),
+        jackets,
+        place: md::jacket_place(frame),
+        spot: 0,
+        settled: Vec::new(),
     };
     let result = reader.sweep(scan, frame.h, filter, progress);
     *TIMING.lock().unwrap() = reader.tuner;

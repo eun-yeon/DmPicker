@@ -111,12 +111,16 @@ impl Block {
     }
 
     fn join(&mut self, seen: &BTreeSet<SongId>, rows: &[SongId]) -> Result<(), Issue> {
-        let last = self.ids.last().unwrap();
-        let at = rows.iter().position(|id| id == last).ok_or(Issue::Gap)?;
-        let common = (at + 1).min(self.ids.len());
-        if !self.ids.ends_with(&rows[at + 1 - common..=at]) {
-            return Err(Issue::Gap);
+        let last = *self.ids.last().unwrap();
+        let fits = |&at: &usize| rows[at] == last && self.ids.ends_with(&rows[(at + 1).saturating_sub(self.ids.len())..=at]);
+        let at = if last == md::UNKNOWN {
+            // 번호 없는 줄이 잇따르면 앞줄까지 맞는 곳이 마지막 자리
+            (0..rows.len()).rev().find(fits)
+        } else {
+            // 아래에 같은 번호가 또 있으면 닮은 신곡일 수 있음, 첫 줄만 봐야 중복으로 걸림
+            rows.iter().position(|&id| id == last).filter(fits)
         }
+        .ok_or(Issue::Gap)?;
         let new = &rows[at + 1..];
         for (i, id) in new.iter().enumerate() {
             if *id != md::UNKNOWN && (self.ids.contains(id) || seen.contains(id) || rows[..at + 1 + i].contains(id)) {
@@ -195,7 +199,7 @@ impl Block {
         if !matches {
             return Decision::Reset(joined.err().unwrap_or(Issue::Mismatch));
         }
-        // 빈자리가 하나라도 있으면 순서만 복귀에 쓰고 구간의 표는 전부 다시 읽음
+        // 빈자리가 있으면 되짚어 올라감, 그 앞의 표는 [`Self::keep_known`]이 남김
         if self.ids.contains(&md::UNKNOWN) {
             // 끝에서 마지막 Down만 제자리인 경우도 구간 시작까지 되짚을 수 있음
             let at_end = last && issue == Some(Issue::Same) && same && n == self.presses;
@@ -227,6 +231,38 @@ impl Block {
             None if !same => Decision::Reset(Issue::Mismatch),
             None => Decision::Confirm,
         }
+    }
+
+    /// 기준 재킷과 안 맞는 자리는 번호를 버림, 구간을 되짚어 밝은 줄에서 다시 읽게 됨
+    /// 곡 데이터에 없는 곡은 닮은 곡으로 이어져 있음, 이미 읽은 곡과 닮았으면 중복으로 보이기도 함
+    /// `hold`는 멈춘 화면의 줄마다 기준 재킷과 맞는지
+    fn doubt(&mut self, end: &mut Checkpoint, hold: &[bool], mut proven: impl FnMut(usize, SongId) -> bool) {
+        for (i, id) in self.ids.iter_mut().enumerate().skip(1) {
+            // 구간의 마지막 곡들은 지나가며 몇 장 안 보여서 멈춘 화면의 줄도 봄
+            // 같은 번호로 읽힌 줄이 둘이면 어느 줄인지 모르니 둘 다 맞아야 함
+            let mut shown = end.rows.iter().zip(hold).filter(|(row, _)| **row == *id).map(|(_, ok)| *ok).peekable();
+            if !proven(i, *id) && (shown.peek().is_none() || !shown.all(|ok| ok)) {
+                *id = md::UNKNOWN;
+            }
+        }
+        for (row, _) in end.rows.iter_mut().zip(hold).filter(|(_, ok)| !**ok) {
+            *row = md::UNKNOWN;
+        }
+        if hold.last() == Some(&false) {
+            end.song.selection.id = md::UNKNOWN;
+        }
+    }
+
+    /// 첫 번호 없는 자리 앞까지 기록하고 구간을 그 바로 앞 곡부터로 줄임, 보통 한두 줄만 되짚게 됨
+    /// 끝 곡은 [`Self::decide`]에서 이미 맞았고, 곡 수와 표 수, 끝 표까지 맞아야 [`Decision::Confirm`]과 근거가 같음
+    fn keep_known(&mut self, scan: &mut Scan, end: &Checkpoint, progress: &mut impl FnMut(SongId, &Table, usize)) {
+        let matches = self.ids.len() == self.tables.len() && self.tables.last().is_some_and(|reading| reading.table == end.song.table);
+        let Some(at) = self.ids.iter().position(|&id| id == md::UNKNOWN).filter(|&at| matches && at > 1) else { return };
+        for (&id, reading) in self.ids[1..at].iter().zip(&self.tables[1..at]) {
+            scan.record(id, reading.clone(), progress);
+        }
+        self.ids.drain(..at - 1);
+        self.tables.drain(..at - 1);
     }
 
     fn finish(
@@ -279,6 +315,15 @@ fn returned(v: RgbView<'_>, from: &Selection, now: &Selection, id: SongId, ancho
 }
 
 impl Reader<'_> {
+    /// 이어진 곡 `count`개의 끝에 맞춰 화면 줄들을 확인에 넘김, 구간 앞의 곡은 이미 확인됨
+    fn show_rows(&mut self, count: usize, rows: &[SongId], v: RgbView<'_>) {
+        for (back, (r, &id)) in md::tail_rows(v, None).into_iter().rev().zip(rows.iter().rev()).enumerate() {
+            if back + 1 < count {
+                self.prover.show((self.spot + (count - 1 - back) as i64, id), self.place, v.sub(r));
+            }
+        }
+    }
+
     fn collect(&mut self, scan: &mut Scan, block: &mut Block, down: &Down) -> Result<Option<Issue>, Stop> {
         let hold = self.tuner.hold_ms();
         let gap = self.tuner.gap_ms();
@@ -315,6 +360,9 @@ impl Reader<'_> {
                 } else {
                     block.push(&scan.seen, Reading::capture(v, table), rows)
                 };
+                if added.is_ok() {
+                    self.show_rows(block.ids.len(), rows, v);
+                }
                 let lag = match added {
                     Ok(lag) => lag,
                     Err(why) if why.retry_table(attempt) => continue,
@@ -346,14 +394,17 @@ impl Reader<'_> {
         loop {
             let (frame, elapsed) = self.next_all(start, &mut freeze)?;
             let v = md::area(&frame).unwrap();
-            let selected = md::selected_row(v, self.refs);
+            let selected = self.selected(v, elapsed);
             if let Some(selection) = selected {
                 let last = md::is_last_row(v, &selection);
                 let song = Song { selection, table: md::read_table(v) };
                 let empty = empty_ready(&mut empty_since, v, song.selection.id, &song.table, elapsed);
                 if checkpoint_ready(&mut previous, &song, last, wait_end, elapsed) && (song.table != EMPTY || empty) {
                     let rows = md::tail_slots(v, self.refs, Some(&song.selection));
-                    if !rows.contains(&md::UNKNOWN) || elapsed >= WAIT_TABLE {
+                    // 맨 아래 줄은 막 올라온 장면이면 아래쪽이 흐려서 제 곡도 기준 재킷과 안 맞음
+                    let mut clear = || self.prover.vouch(song.selection.id, self.place, v.sub(song.selection.jacket));
+                    if elapsed >= WAIT_TABLE || (!rows.contains(&md::UNKNOWN) && clear()) {
+                        self.settled = md::tail_rows(v, Some(&song.selection)).into_iter().map(|r| v.sub(r).to_rgb()).collect();
                         self.before_press()?;
                         if !self.pointer.discard {
                             return Ok(Some(Checkpoint { song, rows, last }));
@@ -393,7 +444,8 @@ impl Reader<'_> {
                 loop {
                     let (frame, elapsed) = self.next_all(start, &mut freeze)?;
                     let v = md::area(&frame).unwrap();
-                    let selected = md::selected_row(v, self.refs);
+                    // 닮은 곡끼리는 제목도 이웃할 때가 많음, 번호가 같으면 안 움직인 것으로 보임
+                    let selected = self.selected(v, elapsed).map(|s| self.vouch(v, s));
                     if let Some(now) = selected {
                         if returned(v, &from, &now, id, target) {
                             if hold > self.step_hold() && self.pointer.retries == 0 {
@@ -452,7 +504,7 @@ impl Reader<'_> {
             self.pointer.retries = 0;
             let mut block = Block::new(&current);
             let attempt = self.collect(scan, &mut block, down);
-            let (issue, checkpoint) = match attempt.and_then(|issue| {
+            let (issue, mut checkpoint) = match attempt.and_then(|issue| {
                 self.checkpoint(issue == Some(Issue::Same)).map(|end| (issue, end))
             }) {
                 Ok(pair) => pair,
@@ -464,7 +516,13 @@ impl Reader<'_> {
                 }
             };
             let cause = if self.pointer.retries > 0 { Some(Issue::Pointer) } else { issue };
+            if let Some(end) = &mut checkpoint {
+                let (prover, place, base) = (&mut self.prover, self.place, self.spot);
+                let hold: Vec<bool> = end.rows.iter().zip(&self.settled).map(|(&id, crop)| id == md::UNKNOWN || prover.vouch(id, place, crop.view())).collect();
+                block.doubt(end, &hold, |i, id| prover.proven((base + i as i64, id)));
+            }
             let decision = block.finish(scan, checkpoint.as_ref(), cause, progress);
+            self.spot += BLOCK as i64;
             match decision {
                 Decision::Confirm | Decision::Missed => {
                     let end = checkpoint.unwrap();
@@ -482,6 +540,10 @@ impl Reader<'_> {
                     if matches!(decision, Decision::Back(_)) {
                         self.pointer.retries = 0;
                         let end = checkpoint.unwrap();
+                        if why == Issue::Unknown {
+                            block.keep_known(scan, &end, progress);
+                            current.table = block.tables[0].table;
+                        }
                         if let Some(selection) = self.rewind(end.song.selection, &block.ids, &current.table)? {
                             current.selection = selection;
                             for &expected in &block.ids[1..] {

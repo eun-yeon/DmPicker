@@ -11,6 +11,7 @@
 use crate::geom::{at_rest, find_list, ListGeom};
 use crate::img::{Rect, Rgb};
 use crate::panel::{slot_states, slots_for, SlotState};
+use crate::proof::Place;
 use crate::REF_H;
 
 /// 프레임이 보여주는 화면
@@ -39,6 +40,8 @@ pub struct ScreenInfo {
 pub const FREESTYLE_BAR_X: f32 = 1026.0;
 /// 2560x1440 디자인 배치에서 온라인 목록 막대 x
 pub const ONLINE_BAR_X: f32 = 965.0;
+/// 재킷 왼쪽 끝에서 목록 막대까지 (1440p)
+const JACKET_TO_BAR: f32 = 79.8;
 const DESIGN_W: f32 = 2560.0;
 
 /// 곡 목록으로 치려면 격자에 있어야 하는 최소 줄 수
@@ -88,6 +91,24 @@ fn design_bars(width: u32, height: u32) -> [(ScreenKind, f32); 4] {
         (ScreenKind::FreestyleList, FREESTYLE_BAR_X * s),
         (ScreenKind::OnlineList, ONLINE_BAR_X * s),
     ]
+}
+
+/// 다시 대조할 `k`번 줄 재킷을 잘라 낼 칸과 그 안에서 재킷이 놓인 자리
+/// 막대로 잰 칸은 한 픽셀씩 흔들려서 멈춘 목록이면 디자인 배치로 계산함, 720p에선 한 픽셀 차이로 같은 곡도 떨어짐
+pub fn jacket_place(geom: &ListGeom, k: usize) -> Option<(Rect, Place)> {
+    let s = geom.scale();
+    let bar = design_bars(geom.width, geom.height).into_iter().map(|(_, x)| x).min_by(|a, b| (geom.bar_x as f32 - a).abs().total_cmp(&(geom.bar_x as f32 - b).abs()))?;
+    if (geom.bar_x as f32 - bar).abs() > 2.0 * s.max(1.0) {
+        return None;
+    }
+    let size = crate::geom::ROWH_OVER_H * geom.height as f32;
+    let left = bar - JACKET_TO_BAR * s + 0.25;
+    let nominal = (crate::geom::ROW0_OVER_H + k as f32 * crate::geom::PITCH_OVER_H) * geom.height as f32;
+    let seen = geom.row_top(k);
+    let top = if (seen - nominal).abs() <= 1.0 { nominal } else { seen };
+    let width = size.round() as i32;
+    let r = Rect::new(left.round() as i32, top.round() as i32, width, width);
+    Some((r, Place { width: width as usize, size, left: left - r.x as f32 }))
 }
 
 /// 디자인 배치별 목록([`ListGeom::nominal`]), 목록이 안 보이는 화면(빈 탭)에서 씀
