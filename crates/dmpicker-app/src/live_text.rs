@@ -1,5 +1,6 @@
 //! 떠 있는 동안 내용이 바뀌는 글줄
-//! 숫자만 달라지면 그 자리만 세로로 굴리고, 글이 달라지면 옛 줄이 번지며 빠지고 새 줄이 들어옴
+//! 숫자만 달라지면 제자리에서 세로로만 굴리고, 자리수가 달라지면 남는 칸이 옆으로만 열리고 닫힘
+//! 글이 달라지면 옛 줄이 번지며 빠지고 새 줄이 들어옴
 //! 숫자가 구르는 동안만 줄 위아래 가장자리를 흐리고, 멈춘 글은 여느 글과 똑같이 그려짐
 
 use std::cell::{Cell, RefCell};
@@ -13,20 +14,19 @@ use windows::Win32::Graphics::Direct2D::*;
 use windows::Win32::Graphics::DirectWrite::*;
 use windows_numerics::{Matrix3x2, Vector2};
 
-use crate::anim::{Ease, Spring};
+use crate::anim::Ease;
 use crate::beam;
 use crate::gfx::{self, pt, rect, white, Gfx, TEXT};
 use crate::scene::Scene;
 
-/// 숫자 한 칸이 구르는 스프링 (칸 단위), 목표를 지나치지 않고 0.9초쯤에 걸쳐 느려지며 멈춤
-/// 판처럼 살짝 튀는 값을 쓰면 여러 칸을 구른 숫자가 2 px 넘게 지나쳤다 돌아와서 끝이 덜컥임
-const ROLL: (f32, f32) = (105.3, 20.52);
+/// 숫자가 구르는 시간과 칸이 열리고 닫히는 시간 (초), 곡선은 둘 다 `Ease::OUT`
+/// 느리게 출발하면 연달아 바뀔 때 못 따라가서 늘 두 숫자 사이에 걸쳐 보임
+const ROLL_SECS: f32 = 0.5;
+const OPEN_SECS: f32 = 0.3;
 /// 줄이 빠지고 들어오는 곡선, 느리게 출발해 느리게 멈춤
 const SWAP_EASE: Ease = Ease(0.42, 0.0, 0.58, 1.0);
 /// 빛 띠가 글을 한 번 훑는 시간 (초)
 const LIT_SECS: f32 = 2.0;
-/// 칸이 멈췄다고 보는 차, 4K에서도 0.1 px 밑이라 멈출 때 맞춰도 안 보임
-const REST: f32 = 0.002;
 /// 구르는 거리를 끊는 단위 (px), 이보다 작은 차이는 안 보여서 느려진 뒤엔 같은 프레임을 다시 안 그림
 const ROLL_STEP: f32 = 0.125;
 /// 굴림 창 (글자 크기 배수): 줄 위 끝에서 창 위 끝과 아래 끝까지
@@ -76,20 +76,52 @@ impl Look {
     }
 }
 
+/// 빠르게 출발해 느려지며 멈추는 값, 도중에 바꾸면 그 자리에서 다시 출발함
+#[derive(Clone, Copy)]
+struct Glide {
+    value: f32,
+    from: f32,
+    to: f32,
+    /// 지난 시간과 걸리는 시간 (초)
+    at: f32,
+    secs: f32,
+}
+
+impl Glide {
+    fn new(v: f32, secs: f32) -> Self {
+        Glide { value: v, from: v, to: v, at: secs, secs }
+    }
+
+    fn go(&mut self, to: f32) {
+        if to != self.to {
+            *self = Glide { from: self.value, to, at: 0.0, ..*self };
+        }
+    }
+
+    fn step(&mut self, dt: f32) {
+        self.at = (self.at + dt).min(self.secs);
+        self.value = if self.moving() { self.from + (self.to - self.from) * Ease::OUT.apply(self.at / self.secs) } else { self.to };
+    }
+
+    fn moving(&self) -> bool {
+        self.at < self.secs
+    }
+}
+
 /// 숫자 한 칸
 struct Digit {
     /// 바퀴 자리 (칸), 정수면 그 숫자가 가운데고 커질수록 숫자가 위로 지나감
-    wheel: Spring,
-    /// 칸이 차지한 정도 (0..1), 자리수가 늘고 줄 때 폭과 불투명도
-    shown: Spring,
+    wheel: Glide,
+    /// 불투명도 (0..1), 자리수가 늘고 줄 때
+    shown: Glide,
     digit: u8,
     /// 자리수가 줄어 빠지는 칸
     leaving: bool,
 }
 
 impl Digit {
-    fn new(digit: u8) -> Self {
-        Digit { wheel: Spring::new(digit as f32, ROLL.0, ROLL.1), shown: Spring::new(1.0, ROLL.0, ROLL.1), digit, leaving: false }
+    fn new(digit: u8, shown: f32) -> Self {
+        Digit { wheel: Glide::new(digit as f32, ROLL_SECS), shown: Glide::new(shown, OPEN_SECS), digit, leaving: false }
     }
 
     /// 창에 걸친 두 숫자와 넘어간 정도: (위 숫자, 아래 숫자, 0..1)
@@ -100,39 +132,108 @@ impl Digit {
         (face(base), face(base + 1.0), self.wheel.value - base)
     }
 
-    /// 칸 폭과 불투명도 (0..1)
-    fn shown(&self) -> f32 {
-        self.shown.value.clamp(0.0, 1.0)
-    }
-
     /// 위아래 두 숫자가 줄에서 비켜난 거리 (px, 칸 거리 `pitch`), 아래 숫자가 안 걸쳤으면 None
     /// 정수 px로 끊으면 느려지는 끝에서 한 픽셀씩 뚝뚝 움직임
     fn places(&self, pitch: f32) -> (f32, Option<f32>) {
         let turn = self.faces().2;
         let px = |cells: f32| (cells * pitch / ROLL_STEP).round() * ROLL_STEP;
-        (px(self.offset() - turn), (turn > 0.001).then(|| px(self.offset() + 1.0 - turn)))
-    }
-
-    /// 들고 나는 칸이 제자리에서 아래로 비켜난 정도 (칸)
-    /// 자리수는 수가 늘 때만 늘고 줄 때만 줄어서, 들어올 땐 아래에서 오고 나갈 땐 아래로 빠짐
-    fn offset(&self) -> f32 {
-        1.0 - self.shown.value
+        (px(-turn), (turn > 0.001).then(|| px(1.0 - turn)))
     }
 
     fn moving(&self) -> bool {
-        !self.wheel.settled_to(REST) || !self.shown.settled_to(REST)
+        self.wheel.moving() || self.shown.moving()
+    }
+
+    /// `digit`으로 구름, 수가 늘면 (`up`) 위로 줄면 아래로
+    fn roll(&mut self, digit: u8, up: bool) {
+        if digit != self.digit {
+            let at = self.wheel.to.round();
+            let ahead = (digit as f32 - at).rem_euclid(10.0);
+            self.wheel.go(at + if up || ahead == 0.0 { ahead } else { ahead - 10.0 });
+            self.digit = digit;
+        }
     }
 
     fn step(&mut self, dt: f32) {
-        for s in [&mut self.wheel, &mut self.shown] {
-            s.step(dt);
-            if s.settled_to(REST) {
-                s.snap(s.target);
-            }
-        }
+        self.wheel.step(dt);
+        self.shown.step(dt);
         // 멈추면 한 바퀴 안으로 되돌림, 오래 떠 있어도 값이 커지지 않음
-        if self.wheel.settled_to(REST) {
-            self.wheel.snap(self.digit as f32);
+        if !self.wheel.moving() {
+            self.wheel = Glide::new(self.digit as f32, ROLL_SECS);
+        }
+    }
+}
+
+/// 이어진 숫자 묶음, 칸은 제자리에 서 있고 열린 폭 밖은 잘려서 옆 글을 안 덮음
+struct Number {
+    digits: Vec<Digit>,
+    /// 열린 폭 (칸)
+    open: Glide,
+    /// 오른쪽 끝에 붙어 서 있음, 아니면 왼쪽 끝
+    right: bool,
+}
+
+impl Number {
+    fn new(run: &str) -> Self {
+        let digits: Vec<Digit> = run.bytes().map(|b| Digit::new(b - b'0', 1.0)).collect();
+        Number { open: Glide::new(digits.len() as f32, OPEN_SECS), digits, right: false }
+    }
+
+    /// 새 값으로, 서 있는 쪽 끝 자리부터 짝지음
+    /// 10에서 9로 줄면 왼쪽 칸은 1에서 9로 구르고 오른쪽 칸은 닫힘, 옆으로 가면서 구르는 칸이 없음
+    fn set(&mut self, now: &[u8], right: bool) {
+        let was: Vec<u8> = self.digits.iter().filter(|d| !d.leaving).map(|d| d.digit).collect();
+        if was == now {
+            return;
+        }
+        // 자리수가 다르면 긴 쪽이 큼, 같으면 앞자리부터 비교 (앞의 0은 뺌)
+        let trim = |v: &[u8]| v.iter().position(|&d| d != 0).map_or(Vec::new(), |i| v[i..].to_vec());
+        let (a, b) = (trim(&was), trim(now));
+        let up = (b.len(), &b) >= (a.len(), &a);
+        let mut now = now.to_vec();
+        if self.right != right {
+            // 서 있는 끝이 바뀌면 빠지던 칸은 반대쪽에 남아서 버림
+            self.digits.retain(|d| !d.leaving);
+            self.right = right;
+        }
+        if right {
+            self.digits.reverse();
+            now.reverse();
+        }
+        for (i, &digit) in now.iter().enumerate() {
+            let Some(d) = self.digits.get_mut(i) else {
+                self.digits.push(Digit::new(digit, 0.0));
+                self.digits[i].shown.go(1.0);
+                continue;
+            };
+            d.leaving = false;
+            d.shown.go(1.0);
+            d.roll(digit, up);
+        }
+        for d in self.digits.iter_mut().skip(now.len()) {
+            d.leaving = true;
+            d.shown.go(0.0);
+        }
+        if right {
+            self.digits.reverse();
+        }
+        self.open.go(now.len() as f32);
+    }
+
+    fn moving(&self) -> bool {
+        self.open.moving() || self.digits.iter().any(Digit::moving)
+    }
+
+    /// `i`번째 칸의 왼쪽 끝 (칸, 묶음 왼쪽 기준)
+    fn place(&self, i: usize) -> f32 {
+        i as f32 + if self.right { self.open.value - self.digits.len() as f32 } else { 0.0 }
+    }
+
+    fn step(&mut self, dt: f32) {
+        self.digits.iter_mut().for_each(|d| d.step(dt));
+        self.open.step(dt);
+        if !self.open.moving() {
+            self.digits.retain(|d| !d.leaving);
         }
     }
 }
@@ -140,7 +241,7 @@ impl Digit {
 /// 줄을 이루는 조각, 숫자는 자리마다 따로
 enum Part {
     Text(String),
-    Number(Vec<Digit>),
+    Number(Number),
 }
 
 enum Phase {
@@ -171,10 +272,10 @@ impl Line {
         Line { text: text.to_owned(), parts: split(text), key: key(text, lit, tone), lit, tone, phase: Phase::Shown, look: Look::SHOWN, from: Look::SHOWN }
     }
 
-    fn digits(&self) -> impl Iterator<Item = &Digit> {
-        self.parts.iter().flat_map(|p| match p {
-            Part::Number(d) => d.as_slice(),
-            Part::Text(_) => &[],
+    fn numbers(&self) -> impl Iterator<Item = &Number> {
+        self.parts.iter().filter_map(|p| match p {
+            Part::Number(n) => Some(n),
+            Part::Text(_) => None,
         })
     }
 }
@@ -187,7 +288,7 @@ fn split(text: &str) -> Vec<Part> {
         let digits = rest.starts_with(|c: char| c.is_ascii_digit());
         let end = rest.find(|c: char| c.is_ascii_digit() != digits).unwrap_or(rest.len());
         let (run, tail) = rest.split_at(end);
-        parts.push(if digits { Part::Number(run.bytes().map(|b| Digit::new(b - b'0')).collect()) } else { Part::Text(run.to_owned()) });
+        parts.push(if digits { Part::Number(Number::new(run)) } else { Part::Text(run.to_owned()) });
         rest = tail;
     }
     parts
@@ -206,52 +307,6 @@ fn key(text: &str, lit: bool, tone: u8) -> String {
     }
     k.push_str(&format!("\u{2}{}{tone}", lit as u8));
     k
-}
-
-/// 숫자 묶음 하나를 새 값으로, 자리는 오른쪽 맞춤으로 짝지음
-fn renumber(digits: &mut Vec<Digit>, now: &[u8]) {
-    let was: Vec<u8> = digits.iter().filter(|d| !d.leaving).map(|d| d.digit).collect();
-    if was == now {
-        return;
-    }
-    // 자리수가 다르면 긴 쪽이 큼, 같으면 앞자리부터 비교 (앞의 0은 뺌)
-    let trim = |v: &[u8]| v.iter().position(|&d| d != 0).map_or(Vec::new(), |i| v[i..].to_vec());
-    let (a, b) = (trim(&was), trim(now));
-    let up = (b.len(), &b) >= (a.len(), &a);
-    for _ in digits.len()..now.len() {
-        let mut d = Digit::new(0);
-        d.shown.snap(0.0);
-        d.leaving = true;
-        digits.insert(0, d);
-    }
-    let skip = digits.len() - now.len();
-    for (i, d) in digits.iter_mut().enumerate() {
-        if i < skip {
-            d.leaving = true;
-            d.shown.target = 0.0;
-            continue;
-        }
-        let digit = now[i - skip];
-        if d.leaving {
-            d.leaving = false;
-            d.shown.target = 1.0;
-            // 안 보이던 칸은 그 숫자로 바로 놓고 통째로 굴러 들어옴
-            if d.shown.value < 0.05 {
-                d.digit = digit;
-                d.wheel.snap(digit as f32);
-            }
-        }
-        if digit != d.digit {
-            let at = d.wheel.target.round();
-            let ahead = (digit as f32 - at).rem_euclid(10.0);
-            d.wheel.target = at + if up || ahead == 0.0 { ahead } else { ahead - 10.0 };
-            d.digit = digit;
-            // 구르다 되돌린 목표에 마침 서 있으면 더 안 굴러서 여기서 맞춤
-            if d.wheel.settled_to(REST) {
-                d.wheel.snap(d.wheel.target);
-            }
-        }
-    }
 }
 
 /// 바뀌는 글줄 하나, 마지막 줄이 지금 내용이고 그 앞은 빠지는 중
@@ -360,12 +415,13 @@ impl LiveText {
             self.lines.push(line);
         } else if self.text != text {
             last.text = text.to_owned();
+            let right = self.pen.borrow().as_ref().is_some_and(|p| matches!(p.align, Align::Right));
             let mut runs = text.split(|c: char| !c.is_ascii_digit()).filter(|r| !r.is_empty());
             for part in &mut last.parts {
-                let Part::Number(digits) = part else { continue };
+                let Part::Number(number) = part else { continue };
                 let Some(run) = runs.next() else { break };
                 let now: Vec<u8> = run.bytes().map(|b| b - b'0').collect();
-                renumber(digits, &now);
+                number.set(&now, right);
             }
         }
         self.text = text.to_owned();
@@ -401,9 +457,8 @@ impl LiveText {
                 Phase::Wait(_) | Phase::Shown => {}
             }
             for part in &mut line.parts {
-                if let Part::Number(digits) = part {
-                    digits.iter_mut().for_each(|d| d.step(dt));
-                    digits.retain(|d| !(d.leaving && d.shown.settled_to(REST)));
+                if let Part::Number(number) = part {
+                    number.step(dt);
                 }
             }
             true
@@ -412,7 +467,7 @@ impl LiveText {
 
     /// 구르는 숫자가 있음, 그동안만 위아래 가장자리를 흐림
     fn rolling(&self) -> bool {
-        self.lines.iter().any(|l| l.digits().any(Digit::moving))
+        self.lines.iter().any(|l| l.numbers().any(Number::moving))
     }
 
     /// 줄이 바뀌거나 숫자가 구르는 중
@@ -443,9 +498,12 @@ impl LiveText {
         for l in &self.lines {
             (&l.text, l.lit, l.tone).hash(&mut h);
             [l.look.rise, l.look.blur, l.look.alpha].map(f32::to_bits).hash(&mut h);
-            for d in l.digits() {
-                let (over, under) = d.places(pitch);
-                (d.faces().0, over.to_bits(), under.map(f32::to_bits), d.shown().to_bits(), d.moving()).hash(&mut h);
+            for n in l.numbers() {
+                (n.open.value.to_bits(), n.moving()).hash(&mut h);
+                for d in &n.digits {
+                    let (over, under) = d.places(pitch);
+                    (d.faces().0, over.to_bits(), under.map(f32::to_bits), d.shown.value.to_bits()).hash(&mut h);
+                }
             }
         }
         h.finish()
@@ -513,7 +571,7 @@ unsafe fn measure(pen: &Pen, line: &Line) -> Result<Span> {
     for part in &line.parts {
         widths.push(match part {
             Part::Text(s) => advance(&pen.g.layout(s, pen.font, WIDE, box_h)?)?,
-            Part::Number(digits) => digits.iter().map(|d| cell * d.shown()).sum(),
+            Part::Number(n) => cell * n.open.value,
         });
     }
     let total: f32 = widths.iter().sum();
@@ -526,6 +584,9 @@ unsafe fn measure(pen: &Pen, line: &Line) -> Result<Span> {
     Ok(Span { widths, cell, x, width: if fits { total } else { pen.width }, fits })
 }
 
+/// 그릴 글, 자리, 불투명도, 잘리지 않는 가로 범위 (px, None이면 안 자름)
+type Glyphs = (IDWriteTextLayout, Vector2, f32, Option<(f32, f32)>);
+
 /// 줄 하나를 `at` (자리 왼쪽 위)에 그림, 불투명도와 번짐은 부르는 쪽이 씌움
 /// 빛 띠가 있는 줄은 흰 글로 그리고 `band`가 있으면 그 자리의 띠를 씌움, 없으면 합성기가 비춤
 unsafe fn draw_line(pen: &Pen, line: &Line, at: Vector2, band: Option<f32>) -> Result<()> {
@@ -537,8 +598,8 @@ unsafe fn draw_line(pen: &Pen, line: &Line, at: Vector2, band: Option<f32>) -> R
     let x0 = at.X + span.x;
     let brush = g.brush(if line.lit { white(1.0) } else { tone })?;
     // 실패할 수 있는 준비는 그리기 전에 끝냄, 도중에 나가면 같이 쓰는 붓이 흐린 채로 남음
-    let mut runs: Vec<(IDWriteTextLayout, Vector2, f32)> = Vec::new();
-    let mut rolls: Vec<(IDWriteTextLayout, Vector2, f32)> = Vec::new();
+    let mut runs: Vec<Glyphs> = Vec::new();
+    let mut rolls: Vec<Glyphs> = Vec::new();
     if !span.fits {
         let l = g.layout_tabular(&line.text, pen.font, pen.width, box_h)?;
         l.SetTextAlignment(match pen.align {
@@ -546,32 +607,33 @@ unsafe fn draw_line(pen: &Pen, line: &Line, at: Vector2, band: Option<f32>) -> R
             Align::Center => DWRITE_TEXT_ALIGNMENT_CENTER,
             Align::Right => DWRITE_TEXT_ALIGNMENT_TRAILING,
         })?;
-        runs.push((l, pt(x0, y), 1.0));
+        runs.push((l, pt(x0, y), 1.0, None));
     }
     let mut x = x0;
     for (part, w) in line.parts.iter().zip(&span.widths).filter(|_| span.fits) {
         match part {
-            Part::Text(s) => runs.push((g.layout(s, pen.font, WIDE, box_h)?, pt(x, y), 1.0)),
-            Part::Number(digits) => {
-                let mut dx = x;
-                for d in digits {
+            Part::Text(s) => runs.push((g.layout(s, pen.font, WIDE, box_h)?, pt(x, y), 1.0, None)),
+            Part::Number(n) => {
+                let clip = n.open.moving().then_some((x, x + w));
+                for (i, d) in n.digits.iter().enumerate() {
+                    // 반쯤 잘린 숫자가 또렷하면 다른 글자로 보여서 폭보다 먼저 흐려지고 늦게 나타남
+                    let (dx, shown) = (x + span.cell * n.place(i), d.shown.value * d.shown.value);
                     let ((over, under, _), (over_y, under_y)) = (d.faces(), d.places(pitch));
                     for (digit, dy) in [(over, Some(over_y)), (under, under_y)] {
                         let Some(dy) = dy else { continue };
                         let l = g.layout_tabular(DIGITS[digit as usize], pen.font, WIDE, box_h)?;
                         if dy == 0.0 {
-                            runs.push((l, pt(dx, y), d.shown()));
+                            runs.push((l, pt(dx, y), shown, clip));
                             continue;
                         }
                         // 글자는 1/4 px 자리에만 그려져서 그대로 옮기면 멈출 때 반 픽셀이 툭 튐
                         // 위아래 정수 px 자리에 가까운 만큼 나눠 그리면 픽셀보다 작게도 이어서 움직임
                         let part = dy - dy.floor();
-                        rolls.push((l.clone(), pt(dx, y + dy.floor()), d.shown() * (1.0 - part)));
+                        rolls.push((l.clone(), pt(dx, y + dy.floor()), shown * (1.0 - part), clip));
                         if part > 0.0 {
-                            rolls.push((l, pt(dx, y + dy.floor() + 1.0), d.shown() * part));
+                            rolls.push((l, pt(dx, y + dy.floor() + 1.0), shown * part, clip));
                         }
                     }
-                    dx += span.cell * d.shown();
                 }
             }
         }
@@ -587,7 +649,7 @@ unsafe fn draw_line(pen: &Pen, line: &Line, at: Vector2, band: Option<f32>) -> R
         let stops: Vec<_> = band_stops(tone).map(|(position, color)| D2D1_GRADIENT_STOP { position, color }).collect();
         veils.push((rect(area.left, y - pen.size, area.right, y + box_h), gfx::gradient(dc, &stops, pt(x, y), pt(x + BAND * span.width, y))?.cast()?));
     }
-    if !rolls.is_empty() || span.fits && line.digits().any(Digit::moving) {
+    if !rolls.is_empty() || span.fits && line.numbers().any(Number::moving) {
         let edge = FADE / (WINDOW.1 - WINDOW.0);
         let stops = [(0.0, 0.0), (edge, 1.0), (1.0 - edge, 1.0), (1.0, 0.0)].map(|(position, a)| D2D1_GRADIENT_STOP { position, color: white(a) });
         veils.push((area, gfx::gradient(dc, &stops, pt(x0, top), pt(x0, bottom))?.cast()?));
@@ -595,16 +657,22 @@ unsafe fn draw_line(pen: &Pen, line: &Line, at: Vector2, band: Option<f32>) -> R
     for (bounds, veil) in &veils {
         dc.PushLayer(&gfx::fade_layer(*bounds, veil), None);
     }
-    for (layout, at, alpha) in &runs {
-        brush.SetOpacity(*alpha);
-        dc.DrawTextLayout(*at, layout, &brush, D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT);
-    }
+    let put = |glyphs: &[Glyphs], options: D2D1_DRAW_TEXT_OPTIONS| {
+        for (layout, at, alpha, clip) in glyphs {
+            brush.SetOpacity(*alpha);
+            if let Some((left, right)) = clip {
+                dc.PushAxisAlignedClip(&rect(*left, y - pen.size, *right, y + box_h), D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+            }
+            dc.DrawTextLayout(*at, layout, &brush, options);
+            if clip.is_some() {
+                dc.PopAxisAlignedClip();
+            }
+        }
+    };
+    put(&runs, D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT);
     // 덮어 그리면 나눠 그린 두 장이 겹친 획이 어두워져서 더함, 위 레이어가 비어 있어서 바탕과는 안 섞임
     dc.SetPrimitiveBlend(D2D1_PRIMITIVE_BLEND_ADD);
-    for (layout, at, alpha) in &rolls {
-        brush.SetOpacity(*alpha);
-        dc.DrawTextLayout(*at, layout, &brush, D2D1_DRAW_TEXT_OPTIONS_NONE);
-    }
+    put(&rolls, D2D1_DRAW_TEXT_OPTIONS_NONE);
     dc.SetPrimitiveBlend(D2D1_PRIMITIVE_BLEND_SOURCE_OVER);
     brush.SetOpacity(1.0);
     for _ in &veils {
