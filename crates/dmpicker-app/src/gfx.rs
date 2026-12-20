@@ -88,6 +88,8 @@ pub struct Gfx {
     pub size: (f32, f32),
     /// 글 모양 칸의 높이 (px), 창 위쪽 제목까지만, 0이면 칸 없음
     shine_height: u32,
+    /// 유리 효과 마스크 칸이 있음
+    mask_cell: bool,
     background: std::cell::RefCell<Option<Background>>,
     /// 비트맵을 더 할당할 수 없으면 이 장치에서는 바로 그리는 경로로 돌아감
     cache_full: std::cell::Cell<bool>,
@@ -200,6 +202,7 @@ impl Gfx {
                 swapchain,
                 size: (width as f32, height as f32),
                 shine_height: if cells > 1 { shine_height } else { 0 },
+                mask_cell: cells > 1 && glass,
                 background: Default::default(),
                 cache_full: std::cell::Cell::new(false),
                 mask_keys: Default::default(),
@@ -347,6 +350,27 @@ impl Gfx {
     pub fn retune(&self, hwnd: HWND) {
         // Present는 1..=4만 받음 (주사율이 상한의 4배를 넘으면 상한보다 조금 빨라짐)
         self.sync.set(crate::sys::refresh_hz(hwnd).div_ceil(self.max_fps).clamp(1, 4));
+    }
+
+    /// 장치와 거기서 만든 것은 그대로 두고 창 크기만 바꿈, 글 모양 칸 높이는 처음 그대로
+    /// 장치부터 새로 만들면 수십 ms 걸려서 그동안 다른 창의 움직임까지 멈춤
+    /// 버퍼가 비워져서 창이 안 보일 때만 부름, 실패하면 이 장치를 버리고 새로 만들어야 함
+    pub fn resize(&mut self, width: u32, height: u32) -> Result<()> {
+        self.background.take();
+        self.mask_keys.take();
+        self.mask_drawn.take();
+        self.back.set(0);
+        let cells = height + self.shine_height + if self.mask_cell { height } else { 0 };
+        unsafe {
+            // 버퍼를 쥔 그림이 남아 있으면 크기를 못 바꿈
+            self.dc.SetTarget(None);
+            self.swapchain.ResizeBuffers(0, width, cells, DXGI_FORMAT_UNKNOWN, DXGI_SWAP_CHAIN_FLAG(0))?;
+        }
+        self.size = (width as f32, height as f32);
+        if let Some(scene) = self.scene() {
+            scene.resize(self.size)?;
+        }
+        self.bind_target()
     }
 
     fn bind_target(&self) -> Result<()> {

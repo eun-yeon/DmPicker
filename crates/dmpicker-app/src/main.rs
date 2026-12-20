@@ -571,6 +571,7 @@ fn apply_ready(a: &mut App) {
     } else {
         None
     };
+    a.side.forget_jackets();
     a.refs = active.has_data().then_some(refs);
     a.titles = titles;
     if !had_data && active.has_data() {
@@ -682,14 +683,17 @@ fn choose_account(a: &mut App) -> After {
     After::Account(a.side.hwnd)
 }
 
-fn set_account_path(popup: &mut Popup, model: &mut side::Model, path: Option<PathBuf>, store: &std::path::Path) {
+/// 계정이 바뀌었으면 참
+fn set_account_path(popup: &mut Popup, model: &mut side::Model, path: Option<PathBuf>, store: &std::path::Path) -> bool {
     let moved = popup.account_path != path;
     popup.account_path = path;
     // 같은 자리 파일도 다른 회원 것으로 바뀌었으면 읽은 목록을 넘기지 않음
-    if music::read_member(popup, store) || moved {
+    let changed = music::read_member(popup, store) || moved;
+    if changed {
         *model = side::Model::default();
         popup.music_uploaded_at = 0;
     }
+    changed
 }
 
 /// 성과 등록 설정의 연결 해제, 다른 파일로 바꿀 때처럼 읽어 둔 목록도 버리고 계정 연결 안내 카드로
@@ -869,7 +873,10 @@ fn on_message(a: &mut App, hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> (Opt
                     a.open_kind = None;
                     a.side.enough = enough;
                     // 닫아 둔 사이 계정 파일이 바뀌거나 사라졌을 수 있음
-                    music::read_member(&mut a.popup, &a.store);
+                    let path = a.popup.account_path.clone();
+                    if set_account_path(&mut a.popup, &mut a.side.model, path, &a.store) {
+                        save_settings(a);
+                    }
                     a.side.card(&a.popup);
                     return (Some(LRESULT(0)), None);
                 }

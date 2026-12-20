@@ -66,7 +66,8 @@ fn dispatcher_queue() -> Result<DispatcherQueueController> {
 pub struct Scene {
     pub compositor: Compositor,
     target: DesktopWindowTarget,
-    _root: ContainerVisual,
+    root: ContainerVisual,
+    content: SpriteVisual,
     /// 그린 화면, 위에서부터 창 내용·글 모양 (있을 때)·유리 효과 마스크
     surface: ICompositionSurface,
     cells: usize,
@@ -156,7 +157,7 @@ impl Scene {
             };
             let target = compositor.cast::<ICompositorDesktopInterop>()?.CreateDesktopWindowTarget(hwnd, true)?;
             target.SetRoot(&root)?;
-            Ok(Self { compositor, target, _root: root, surface, cells, under, over, graphics, glass })
+            Ok(Self { compositor, target, root, content, surface, cells, under, over, graphics, glass })
         }
     }
 
@@ -165,6 +166,16 @@ impl Scene {
         let m = matrix4(xf);
         self.under.SetTransformMatrix(m)?;
         self.over.SetTransformMatrix(m)
+    }
+
+    /// 창 크기 (px)를 바꿈, 칸 자리는 위·가운데·아래 맞춤이라 (`cell`) 그린 화면 크기를 따라감
+    pub fn resize(&self, (w, h): (f32, f32)) -> Result<()> {
+        let size = Vector2 { X: w, Y: h };
+        for v in [&self.root, &self.under, &self.over] {
+            v.SetSize(size)?;
+        }
+        self.content.SetSize(size)?;
+        self.glass.as_ref().map_or(Ok(()), |g| g.visual.SetSize(size))
     }
 
     pub fn has_glass(&self) -> bool {

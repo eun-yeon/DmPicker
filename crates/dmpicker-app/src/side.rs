@@ -1408,7 +1408,7 @@ impl HeadButton {
     }
 }
 
-/// 그래픽 장치에 딸린 것, 장치를 잃거나 배율·창 크기가 바뀌면 다 버리고 새로 만듦
+/// 그래픽 장치에 딸린 것, 장치를 잃거나 배율이 바뀌면 다 버리고 새로 만듦
 struct Res {
     gfx: Gfx,
     fonts: Fonts,
@@ -1431,12 +1431,12 @@ struct Res {
 }
 
 impl Res {
-    fn new(hwnd: HWND, size: (i32, i32), scale: f32, kind: Kind) -> WinResult<Self> {
+    fn new(hwnd: HWND, size: (i32, i32), scale: f32) -> WinResult<Self> {
         let fps = gfx::TOAST_MAX_FPS;
-        // 읽기 미리보기와 시작 카드에는 빛 띠를 비출 제목이 없음
-        let height = if kind == Kind::Panel { ((MARGIN + lay::BAR_H + lay::GAP + lay::EXCLUDE_TOP) * scale).ceil() as u32 } else { 0 };
+        // 빛 띠를 비출 제목은 가운데 창에만 있지만 창 종류가 바뀌어도 이어 쓰려고 늘 둠 (`Res::resize`)
+        let height = ((MARGIN + lay::BAR_H + lay::GAP + lay::EXCLUDE_TOP) * scale).ceil() as u32;
         let gfx = Gfx::new(hwnd, size.0 as u32, size.1 as u32, fps, height)?;
-        let shine = gfx.scene().filter(|_| height > 0).and_then(|sc| {
+        let shine = gfx.scene().and_then(|sc| {
             let width = ((lay::W + 2.0 * MARGIN) * scale).ceil();
             Shine::new(sc, (width, height as f32)).inspect_err(|e| eprintln!("side shine: {e:?}")).ok()
         });
@@ -1444,7 +1444,18 @@ impl Res {
         let shadow = gfx::Shadow::new(&gfx, scale)?;
         let row_badges = popup::badge_bitmaps(&gfx, lay::BADGE, scale);
         let cell_badges = popup::badge_bitmaps(&gfx, CELL_BADGE, scale);
-        Ok(Self { gfx, fonts, shadow, row_badges, cell_badges, jackets: HashMap::new(), rows: BTreeMap::new(), sweep: None, card_beams: None, shine, ink: None, size, scale })
+        // 30 ms쯤 걸려서 가운데 창이 뜰 때 만들면 끊김, 창을 처음 준비할 때 같이 만듦
+        let card_beams = gfx.scene().and_then(|sc| popup::bar_card_beams(sc, scale).inspect_err(|e| eprintln!("beams: {e:?}")).ok());
+        Ok(Self { gfx, fonts, shadow, row_badges, cell_badges, jackets: HashMap::new(), rows: BTreeMap::new(), sweep: None, card_beams, shine, ink: None, size, scale })
+    }
+
+    /// 카드·작은 판·가운데 창 사이를 넘어갈 때, 새로 만들면 80 ms쯤 멈춰서 사라지던 알림까지 끊겨 보임
+    fn resize(&mut self, size: (i32, i32)) -> WinResult<()> {
+        self.gfx.resize(size.0 as u32, size.1 as u32)?;
+        self.size = size;
+        // 줄 폭이 창 종류마다 다름
+        self.rows.clear();
+        Ok(())
     }
 
     fn paint(&self) -> Paint<'_> {
@@ -1724,6 +1735,14 @@ impl Window {
         true
     }
 
+    /// 곡 데이터를 바꿀 때, 같은 곡의 재킷이 달라졌을 수 있음
+    pub fn forget_jackets(&mut self) {
+        if let Some(res) = &mut self.res {
+            res.jackets.clear();
+            res.rows.clear();
+        }
+    }
+
     /// 창이 포커스를 가짐, 등록 중엔 다른 창으로 가도 안 닫혀서 끝난 뒤 이걸로 정함
     pub fn focused(&self) -> bool {
         unsafe { GetForegroundWindow() == self.hwnd }
@@ -1862,9 +1881,6 @@ impl Window {
         let kept = kind == Kind::Panel && self.kind == kind && same;
         let first = if kept { self.list.scroll.target / self.px(lay::ROW_H) } else { 0.0 };
         self.scale = scale;
-        if self.kind != kind {
-            self.res = None;
-        }
         self.kind = kind;
         self.page = if kind == Kind::Preview { PREVIEW_ROWS } else { CONFIRM_ROWS };
         let center = (anchor.left + anchor.right) / 2;
@@ -1896,7 +1912,9 @@ impl Window {
         unsafe {
             let _ = SetWindowPos(self.hwnd, Some(HWND_TOPMOST), x, y, w, h, SWP_NOACTIVATE);
         }
-        if self.res.as_ref().is_some_and(|r| r.size != self.size || r.scale != scale) {
+        if self.res.as_mut().is_some_and(|r| {
+            r.scale != scale || r.size != self.size && r.resize(self.size).inspect_err(|e| eprintln!("side resize: {e:?}")).is_err()
+        }) {
             self.res = None;
         }
         self.ensure_res();
@@ -1909,13 +1927,9 @@ impl Window {
         self.open.velocity = OPEN_KICK;
         self.close.snap(0.0);
         self.stop_sweep();
-        let s = self.scale;
         if let Some(res) = self.res.as_mut() {
             // 새 상세 판은 게임 글자 차례를 0부터 다시 셈
             res.ink = None;
-            if kind != Kind::Preview && res.card_beams.is_none() {
-                res.card_beams = res.gfx.scene().and_then(|sc| popup::bar_card_beams(sc, s).inspect_err(|e| eprintln!("beams: {e:?}")).ok());
-            }
             if let Some((open, line)) = &res.card_beams {
                 // 작은 판은 다른 자리에 떠서 바에 남은 빛이 따라갈 판이 없음
                 if kind == Kind::Preview {
@@ -1963,7 +1977,7 @@ impl Window {
         if self.res.is_none() && self.size.0 > 0 {
             // 버튼 경로는 그 장치에서 만든 것만 씀
             self.beads.drop_path();
-            self.res = Res::new(self.hwnd, self.size, self.scale, self.kind).inspect_err(|e| eprintln!("side gfx: {e:?}")).ok();
+            self.res = Res::new(self.hwnd, self.size, self.scale).inspect_err(|e| eprintln!("side gfx: {e:?}")).ok();
         }
     }
 
@@ -2343,7 +2357,9 @@ impl Window {
                 self.res = None;
                 self.drawn.clear();
                 self.contents.reset();
+                self.sheet_swap.reset();
                 self.stop_sweep();
+                self.dirty = true;
             }
         }
     }
@@ -2366,7 +2382,11 @@ impl Window {
             return Ok(());
         }
         self.ensure_res();
-        let Some(mut res) = self.res.take() else { return Ok(()) };
+        let Some(mut res) = self.res.take() else {
+            // 장치를 못 만드는 동안 프레임마다 다시 만들지 않음
+            self.dirty = false;
+            return Ok(());
+        };
         self.head_live.get_mut()[0].set_shone(res.shine.is_some());
         let r = unsafe { self.paint_with(&mut res, now) };
         self.res = Some(res);
