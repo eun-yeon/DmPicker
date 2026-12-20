@@ -179,13 +179,9 @@ fn upload_done(a: &mut App, result: Result<Report, String>) {
 
 fn upload_notice(model: &crate::side::Model, save_failed: bool) -> (String, Badge, f32) {
     let mut header = model.header("");
-    // 알림은 하나만 남고 완료 창을 닫으면 건너뛴 줄도 사라짐
+    // 알림은 하나만 남음
     if save_failed {
         header.note = "받아 둔 기록은 저장하지 못했어요".into();
-    } else if let Some((_, skipped)) = model.outcome() {
-        if skipped > 0 {
-            header.note = format!("{skipped}개는 등록하지 못했어요");
-        }
     }
     let done = !save_failed && matches!(model.outcome(), Some((_, 0)));
     let (badge, secs) = if done { (Badge::Done, 3.0) } else { (Badge::Failed, 4.0) };

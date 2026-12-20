@@ -15,6 +15,7 @@ use super::prover::{original, Prover};
 use super::{focused_screen, movement_tuner, press_engine, Abort, Freeze, HandsOff, Hwnd, NKey, Screen, Stop, TimingTuner, FROZEN_MAX};
 use crate::hotkey::Hotkey;
 use crate::pace::{MAX_MS, SAFE_MS};
+use crate::sys::{Contact, MusicPointer};
 
 // 60프레임의 한 장보다 길고 누름과 뗌을 합쳐 목록이 밀리는 26ms를 넘김
 const MIN_HOLD: u32 = 17;
@@ -187,15 +188,16 @@ struct Pointer {
 }
 
 impl Pointer {
-    fn should_park(&mut self, covered: bool, moved: bool) -> Result<bool, Stop> {
-        if !covered {
+    /// `moved`는 플레이어가 직접 움직였는지, 다른 프로그램이 옮긴 포인터는 곡이 바뀌었는지 뒤에서 확인함
+    fn should_park(&mut self, contact: Contact, moved: bool) -> Result<bool, Stop> {
+        if contact == Contact::Clear {
             return Ok(false);
         }
-        if moved {
-            return Err(Stop::Touched(COVERED));
+        if contact == Contact::List && moved {
+            return Err(Stop::Touched(MOUSE_SELECTION));
         }
         if self.retries >= POINTER_LIMIT {
-            return Err(Stop::Failed("마우스가 게임 안으로 계속 돌아와요".into()));
+            return Err(Stop::Touched(COVERED));
         }
         self.retries += 1;
         Ok(true)
@@ -206,7 +208,7 @@ impl Pointer {
         self.retries == before && !std::mem::take(&mut self.discard)
     }
 
-    fn park(&mut self, cursor: &crate::sys::MusicPointer) -> Result<(), Stop> {
+    fn park(&mut self, cursor: &MusicPointer) -> Result<(), Stop> {
         if !cursor.park() {
             return Err(Stop::Failed("마우스 포인터를 옮기지 못했어요".into()));
         }
@@ -217,12 +219,16 @@ impl Pointer {
     }
 }
 
+fn look(cursor: &MusicPointer) -> Result<Contact, Stop> {
+    cursor.contact().map_err(|_| Stop::Failed("마우스 위치를 확인하지 못했어요".into()))
+}
+
 struct Reader<'a> {
     screen: Screen,
     hands: HandsOff,
     refs: &'a RefSet,
     cancel: &'a AtomicBool,
-    cursor: crate::sys::MusicPointer,
+    cursor: MusicPointer,
     pointer: Pointer,
     tuner: TimingTuner,
     next_press: Option<Instant>,
@@ -230,6 +236,7 @@ struct Reader<'a> {
     prover: Prover,
     jackets: &'a Path,
     place: Place,
+    size: (usize, usize),
     /// 빠른 구간 첫 줄의 자리 번호, 구간마다 겹치지 않게 늘림
     spot: i64,
     /// 구간 끝에서 멈춘 화면의 재킷들
@@ -574,9 +581,9 @@ impl Reader<'_> {
             if self.cancel.load(Ordering::Relaxed) {
                 return Err(Stop::Cancelled);
             }
-            let covered = self.cursor.in_game(self.screen.game.raw()).map_err(|_| Stop::Failed("마우스 위치를 확인하지 못했어요".into()))?;
+            let contact = look(&self.cursor)?;
             self.hands.check()?;
-            if !self.pointer.should_park(covered, self.hands.mouse_moved())? {
+            if !self.pointer.should_park(contact, self.hands.mouse_moved())? {
                 return Ok(());
             }
             self.pointer.park(&self.cursor)?;
@@ -591,6 +598,10 @@ impl Reader<'_> {
             let frame = self.screen.grab()?;
             self.last_capture = capture_start.elapsed();
             self.check()?;
+            // 재킷 대조와 마우스 자리는 시작할 때 크기로 정해 둠
+            if (frame.width, frame.height) != self.size {
+                return Err(Stop::Failed("게임 화면 크기가 바뀌었어요".into()));
+            }
             if !self.pointer.accepts(before) {
                 continue;
             }
@@ -1033,10 +1044,10 @@ pub fn run(
     if frame.h < 720 {
         return Err(Stop::Failed("1280×720 이상에서 기록을 읽을 수 있어요".into()));
     }
-    let cursor = crate::sys::MusicPointer::new(md::read_rect(frame)).ok_or_else(|| Stop::Failed(super::NO_FRAME.into()))?;
+    let cursor = MusicPointer::new(md::pointer_rect(frame), md::list_rect(frame)).ok_or_else(|| Stop::Failed(super::NO_FRAME.into()))?;
     hands.check()?;
     let mut pointer = Pointer::default();
-    if cursor.in_game(screen.game.raw()).map_err(|_| Stop::Failed("마우스 위치를 확인하지 못했어요".into()))? {
+    if look(&cursor)? != Contact::Clear {
         pointer.park(&cursor)?;
     }
     let mut reader = Reader {
@@ -1052,6 +1063,7 @@ pub fn run(
         prover: Prover::new(jackets),
         jackets,
         place: md::jacket_place(frame),
+        size: (frame.w as usize, frame.h as usize),
         spot: 0,
         settled: Vec::new(),
     };

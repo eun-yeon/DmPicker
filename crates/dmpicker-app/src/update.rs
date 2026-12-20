@@ -722,7 +722,6 @@ impl Updater {
             (None, None) => self.active.snapshot == startup.active.snapshot,
             _ => false,
         };
-        let titles = startup.catalog.titles();
         self.state = startup.state;
         self.exe_status_text = exe_status(&self.state);
         self.baseline = startup.baseline;
@@ -731,6 +730,7 @@ impl Updater {
             self.initializing = false;
             return Some(refs);
         }
+        let titles = startup.catalog.titles();
         self.ready = Some(Ready {
             catalog: startup.catalog,
             active: startup.active,

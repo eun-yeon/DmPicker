@@ -192,7 +192,6 @@ pub struct Progress {
 pub struct Report {
     pub updated: usize,
     pub unchanged: usize,
-    pub skipped: Vec<(Chart, u16)>,
     pub stopped: Option<Problem>,
     pub save_error: Option<&'static str>,
 }
@@ -271,10 +270,7 @@ fn send(
                 snapshot.records.insert((song, diff), Record { max_combo: entry.max_combo || kept, ..entry.record() });
                 None
             }
-            Ok(Outcome::Skip(code)) => {
-                report.skipped.push((entry.chart, code));
-                Some(code)
-            }
+            Ok(Outcome::Skip(code)) => Some(code),
             Err(reason) => {
                 report.stopped = Some(reason);
                 break;

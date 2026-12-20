@@ -421,6 +421,9 @@ impl Model {
 
     /// 고치던 값을 저장하고 등록해도 되는지, 저장으로 올릴 줄이나 값이 바뀌었으면 바뀐 목록부터 보여 주고 다시 누르게 함
     pub(crate) fn save_for_upload(&mut self, cache: &Cache) -> bool {
+        if self.editing.is_none() {
+            return true;
+        }
         let before: Vec<Row> = self.rows.iter().filter(|r| self.candidate(r)).cloned().collect();
         self.save_edit(cache) && self.rows.iter().filter(|r| self.candidate(r)).eq(before.iter())
     }
@@ -507,7 +510,7 @@ impl Model {
         match (skipped, self.left()) {
             (0, 0) => "V-Archive 성과표에 반영됐어요".into(),
             (0, left) => format!("남은 {left}개는 골라서 더 올릴 수 있어요"),
-            _ => format!("{skipped}개는 등록하지 못해 남겨 뒀어요"),
+            _ => format!("{skipped}개는 등록하지 못했어요"),
         }
     }
 
@@ -771,7 +774,7 @@ impl Model {
             }
         }
         // 확인이 필요한 칸은 처음부터 빈 입력이라 열었다 닫은 것만으로 빠지면 안 됨
-        if matches!((*cell, value), (Cell::Review { .. }, Cell::Empty)) {
+        if *cell == value || matches!((*cell, value), (Cell::Review { .. }, Cell::Empty)) {
             self.editing = None;
             return true;
         }
@@ -845,7 +848,9 @@ impl Model {
             }
             self.stop_upload(message);
         } else {
-            let (uploaded, skipped) = (self.uploaded, report.skipped.len());
+            // 멈췄다 이어 올렸으면 앞서 거절된 줄도 남아 있음
+            let skipped = self.rows.iter().filter(|r| matches!(r, Row::Score { state: RowState::Failed(_), .. })).count();
+            let uploaded = self.uploaded;
             // 뺐던 줄이 남았으면 다시 읽지 않고 이어서 고를 수 있게 목록을 열어 둠
             if self.left() > 0 {
                 self.outcome = Some((uploaded, skipped));
@@ -1712,6 +1717,12 @@ impl Window {
         let opening = !self.shown;
         self.render(popup);
         if self.model.phase == Phase::Reading {
+            return;
+        }
+        if self.res.is_none() {
+            // 안 보이는 창이 포커스와 Enter를 가져가지 않게, 읽은 결과는 남아서 다시 열면 됨
+            self.model.close();
+            self.hide();
             return;
         }
         unsafe {
@@ -3155,11 +3166,12 @@ impl Window {
             }
             WM_LBUTTONDOWN | WM_LBUTTONDBLCLK => {
                 if let Some(cmd) = self.button_at(at) {
+                    // 연결하면 붙여넣기 자리에 연결 해제가 와서 두 번 누르면 바로 풀림
+                    // 고치던 값이 있으면 첫 번째로 저장만 하고 바뀐 목록을 보여 주는데 두 번째가 그대로 등록해 버림
+                    if msg == WM_LBUTTONDBLCLK && matches!(cmd, Command::Link(_) | Command::Upload) {
+                        return None;
+                    }
                     if matches!(cmd, Command::Link(_)) {
-                        // 연결하면 붙여넣기 자리에 연결 해제가 와서 두 번 누르면 바로 풀림
-                        if msg == WM_LBUTTONDBLCLK {
-                            return None;
-                        }
                         self.link_focus = None;
                     }
                     // 보기는 누를 때 바로 바뀌고 버튼은 뗄 때까지 부푼 채, 바뀔 보기를 기억해야 바로 안 놓임

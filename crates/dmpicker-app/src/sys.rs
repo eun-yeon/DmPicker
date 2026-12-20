@@ -1,6 +1,7 @@
 //! 창 도우미 (게임 창 찾기, 우리 팝업 창), DPI 도우미, 앱 파일 저장
 //! 창 수준 API만 씀, 안티치트 때문에 게임 프로세스엔 접근 안 함
 
+use std::cell::Cell;
 use std::path::Path;
 use std::sync::OnceLock;
 
@@ -179,57 +180,77 @@ pub fn monitor_for_rect(rc: &RECT) -> HMONITOR {
 }
 
 pub fn monitor_work_area(m: HMONITOR) -> RECT {
-    monitor_info(m).rcWork
-}
-
-fn monitor_info(m: HMONITOR) -> MONITORINFO {
     let mut mi = MONITORINFO { cbSize: std::mem::size_of::<MONITORINFO>() as u32, ..Default::default() };
     unsafe { let _ = GetMonitorInfoW(m, &mut mi); }
-    mi
+    mi.rcWork
 }
 
-fn covers(p: POINT, area: Rect) -> bool {
-    // 게임 커서 그림은 포인터 오른쪽 아래로 약 70×110px
-    Rect::new(p.x, p.y, 80, 120).intersect(&area).is_some()
+/// `from`과 `to`를 감싼 사각형
+fn path(from: POINT, to: POINT) -> Rect {
+    Rect::new(from.x.min(to.x), from.y.min(to.y), (from.x - to.x).abs() + 1, (from.y - to.y).abs() + 1)
 }
 
-fn pointer_target(game: RECT, monitor: RECT, area: Rect) -> Option<POINT> {
-    // 큰 창에서 오른쪽 아래가 표 위면 다른 모서리로, 화면 왼쪽 밖으로 나간 모서리는 뺌
-    let x = game.right.min(monitor.right) - 1;
-    let y = game.bottom.min(monitor.bottom) - 1;
-    let top = game.top.max(monitor.top);
-    [POINT { x, y }, POINT { x, y: top }, POINT { x: game.left, y: top }]
+/// 포인터를 치워 둘 모서리, 표와 목록에서 가장 먼 왼쪽 아래부터 봄
+fn pointer_target(game: RECT, screen: RECT, area: Rect) -> Option<POINT> {
+    let (left, right) = (game.left.max(screen.left), game.right.min(screen.right) - 1);
+    let (top, bottom) = (game.top.max(screen.top), game.bottom.min(screen.bottom) - 1);
+    [(left, bottom), (left, top), (right, bottom), (right, top)]
+        .map(|(x, y)| POINT { x, y })
         .into_iter()
-        .find(|p| p.x >= monitor.left && !covers(*p, area))
+        .find(|&p| path(p, p).intersect(&area).is_none())
+}
+
+/// 포인터가 기록 읽기에 닿은 정도
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Contact {
+    Clear,
+    /// 게임이 그린 커서가 표나 목록을 가림
+    Table,
+    /// 스치기만 해도 곡이 바뀜
+    List,
+}
+
+/// 두 번 보는 사이에 지나간 길은 알 수 없어서 둘을 감싼 사각형으로 봄
+fn contact(from: POINT, to: POINT, area: Rect, list: Rect) -> Contact {
+    let path = path(from, to);
+    if path.intersect(&list).is_some() {
+        Contact::List
+    } else if path.intersect(&area).is_some() {
+        Contact::Table
+    } else {
+        Contact::Clear
+    }
 }
 
 pub struct MusicPointer {
-    game: RECT,
     area: Rect,
+    list: Rect,
     corner: Option<POINT>,
+    last: Cell<Option<POINT>>,
 }
 
 impl MusicPointer {
-    pub fn new(area: Rect) -> Option<Self> {
+    pub fn new(area: Rect, list: Rect) -> Option<Self> {
         let game = game_rect()?;
-        let monitor = monitor_info(monitor_for_rect(&game)).rcMonitor;
-        Some(Self { game, area, corner: pointer_target(game, monitor, area) })
+        // 작업 표시줄은 포인터가 닿기만 해도 열리는 것들이 있어서 피함
+        let screen = monitor_work_area(monitor_for_rect(&game));
+        Some(Self { area, list, corner: pointer_target(game, screen, area), last: Cell::new(None) })
     }
 
-    fn inside(&self, p: POINT) -> bool {
-        let r = self.game;
-        self.corner != Some(p) && p.x >= r.left && p.x < r.right && p.y >= r.top && p.y < r.bottom
-    }
-
-    pub fn in_game(&self, hwnd: HWND) -> Result<bool> {
-        let mut p = POINT::default();
-        unsafe { GetCursorPos(&mut p)? };
-        // 다른 창 (작은 판·알림) 위의 이동은 허용, 표와 목록은 다른 창에 가려져도 게임이 반응할 수 있음
-        Ok(self.inside(p) && (covers(p, self.area) || unsafe { WindowFromPoint(p) } == hwnd))
+    /// 지난번에 본 뒤로 닿은 곳
+    /// 다른 창에 가려진 자리도 같이 봄, 그 밑의 게임이 반응할 수 있음
+    pub fn contact(&self) -> Result<Contact> {
+        let mut now = POINT::default();
+        unsafe { GetCursorPos(&mut now)? };
+        let from = self.last.replace(Some(now)).unwrap_or(now);
+        Ok(contact(from, now, self.area, self.list))
     }
 
     pub fn park(&self) -> bool {
-        self.corner.is_some_and(|to| unsafe { SetCursorPos(to.x, to.y) }.is_ok())
+        self.corner.is_some_and(|to| {
+            self.last.set(Some(to));
+            unsafe { SetCursorPos(to.x, to.y) }.is_ok()
+        })
     }
 }
 

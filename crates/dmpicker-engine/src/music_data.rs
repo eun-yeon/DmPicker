@@ -55,11 +55,23 @@ pub fn area_rect(frame: Rect) -> Rect {
     Rect::new(frame.x + left, frame.y + (340.0 * s).round() as i32, (1690.0 * s).round() as i32, (910.0 * s).round() as i32)
 }
 
-/// 표 왼쪽부터 오른쪽 곡 목록까지
-pub fn read_rect(frame: Rect) -> Rect {
+/// 포인터가 들어오면 게임이 그린 커서가 표나 목록을 가리는 자리
+/// 커서 그림은 1440p에서 포인터 오른쪽 아래로 80×114px이고 화면 크기에 비례함
+pub fn pointer_rect(frame: Rect) -> Rect {
+    right_of(frame, FIRST_COLUMN - 90, 130)
+}
+
+/// 마우스를 올리기만 해도 곡이 바뀌는 오른쪽 목록
+/// 1440p에서 잰 범위는 (1195, 90)부터 (1655, 880)까지, 사방으로 조금 넉넉하게 잡음
+pub fn list_rect(frame: Rect) -> Rect {
+    right_of(frame, 1165, 0)
+}
+
+/// 기록 영역에서 `left`부터 오른쪽 끝까지, 위로 `up`만큼 더
+fn right_of(frame: Rect, left: i32, up: i32) -> Rect {
     let area = area_rect(frame);
-    let offset = (FIRST_COLUMN as f32 * frame.h as f32 / REF_H).round() as i32;
-    Rect::new(area.x + offset, area.y, area.w - offset, area.h)
+    let [left, up] = [left, up].map(|v| (v as f32 * frame.h as f32 / REF_H).round() as i32);
+    Rect::new(area.x + left, area.y - up, area.w - left, area.h + up)
 }
 
 pub fn area(frame: &Rgb) -> Option<RgbView<'_>> {
