@@ -682,7 +682,7 @@ pub(crate) fn press_link(a: &mut App, button: link::Button) -> Option<After> {
     match button {
         link::Button::Paste => match sys::clipboard_text(a.popup.hwnd).as_deref().and_then(link::token) {
             Some(token) => set_token(a, token),
-            None => a.popup.link_rejected = Some(button),
+            None => a.popup.link_rejected = Some((button, std::time::Instant::now())),
         },
         link::Button::DropToken => set_token(a, ""),
         link::Button::DropFile => set_account(a, None),
@@ -703,31 +703,31 @@ fn set_token(a: &mut App, token: &str) {
         save_records(a);
     }
     request_records(a);
-    // 해제하면 올 응답이 없어서 성과 등록 목록도 여기서 바로 맞춤
-    music::records_arrived(a);
 }
 
 fn set_account(a: &mut App, path: Option<PathBuf>) {
-    set_account_path(&mut a.popup, &mut a.side.model, path, &a.store);
+    set_account_path(&mut a.popup, &mut a.side.model, path);
     save_settings(a);
 }
 
-/// 성과 등록 창을 열 때, 닫아 둔 사이 계정 파일이 바뀌거나 사라졌을 수 있음
-fn recheck_account(a: &mut App) {
+/// 창을 열거나 작업을 시작하기 전에 같은 경로의 파일도 다시 확인
+fn recheck_account(a: &mut App) -> bool {
     a.popup.link_rejected = None;
     let path = a.popup.account_path.clone();
-    if set_account_path(&mut a.popup, &mut a.side.model, path, &a.store) {
+    let changed = set_account_path(&mut a.popup, &mut a.side.model, path);
+    if changed {
         save_settings(a);
     }
+    changed
 }
 
 /// 계정이 바뀌었으면 참
-fn set_account_path(popup: &mut Popup, model: &mut side::Model, path: Option<PathBuf>, store: &std::path::Path) -> bool {
+fn set_account_path(popup: &mut Popup, model: &mut side::Model, path: Option<PathBuf>) -> bool {
     // 전에 누구 것이었는지 모르면 다른 파일은 다른 계정으로 침
-    let moved = popup.account_path != path && popup.uploaded.user_no().is_none();
+    let moved = popup.account_path != path && popup.account_no.is_none();
     popup.account_path = path;
     // 같은 자리 파일도 다른 회원 것으로 바뀌었으면 읽은 목록을 넘기지 않음, 같은 회원이면 자리가 달라도 그대로
-    let changed = music::read_member(popup, store) || moved;
+    let changed = music::read_member(popup) || moved;
     if changed {
         *model = side::Model::default();
         popup.music_uploaded_at = 0;
@@ -745,7 +745,7 @@ fn account_chosen(a: &mut App, path: Option<PathBuf>) {
         if upload::read_account(&path).is_ok() {
             set_account(a, Some(path));
         } else {
-            a.popup.link_rejected = Some(link::Button::File);
+            a.popup.link_rejected = Some((link::Button::File, std::time::Instant::now()));
         }
     }
     a.side.account_chosen(&a.popup, first);
@@ -879,6 +879,13 @@ fn on_message(a: &mut App, hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> (Opt
         a.side.settle();
         update_tick(a);
         a.toast.tick();
+        if a.popup.expire_rejected(std::time::Instant::now()) {
+            if a.side.model.visible() {
+                a.side.render(&a.popup);
+            } else if a.popup.visible {
+                let _ = a.popup.render();
+            }
+        }
         return (Some(LRESULT(0)), None);
     }
     if msg == WM_APP_INACTIVE {
@@ -902,6 +909,9 @@ fn on_message(a: &mut App, hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> (Opt
                     a.open_kind = None;
                     a.side.enough = enough;
                     recheck_account(a);
+                    if a.popup.records.needs_member() {
+                        request_records(a);
+                    }
                     a.side.card(&a.popup);
                     return (Some(LRESULT(0)), None);
                 }
@@ -1076,7 +1086,7 @@ fn main() -> Result<()> {
                         a.toast.frame();
                     }
                     if a.side.animating() {
-                        a.side.frame(&a.popup, a.music.edit_cache(music::base(&a.popup)), a.toast.since());
+                        a.side.frame(&a.popup, a.music.edit_cache(&a.popup.records), a.toast.since());
                     }
                     frame_wait(popup, frame_start.elapsed())
                 }).unwrap_or_default();

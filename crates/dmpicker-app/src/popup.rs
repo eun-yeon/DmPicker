@@ -1706,16 +1706,15 @@ pub struct Popup {
     pub record_filter: record_filter::Options,
     pub records: varchive::Cache,
     pub account_path: Option<std::path::PathBuf>,
-    /// 계정 파일의 회원번호로 이 앱이 올린 기록, 계정 파일을 못 읽으면 회원번호 없음 (`music::base`)
-    pub uploaded: varchive::Cache,
+    pub account_no: Option<u64>,
     pub music_count: usize,
     /// 성과를 마지막으로 등록한 때 (유닉스 초), 한 번도 없으면 0
     pub music_uploaded_at: u64,
     pub music_tabs: usize,
     filter_sheet: record_filter::FilterInput,
     filter_dirty: bool,
-    /// 붙여넣은 글이 조회 토큰이 아니거나 고른 파일이 계정 파일이 아니었음, 시트를 닫거나 다른 버튼을 누를 때까지 알림
-    pub link_rejected: Option<link::Button>,
+    /// 붙여넣은 글이 조회 토큰이 아니거나 고른 파일이 계정 파일이 아니었음, 시트를 닫거나 다른 버튼을 누르거나 잠시 지나면 원래 설명으로
+    pub link_rejected: Option<(link::Button, Instant)>,
     /// 지난 프레임의 조회 토큰 연결 여부, 바뀌면 필터 시트의 버튼이 달라져서 겹쳐 바꿈
     filter_connected: bool,
     /// 결과가 BPM 조건 검색이라 아랫줄에 DLC 표시와 상관없이 BPM
@@ -2040,7 +2039,7 @@ impl Popup {
             record_filter: record_filter::Options::default(),
             records: varchive::Cache::default(),
             account_path: None,
-            uploaded: varchive::Cache::default(),
+            account_no: None,
             music_count: 0,
             music_uploaded_at: 0,
             music_tabs: 0,
@@ -4006,6 +4005,15 @@ impl Popup {
 
     fn space_presses_setting(&self) -> bool {
         self.view == View::Settings && self.kb_focus.is_some()
+    }
+
+    /// 잘못 붙여넣었다는 설명을 읽을 만큼 보였으면 지움, 지웠으면 참
+    pub fn expire_rejected(&mut self, now: Instant) -> bool {
+        let expired = self.link_rejected.is_some_and(|(_, at)| now.saturating_duration_since(at) >= link::REJECTED);
+        if expired {
+            self.link_rejected = None;
+        }
+        expired
     }
 
     /// 필터 시트에서 Space는 포커스가 있는 컨트롤을 누름
@@ -7722,11 +7730,16 @@ fn set_plate(flood: &ID2D1Effect, glass: f32) -> Result<()> {
 
 /// 누를 수 없는 패널 버튼: 세그먼트 트랙만큼 옅은 채움에 고를 수 없는 줄 글자색, 호버 없음
 pub(crate) fn draw_button_off(g: &Gfx, font: &IDWriteTextFormat, r: D2D_RECT_F, label: &str, s: f32) -> Result<()> {
+    draw_button_off_fill(g, r, s)?;
     unsafe {
-        g.dc.FillRoundedRectangle(&rounded(r, (lay::BUTTON_R * s).round()), &g.brush(white(FILL_TRACK))?);
         let l = g.layout_centered(label, font, r.right - r.left, r.bottom - r.top)?;
         g.dc.DrawTextLayout(gfx::pt(r.left, r.top), &l, &g.brush(DISABLED)?, D2D1_DRAW_TEXT_OPTIONS_NONE);
     }
+    Ok(())
+}
+
+pub(crate) fn draw_button_off_fill(g: &Gfx, r: D2D_RECT_F, s: f32) -> Result<()> {
+    unsafe { g.dc.FillRoundedRectangle(&rounded(r, (lay::BUTTON_R * s).round()), &g.brush(white(FILL_TRACK))?) };
     Ok(())
 }
 
@@ -7738,7 +7751,7 @@ pub(crate) fn draw_refresh_button(g: &Gfx, r: D2D_RECT_F, lit: Option<bool>, s: 
             TEXT
         }
         None => {
-            unsafe { g.dc.FillRoundedRectangle(&rounded(r, (lay::BUTTON_R * s).round()), &g.brush(white(FILL_TRACK))?) };
+            draw_button_off_fill(g, r, s)?;
             DISABLED
         }
     };

@@ -48,8 +48,6 @@ pub struct Entry {
     pub rate: u16,
     pub max_combo: bool,
     pub previous: Option<Record>,
-    /// V-Archive에 없던 칸, 조회 토큰으로 받은 기록과 견준 게 아니면 알 수 없어서 거짓
-    pub first: bool,
 }
 
 impl Entry {
@@ -81,7 +79,7 @@ pub(super) fn owner(cache: &Cache) -> Result<u64, Problem> {
             return Err(Problem::MissingMode(mode));
         }
     }
-    cache.user_no().ok_or(Problem::Refresh)
+    cache.verified_member().ok_or(Problem::Refresh)
 }
 
 
@@ -100,7 +98,7 @@ pub(crate) fn compare_tables<'a>(scan: impl IntoIterator<Item = (&'a SongId, &'a
                         let previous = cache.record(song, mode, diff);
                         // 레이트가 낮으면 MAX COMBO가 새로 생겨도 갱신 안 됨
                         if previous.is_none_or(|r| (rate, max_combo) > (r.rate(), r.max_combo)) {
-                            plan.entries.push(Entry { chart, rate, max_combo, previous: previous.cloned(), first: previous.is_none() && cache.connected() });
+                            plan.entries.push(Entry { chart, rate, max_combo, previous: previous.cloned() });
                         }
                     }
                 }
@@ -120,7 +118,10 @@ impl Plan {
     }
 
     pub fn check_account(&self, account: &Account, cache: &Cache) -> Result<(), Problem> {
-        if owner(cache)? != self.user_no || account.user_no != self.user_no {
+        if !cache.refreshed() {
+            return Err(Problem::Refresh);
+        }
+        if !cache.matches_account(Some(account.user_no)) || account.user_no != self.user_no {
             return Err(Problem::AccountMismatch);
         }
         Ok(())

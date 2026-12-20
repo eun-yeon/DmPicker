@@ -108,7 +108,6 @@ pub fn now() -> u64 {
 
 #[derive(Clone)]
 pub struct Cache {
-    /// 조회 토큰, 비었으면 서버에서 받는 사본이 아님
     pub token: String,
     pub nickname: String,
     user_no: Option<u64>,
@@ -145,17 +144,6 @@ impl Cache {
         cache
     }
 
-    /// 조회 토큰 없이 등록할 때 견줄 사본, 이 앱이 올린 기록만 들어 있음
-    /// 없으면 읽은 기록을 매번 전부 다시 보냄, 마지막으로 올린 회원 것만 남아서 다른 회원이면 빈 사본
-    pub(crate) fn uploaded(path: &Path, user_no: u64) -> Self {
-        let mut cache = Self::saved(path).filter(|c| c.token.is_empty() && c.user_no == Some(user_no)).unwrap_or_default();
-        cache.user_no = Some(user_no);
-        for mode in &mut cache.modes {
-            mode.get_or_insert_with(|| Snapshot { received_at: 0, records: BTreeMap::new() });
-        }
-        cache
-    }
-
     pub(crate) fn saved(path: &Path) -> Option<Self> {
         Self::from_bytes(&std::fs::read(path).ok()?)
     }
@@ -168,7 +156,13 @@ impl Cache {
             return None;
         }
         let text = |key: &str| value[key].as_str().map(str::to_owned);
-        let mut cache = Self { token: text("tokenHash")?, nickname: text("nickname")?, user_no: value["userNo"].as_u64(), ..Self::default() };
+        let mut cache = Self {
+            token: text("tokenHash")?,
+            nickname: text("nickname")?,
+            user_no: value["userNo"].as_u64(),
+            denied: value["denied"].as_bool().unwrap_or_default(),
+            ..Self::default()
+        };
         let modes = value["modes"].as_object()?;
         for mode in Mode::ALL {
             if let Some(v) = modes.get(mode.label()) {
@@ -194,7 +188,7 @@ impl Cache {
                 modes.insert(mode.label().to_owned(), mode_json);
             }
         }
-        let mut all = json!({ "version": 2, "tokenHash": mark(&self.token), "nickname": self.nickname, "userNo": self.user_no });
+        let mut all = json!({ "version": 2, "tokenHash": mark(&self.token), "nickname": self.nickname, "userNo": self.user_no, "denied": self.denied });
         all["modes"] = modes.into();
         all
     }
@@ -219,31 +213,30 @@ impl Cache {
         if !self.connected() {
             return "마이페이지에서 복사 후 등록".into();
         }
-        if self.loading && (self.denied || self.nickname.is_empty()) {
+        if self.loading && (self.denied || self.user_no.is_none()) {
             return "확인하는 중".into();
         }
         if self.denied {
             return "사용할 수 없는 토큰".into();
         }
-        if self.nickname.is_empty() {
+        if self.user_no.is_none() {
             return "기록을 불러올 수 없음".into();
         }
-        // 막지는 않음, 필터는 이 토큰으로 되고 등록은 계정 파일의 회원으로 감
         let other = account.zip(self.user_no).is_some_and(|(a, b)| a != b);
         if other { "계정 파일과 조회 토큰 불일치".into() } else { self.nickname.clone() }
     }
 
-    /// 회원번호 `user_no`로 올릴 기록을 이 사본과 견줄 수 있음, 아직 안 받아서 누구 것인지 모르면 받아 봐야 앎
-    pub(crate) fn covers(&self, user_no: Option<u64>) -> bool {
-        self.connected() && !self.denied && (self.user_no.is_none() || self.user_no == user_no)
+    pub(crate) fn matches_account(&self, account: Option<u64>) -> bool {
+        account.is_some() && self.verified_member() == account
     }
 
-    pub(crate) fn user_no(&self) -> Option<u64> {
-        self.user_no
+    /// 회원을 모른 채 조회가 끊겼으면 다음에 열 때 다시 확인
+    pub(crate) fn needs_member(&self) -> bool {
+        self.connected() && !self.denied && self.user_no.is_none() && !self.loading
     }
 
-    pub(crate) fn member_changed(&self, previous: Option<u64>) -> bool {
-        previous.zip(self.user_no).is_some_and(|(old, new)| old != new)
+    fn verified_member(&self) -> Option<u64> {
+        self.user_no.filter(|_| self.connected() && !self.denied)
     }
 
     pub(crate) fn complete(&self) -> bool {
@@ -275,7 +268,8 @@ impl Cache {
             return false;
         }
         self.loading = false;
-        self.denied = reply.denied;
+        // 거절 뒤 통신만 끊겼을 때 옛 회원번호로 다시 연결되면 안 됨
+        self.denied = reply.denied || self.denied && reply.member.is_none();
         if let Some(member) = reply.member {
             // 다른 회원 기록을 옛 사본에 섞지 않음
             if self.user_no != Some(member.no) {

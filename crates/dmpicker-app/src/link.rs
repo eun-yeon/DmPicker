@@ -22,6 +22,8 @@ pub enum Button {
 
 /// 조회 토큰은 모두 이 글로 시작함
 pub const TOKEN_HEAD: &str = "varc_";
+/// 잘못 붙여넣었다는 설명이 보이는 시간
+pub const REJECTED: std::time::Duration = std::time::Duration::from_secs(3);
 pub const NO_TOKEN: &str = "복사한 조회 토큰이 없어요";
 const LABELS: [&str; 2] = ["조회 토큰", "계정 파일"];
 /// 줄마다 (연결 해제, 연결) 버튼
@@ -39,14 +41,15 @@ pub struct Look {
 
 impl Look {
     pub fn new(popup: &Popup) -> Self {
-        let token = match popup.link_rejected {
+        let rejected = popup.link_rejected.map(|(button, _)| button);
+        let token = match rejected {
             Some(Button::Paste) => NO_TOKEN.into(),
-            _ => popup.records.link_note(popup.uploaded.user_no()),
+            _ => popup.records.link_note(popup.account_no),
         };
         let file = match &popup.account_path {
-            _ if popup.link_rejected == Some(Button::File) => "account.txt 파일이 아니에요".into(),
+            _ if rejected == Some(Button::File) => "account.txt 파일이 아니에요".into(),
             None => "account.txt 등록".into(),
-            Some(_) if popup.uploaded.user_no().is_none() => "파일을 읽을 수 없음".into(),
+            Some(_) if popup.account_no.is_none() => "파일을 읽을 수 없음".into(),
             Some(path) => {
                 let name = path.file_name().unwrap_or_default().to_string_lossy();
                 match sys::local_label(popup.music_uploaded_at).filter(|_| popup.music_uploaded_at > 0) {

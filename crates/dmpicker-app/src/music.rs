@@ -1,6 +1,5 @@
 //! 성과 등록 작업과 창 메시지
 
-use std::path::Path;
 use std::sync::mpsc::{self, Receiver, Sender};
 
 use dmpicker_engine::music_data::Table;
@@ -12,15 +11,13 @@ use windows::Win32::UI::WindowsAndMessaging::*;
 use crate::driver::{music_data, Stop};
 use crate::popup::Popup;
 use crate::link;
-use crate::side::{Card, Command, Model, Phase};
+use crate::side::{Card, Command, Phase};
 use crate::toast::{self, Badge};
-use crate::upload::{self, Chart, Progress, Report};
+use crate::upload::{self, Progress, Report};
 use crate::varchive::Cache;
 use crate::{hand_over, request_records, save_settings, spawn_job, sys, After, App};
 
 pub const READY: u32 = WM_APP + 11;
-/// 이 앱이 올린 기록을 남기는 파일
-const UPLOADED: &str = "varchive-uploaded.json";
 
 enum Event {
     Position(music_data::Position),
@@ -45,44 +42,11 @@ impl Default for Jobs {
     }
 }
 
-/// 올릴 기록과 견줄 사본: 조회 토큰으로 받은 기록이 계정 파일과 같은 회원 것이면 그 기록, 아니면 이 앱이 올린 기록
-/// 등록은 계정 파일만 있으면 됨, 조회 토큰이 없거나 다른 회원 것이어도 막지 않음
-pub(crate) fn base(popup: &Popup) -> &Cache {
-    if popup.records.covers(popup.uploaded.user_no()) { &popup.records } else { &popup.uploaded }
-}
-
-/// 계정 파일을 다시 읽어 누구 계정인지 맞춤, 못 읽으면 연결 안 된 것으로 침
-/// 알던 회원이 바뀌었거나 못 읽게 됐으면 참
-pub(crate) fn read_member(popup: &mut Popup, store: &Path) -> bool {
-    let (before, user_no) = (popup.uploaded.user_no(), popup.account_path.as_deref().and_then(|file| upload::read_account(file).ok()).map(|account| account.user_no));
-    if before != user_no {
-        popup.uploaded = user_no.map_or_else(Cache::default, |no| Cache::uploaded(&store.join(UPLOADED), no));
-    }
-    before.is_some() && before != user_no
-}
-
-/// 조회 토큰으로 견주며 올린 줄도 이 앱이 올린 기록에 남김, 안 남기면 토큰을 뺐을 때 올린 줄이 다시 올릴 줄로 나옴
-pub(crate) fn keep_sent(popup: &mut Popup, model: &Model, cache: &Cache, path: &Path) {
-    // 올리는 사이 계정 파일이 바뀌었을 수 있음
-    if popup.uploaded.user_no() != cache.user_no() {
-        return;
-    }
-    for entry in model.registered() {
-        let Chart { song, mode, diff } = entry.chart;
-        // 예전 MAX COMBO를 남긴 값은 등록하며 고친 사본에 있음
-        if let (Some(saved), Some(record)) = (&mut popup.uploaded.modes[mode.index()], cache.record(song, mode, diff)) {
-            saved.records.insert((song, diff), record.clone());
-        }
-    }
-    // 저장에 실패해도 다음에 같은 기록을 한 번 더 보낼 뿐이라 안 알림
-    let _ = popup.uploaded.save(path);
-}
-
-/// 견줄 사본이 조회 토큰으로 받는 것일 때만 새로 받음
-fn refresh_base(a: &mut App) {
-    if base(&a.popup).connected() {
-        request_records(a);
-    }
+/// 계정 파일을 다시 읽어 알던 회원이 바뀌었거나 파일을 못 읽게 됐으면 참
+pub(crate) fn read_member(popup: &mut Popup) -> bool {
+    let before = popup.account_no;
+    popup.account_no = popup.account_path.as_deref().and_then(|file| upload::read_account(file).ok()).map(|account| account.user_no);
+    before.is_some() && before != popup.account_no
 }
 
 fn sender(a: &App) -> impl Fn(Event) + Send + 'static {
@@ -136,14 +100,14 @@ fn run_reader(a: &mut App) {
 
 fn register(a: &mut App) {
     let Some(file) = a.popup.account_path.clone() else { return };
-    let mut cache = Box::new(base(&a.popup).clone());
+    let mut cache = Box::new(a.popup.records.clone());
     let Ok(plan) = a.side.model.begin_upload(&cache) else {
         a.side.model.records_arrived(&cache);
         a.side.render(&a.popup);
         return;
     };
     a.side.render(&a.popup);
-    let path = a.store.join(if cache.connected() { "varchive.json" } else { UPLOADED });
+    let path = a.store.join("varchive.json");
     let songs = a.popup.songs().to_vec();
     let send = sender(a);
     spawn_job(a, move |cancel, _| {
@@ -202,8 +166,8 @@ fn upload_done(a: &mut App, result: Result<Report, String>) {
         a.toast.show(error, Badge::Failed, Some(3.0));
     }
     if refresh {
-        refresh_base(a);
-        a.side.model.records_arrived(base(&a.popup));
+        request_records(a);
+        a.side.model.records_arrived(&a.popup.records);
     }
     if hidden {
         close(a);
@@ -232,12 +196,12 @@ pub fn receive(a: &mut App) {
     while let Ok(event) = a.music.rx.try_recv() {
         match event {
             Event::Position(p) => {
-                a.side.model.positioned(p, base(&a.popup));
+                a.side.model.positioned(p, &a.popup.records);
                 a.side.render(&a.popup);
                 reading = true;
             }
             Event::Song(id, table) => {
-                a.side.model.queue_read(id, table, base(&a.popup));
+                a.side.model.queue_read(id, table, &a.popup.records);
                 reading = true;
             }
             Event::Read(scan, result) => {
@@ -250,15 +214,7 @@ pub fn receive(a: &mut App) {
                 a.side.render(&a.popup);
             }
             Event::Uploaded(cache, result) => {
-                if cache.connected() {
-                    // 하나도 못 올렸는데 저장하면 파일에 있던 다른 회원 것만 지워짐
-                    if result.as_ref().is_ok_and(Report::accepted) {
-                        keep_sent(&mut a.popup, &a.side.model, &cache, &a.store.join(UPLOADED));
-                    }
-                    a.popup.records.apply_upload(*cache);
-                } else {
-                    a.popup.uploaded.apply_upload(*cache);
-                }
+                a.popup.records.apply_upload(*cache);
                 upload_done(a, result);
             }
         }
@@ -270,12 +226,26 @@ pub fn receive(a: &mut App) {
 }
 
 pub fn records_arrived(a: &mut App) {
-    // 창 비활성화 메시지보다 조회 결과가 먼저 도착해도 포커스를 뺏지 않음
-    if a.side.model.phase == Phase::Card(Card::Loading) && unsafe { GetForegroundWindow() } != a.side.hwnd {
-        close(a);
+    // 대화상자가 닫히면 고른 파일과 그동안 받은 사본을 같이 확인
+    if a.choosing_file || !a.side.model.visible() {
         return;
     }
-    if a.side.model.records_arrived(base(&a.popup)) {
+    if let Phase::Card(card) = a.side.model.phase {
+        if card != Card::Loading {
+            a.side.account_changed(&a.popup);
+            return;
+        }
+        // 창 비활성화보다 응답이 먼저 와도 게임에 키가 나가면 안 됨
+        if unsafe { GetForegroundWindow() } != a.side.hwnd {
+            close(a);
+            return;
+        }
+        if crate::recheck_account(a) {
+            a.side.account_changed(&a.popup);
+            return;
+        }
+    }
+    if a.side.model.records_arrived(&a.popup.records) {
         run_reader(a);
     } else if a.side.model.visible() {
         a.side.render(&a.popup);
@@ -289,12 +259,12 @@ impl Jobs {
 }
 
 pub fn close(a: &mut App) {
-    let _ = a.side.model.save_edit(a.music.edit_cache(base(&a.popup)));
+    let _ = a.side.model.save_edit(a.music.edit_cache(&a.popup.records));
     a.side.close();
 }
 
 fn command(a: &mut App, cmd: Command) -> Option<After> {
-    let cache = a.music.edit_cache(base(&a.popup));
+    let cache = a.music.edit_cache(&a.popup.records);
     let model = &mut a.side.model;
     match cmd {
         Command::Hover(index) => {
@@ -324,7 +294,7 @@ fn command(a: &mut App, cmd: Command) -> Option<After> {
             }
         }
         Command::Settings | Command::Connect => {
-            // 계정 파일 없이는 시트 뒤에 보여 줄 게 없어서 톱니는 눌리기만 함
+            // 연결이 덜 끝난 첫 화면에는 돌아갈 카드가 없음
             if model.phase != Phase::Card(Card::Account) && model.save_edit(cache) {
                 model.hover = None;
                 a.popup.link_rejected = None;
@@ -366,12 +336,16 @@ fn command(a: &mut App, cmd: Command) -> Option<After> {
                 a.side.render(&a.popup);
                 return None;
             }
+            if crate::recheck_account(a) || !a.popup.records.matches_account(a.popup.account_no) {
+                a.side.account_changed(&a.popup);
+                return None;
+            }
             match cmd {
                 Command::Start | Command::Resume | Command::Rescan | Command::Refresh => {
                     if cmd != Command::Refresh {
                         a.side.model.start();
                     }
-                    refresh_base(a);
+                    request_records(a);
                     records_arrived(a);
                 }
                 Command::Upload => register(a),

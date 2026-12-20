@@ -29,8 +29,7 @@ use crate::gfx::{
 };
 use crate::icons::Icon;
 use crate::link;
-use crate::live_text::{Align, LiveText, Pen, Shine, SWAP, SWAP_LIT};
-use crate::music;
+use crate::live_text::{self, Align, LiveText, Pen, Shine, SWAP, SWAP_LIT};
 use crate::music_data::{CellInk, Position, Scan};
 use crate::popup::{self, lay, Badges, CardLive, Fonts, Found, Paint, Popup, RowFold};
 use crate::record_filter;
@@ -73,6 +72,7 @@ pub enum Records {
     Waiting,
     Ready,
     Failed,
+    Link(String),
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -178,8 +178,7 @@ impl Row {
             _ => {}
         }
         match &entry.previous {
-            None if entry.first => "첫 기록".into(),
-            None => String::new(),
+            None => "첫 기록".into(),
             Some(old) if old.rate() == entry.rate => "MAX COMBO".into(),
             Some(old) => format!("+{:.2}", (entry.rate - old.rate()) as f64 / 100.0),
         }
@@ -300,10 +299,8 @@ pub struct Model {
     /// 대조에서 빠진 줄이 돌아와도 직접 뺐거나 서버가 거절한 기록은 다시 고르기 전까지 안 보냄
     left_out: BTreeMap<Chart, Row>,
     feed: Feed,
-    /// 목록을 대조한 기록 사본의 회원번호
+    /// 조회 토큰이 바뀌어도 읽은 목록은 계정 파일의 회원에게 남음
     owner: Option<u64>,
-    /// 조회 토큰으로 받은 기록 없이 이 앱이 올린 기록과만 견줌, 서버에 이미 있는 기록인지는 모름
-    pub blind: bool,
 }
 
 impl Model {
@@ -317,6 +314,10 @@ impl Model {
 
     pub fn can_rescan(&self) -> bool {
         self.phase == Phase::Confirm
+    }
+
+    fn can_select(&self) -> bool {
+        self.phase == Phase::Confirm && matches!(self.records, Records::Ready | Records::Link(_))
     }
 
     pub fn can_edit(&self) -> bool {
@@ -349,9 +350,7 @@ impl Model {
         matches!(self.phase, Phase::Confirm | Phase::Done { .. })
     }
 
-    /// 연결 시트를 열 수 있음: 확인 창과 버튼을 기다리는 카드
-    /// 기록을 불러오는 카드는 받는 대로 읽기가 시작돼서, 읽는 중·등록 중은 손을 쉬는 동안이라 안 열림
-    /// 못 불러왔으면 열림, 토큰을 빼고 계정 파일만으로 읽을 수 있어야 함
+    /// 받는 중엔 응답이 오는 대로 읽기가 시작돼서 연결을 바꿀 수 없음
     pub fn can_open_settings(&self) -> bool {
         match self.phase {
             Phase::Card(Card::Loading) => self.records == Records::Failed,
@@ -404,7 +403,7 @@ impl Model {
 
     /// 값을 고치던 중에 누르면 저장으로 줄이 바뀐 뒤라도 버튼에 보이던 쪽으로만
     pub(crate) fn toggle_all(&mut self, select: bool) {
-        if !self.can_edit() {
+        if !self.can_select() {
             return;
         }
         for i in 0..self.rows.len() {
@@ -469,29 +468,30 @@ impl Model {
             Phase::Confirm if self.records == Records::Failed => {
                 Header::new("기록을 불러올 수 없음", "", Some(Refresh))
             }
-            Phase::Confirm => match &self.stopped {
-                Some(reason) => Header::new("등록 중단", reason, register),
-                None => {
-                    // 못 알아본 곡이 있으면 쓰는 법 안내 대신 그 사실을 알림, 곡 데이터를 받은 뒤 다시 읽으면 들어옴
-                    let unknown = self.scan.unknown_count();
-                    let note = if self.tab == 0 && self.search.found.is_none() && self.view == 0 {
-                        if let Some((_, skipped)) = self.outcome {
-                            self.outcome_note(skipped)
-                        } else if unknown > 0 {
-                            format!("{unknown}곡은 곡 데이터가 없어 뺐어요")
-                        } else if self.blind {
-                            ASK_TOKEN.to_owned()
-                        } else {
-                            "우클릭한 기록은 올리지 않아요".to_owned()
-                        }
-                    } else {
-                        let count = self.rows.iter().filter(|r| self.in_tab(r) && self.candidate(r)).count();
-                        format!("{count}개 · 올릴 기록 {total}개")
-                    };
-                    let title = self.outcome.map_or_else(|| format!("{n}곡 읽기 완료"), |(uploaded, _)| format!("기록 {uploaded}개 등록 완료"));
-                    Header::new(title, note, register)
+            Phase::Confirm => {
+                let link = if let Records::Link(note) = &self.records { Some(note) } else { None };
+                if let Some(reason) = &self.stopped {
+                    return Header::new("등록 중단", link.unwrap_or(reason), register);
                 }
-            },
+                // 못 알아본 곡이 있으면 쓰는 법 안내 대신 그 사실을 알림, 곡 데이터를 받은 뒤 다시 읽으면 들어옴
+                let unknown = self.scan.unknown_count();
+                let note = if let Some(note) = link {
+                    note.clone()
+                } else if self.tab == 0 && self.search.found.is_none() && self.view == 0 {
+                    if let Some((_, skipped)) = self.outcome {
+                        self.outcome_note(skipped)
+                    } else if unknown > 0 {
+                        format!("{unknown}곡은 곡 데이터가 없어 뺐어요")
+                    } else {
+                        "우클릭한 기록은 올리지 않아요".to_owned()
+                    }
+                } else {
+                    let count = self.rows.iter().filter(|r| self.in_tab(r) && self.candidate(r)).count();
+                    format!("{count}개 · 올릴 기록 {total}개")
+                };
+                let title = self.outcome.map_or_else(|| format!("{n}곡 읽기 완료"), |(uploaded, _)| format!("기록 {uploaded}개 등록 완료"));
+                Header::new(title, note, register)
+            }
             Phase::Uploading { done, total } => Header::new(format!("기록 등록 중 {done} / {total}"), format!("멈추려면 {hotkey}"), None),
             Phase::Done { uploaded, skipped } => Header::new(format!("기록 {uploaded}개 등록 완료"), self.outcome_note(*skipped), None),
             Phase::Hidden => Header::new("", "", None),
@@ -511,20 +511,14 @@ impl Model {
         }
     }
 
-    pub(crate) fn registered(&self) -> impl Iterator<Item = &Entry> {
-        self.rows.iter().filter_map(|r| match r {
-            Row::Score { entry, state: RowState::Registered } => Some(entry),
-            _ => None,
-        })
-    }
-
     /// 끝난 등록의 올린 수와 건너뛴 수
     pub(crate) fn outcome(&self) -> Option<(usize, usize)> {
         if let Phase::Done { uploaded, skipped } = self.phase { Some((uploaded, skipped)) } else { self.outcome }
     }
 
-    pub(crate) fn card(&mut self, connected: bool, enough: bool, cache: &Cache) {
-        self.phase = if !connected {
+    pub(crate) fn card(&mut self, account: Option<u64>, enough: bool, cache: &Cache) {
+        self.owner = account;
+        self.phase = if !self.resume_confirm && !cache.matches_account(account) {
             Phase::Card(Card::Account)
         } else if !enough {
             Phase::Card(Card::Resolution)
@@ -561,7 +555,7 @@ impl Model {
 
     pub(crate) fn start(&mut self) {
         if self.can_rescan() {
-            *self = Self::default();
+            *self = Self { owner: self.owner, ..Self::default() };
         }
         self.phase = Phase::Card(Card::Loading);
         self.records = Records::Waiting;
@@ -616,6 +610,9 @@ impl Model {
             return false;
         }
         self.order.push(song);
+        if !cache.matches_account(self.owner) {
+            return true;
+        }
         if let Ok(plan) = upload::compare_tables([(&song, &table)], cache) {
             let from = self.rows.len();
             self.append(plan);
@@ -632,22 +629,17 @@ impl Model {
     /// 옛 사본이 완전하면 읽기와 조회를 같이 시작하고 등록은 조회가 끝난 뒤에만 허용
     pub(crate) fn records_arrived(&mut self, cache: &Cache) -> bool {
         let waiting = self.phase == Phase::Card(Card::Loading);
-        // 파일 경로가 같아도 계정이 바뀌었으면 먼저 읽은 기록을 다른 회원에게 넘기면 안 됨
-        if cache.member_changed(self.owner) {
-            let phase = match self.phase {
-                Phase::Hidden => Phase::Hidden,
-                Phase::Card(card) if card != Card::Resume => Phase::Card(card),
-                _ => Phase::Card(Card::Start),
-            };
-            *self = Self { phase, ..Self::default() };
+        if !waiting && !matches!(self.phase, Phase::Reading | Phase::Confirm) {
+            return false;
         }
-        self.blind = !cache.connected();
-        if self.blind && self.view != 0 {
-            // 보기 전환 버튼이 사라져서 걸러 둔 채면 안 보이는 줄까지 올라감
+        if !cache.matches_account(self.owner) {
+            if waiting {
+                self.phase = Phase::Card(Card::Account);
+            }
+            // 보기 버튼이 연결 버튼으로 바뀌어도 나머지 줄을 볼 수 있게
             self.view = 0;
             self.hover = None;
-        }
-        if !waiting && !matches!(self.phase, Phase::Reading | Phase::Confirm) {
+            self.records = Records::Link(if cache.connected() { cache.link_note(self.owner) } else { "조회 토큰 연결 후 등록 가능".into() });
             return false;
         }
         self.records = if cache.loading {
@@ -658,8 +650,6 @@ impl Model {
             Records::Failed
         };
         if waiting && (self.records == Records::Ready || cache.loading && cache.complete()) {
-            // 갱신을 기다리지 않고 읽을 때도 첫 대조에 쓴 회원번호로 고정
-            self.owner = cache.user_no();
             self.phase = Phase::Reading;
             return true;
         }
@@ -673,6 +663,9 @@ impl Model {
     }
 
     fn compare(&self, cache: &Cache) -> Result<Plan, Problem> {
+        if !cache.matches_account(self.owner) {
+            return Err(Problem::AccountMismatch);
+        }
         // 등록도 처음 읽은 곡부터 목록 순서대로
         upload::compare_tables(self.order.iter().filter_map(|id| self.scan.songs.get_key_value(id)), cache)
     }
@@ -719,7 +712,7 @@ impl Model {
     }
 
     pub(crate) fn toggle(&mut self, index: usize) {
-        if !self.can_edit() {
+        if !self.can_select() {
             return;
         }
         let Some(on) = self.rows.get(index).map(|row| self.candidate(row)) else { return };
@@ -791,9 +784,6 @@ impl Model {
     pub(crate) fn begin_upload(&mut self, cache: &Cache) -> Result<Plan, Problem> {
         if !self.can_edit() || !cache.refreshed() {
             return Err(Problem::Refresh);
-        }
-        if self.owner != cache.user_no() {
-            return Err(Problem::AccountMismatch);
         }
         let selected: BTreeSet<_> = self.rows.iter().filter(|r| self.candidate(r)).map(Row::chart).collect();
         let mut plan = self.compare(cache)?;
@@ -928,7 +918,6 @@ const EMPTY_TEXT: &str = "아직 기록 없음";
 const VIEW_EMPTY: [&str; 3] = [EMPTY_TEXT, "첫 기록 없음", "오른 기록 없음"];
 const NO_MATCH: &str = "찾는 곡 없음";
 const SEARCH_HINT: &str = "곡 제목으로 찾기";
-const ASK_TOKEN: &str = "조회 토큰을 연결하면 새 기록만 나와요";
 /// 보기 전환 자리의 연결 버튼, 토큰이 없을 때와 있어도 못 쓸 때, 두 글의 폭이 같음
 const CONNECT: [&str; 2] = ["토큰 연결", "연결 확인"];
 const CONNECT_W: f32 = 72.0;
@@ -1581,7 +1570,7 @@ pub(crate) struct Window {
     button: HeadButton,
     texts: Texts,
     /// 머리 줄과 안내 카드의 제목·설명, 숫자는 굴리고 글은 바꾸고 읽거나 받는 동안 제목에 빛 띠
-    head_live: std::cell::RefCell<[LiveText; 2]>,
+    head_live: std::cell::RefCell<[LiveText; 3]>,
     card_live: std::cell::RefCell<[LiveText; 2]>,
     /// 그린 프레임 번호, 글줄이 바로 앞 프레임에도 보였는지 앎 (`LiveText::show`)
     frame_no: u64,
@@ -1661,7 +1650,7 @@ impl Window {
             tab_alpha: Tween::new(1.0),
             button: HeadButton::new(),
             texts: Texts::default(),
-            head_live: std::cell::RefCell::new([LiveText::new(SWAP_LIT), LiveText::new(SWAP_LIT)]),
+            head_live: std::cell::RefCell::new([LiveText::new(SWAP_LIT), LiveText::new(SWAP_LIT), LiveText::new(SWAP)]),
             card_live: std::cell::RefCell::new([LiveText::new(SWAP), LiveText::new(SWAP)]),
             frame_no: 0,
             names: Names::new(),
@@ -1698,27 +1687,25 @@ impl Window {
     }
 
     fn reset_card(&mut self, popup: &Popup) {
-        self.model.card(popup.uploaded.user_no().is_some(), self.enough, music::base(popup));
+        self.model.card(popup.account_no, self.enough, &popup.records);
     }
 
-    /// 연결 시트에서 계정 파일이나 조회 토큰을 바꾼 뒤, 시트는 열린 채
-    /// 같은 회원이면 확인하던 목록 그대로, 읽어 둔 목록을 버렸으면 카드부터
     pub(crate) fn account_changed(&mut self, popup: &Popup) {
-        if self.model.browsing() {
-            self.render(popup);
-        } else {
-            self.card(popup);
-        }
+        self.account_chosen(popup, self.model.phase == Phase::Card(Card::Account));
     }
 
-    /// 계정 파일을 고른 뒤, `first`는 파일이 없어서 시트가 첫 화면이었음
-    /// 그땐 되돌아갈 버튼을 누를 것 없이 읽기 카드로 넘어감
+    /// 첫 화면에서 연결이 끝나면 읽기 카드로, 톱니로 연 시트는 그대로
     pub(crate) fn account_chosen(&mut self, popup: &Popup, first: bool) {
-        self.account_changed(popup);
-        if first && self.model.phase != Phase::Card(Card::Account) {
-            self.toggle_settings(popup);
-            self.render(popup);
+        if self.model.browsing() {
+            self.model.records_arrived(&popup.records);
+        } else {
+            self.reset_card(popup);
         }
+        if first && self.settings && self.model.phase != Phase::Card(Card::Account) {
+            self.toggle_settings(popup);
+        }
+        // 조회 응답으로 다른 창의 포커스를 가져오면 안 됨
+        self.render(popup);
     }
 
     pub fn show(&mut self, popup: &Popup) {
@@ -1816,12 +1803,7 @@ impl Window {
     }
 
     pub fn header(&self, popup: &Popup) -> Header {
-        let mut header = self.model.header(&popup.hotkey.label());
-        // 연결해 둔 토큰으로 못 견주는데 연결하라고 하면 안 맞음, 연결 시트와 같은 까닭을 보임
-        if popup.records.connected() && header.note == ASK_TOKEN {
-            header.note = popup.records.link_note(popup.uploaded.user_no());
-        }
-        header
+        self.model.header(&popup.hotkey.label())
     }
 
     pub fn render(&mut self, popup: &Popup) {
@@ -1851,7 +1833,7 @@ impl Window {
         // 연결 시트에서 계정을 바꿔 읽은 목록이 없어져도 시트는 그대로 떠 있음
         // 창을 새로 열면 여는 움직임이 다시 돌고, 보이는 창은 크기만 바꿔도 버퍼가 비어서 한 번 깜빡임
         let linking = self.settings && self.shown && !self.closing;
-        if linking && self.kind == Kind::Panel && kind == Kind::Card {
+        if self.shown && !self.closing && self.kind == Kind::Panel && kind == Kind::Card {
             self.kind = kind;
             self.reset_contents(0.0);
         }
@@ -1860,7 +1842,9 @@ impl Window {
             self.open_look(kind, popup);
             self.settings = linking;
         }
-        self.settings |= self.model.phase == Phase::Card(Card::Account);
+        if self.model.phase == Phase::Card(Card::Account) && !self.settings {
+            self.toggle_settings(popup);
+        }
         self.sync(popup, header, opening);
         // 움직이는 중이면 다음 프레임에 같이 그림, 바로 그리면 한 화면 사이에 두 번 내보내 한 프레임을 더 기다림
         if self.moving && !opening {
@@ -2067,7 +2051,7 @@ impl Window {
         let t = &mut self.texts;
         t.title.clone_from(&header.title);
         t.note.clone_from(&header.note);
-        t.nickname.clone_from(&music::base(popup).nickname);
+        t.nickname.clone_from(&popup.records.nickname);
         let link = link::Look::new(popup);
         if self.settings && t.link.linked != link.linked {
             // 연결 뒤에는 같은 자리의 버튼이 달라짐
@@ -2379,10 +2363,10 @@ impl Window {
         rect(cx - w * sx / 2.0, cy - h * sy / 2.0, cx + w * sx / 2.0, cy + h * sy / 2.0)
     }
 
-    /// 바 오른쪽 글 버튼: 보기 전환, 조회 토큰 없이는 신규·갱신을 못 가려서 연결 버튼
+    /// 회원 확인이 필요하면 보기 전환 자리에서 바로 연결
     fn pill(&self) -> (Command, &'static str, D2D_RECT_F) {
         let slot = |w| view_slot(self.bar_now(), w, self.scale);
-        if self.model.blind {
+        if matches!(self.model.records, Records::Link(_)) {
             (Command::Connect, CONNECT[self.texts.link.linked[0] as usize], slot(CONNECT_W))
         } else {
             (Command::View, VIEWS[self.model.view], slot(lay::COND_W))
@@ -2856,7 +2840,7 @@ impl Window {
         {
             let lit = matches!(self.model.phase, Phase::Reading | Phase::Uploading { .. });
             let mut live = self.head_live.borrow_mut();
-            let [title, note] = &mut *live;
+            let [title, note, _] = &mut *live;
             title.show(&self.texts.title, lit, 0, self.frame_no);
             note.show(&self.texts.note, false, 0, self.frame_no);
             for (i, line) in [title, note].into_iter().enumerate() {
@@ -2870,14 +2854,30 @@ impl Window {
             let drawn = popup::draw_refresh_button(g, rescan, Some(lit == Some(Command::Rescan)), p.s).and_then(|()| {
                 let bulk = self.bulk_rect();
                 let label = if self.button.bulk == Some(true) { SELECT_ALL } else { EXCLUDE_ALL };
-                if self.button.bulk.is_some() && self.model.records == Records::Ready {
+                if self.button.bulk.is_some() && self.model.can_select() {
                     popup::draw_button(g, &p.f.item_bold, bulk, label, matches!(lit, Some(Command::ToggleAll(_))), p.s)?;
                 } else {
                     popup::draw_button_off(g, &p.f.item_bold, bulk, label, p.s)?;
                 }
-                match self.button.cmd {
-                    Some(cmd) => popup::draw_button(g, &p.f.item_bold, button, &self.button.label, lit == Some(cmd), p.s),
-                    None => popup::draw_button_off(g, &p.f.item_bold, button, &self.button.label, p.s),
+                let ink = match self.button.cmd {
+                    // 글이 서서히 바뀌면 옛 글이 보이는 사이에 눌러 등록이 시작될 수 있어서 바로 바꿈
+                    Some(Command::Refresh) => return popup::draw_button(g, &p.f.item_bold, button, &self.button.label, lit == Some(Command::Refresh), p.s),
+                    Some(cmd) => {
+                        popup::draw_button_fill(g, button, lit == Some(cmd), p.s)?;
+                        TEXT
+                    }
+                    None => {
+                        popup::draw_button_off_fill(g, button, p.s)?;
+                        DISABLED
+                    }
+                };
+                // 색 번호까지 바꾸면 0개와 1개 사이에서 숫자가 안 구르고 글 전체가 사라졌다 나타남
+                let line = &mut self.head_live.borrow_mut()[2];
+                line.show(&self.button.label, false, 0, self.frame_no);
+                let pen = Pen { g, font: &p.f.item_bold, size: 13.0 * p.s, scale: p.s, tones: &[ink], width: button.right - button.left, align: Align::Center };
+                unsafe {
+                    let top = (button.top + button.bottom - live_text::line_height(g, pen.font)?) / 2.0;
+                    line.draw(&pen, gfx::pt(button.left, top))
                 }
             });
             unsafe { g.dc.PopLayer() };
@@ -3164,9 +3164,12 @@ impl Window {
                     }
                     // 보기는 누를 때 바로 바뀌고 버튼은 뗄 때까지 부푼 채, 바뀔 보기를 기억해야 바로 안 놓임
                     if cmd == Command::Settings {
-                        // 계정 파일이 없으면 시트가 안 닫혀서 보기도 그대로
+                        // 첫 화면에선 뒤에 보여 줄 카드가 없어서 톱니가 눌린 채로 남음
                         let stays = self.model.phase == Phase::Card(Card::Account);
                         self.beads.press(0, at, stays || !self.settings, self.hwnd);
+                    }
+                    if cmd == Command::Rescan && matches!(self.model.records, Records::Link(_)) {
+                        return Some(Command::Connect);
                     }
                     return Some(cmd);
                 }
@@ -3319,7 +3322,7 @@ impl Window {
         if inside(&self.head_button_rect(), at) {
             return self.button.cmd;
         }
-        if inside(&self.bulk_rect(), at) && self.model.can_edit() {
+        if inside(&self.bulk_rect(), at) && self.model.can_select() {
             return self.button.bulk.map(Command::ToggleAll);
         }
         inside(&self.rescan_rect(), at).then_some(Command::Rescan)
@@ -3384,7 +3387,7 @@ impl Window {
                 self.dirty = true;
                 return button.map(Command::Link);
             }
-            // 톱니처럼 시트만 닫음, 계정 파일이 없으면 뒤에 보여 줄 게 없어서 아래에서 창을 닫음
+            // 첫 화면은 돌아갈 카드가 없어서 Esc로 창을 닫음
             if key == VK_ESCAPE && self.model.phase != Phase::Card(Card::Account) {
                 return (!repeat).then_some(Command::Settings);
             }
