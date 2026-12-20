@@ -461,18 +461,32 @@ impl Screen {
     }
 }
 
-/// 그림이 같은지 볼 지문, 8바이트씩 섞음
+/// 연속 두 그림이 같은지 볼 지문
+/// 모든 픽셀을 8바이트씩 읽되, 앞 계산을 안 기다리게 여섯 줄기로 나눠 섞음
 fn fingerprint(img: &dmpicker_engine::Rgb) -> u64 {
-    const PRIME: u64 = 0x0000_0100_0000_01B3;
-    let mut h = 0xCBF2_9CE4_8422_2325 ^ ((img.width as u64) << 32 | img.height as u64);
-    let words = img.data.chunks_exact(8);
-    let rest = words.remainder();
-    // 곱하기만 하면 맨 위 비트 차이가 아래로 안 퍼져서 그런 차이 둘이 서로 지워짐, 돌려서 섞음
-    for w in words {
-        h = (h ^ u64::from_le_bytes(w.try_into().unwrap())).wrapping_mul(PRIME).rotate_left(29);
+    const LANES: usize = 6;
+    fn mix(h: u64, word: u64) -> u64 {
+        // 곱하기만 하면 맨 위 비트 차이가 아래로 안 퍼져서 그런 차이 둘이 서로 지워짐
+        (h ^ word).wrapping_mul(0x0000_0100_0000_01B3).rotate_left(29)
     }
-    for &b in rest {
-        h = (h ^ b as u64).wrapping_mul(PRIME);
+    let (words, bytes) = img.data.as_chunks::<8>();
+    let (blocks, rest) = words.as_chunks::<LANES>();
+    let mut lanes = [0xCBF2_9CE4_8422_2325; LANES];
+    for block in blocks {
+        for (lane, word) in lanes.iter_mut().zip(block) {
+            *lane = mix(*lane, u64::from_le_bytes(*word));
+        }
+    }
+    // 위치를 바꾸면 결과도 달라지도록 차례대로 합치고 끝에 남은 낱말과 바이트도 넣음
+    let mut h = (img.width as u64) << 32 | img.height as u64;
+    for lane in lanes {
+        h = mix(h, lane);
+    }
+    for &word in rest {
+        h = mix(h, u64::from_le_bytes(word));
+    }
+    for &byte in bytes {
+        h = mix(h, byte as u64);
     }
     h
 }

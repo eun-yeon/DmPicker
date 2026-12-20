@@ -177,12 +177,12 @@ impl Popup {
 
     pub(super) fn finish_filter_input(&mut self) {
         let changed = self.commit_rate();
-        self.cancel_nickname();
+        self.cancel_token();
         self.filter_changed(changed);
     }
 
-    pub(super) fn cancel_nickname(&mut self) {
-        let Some(saved) = self.nickname_edit.take() else {
+    pub(super) fn cancel_token(&mut self) {
+        let Some(saved) = self.token_edit.take() else {
             return;
         };
         self.preedit.clear();
@@ -192,19 +192,19 @@ impl Popup {
         self.filter_keyed = false;
     }
 
-    fn start_nickname(&mut self) {
-        if self.nickname_edit.is_some() {
+    fn start_token(&mut self) {
+        if self.token_edit.is_some() {
             return;
         }
         self.finish_input();
-        self.nickname_edit = Some(SavedQuery {
+        self.token_edit = Some(SavedQuery {
             edit: std::mem::take(&mut self.edit),
             searched: std::mem::take(&mut self.searched),
             // 결과 목록은 그대로 두고 입력 칸만 빌려서 되돌릴 줄이 없음
             row: None,
         });
         self.clear_input();
-        self.edit.insert(&self.records.nickname);
+        self.edit.insert(&self.records.token);
         self.edit.select_all();
         // 바가 입력 칸으로 바뀐 걸 알게 검색창 열 때의 빛을 한 바퀴 더 돌림
         if let Some(Err(e)) = self.beams.as_ref().map(|b| b.open.once(SPIN_SECS)) {
@@ -212,24 +212,24 @@ impl Popup {
         }
     }
 
-    fn save_nickname(&mut self) -> Action {
+    fn save_token(&mut self) -> Action {
         self.complete_composition();
-        let nickname = self.query().trim().to_owned();
-        self.cancel_nickname();
-        if nickname == self.records.nickname {
+        let token = self.query().trim().to_owned();
+        self.cancel_token();
+        if token == self.records.token {
             return Action::RefreshRecords;
         }
-        self.records.set_nickname(&nickname);
+        self.records.set_token(&token);
         self.refresh_record_rows();
-        Action::Nickname
+        Action::Token
     }
 
     pub(super) fn filter_control(&mut self, control: Control) -> Action {
         if !self.filter_enabled(control) {
             return Action::None;
         }
-        if control != Control::Nickname {
-            self.cancel_nickname();
+        if control != Control::Token {
+            self.cancel_token();
         }
         let committed = self.commit_rate();
         self.wheel_acc = 0;
@@ -244,12 +244,12 @@ impl Popup {
                 true
             }
             // 입력 중에 다시 누르면 취소
-            Control::Nickname if self.nickname_edit.is_some() => {
-                self.cancel_nickname();
+            Control::Token if self.token_edit.is_some() => {
+                self.cancel_token();
                 false
             }
-            Control::Nickname => {
-                self.start_nickname();
+            Control::Token => {
+                self.start_token();
                 false
             }
             Control::Refresh => {
@@ -308,13 +308,13 @@ impl Popup {
 
     pub(super) fn filter_key(&mut self, vk: VIRTUAL_KEY, ctrl: bool, alt: bool, shift: bool) -> Option<Action> {
         self.wheel_acc = 0;
-        if self.nickname_edit.is_some() {
+        if self.token_edit.is_some() {
             return match vk {
                 VK_ESCAPE => {
-                    self.cancel_nickname();
+                    self.cancel_token();
                     Some(Action::None)
                 }
-                VK_RETURN => Some(self.save_nickname()),
+                VK_RETURN => Some(self.save_token()),
                 VK_TAB | VK_UP | VK_DOWN | VK_PRIOR | VK_NEXT => Some(Action::None),
                 _ if alt || matches!(vk, VK_F2 | VK_APPS | VK_F10) => Some(Action::None),
                 _ => None,
@@ -372,7 +372,7 @@ impl Popup {
             }
             VK_RETURN | VK_SPACE => {
                 if let Some(control) = self.filter_sheet.focus {
-                    // 닉네임 칸이 열려도 누르고 있는 Space의 반복과 공백 글자가 닉네임을 안 덮음
+                    // 조회 토큰 칸이 열려도 누르고 있는 Space의 반복과 공백 글자가 조회 토큰을 안 덮음
                     if vk == VK_SPACE {
                         self.space_held = true;
                     }
@@ -390,7 +390,7 @@ impl Popup {
     }
 
     pub(super) fn filter_wheel(&mut self, delta: i32, x: f32, y: f32) -> Action {
-        if self.nickname_edit.is_some() {
+        if self.token_edit.is_some() {
             return Action::None;
         }
         let Hit::FilterControl(Control::Rate(bound)) = self.hit(x, y) else {

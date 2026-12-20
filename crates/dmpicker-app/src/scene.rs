@@ -67,7 +67,7 @@ pub struct Scene {
     pub compositor: Compositor,
     target: DesktopWindowTarget,
     _root: ContainerVisual,
-    /// 그린 화면, 창 크기 칸이 위에서 아래로 `cells`개
+    /// 그린 화면, 위에서부터 창 내용·글 모양 (있을 때)·유리 효과 마스크
     surface: ICompositionSurface,
     cells: usize,
     /// 그린 화면 아래 (판 밖으로 번지는 빛)와 위 (테두리 빛), 둘 다 창 좌표 (px)
@@ -114,7 +114,8 @@ fn cell(compositor: &Compositor, surface: &ICompositionSurface, i: usize, cells:
     let brush = compositor.CreateSurfaceBrushWithSurface(surface)?;
     brush.SetStretch(CompositionStretch::None)?;
     brush.SetHorizontalAlignmentRatio(0.0)?;
-    // 칸이 창 크기라 남는 높이를 나누는 비율이 곧 칸 자리
+    // 첫 칸은 위, 마지막 칸은 아래에 맞춤
+    // 세 칸이면 가운데 글 모양은 위아래에 창 높이가 하나씩 남아서 높이와 상관없이 가운데
     brush.SetVerticalAlignmentRatio(i as f32 / (cells - 1).max(1) as f32)?;
     Ok(brush)
 }

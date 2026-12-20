@@ -3,7 +3,6 @@
 pub mod upload;
 
 use std::collections::BTreeMap;
-use std::fmt::Write;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
@@ -63,7 +62,14 @@ fn records(values: &[Value]) -> Option<BTreeMap<(u32, Diff), Record>> {
     Some(records)
 }
 
-fn parse_response(raw: &[u8], mode: Mode, received_at: u64) -> Option<(u64, Snapshot)> {
+/// 응답에 같이 오는 회원, 닉네임은 회원이 바꿀 수 있어서 보여 주기만 함
+#[derive(Clone, Debug, PartialEq)]
+struct Member {
+    no: u64,
+    nickname: String,
+}
+
+fn parse_response(raw: &[u8], mode: Mode, received_at: u64) -> Option<(Member, Snapshot)> {
     let value: Value = serde_json::from_slice(raw).ok()?;
     if !value["success"].as_bool()? || value["button"].as_u64()? != button(mode) as u64 {
         return None;
@@ -72,27 +78,25 @@ fn parse_response(raw: &[u8], mode: Mode, received_at: u64) -> Option<(u64, Snap
     if value["count"].as_u64()? != values.len() as u64 {
         return None;
     }
-    Some((value["userNo"].as_u64()?, Snapshot { received_at, records: records(values)? }))
+    let member = Member { no: value["userNo"].as_u64()?, nickname: value["nickname"].as_str().unwrap_or_default().to_owned() };
+    Some((member, Snapshot { received_at, records: records(values)? }))
 }
 
 pub fn button(mode: Mode) -> u8 {
     [4, 5, 6, 8][mode.index()]
 }
 
-fn url(nickname: &str, mode: Mode) -> String {
-    let mut encoded = String::new();
-    for byte in nickname.bytes() {
-        if byte.is_ascii_alphanumeric() || b"-._~".contains(&byte) {
-            encoded.push(byte as char);
-        } else {
-            let _ = write!(encoded, "%{byte:02X}");
-        }
-    }
-    format!("https://v-archive.net/api/v2/archive/{encoded}/button/{}", button(mode))
+fn url(mode: Mode) -> String {
+    format!("https://v-archive.net/api/v2/open-token/archive/button/{}", button(mode))
 }
 
 pub fn valid_rate(rate: f64) -> bool {
     rate.is_finite() && (0.0..=100.0).contains(&rate)
+}
+
+/// 사본이 어느 조회 토큰으로 받은 것인지 가리는 값, 사본 파일을 남에게 줘도 토큰은 안 넘어감
+fn mark(token: &str) -> String {
+    if token.is_empty() { String::new() } else { dmpicker_update::sha256(token.as_bytes()) }
 }
 
 /// 받는 동안의 기록 줄 상태 글
@@ -104,26 +108,51 @@ pub fn now() -> u64 {
 
 #[derive(Clone)]
 pub struct Cache {
+    /// 조회 토큰, 비었으면 서버에서 받는 사본이 아님
+    pub token: String,
     pub nickname: String,
     user_no: Option<u64>,
     pub modes: [Option<Snapshot>; 4],
     pub loading: bool,
     failed: [bool; 4],
+    /// 서버가 조회 토큰을 안 받아 줌
+    denied: bool,
     generation: u64,
 }
 
 impl Default for Cache {
     fn default() -> Self {
-        Self { nickname: String::new(), user_no: None, modes: Default::default(), loading: false, failed: [false; 4], generation: 0 }
+        Self {
+            token: String::new(),
+            nickname: String::new(),
+            user_no: None,
+            modes: Default::default(),
+            loading: false,
+            failed: [false; 4],
+            denied: false,
+            generation: 0,
+        }
     }
 }
 
 impl Cache {
     /// 다시 받으면 되는 사본이라 못 읽으면 빈 사본으로 시작하고 다음 저장에서 덮어씀
     /// 막아 두면 옛 버전 파일이나 깨진 파일을 지우기 전까지 매번 저장 못 함
-    pub fn load(path: &Path, nickname: &str) -> Self {
-        let mut cache = Self::saved(path).unwrap_or_default();
-        cache.set_nickname(nickname);
+    pub fn load(path: &Path, token: &str) -> Self {
+        let token = token.trim();
+        let mut cache = Self::saved(path).filter(|c| c.token == mark(token)).unwrap_or_default();
+        cache.token = token.to_owned();
+        cache
+    }
+
+    /// 조회 토큰 없이 등록할 때 견줄 사본, 그렇게 이 앱이 올린 기록만 들어 있음
+    /// 없으면 읽은 기록을 매번 전부 다시 보냄, 마지막으로 올린 회원 것만 남아서 다른 회원이면 빈 사본
+    pub(crate) fn uploaded(path: &Path, user_no: u64) -> Self {
+        let mut cache = Self::saved(path).filter(|c| c.token.is_empty() && c.user_no == Some(user_no)).unwrap_or_default();
+        cache.user_no = Some(user_no);
+        for mode in &mut cache.modes {
+            mode.get_or_insert_with(|| Snapshot { received_at: 0, records: BTreeMap::new() });
+        }
         cache
     }
 
@@ -131,12 +160,15 @@ impl Cache {
         Self::from_bytes(&std::fs::read(path).ok()?)
     }
 
+    /// 파일엔 토큰이 없어서 `token`엔 대신 저장한 값 (`mark`)이 들어감
     pub(crate) fn from_bytes(raw: &[u8]) -> Option<Self> {
         let value: Value = serde_json::from_slice(raw).ok()?;
-        if value["version"].as_u64()? != 1 {
+        // 1은 닉네임으로 받던 사본
+        if value["version"].as_u64()? != 2 {
             return None;
         }
-        let mut cache = Self { nickname: value["nickname"].as_str()?.to_owned(), user_no: value["userNo"].as_u64(), ..Self::default() };
+        let text = |key: &str| value[key].as_str().map(str::to_owned);
+        let mut cache = Self { token: text("tokenHash")?, nickname: text("nickname")?, user_no: value["userNo"].as_u64(), ..Self::default() };
         let modes = value["modes"].as_object()?;
         for mode in Mode::ALL {
             if let Some(v) = modes.get(mode.label()) {
@@ -159,28 +191,27 @@ impl Cache {
                 modes.insert(mode.label().to_owned(), json!({ "received_at": snapshot.received_at, "records": records }));
             }
         }
-        json!({ "version": 1, "nickname": self.nickname, "userNo": self.user_no, "modes": modes })
+        json!({ "version": 2, "tokenHash": mark(&self.token), "nickname": self.nickname, "userNo": self.user_no, "modes": modes })
     }
 
     pub fn save(&self, path: &Path) -> Result<(), &'static str> {
         crate::sys::save_file(path, self.json().to_string().as_bytes()).map_err(|_| "기록 저장 실패")
     }
 
-    pub fn set_nickname(&mut self, nickname: &str) {
-        let nickname = nickname.trim();
-        if self.nickname == nickname {
-            return;
+    pub fn set_token(&mut self, token: &str) {
+        let token = token.trim();
+        if self.token != token {
+            *self = Self { token: token.to_owned(), generation: self.generation.wrapping_add(1), ..Self::default() };
         }
-        self.nickname = nickname.to_owned();
-        self.user_no = None;
-        self.modes = Default::default();
-        self.failed = [false; 4];
-        self.loading = false;
-        self.generation = self.generation.wrapping_add(1);
     }
 
     pub fn connected(&self) -> bool {
-        !self.nickname.is_empty()
+        !self.token.is_empty()
+    }
+
+    /// 회원번호 `user_no`로 올릴 기록을 이 사본과 견줄 수 있음, 아직 안 받아서 누구 것인지 모르면 받아 봐야 앎
+    pub(crate) fn covers(&self, user_no: Option<u64>) -> bool {
+        self.connected() && !self.denied && (self.user_no.is_none() || self.user_no == user_no)
     }
 
     pub(crate) fn user_no(&self) -> Option<u64> {
@@ -201,13 +232,10 @@ impl Cache {
     }
 
     pub fn known(&self, mode: Mode) -> bool {
-        self.connected() && self.modes[mode.index()].is_some()
+        self.modes[mode.index()].is_some()
     }
 
     pub fn record(&self, title: u32, mode: Mode, diff: Diff) -> Option<&Record> {
-        if !self.connected() {
-            return None;
-        }
         self.modes[mode.index()].as_ref()?.records.get(&(title, diff))
     }
 
@@ -219,19 +247,18 @@ impl Cache {
     }
 
     pub fn apply(&mut self, reply: Reply) -> bool {
-        if reply.generation != self.generation || reply.nickname != self.nickname {
+        if reply.generation != self.generation {
             return false;
         }
         self.loading = false;
-        // 회원번호 없는 옛 사본에 새 회원의 일부 모드만 섞으면 다음 조회 때 구분할 수 없음
-        if self.user_no.is_none() && self.modes.iter().any(Option::is_some) && reply.modes.iter().any(Option::is_none) {
-            self.failed = [true; 4];
-            return true;
-        }
-        // 같은 닉네임의 다른 회원 기록을 옛 사본에 섞지 않음
-        if reply.user_no.is_some() && self.user_no != reply.user_no {
-            self.modes = Default::default();
-            self.user_no = reply.user_no;
+        self.denied = reply.denied;
+        if let Some(member) = reply.member {
+            // 다른 회원 기록을 옛 사본에 섞지 않음
+            if self.user_no != Some(member.no) {
+                self.modes = Default::default();
+                self.user_no = Some(member.no);
+            }
+            self.nickname = member.nickname;
         }
         for (i, result) in reply.modes.into_iter().enumerate() {
             self.failed[i] = result.is_none();
@@ -244,10 +271,13 @@ impl Cache {
 
     pub fn status(&self, mode: Mode, now: u64) -> String {
         if !self.connected() {
-            return "닉네임을 넣으면 기록 필터 사용 가능".into();
+            return "조회 토큰을 넣으면 기록 필터 사용 가능".into();
         }
         if self.loading {
             return LOADING.into();
+        }
+        if self.denied {
+            return "조회 토큰 확인 필요".into();
         }
         let snapshot = self.modes[mode.index()].as_ref();
         if self.failed[mode.index()] {
@@ -272,16 +302,17 @@ fn ago(received_at: u64, now: u64) -> String {
     }
 }
 
+#[derive(Default)]
 pub struct Reply {
-    user_no: Option<u64>,
     generation: u64,
-    nickname: String,
+    member: Option<Member>,
+    denied: bool,
     modes: [Option<Snapshot>; 4],
 }
 
 struct Job {
     generation: u64,
-    nickname: String,
+    token: String,
     hwnd: isize,
 }
 
@@ -312,7 +343,7 @@ impl Loader {
             return;
         }
         cache.loading = true;
-        let job = Job { generation: cache.generation, nickname: cache.nickname.clone(), hwnd: hwnd.0 as isize };
+        let job = Job { generation: cache.generation, token: cache.token.clone(), hwnd: hwnd.0 as isize };
         if self.active.is_some() {
             self.queued = Some(job);
         } else {
@@ -324,11 +355,15 @@ impl Loader {
         let cancel = Arc::new(AtomicBool::new(false));
         self.active = Some(cancel.clone());
         let (tx, hwnd) = (self.tx.clone(), job.hwnd);
-        let failed = Reply { user_no: None, generation: job.generation, nickname: job.nickname.clone(), modes: Default::default() };
+        let failed = Reply { generation: job.generation, ..Reply::default() };
         if std::thread::Builder::new().spawn(move || {
-            let reply = receive(job, |url| {
-                let got = crate::http::varchive(url, &cancel);
-                got.ok()
+            let reply = receive(job.generation, |url| {
+                // 헤더에 못 싣는 글자가 섞인 글은 보내지 않아도 거절될 걸 앎
+                if !job.token.bytes().all(|b| b.is_ascii_graphic()) {
+                    return Err(Some(401));
+                }
+                let got = crate::http::varchive(url, &job.token, &cancel);
+                got.map_err(|e| e.status)
             });
             let _ = tx.send(reply);
             crate::sys::notify(hwnd, READY);
@@ -348,19 +383,30 @@ impl Loader {
     }
 }
 
-fn receive(job: Job, get: impl Fn(&str) -> Option<Vec<u8>> + Sync) -> Reply {
-    let mut user_no = None;
+/// `get`은 주소를 받아 본문이나 실패한 HTTP 상태를 줌
+fn receive(generation: u64, get: impl Fn(&str) -> Result<Vec<u8>, Option<u16>> + Sync) -> Reply {
+    let mut member: Option<Member> = None;
+    let denied = AtomicBool::new(false);
     let modes = std::thread::scope(|scope| {
-        let fetch = &get;
+        let (fetch, denied) = (&get, &denied);
         let pending = Mode::ALL.map(|mode| {
-            let path = url(&job.nickname, mode);
-            std::thread::Builder::new().spawn_scoped(scope, move || parse_response(&fetch(&path)?, mode, now())).ok()
+            let task = move || match fetch(&url(mode)) {
+                Ok(raw) => parse_response(&raw, mode, now()),
+                Err(status) => {
+                    if status == Some(401) {
+                        denied.store(true, Ordering::Relaxed);
+                    }
+                    None
+                }
+            };
+            std::thread::Builder::new().spawn_scoped(scope, task).ok()
         });
         // 응답 순서와 상관없이 모드 순서대로 같은 회원인지 확인
         pending.map(|task| {
-            let (id, snapshot) = task?.join().ok()??;
-            (*user_no.get_or_insert(id) == id).then_some(snapshot)
+            let (who, snapshot) = task?.join().ok()??;
+            let no = who.no;
+            (member.get_or_insert(who).no == no).then_some(snapshot)
         })
     });
-    Reply { user_no, generation: job.generation, nickname: job.nickname, modes }
+    Reply { generation, member, denied: denied.into_inner(), modes }
 }

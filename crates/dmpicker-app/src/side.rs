@@ -29,6 +29,7 @@ use crate::gfx::{
 };
 use crate::icons::Icon;
 use crate::live_text::{Align, LiveText, Pen, Shine, SWAP, SWAP_LIT};
+use crate::music;
 use crate::music_data::{CellInk, Position, Scan};
 use crate::popup::{self, lay, Badges, CardLive, Fonts, Found, Paint, Popup, RowFold};
 use crate::record_filter;
@@ -179,7 +180,8 @@ impl Row {
             _ => {}
         }
         match &entry.previous {
-            None => "첫 기록".into(),
+            None if entry.first => "첫 기록".into(),
+            None => String::new(),
             Some(old) if old.rate() == entry.rate => "MAX COMBO".into(),
             Some(old) => format!("+{:.2}", (entry.rate - old.rate()) as f64 / 100.0),
         }
@@ -296,6 +298,8 @@ pub struct Model {
     feed: Feed,
     /// 목록을 대조한 기록 사본의 회원번호
     owner: Option<u64>,
+    /// 조회 토큰으로 받은 기록 없이 이 앱이 올린 기록과만 견줌, 서버에 이미 있는 기록인지는 모름
+    pub blind: bool,
 }
 
 impl Model {
@@ -423,7 +427,7 @@ impl Model {
     pub fn header(&self, last: usize, hotkey: &str) -> Header {
         use Command::*;
         let n = self.order.len();
-        let total = self.selected_count();
+        let total = if self.phase == Phase::Confirm { self.selected_count() } else { 0 };
         let register = (total > 0).then_some(Upload);
         match &self.phase {
             Phase::Card(card) => match card {
@@ -461,7 +465,13 @@ impl Model {
                     // 못 알아본 곡이 있으면 쓰는 법 안내 대신 그 사실을 알림, 곡 데이터를 받은 뒤 다시 읽으면 들어옴
                     let unknown = self.scan.unknown_count();
                     let note = if self.tab == 0 && self.search.found.is_none() && self.view == 0 {
-                        if unknown > 0 { format!("{unknown}곡은 곡 데이터가 없어 뺐어요") } else { "우클릭한 기록은 올리지 않아요".to_owned() }
+                        if unknown > 0 {
+                            format!("{unknown}곡은 곡 데이터가 없어 뺐어요")
+                        } else if self.blind {
+                            "이 계정의 조회 토큰을 넣으면 새 기록만 골라요".to_owned()
+                        } else {
+                            "우클릭한 기록은 올리지 않아요".to_owned()
+                        }
                     } else {
                         let count = self.rows.iter().filter(|r| self.in_tab(r) && self.candidate(r)).count();
                         format!("{count}개 · 올릴 기록 {total}개")
@@ -587,14 +597,20 @@ impl Model {
     /// 옛 사본이 완전하면 읽기와 조회를 같이 시작하고 등록은 조회가 끝난 뒤에만 허용
     pub(crate) fn records_arrived(&mut self, cache: &Cache) -> bool {
         let waiting = self.phase == Phase::Card(Card::Loading);
-        // 닉네임과 파일 경로가 같아도 먼저 읽은 기록을 다른 회원에게 넘기면 안 됨
+        // 파일 경로가 같아도 계정이 바뀌었으면 먼저 읽은 기록을 다른 회원에게 넘기면 안 됨
         if cache.member_changed(self.owner) {
             let phase = match self.phase {
-                Phase::Reading | Phase::Hidden => Phase::Hidden,
+                Phase::Hidden => Phase::Hidden,
                 Phase::Card(card) if card != Card::Resume => Phase::Card(card),
                 _ => Phase::Card(Card::Start),
             };
             *self = Self { phase, ..Self::default() };
+        }
+        self.blind = !cache.connected();
+        if self.blind && self.view != 0 {
+            // 보기 전환 버튼이 사라져서 걸러 둔 채면 안 보이는 줄까지 올라감
+            self.view = 0;
+            self.hover = None;
         }
         if !waiting && !matches!(self.phase, Phase::Reading | Phase::Confirm) {
             return false;
@@ -866,6 +882,7 @@ const SETTINGS_H: f32 = SET_ACCOUNT + 2.0 + lay::BUTTON_H + 16.0;
 type Names = HashMap<SongId, (String, String)>;
 
 /// 줄 하나에 그릴 것, 모델에서 빠진 줄도 접히는 동안 마지막 모습 그대로
+#[derive(Clone, PartialEq, Eq)]
 struct RowLook {
     song: SongId,
     title: String,
@@ -933,6 +950,10 @@ impl Item {
         }
     }
 
+    fn moving(&self) -> bool {
+        !self.grow.settled_to(1e-3) || !self.fade.done() || !self.dim.done() || self.fold.is_some()
+    }
+
     fn height(&self) -> f32 {
         self.grow.value.max(0.0) * self.fold.map_or(1.0, RowFold::height)
     }
@@ -953,6 +974,8 @@ struct Band {
 
 struct List {
     items: Vec<Item>,
+    /// 줄이 모두 제 높이에 멈추면 스크롤 중에도 지나간 줄을 매 프레임 훑지 않음
+    moving_rows: bool,
     reading: bool,
     /// 실제 줄에서 강조까지의 거리, 스크롤이 밀어낸 거리는 빼고 따라감
     hl: Option<Spring>,
@@ -968,6 +991,7 @@ impl List {
         let scroll = Spring::new(0.0, popup::SCROLL_SPRING.0, popup::SCROLL_SPRING.1);
         Self {
             items: Vec::new(),
+            moving_rows: false,
             reading: false,
             hl: None,
             hovered: None,
@@ -987,6 +1011,16 @@ impl List {
             }
             return;
         }
+        // 읽는 동안 보이던 줄이 그대로면 새로 붙은 줄만 더함, 곡마다 목록 전체를 다시 짝지으면 줄이 늘수록 느려짐
+        // 기록을 다시 받아 앞줄이 달라졌으면 아래에서 보던 곡 자리를 찾아 맞춤
+        let shown = model.shown_rows();
+        if reading && self.reading && enter && model.tab == 0 && model.view == 0 && model.search.found.is_none()
+            && self.items.len() <= shown.len() && self.items.iter().zip(shown).all(|(it, row)| it.row == *row)
+        {
+            self.items.extend(shown[self.items.len()..].iter().map(|row| Item::new(row, names, false)));
+            self.follow_reading(row_h, page, false);
+            return;
+        }
         let mut snap_end = !enter || !self.reading;
         self.reading = reading;
         let prev_hl = self.hl_top(row_h);
@@ -996,7 +1030,7 @@ impl List {
         } else {
             None
         };
-        let rows: Vec<_> = model.shown_rows().iter().filter(|r| model.in_tab(r)).collect();
+        let rows: Vec<_> = shown.iter().filter(|r| model.in_tab(r)).collect();
         let present: BTreeSet<Chart> = rows.iter().map(|r| r.chart()).collect();
         // 새 사본에서 화면 위쪽 줄이 빠지거나 생겨도 보이던 첫 곡의 자리는 유지
         if reading && !self.items.is_empty() {
@@ -1057,6 +1091,7 @@ impl List {
             });
         }
         self.items.extend(old.into_iter().flatten().filter(|it| it.fold.is_some()));
+        self.moving_rows = self.items.iter().any(Item::moving);
 
         if self.hovered != model.hover {
             self.hovered = model.hover;
@@ -1070,19 +1105,12 @@ impl List {
         if model.busy() {
             self.wheel = 0;
         }
-        let end = self.scroll_max(row_h, page);
         if reading {
-            // 다음 곡이 오기 전에 멎었으면 휠처럼, 계속 밀리면 등록처럼 따라감
-            if self.scroll.target != end {
-                self.scroll.tune(if self.scroll.settled() { popup::SCROLL_SPRING } else { motion::SCROLL });
-            }
-            if snap_end {
-                // 이어 읽기나 새 사본에서 보이던 줄이 하나도 안 남으면 앞줄을 훑지 않음
-                self.scroll.snap(end);
-            } else {
-                self.scroll.target = end;
-            }
-        } else if let Some(chart) = model.sending {
+            self.follow_reading(row_h, page, snap_end);
+            return;
+        }
+        let end = self.scroll_max(row_h, page);
+        if let Some(chart) = model.sending {
             if let Some(i) = model.rows.iter().position(|row| row.chart() == chart) {
                 // 보내는 줄 밑에 세 줄을 남김
                 let target = i.saturating_sub(page.saturating_sub(4)) as f32 * row_h;
@@ -1098,7 +1126,22 @@ impl List {
         self.scroll.target = self.scroll.target.min(end);
     }
 
-    fn step(&mut self, dt: f32) {
+    fn follow_reading(&mut self, row_h: f32, page: usize, snap_end: bool) {
+        // 읽는 중에는 접히는 줄이 없어서 전체 줄 수가 곧 높이
+        let end = self.items.len().saturating_sub(page) as f32 * row_h;
+        // 다음 곡이 오기 전에 멎었으면 휠처럼, 계속 밀리면 등록처럼 따라감
+        if self.scroll.target != end {
+            self.scroll.tune(if self.scroll.settled() { popup::SCROLL_SPRING } else { motion::SCROLL });
+        }
+        if snap_end {
+            // 이어 읽기나 새 사본에서 보이던 줄이 하나도 안 남으면 앞줄을 훑지 않음
+            self.scroll.snap(end);
+        } else {
+            self.scroll.target = end;
+        }
+    }
+
+    fn step_rows(&mut self, dt: f32) {
         for it in &mut self.items {
             if !it.grow.settled_to(1e-3) {
                 it.grow.step(dt);
@@ -1111,6 +1154,13 @@ impl List {
             }
         }
         self.items.retain(|it| !it.fold.is_some_and(RowFold::done));
+        self.moving_rows = self.items.iter().any(Item::moving);
+    }
+
+    fn step(&mut self, dt: f32) {
+        if self.moving_rows {
+            self.step_rows(dt);
+        }
         if let Some(hl) = &mut self.hl {
             hl.step(dt);
             if hl.settled() {
@@ -1124,20 +1174,24 @@ impl List {
     }
 
     fn moving(&self) -> bool {
-        self.hl.is_some_and(|s| !s.settled())
-            || !self.scroll.settled()
-            || self.items.iter().any(|it| !it.grow.settled_to(1e-3) || !it.fade.done() || !it.dim.done() || it.fold.is_some())
+        self.moving_rows || self.hl.is_some_and(|s| !s.settled()) || !self.scroll.settled()
     }
 
     /// 남는 줄 수
     fn rows(&self) -> usize {
-        self.items.iter().filter(|it| it.fold.is_none()).count()
+        if self.moving_rows { self.items.iter().filter(|it| it.fold.is_none()).count() } else { self.items.len() }
     }
 
     /// 그리는 자리와 가려지지 않은 범위, 마우스 판정도 같은 띠를 씀
     fn bands(&self, top: f32, row_h: f32) -> impl Iterator<Item = Band> + '_ {
-        let mut y = top;
-        self.items.iter().enumerate().map(move |(index, it)| {
+        self.bands_from(top, row_h, 0)
+    }
+
+    /// 멈춘 줄은 높이가 다 같아서 `first`째 줄로 바로 건너뜀, 접히거나 늘어나는 줄이 있으면 처음부터 더함
+    fn bands_from(&self, top: f32, row_h: f32, first: usize) -> impl Iterator<Item = Band> + '_ {
+        let skip = if self.moving_rows { 0 } else { first };
+        let mut y = top + skip as f32 * row_h;
+        self.items.iter().enumerate().skip(skip).map(move |(index, it)| {
             let h = row_h * it.height();
             let line = y + (it.grow.value - 1.0) * row_h;
             let band = Band { index, y: line, top: y, bottom: y + h };
@@ -1362,6 +1416,8 @@ struct Res {
     row_badges: Option<Badges>,
     cell_badges: Option<Badges>,
     jackets: HashMap<SongId, Option<ID2D1Bitmap1>>,
+    /// 보이는 줄만, 등록 결과가 드러나거나 곡이 바뀌면 새로 그림
+    rows: BTreeMap<usize, (RowLook, ID2D1Bitmap1)>,
     /// 등록 빛과 만든 판 크기 (px), 처음 켤 때 만들고 판 크기가 바뀌면 새로
     sweep: Option<(Beam, (f32, f32))>,
     /// 바를 도는 빛과 시작 카드 가장자리 빛
@@ -1375,15 +1431,20 @@ struct Res {
 }
 
 impl Res {
-    fn new(hwnd: HWND, size: (i32, i32), scale: f32) -> WinResult<Self> {
+    fn new(hwnd: HWND, size: (i32, i32), scale: f32, kind: Kind) -> WinResult<Self> {
         let fps = gfx::TOAST_MAX_FPS;
-        let gfx = Gfx::new(hwnd, size.0 as u32, size.1 as u32, fps, true)?;
-        let shine = gfx.scene().and_then(|sc| Shine::new(sc, gfx.size).inspect_err(|e| eprintln!("side shine: {e:?}")).ok());
+        // 읽기 미리보기와 시작 카드에는 빛 띠를 비출 제목이 없음
+        let height = if kind == Kind::Panel { ((MARGIN + lay::BAR_H + lay::GAP + lay::EXCLUDE_TOP) * scale).ceil() as u32 } else { 0 };
+        let gfx = Gfx::new(hwnd, size.0 as u32, size.1 as u32, fps, height)?;
+        let shine = gfx.scene().filter(|_| height > 0).and_then(|sc| {
+            let width = ((lay::W + 2.0 * MARGIN) * scale).ceil();
+            Shine::new(sc, (width, height as f32)).inspect_err(|e| eprintln!("side shine: {e:?}")).ok()
+        });
         let fonts = Fonts::new(&gfx, scale)?;
         let shadow = gfx::Shadow::new(&gfx, scale)?;
         let row_badges = popup::badge_bitmaps(&gfx, lay::BADGE, scale);
         let cell_badges = popup::badge_bitmaps(&gfx, CELL_BADGE, scale);
-        Ok(Self { gfx, fonts, shadow, row_badges, cell_badges, jackets: HashMap::new(), sweep: None, card_beams: None, shine, ink: None, size, scale })
+        Ok(Self { gfx, fonts, shadow, row_badges, cell_badges, jackets: HashMap::new(), rows: BTreeMap::new(), sweep: None, card_beams: None, shine, ink: None, size, scale })
     }
 
     fn paint(&self) -> Paint<'_> {
@@ -1584,7 +1645,7 @@ impl Window {
     }
 
     pub fn card(&mut self, popup: &Popup) {
-        self.model.card(account_ready(popup), self.enough, &popup.records);
+        self.model.card(popup.uploaded.user_no().is_some(), self.enough, music::base(popup));
         self.show(popup);
     }
 
@@ -1801,6 +1862,9 @@ impl Window {
         let kept = kind == Kind::Panel && self.kind == kind && same;
         let first = if kept { self.list.scroll.target / self.px(lay::ROW_H) } else { 0.0 };
         self.scale = scale;
+        if self.kind != kind {
+            self.res = None;
+        }
         self.kind = kind;
         self.page = if kind == Kind::Preview { PREVIEW_ROWS } else { CONFIRM_ROWS };
         let center = (anchor.left + anchor.right) / 2;
@@ -1899,17 +1963,16 @@ impl Window {
         if self.res.is_none() && self.size.0 > 0 {
             // 버튼 경로는 그 장치에서 만든 것만 씀
             self.beads.drop_path();
-            self.res = Res::new(self.hwnd, self.size, self.scale).inspect_err(|e| eprintln!("side gfx: {e:?}")).ok();
+            self.res = Res::new(self.hwnd, self.size, self.scale, self.kind).inspect_err(|e| eprintln!("side gfx: {e:?}")).ok();
         }
     }
 
-    /// 모델과 검색창 설정에서 그릴 것을 맞춤, `opening`이면 움직임 없이 그 자리에
-    fn sync(&mut self, popup: &Popup, header: &Header, opening: bool) {
-        self.jacket_dir = popup.jacket_dir().to_path_buf();
+    /// 읽기 미리보기에는 머리글과 설정이 없어 계정 파일도 확인할 필요가 없음
+    fn sync_texts(&mut self, popup: &Popup, header: &Header) {
         let t = &mut self.texts;
         t.title.clone_from(&header.title);
         t.note.clone_from(&header.note);
-        t.nickname = if popup.records.connected() { popup.records.nickname.clone() } else { String::new() };
+        t.nickname.clone_from(&music::base(popup).nickname);
         // 연결 버튼 자리에 바꾸기가 생기고 같은 순번은 연결 해제가 됨
         if t.linked.is_some() != popup.account_path.is_some() {
             self.account_focus = None;
@@ -1917,10 +1980,10 @@ impl Window {
                 self.lit = None;
             }
         }
-        t.linked = popup.account_path.as_ref().map(|p| p.is_file());
+        t.linked = popup.account_path.as_ref().map(|_| popup.uploaded.user_no().is_some());
         t.account = match (&popup.account_path, t.linked) {
             (None, _) => "연결된 계정 없음".into(),
-            (_, Some(false)) => "계정 파일을 찾을 수 없음".into(),
+            (_, Some(false)) => "계정 파일을 읽을 수 없음".into(),
             (Some(path), _) => {
                 let file = path.file_name().map_or_else(String::new, |n| n.to_string_lossy().into_owned());
                 [t.nickname.as_str(), &file].into_iter().filter(|t| !t.is_empty()).collect::<Vec<_>>().join(" · ")
@@ -1931,6 +1994,14 @@ impl Window {
             at => sys::local_label(at).map_or_else(String::new, |when| format!("마지막 등록 {when}")),
         };
         t.button = header.primary;
+    }
+
+    /// 모델과 검색창 설정에서 그릴 것을 맞춤, `opening`이면 움직임 없이 그 자리에
+    fn sync(&mut self, popup: &Popup, header: &Header, opening: bool) {
+        self.jacket_dir = popup.jacket_dir().to_path_buf();
+        if self.kind != Kind::Preview {
+            self.sync_texts(popup, header);
+        }
         self.sync_caret();
         if self.kind == Kind::Card {
             self.card_h.target = self.px(if self.settings { SETTINGS_H } else { lay::CARD_H });
@@ -2209,13 +2280,18 @@ impl Window {
         rect(cx - w * sx / 2.0, cy - h * sy / 2.0, cx + w * sx / 2.0, cy + h * sy / 2.0)
     }
 
-    fn view_rect(&self) -> D2D_RECT_F {
-        view_slot(self.bar_now(), self.scale)
+    /// 조회 토큰 없이는 신규·갱신을 못 가려서 보기 전환이 없음
+    fn view_rect(&self) -> Option<D2D_RECT_F> {
+        (!self.model.blind).then(|| view_slot(self.bar_now(), self.scale))
+    }
+
+    fn on_view(&self, at: (f32, f32)) -> bool {
+        self.kind == Kind::Panel && self.view_rect().is_some_and(|r| inside(&r, at))
     }
 
     /// 바 입력 칸을 누르는 자리: 바 안 보기 전환 왼쪽 8까지 (검색창 입력 칸과 같음)
     fn on_text(&self, at: (f32, f32)) -> bool {
-        self.typing && inside(&self.bar_now(), at) && at.0 < self.view_rect().left - self.px(8.0)
+        self.typing && inside(&self.bar_now(), at) && at.0 < self.view_rect().map_or(self.bar_now().right, |r| r.left) - self.px(8.0)
     }
 
     /// 설정 시트 자리, 다 편 시트 위 기준
@@ -2374,11 +2450,14 @@ impl Window {
         let drawn = if self.closing && !self.drawn.is_empty() {
             self.drawn.clone()
         } else {
-            if self.kind != Kind::Card {
-                let rows = self.visible_rows().map(|b| self.list.items[b.index].look.song);
-                for song in rows.chain(self.detail.shown.as_ref().map(|d| d.0.song)) {
-                    res.jackets.entry(song).or_insert_with(|| popup::load_jacket(&res.gfx, &self.jacket_dir, song));
-                }
+            let visible: Vec<_> = if self.kind == Kind::Card || self.settings { Vec::new() } else { self.visible_rows().collect() };
+            let songs = visible.iter().map(|b| self.list.items[b.index].look.song).chain(self.detail.shown.as_ref().map(|d| d.0.song));
+            // 읽는 동안 지나간 재킷은 다시 안 씀, 확인 창은 많이 쌓였을 때만 보이는 곡만 남김
+            if self.kind == Kind::Preview || res.jackets.len() > CONFIRM_ROWS * 8 {
+                res.jackets.retain(|id, _| songs.clone().any(|song| song == *id));
+            }
+            for song in songs {
+                res.jackets.entry(song).or_insert_with(|| popup::load_jacket(&res.gfx, &self.jacket_dir, song));
             }
             if let Some((n, ink)) = &self.detail.ink {
                 if res.ink.as_ref().is_none_or(|(made, _)| made != n) {
@@ -2386,7 +2465,8 @@ impl Window {
                     res.ink = Some((*n, [make(&ink.score), make(&ink.rate), make(&ink.combo)]));
                 }
             }
-            self.record(res, now)?
+            self.cache_rows(res, &visible)?;
+            self.record(res, now, &visible)?
         };
         // 가운데 창 바는 검색창처럼 톱니 버튼과 녹여 붙인 모양
         let blob = if self.kind != Kind::Preview {
@@ -2402,7 +2482,7 @@ impl Window {
     }
 
     /// 판마다 쉬는 자리 기준으로 내용을 기록, 판을 움직이는 변환은 합칠 때 씀
-    unsafe fn record(&mut self, res: &Res, now: Instant) -> WinResult<Vec<(Plate, ID2D1Image)>> {
+    unsafe fn record(&mut self, res: &Res, now: Instant, visible: &[Band]) -> WinResult<Vec<(Plate, ID2D1Image)>> {
         let p = res.paint();
         let dc = &res.gfx.dc;
         let _home = gfx::Retarget(dc, dc.GetTarget()?);
@@ -2433,7 +2513,7 @@ impl Window {
                 let img = if self.settings {
                     popup::record(dc, || self.draw_settings(&p))?
                 } else {
-                    let rows = popup::record(dc, || self.draw_rows(&p, res))?;
+                    let rows = popup::record(dc, || self.draw_rows(&p, res, visible))?;
                     let (rows, parts) = self.contents.compose(&res.gfx, rows)?;
                     self.contents.last = parts;
                     popup::record(dc, || {
@@ -2503,29 +2583,49 @@ impl Window {
         let plates: Vec<Plate> = drawn.iter().map(|(p, _)| *p).collect();
         // 녹여 붙인 바는 둥근 판 목록에서 빼고 같은 마스크에 그 모양을 더함
         let rest = if blob.is_some() { &plates[1..] } else { &plates[..] };
-        let mut mask = res.shadow.cast(g, rest, &win)?;
-        if let Some(blob) = blob {
-            let (base, _home) = (mask, gfx::Retarget(dc, dc.GetTarget()?));
-            mask = popup::record(dc, || {
+        let mut key = vec![glass, alpha, win.M11, win.M22, win.M31, win.M32];
+        if blob.is_some() {
+            key.extend(self.beads.key(self.scale));
+        }
+        for p in &plates {
+            key.extend([p.rect.left, p.rect.top, p.rect.right, p.rect.bottom, p.radius, alpha_step(p.alpha),
+                p.xf.M11, p.xf.M12, p.xf.M21, p.xf.M22, p.xf.M31, p.xf.M32]);
+        }
+        let prepare = || -> WinResult<ID2D1Image> {
+            let base = res.shadow.cast(g, rest, &win)?;
+            let Some(blob) = blob else { return base.cast() };
+            let _home = gfx::Retarget(dc, dc.GetTarget()?);
+            let mask = popup::record(dc, || {
                 dc.DrawImage(&base, None, None, D2D1_INTERPOLATION_MODE_LINEAR, D2D1_COMPOSITE_MODE_SOURCE_OVER);
                 dc.SetTransform(&win);
                 dc.FillGeometry(blob, &g.brush(white(1.0))?, None);
                 Ok(())
-            })?;
-            res.shadow.set_input_image(&mask.cast()?);
-        }
+            })?.cast()?;
+            res.shadow.set_input_image(&mask);
+            Ok(mask)
+        };
+        let paint = || -> WinResult<()> {
+            gfx::draw_plates(g, &res.shadow, rest, &win, glass)?;
+            if let (Some(blob), Some(bar)) = (blob, plates.first()) {
+                // 둥근 판과 같은 바탕, 테두리 선은 2 px 선을 모양 안으로 잘라 안쪽 1 px 띠만
+                dc.SetTransform(&win);
+                dc.FillGeometry(blob, &g.brush(with_alpha(TINT, gfx::plate_alpha(glass)))?, None);
+                dc.PushLayer(&gfx::layer(1.0, Some(blob)), None);
+                dc.DrawGeometry(blob, &g.rim_gradient(bar.rect.top, bar.rect.bottom, 1.0)?, 2.0, None);
+                dc.PopLayer();
+            }
+            Ok(())
+        };
+        let (mask, background) = g.background(&key, prepare, paint)?;
         let identity = Matrix3x2::identity();
         let d = gfx::Drawing::begin(dc, &identity);
-        g.begin_content();
-        dc.PushLayer(&gfx::layer(alpha, None), None);
-        gfx::draw_plates(g, &res.shadow, rest, &win, glass)?;
-        if let (Some(blob), Some(bar)) = (blob, plates.first()) {
-            // 둥근 판과 같은 바탕, 테두리 선은 2 px 선을 모양 안으로 잘라 안쪽 1 px 띠만
-            dc.SetTransform(&win);
-            dc.FillGeometry(blob, &g.brush(with_alpha(TINT, gfx::plate_alpha(glass)))?, None);
-            dc.PushLayer(&gfx::layer(1.0, Some(blob)), None);
-            dc.DrawGeometry(blob, &g.rim_gradient(bar.rect.top, bar.rect.bottom, 1.0)?, 2.0, None);
-            dc.PopLayer();
+        let background = background.filter(|_| alpha == 1.0);
+        g.begin_content(background.as_ref());
+        if alpha < 1.0 {
+            dc.PushLayer(&gfx::layer(alpha, None), None);
+        }
+        if background.is_none() {
+            paint()?;
         }
         for (i, (plate, img)) in drawn.iter().enumerate() {
             let a = alpha_step(plate.alpha * content_a);
@@ -2541,33 +2641,29 @@ impl Window {
                 None => g.factory.CreateRoundedRectangleGeometry(&rounded(plate.rect, plate.radius))?.cast()?,
             };
             let layer = gfx::layer(a, Some(&clip));
-            dc.PushLayer(&D2D1_LAYER_PARAMETERS1 { contentBounds: if melted.is_some() { layer.contentBounds } else { plate.rect }, ..layer }, None);
+            let bounds = if melted.is_some() { clip.GetBounds(None)? } else { plate.rect };
+            dc.PushLayer(&D2D1_LAYER_PARAMETERS1 { contentBounds: bounds, ..layer }, None);
             dc.DrawImage(img, None, None, D2D1_INTERPOLATION_MODE_LINEAR, D2D1_COMPOSITE_MODE_SOURCE_OVER);
             dc.PopLayer();
         }
         dc.SetTransform(&identity);
-        dc.PopLayer();
+        if alpha < 1.0 {
+            dc.PopLayer();
+        }
         g.end_content();
         // 빛 띠를 비출 제목, 판과 같은 변환과 페이드
         let panel = plates.get(1).filter(|_| self.kind == Kind::Panel && !self.settings);
         let xf = panel.map_or(identity, |p| p.xf * win);
-        let lit = g.paint_shine(&xf, || {
-            let Some(panel) = panel else { return Ok(None) };
+        let lit = if let Some(panel) = panel {
             let (pen, at) = self.head_pen(&res.paint(), 0);
-            dc.PushLayer(&gfx::layer(alpha * alpha_step(panel.alpha * content_a), None), None);
-            let lit = self.head_live.borrow()[0].draw_shone(&pen, at);
-            dc.PopLayer();
-            lit
-        })?;
-        if let Some(Err(e)) = res.shine.as_ref().map(|s| s.follow(lit.flatten(), &xf)) {
+            self.head_live.borrow()[0].paint_shine(&pen, at, &xf, alpha * alpha_step(panel.alpha * content_a))?
+        } else {
+            None
+        };
+        if let Some(Err(e)) = res.shine.as_ref().map(|s| s.follow(lit, &xf)) {
             eprintln!("side shine: {e:?}");
         }
         if glass > 0.0 {
-            let mut key = vec![alpha, win.M11, win.M31, win.M32];
-            key.extend(self.beads.key(self.scale));
-            for p in &plates {
-                key.extend([p.rect.left, p.rect.top, p.rect.right, p.rect.bottom, p.radius, alpha_step(p.alpha), p.xf.M11, p.xf.M31, p.xf.M32]);
-            }
             g.paint_mask(&key, || {
                 dc.PushLayer(&gfx::layer(alpha, None), None);
                 dc.DrawImage(&mask, None, None, D2D1_INTERPOLATION_MODE_LINEAR, D2D1_COMPOSITE_MODE_SOURCE_OVER);
@@ -2609,17 +2705,21 @@ impl Window {
     /// 등록 중엔 탭처럼 흐림
     fn draw_search(&self, p: &Paint, bar: D2D_RECT_F, now: Instant) -> WinResult<()> {
         let g = p.g;
-        unsafe { g.dc.PushLayer(&gfx::layer(self.tab_alpha.value(), None), None) };
+        // 톱니가 벗어나는 자리까지 바의 높이만큼만 레이어를 잡음
+        let bounds = rect(0.0, 0.0, g.size.0, bar.bottom + p.px(MARGIN));
+        unsafe { g.dc.PushLayer(&D2D1_LAYER_PARAMETERS1 { contentBounds: bounds, ..gfx::layer(self.tab_alpha.value(), None) }, None) };
         let drawn = (|| {
             g.fill_icon(Icon::Search, bar.left + p.px(lay::LEAD_X), (bar.top + bar.bottom) / 2.0, p.px(lay::ICON), &g.brush(SUB)?)?;
-            let view = view_slot(bar, p.s);
-            popup::draw_pill_button(g, &p.f.small, view, VIEWS[self.model.view], self.lit == Some(Command::View))?;
+            let view = (!self.model.blind).then(|| view_slot(bar, p.s));
+            if let Some(view) = view {
+                popup::draw_pill_button(g, &p.f.small, view, VIEWS[self.model.view], self.lit == Some(Command::View))?;
+            }
             self.beads.draw(g, 0, Some(Icon::Settings), (self.lit == Some(Command::Settings), self.settings), p.s)?;
             let x = bar.left + p.px(lay::TEXT_X);
             let s = &self.model.search;
             let caret = self.typing && self.editing.is_none() && popup::caret_on(self.caret_t0, now);
             let fit = |caret_x, end, room| popup::fit_scroll(self.text_scroll.get(), caret_x, end, room);
-            p.draw_input(bar, (x, view.left - p.px(8.0) - x), SEARCH_HINT, (&s.edit, &s.preedit), caret, fit)
+            p.draw_input(bar, (x, view.map_or(bar.right, |r| r.left) - p.px(8.0) - x), SEARCH_HINT, (&s.edit, &s.preedit), caret, fit)
         })();
         unsafe { g.dc.PopLayer() };
         self.text_scroll.set(drawn?);
@@ -2722,8 +2822,9 @@ impl Window {
             unsafe { g.dc.PopLayer() };
             drawn?;
         }
-        unsafe { g.dc.PushLayer(&gfx::layer(self.tab_alpha.value(), None), None) };
-        let tabs = popup::draw_segments(g, p.f, popup::sheet_tabs_rect(side, p.s), &TABS, self.tabs.ends(), lay::PANEL_R - lay::PAD, p.s);
+        let tabs_rect = popup::sheet_tabs_rect(side, p.s);
+        unsafe { g.dc.PushLayer(&D2D1_LAYER_PARAMETERS1 { contentBounds: tabs_rect, ..gfx::layer(self.tab_alpha.value(), None) }, None) };
+        let tabs = popup::draw_segments(g, p.f, tabs_rect, &TABS, self.tabs.ends(), lay::PANEL_R - lay::PAD, p.s);
         unsafe { g.dc.PopLayer() };
         tabs
     }
@@ -2760,12 +2861,39 @@ impl Window {
         let mut area = self.list_rect();
         area.top += self.px(lay::PAD);
         area.bottom -= self.px(lay::PAD);
-        self.list.bands(self.rows_top() - self.list.scroll.value, self.px(lay::ROW_H))
+        let row_h = self.px(lay::ROW_H);
+        let first = (self.list.scroll.value / row_h) as usize;
+        self.list.bands_from(self.rows_top() - self.list.scroll.value, row_h, first)
             .take_while(move |b| b.top < area.bottom)
             .filter(move |b| b.bottom > b.top && b.bottom > area.top)
     }
 
-    fn draw_rows(&self, p: &Paint, res: &Res) -> WinResult<()> {
+    /// 스크롤할 때 같은 글을 프레임마다 그리지 않게 보이는 줄만 구워 둠
+    /// 줄 크기를 정하는 배율이 바뀌면 `Res`째 새로 만들어져서 크기는 안 견줌
+    fn cache_rows(&self, res: &mut Res, visible: &[Band]) -> WinResult<()> {
+        if visible.is_empty() {
+            res.rows.clear();
+            return Ok(());
+        }
+        let panel = self.side_rect();
+        let width = panel.right - panel.left - 2.0 * self.px(lay::PAD);
+        let height = self.px(lay::ROW_H);
+        res.rows.retain(|&i, (look, _)| visible.iter().any(|b| b.index == i) && *look == self.list.items[i].look);
+        for b in visible {
+            let it = &self.list.items[b.index];
+            if res.rows.contains_key(&b.index) || it.look.dim || it.fold.is_some() {
+                continue;
+            }
+            let p = res.paint();
+            let Some(bmp) = res.gfx.cache_bitmap((width, height), || {
+                draw_row(&p, res, 0.0, 0.0, width - p.px(8.0), &it.look, 1.0)
+            })? else { break };
+            res.rows.insert(b.index, (it.look.clone(), bmp));
+        }
+        Ok(())
+    }
+
+    fn draw_rows(&self, p: &Paint, res: &Res, visible: &[Band]) -> WinResult<()> {
         let g = p.g;
         let dc = &g.dc;
         let side = self.side_rect();
@@ -2782,7 +2910,7 @@ impl Window {
             let y = top + hl;
             unsafe { dc.FillRoundedRectangle(&gfx::rrect(left, y, right, y + row_h, band_r), &g.brush(white(FILL_SELECTED))?) };
         }
-        for b in self.visible_rows() {
+        for b in visible {
             let it = &self.list.items[b.index];
             let y = b.y;
             // 스크롤이 멎으면 바로 앞뒤 줄의 재킷과 배지도 여백에 남지 않게 함
@@ -2795,7 +2923,21 @@ impl Window {
             if let Some(c) = &clip {
                 unsafe { dc.PushAxisAlignedClip(c, D2D1_ANTIALIAS_MODE_ALIASED) };
             }
-            let drawn = draw_row(p, left, y, right - p.px(8.0), &it.look, a, res.jacket(it.look.song), res.row_badges.as_ref());
+            // 들어오며 흐려지는 줄은 각 글·배지의 원래 불투명도 계산을 유지
+            let drawn = if let Some((_, bmp)) = res.rows.get(&b.index).filter(|_| a == 1.0) {
+                // 재킷은 소수점까지 따라오고 글은 DirectWrite처럼 정수 픽셀에 맞춤
+                let cut = popup::jacket_slot(p.s, 0.0, 0.0).rect.right + p.px(10.0) - BEARING;
+                let text_y = y.round();
+                unsafe {
+                    dc.DrawBitmap(bmp, Some(&rect(left, y, left + cut, y + row_h)), 1.0, D2D1_INTERPOLATION_MODE_LINEAR,
+                        Some(&rect(0.0, 0.0, cut, row_h)), None);
+                    dc.DrawBitmap(bmp, Some(&rect(left + cut, text_y, right, text_y + row_h)), 1.0, D2D1_INTERPOLATION_MODE_LINEAR,
+                        Some(&rect(cut, 0.0, right - left, row_h)), None);
+                }
+                Ok(())
+            } else {
+                draw_row(p, res, left, y, right - p.px(8.0), &it.look, a)
+            };
             if clip.is_some() {
                 unsafe { dc.PopAxisAlignedClip() };
             }
@@ -2936,7 +3078,7 @@ impl Window {
                 // 판 위에 있으면 버튼 영역 밖이어도 그대로, 검색창과 같음
                 // 보기 전환은 숨은 톱니 자리와 겹쳐서 그 위에선 안 나옴, 나오면 누르려던 글 버튼이 비켜남
                 // 카드의 닉네임은 누르는 글이 아니라 그 위에서도 나옴
-                let zone = self.beads.zone(self.bar_now(), at, self.scale) && !(self.kind == Kind::Panel && inside(&self.view_rect(), at));
+                let zone = self.beads.zone(self.bar_now(), at, self.scale) && !self.on_view(at);
                 let on_plate = inside(&self.bar_rest(), at) || inside(&self.side_rect(), at) || self.on_detail(at);
                 self.in_zone = self.model.can_open_settings() && zone;
                 self.beads.track(self.in_zone, on_plate);
@@ -3087,7 +3229,7 @@ impl Window {
         if self.beads.hit(at, self.scale).is_some() {
             return Some(Command::Settings);
         }
-        if self.kind == Kind::Panel && inside(&self.view_rect(), at) {
+        if self.on_view(at) {
             return Some(Command::View);
         }
         // 목록·카드와 설정 시트를 바꾸는 동안엔 반 넘게 보이기 전까지 시트 안 컨트롤을 못 누름
@@ -3128,6 +3270,10 @@ impl Window {
     /// 상세 판으로 건너가거나 칸을 고치는 동안은 휠을 굴려도 강조 유지
     fn hover_at(&self, at: (f32, f32), scroll: f32) -> Option<Command> {
         if self.kind != Kind::Panel || self.model.editing.is_some() || self.settings || !self.sheet_swap.fresh() || self.on_detail(at) {
+            return None;
+        }
+        // 등록 중엔 목록이 보내는 줄을 따라 움직여서 멈춘 마우스 밑으로 줄이 계속 지나감
+        if self.model.busy() {
             return None;
         }
         Some(Command::Hover(self.row_at(at, scroll)))
@@ -3343,11 +3489,6 @@ impl Window {
     }
 }
 
-/// 닉네임을 연결했고 고른 계정 파일이 그 자리에 있음, 아니면 시작 카드가 파일을 다시 고르게 함
-fn account_ready(popup: &Popup) -> bool {
-    popup.records.connected() && popup.account_path.as_ref().is_some_and(|p| p.is_file())
-}
-
 /// 게임이 앞에 있음, 다 읽은 뒤 확인 창을 띄워도 되는지
 fn game_front() -> bool {
     dmpicker_engine::capture::find_game_window().is_some_and(dmpicker_engine::input::is_foreground)
@@ -3414,13 +3555,13 @@ fn cell_rect(r: D2D_RECT_F, s: f32, mode: usize, diff: usize) -> D2D_RECT_F {
 
 /// 줄 하나: 재킷·배지, 제목과 이전·새 레이트, 오른쪽 칸에 패턴과 오른 만큼
 /// `left`는 줄 강조 왼쪽, `right`는 오른쪽 칸 오른쪽 끝
-fn draw_row(p: &Paint, left: f32, y: f32, right: f32, look: &RowLook, a: f32, jacket: Option<&ID2D1Bitmap1>, badges: Option<&Badges>) -> WinResult<()> {
+fn draw_row(p: &Paint, res: &Res, left: f32, y: f32, right: f32, look: &RowLook, a: f32) -> WinResult<()> {
     let g = p.g;
     let slot = popup::jacket_slot(p.s, left, y);
-    if let Some(bmp) = jacket {
+    if let Some(bmp) = res.jacket(look.song) {
         popup::draw_jacket(g, bmp, &slot, a)?;
     }
-    if let (Some(b), Some(badge)) = (badges, look.badge) {
+    if let (Some(b), Some(badge)) = (res.row_badges.as_ref(), look.badge) {
         popup::draw_row_badge(g, b, badge, &slot, p.s, a);
     }
     let ink = |c: D2D1_COLOR_F| g.brush(white(alpha_step(c.a * a)));

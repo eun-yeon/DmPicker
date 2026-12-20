@@ -83,11 +83,14 @@ pub struct Gfx {
     /// 못 읽었으면 None, 설치된 글꼴로 대신 그림
     ui_fonts: Option<IDWriteFontCollection>,
     swapchain: IDXGISwapChain1,
-    /// 창 크기 (px), swapchain은 이 크기 칸을 위에서 아래로 쌓음
+    /// 창 크기 (px), swapchain은 칸을 위에서 아래로 쌓음
     /// 그린 화면, 빛 띠를 비출 글 모양 (`shine`), 유리 효과 마스크 (쓸 수 있을 때)
     pub size: (f32, f32),
-    cells: usize,
-    shine: bool,
+    /// 글 모양 칸의 높이 (px), 창 위쪽 제목까지만, 0이면 칸 없음
+    shine_height: u32,
+    background: std::cell::RefCell<Option<Background>>,
+    /// 비트맵을 더 할당할 수 없으면 이 장치에서는 바로 그리는 경로로 돌아감
+    cache_full: std::cell::Cell<bool>,
     /// 버퍼마다 마스크 자리에 그린 모양, 같으면 다시 안 그림
     mask_keys: std::cell::RefCell<[Vec<f32>; 2]>,
     /// 이번 프레임에 마스크를 다시 그린 버퍼와 모양, EndDraw가 성공해야 Present 때 `mask_keys`에 넣음
@@ -106,6 +109,14 @@ pub struct Gfx {
     icons: std::cell::RefCell<std::collections::HashMap<Icon, ID2D1PathGeometry1>>,
 }
 
+/// 마지막 판 모양 (`key`)과 그 마스크, 그림은 같은 모양이 두 프레임 이어질 때부터 있음
+/// 뒤에 비치는 게임은 합성기가 그려서 이 그림에 안 들어감
+struct Background {
+    key: Vec<f32>,
+    mask: ID2D1Image,
+    bitmap: Option<ID2D1Bitmap1>,
+}
+
 enum Stage {
     Scene(Scene),
     /// 쥐고만 있음, 놓으면 창에서 내려감
@@ -114,8 +125,8 @@ enum Stage {
 
 impl Gfx {
     /// `max_fps`: [`MAX_FPS`] (검색창) 또는 [`TOAST_MAX_FPS`] (알림·성과 패널)
-    /// `shine`이면 합성기가 빛 띠를 비출 글 모양 칸을 둠 (알림·성과 패널)
-    pub fn new(hwnd: HWND, width: u32, height: u32, max_fps: u32, shine: bool) -> Result<Self> {
+    /// `shine_height`는 빛 띠를 비출 글 모양 칸의 높이 (알림·성과 패널)
+    pub fn new(hwnd: HWND, width: u32, height: u32, max_fps: u32, shine_height: u32) -> Result<Self> {
         unsafe {
             let mut d3d: Option<ID3D11Device> = None;
             D3D11CreateDevice(
@@ -142,10 +153,10 @@ impl Gfx {
             let dxgi_factory: IDXGIFactory2 = CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0))?;
             // 글 모양과 유리 효과 마스크를 같은 버퍼 아래 칸에 그림, 판과 같은 Present로 나가서 한 프레임도 안 어긋남
             let glass = crate::sys::glass_supported();
-            let cells = 1 + shine as usize + glass as usize;
+            let cells = 1 + (shine_height > 0) as usize + glass as usize;
             let desc = DXGI_SWAP_CHAIN_DESC1 {
                 Width: width,
-                Height: height * cells as u32,
+                Height: height + shine_height + if glass { height } else { 0 },
                 Format: DXGI_FORMAT_B8G8R8A8_UNORM,
                 SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
                 BufferUsage: DXGI_USAGE_RENDER_TARGET_OUTPUT,
@@ -188,8 +199,9 @@ impl Gfx {
                 ui_fonts,
                 swapchain,
                 size: (width as f32, height as f32),
-                cells,
-                shine: shine && cells > 1,
+                shine_height: if cells > 1 { shine_height } else { 0 },
+                background: Default::default(),
+                cache_full: std::cell::Cell::new(false),
                 mask_keys: Default::default(),
                 mask_drawn: Default::default(),
                 back: std::cell::Cell::new(0),
@@ -219,14 +231,70 @@ impl Gfx {
         self.scene().is_some_and(Scene::has_glass)
     }
 
-    /// 창에 보이는 자리만 지우고 그 안으로 자름, 그림자가 아래 마스크 자리로 번지지 않게
+    /// 판 모양 `key`의 마스크와 그림자·칠·테두리를 구운 그림
+    /// 모양이 바뀌는 동안엔 프레임마다 새로 구워야 해서 그림은 None, 부르는 쪽이 `paint`로 직접 그림
+    pub fn background(
+        &self,
+        key: &[f32],
+        prepare: impl FnOnce() -> Result<ID2D1Image>,
+        paint: impl FnOnce() -> Result<()>,
+    ) -> Result<(ID2D1Image, Option<ID2D1Bitmap1>)> {
+        let mut cache = self.background.borrow_mut();
+        if let Some(bg) = cache.as_mut().filter(|bg| bg.key == key) {
+            if bg.bitmap.is_none() {
+                bg.bitmap = self.cache_bitmap(self.size, paint)?;
+            }
+            return Ok((bg.mask.clone(), bg.bitmap.clone()));
+        }
+        // prepare가 효과 입력을 일부만 바꾸고 실패해도 이전 입력을 재사용하지 않음
+        *cache = None;
+        let mask = prepare()?;
+        *cache = Some(Background { key: key.to_vec(), mask: mask.clone(), bitmap: None });
+        Ok((mask, None))
+    }
+
+    /// 투명 비트맵에 그림, 그리는 중 (BeginDraw 안)엔 못 부름
+    /// 비트맵을 못 만들면 None, 부르는 쪽이 창에 직접 그림
+    pub fn cache_bitmap(&self, size: (f32, f32), paint: impl FnOnce() -> Result<()>) -> Result<Option<ID2D1Bitmap1>> {
+        if self.cache_full.get() {
+            return Ok(None);
+        }
+        unsafe {
+            let dc = &self.dc;
+            let size = D2D_SIZE_U { width: size.0 as u32, height: size.1 as u32 };
+            let props = bitmap_props(D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_BITMAP_OPTIONS_TARGET);
+            let bmp = match dc.CreateBitmap(size, None, 0, &props) {
+                Ok(bmp) => bmp,
+                Err(e) if device_lost(&e) => return Err(e),
+                Err(e) => {
+                    eprintln!("bitmap cache: {e:?}");
+                    self.cache_full.set(true);
+                    return Ok(None);
+                }
+            };
+            let _home = Retarget(dc, dc.GetTarget()?);
+            dc.SetTarget(&bmp);
+            let d = Drawing::begin(dc, &windows_numerics::Matrix3x2::identity());
+            dc.Clear(None);
+            paint()?;
+            d.end()?;
+            Ok(Some(bmp))
+        }
+    }
+
+    /// 그림자가 아래 마스크 자리로 번지지 않게 창에 보이는 자리로 자름
+    /// 구운 판 그림은 투명한 곳까지 덮어써서 먼저 안 지워도 됨
     /// 그리는 중 (BeginDraw 안)에 부르고 [`Gfx::end_content`]로 닫음
-    pub fn begin_content(&self) {
+    pub fn begin_content(&self, background: Option<&ID2D1Bitmap1>) {
         // 지난 프레임이 EndDraw에서 실패했으면 그때 그린 마스크는 버림
         self.mask_drawn.take();
         unsafe {
             self.dc.PushAxisAlignedClip(&rect(0.0, 0.0, self.size.0, self.size.1), D2D1_ANTIALIAS_MODE_ALIASED);
-            self.dc.Clear(Some(&color(0.0, 0.0, 0.0, 0.0)));
+            if let Some(bmp) = background {
+                self.dc.DrawImage(bmp, None, None, D2D1_INTERPOLATION_MODE_NEAREST_NEIGHBOR, D2D1_COMPOSITE_MODE_SOURCE_COPY);
+            } else {
+                self.dc.Clear(None);
+            }
         }
     }
 
@@ -246,26 +314,26 @@ impl Gfx {
         }
         // 다 그려지기 전엔 이 버퍼 마스크를 못 믿음, 실패하면 다음 차례에 다시 그림
         self.mask_keys.borrow_mut()[i].clear();
-        self.paint_cell(self.cells - 1, &windows_numerics::Matrix3x2::identity(), paint)?;
+        self.paint_cell(self.size.1 + self.shine_height as f32, self.size.1, &windows_numerics::Matrix3x2::identity(), paint)?;
         *self.mask_drawn.borrow_mut() = Some((i, key.to_vec()));
         Ok(())
     }
 
     /// 그리는 중에 글 모양 칸을 지우고 `paint`로 흰 글을 그림, `xf`는 글을 창에 놓는 변환, 칸이 없으면 None
     pub fn paint_shine<T>(&self, xf: &windows_numerics::Matrix3x2, paint: impl FnOnce() -> Result<T>) -> Result<Option<T>> {
-        if !self.shine {
+        if self.shine_height == 0 {
             return Ok(None);
         }
-        self.paint_cell(1, xf, paint).map(Some)
+        self.paint_cell(self.size.1, self.shine_height as f32, xf, paint).map(Some)
     }
 
-    fn paint_cell<T>(&self, cell: usize, xf: &windows_numerics::Matrix3x2, paint: impl FnOnce() -> Result<T>) -> Result<T> {
+    fn paint_cell<T>(&self, y: f32, height: f32, xf: &windows_numerics::Matrix3x2, paint: impl FnOnce() -> Result<T>) -> Result<T> {
         unsafe {
             let mut was = windows_numerics::Matrix3x2::identity();
             self.dc.GetTransform(&mut was);
-            let down = windows_numerics::Matrix3x2::translation(0.0, self.size.1 * cell as f32);
+            let down = windows_numerics::Matrix3x2::translation(0.0, y);
             self.dc.SetTransform(&down);
-            self.dc.PushAxisAlignedClip(&rect(0.0, 0.0, self.size.0, self.size.1), D2D1_ANTIALIAS_MODE_ALIASED);
+            self.dc.PushAxisAlignedClip(&rect(0.0, 0.0, self.size.0, height), D2D1_ANTIALIAS_MODE_ALIASED);
             self.dc.Clear(Some(&color(0.0, 0.0, 0.0, 0.0)));
             self.dc.SetTransform(&(*xf * down));
             let r = paint();

@@ -280,11 +280,11 @@ fn load_settings(p: &mut Popup, path: &std::path::Path) -> bool {
 }
 
 /// 설정 파일 내용을 검색창에 넣음, 없거나 못 읽는 값은 그대로 (1.0.0 파일엔 keep_query·show_dlc가 없음)
-/// 필터·프리셋·닉네임은 없거나 못 읽으면 기본값
+/// 필터·프리셋·조회 토큰은 없거나 못 읽으면 기본값
 fn apply_settings(p: &mut Popup, v: &serde_json::Value) {
     p.record_filter = record_filter::Options::from_json(&v["filter"]);
     p.load_presets(&v["presets"]);
-    p.records.set_nickname(v["varchive_nickname"].as_str().unwrap_or_default());
+    p.records.set_token(v["varchive_token"].as_str().unwrap_or_default());
     p.account_path = v["account_path"].as_str().filter(|s| !s.is_empty()).map(PathBuf::from);
     p.music_count = v["music_count"].as_u64().unwrap_or_default() as usize;
     p.music_uploaded_at = v["music_uploaded_at"].as_u64().unwrap_or_default();
@@ -322,7 +322,7 @@ fn settings_json(p: &Popup) -> serde_json::Value {
     hidden_dlc.sort();
     let mut hidden_songs: Vec<_> = p.hidden_songs().iter().collect();
     hidden_songs.sort();
-    serde_json::json!({ "mode": p.mode_choice.label(), "diff": p.diff_choice.label(), "hotkey": p.hotkey.label(), "keep_query": p.keep_query, "show_dlc": p.show_dlc, "glass": p.glass, "hidden_dlc": hidden_dlc, "hidden_songs": hidden_songs, "varchive_nickname": p.records.nickname,
+    serde_json::json!({ "mode": p.mode_choice.label(), "diff": p.diff_choice.label(), "hotkey": p.hotkey.label(), "keep_query": p.keep_query, "show_dlc": p.show_dlc, "glass": p.glass, "hidden_dlc": hidden_dlc, "hidden_songs": hidden_songs, "varchive_token": p.records.token,
         "account_path": p.account_path, "music_count": p.music_count, "music_uploaded_at": p.music_uploaded_at, "music_tabs": p.music_tabs, "filter": p.record_filter.json(), "presets": p.presets_json() })
 }
 
@@ -467,9 +467,7 @@ fn on_action(a: &mut App, act: Action) -> Option<After> {
             request_records(a);
             let _ = a.popup.render();
         }
-        Action::Nickname => {
-            a.side.model = side::Model::default();
-            a.popup.music_uploaded_at = 0;
+        Action::Token => {
             save_settings(a);
             save_records(a);
             request_records(a);
@@ -684,18 +682,20 @@ fn choose_account(a: &mut App) -> After {
     After::Account(a.side.hwnd)
 }
 
-fn set_account_path(popup: &mut Popup, model: &mut side::Model, path: Option<PathBuf>) {
-    if popup.account_path != path {
+fn set_account_path(popup: &mut Popup, model: &mut side::Model, path: Option<PathBuf>, store: &std::path::Path) {
+    let moved = popup.account_path != path;
+    popup.account_path = path;
+    // 같은 자리 파일도 다른 회원 것으로 바뀌었으면 읽은 목록을 넘기지 않음
+    if music::read_member(popup, store) || moved {
         *model = side::Model::default();
         popup.music_uploaded_at = 0;
-        popup.account_path = path;
     }
 }
 
 /// 성과 등록 설정의 연결 해제, 다른 파일로 바꿀 때처럼 읽어 둔 목록도 버리고 계정 연결 안내 카드로
-/// 닉네임은 검색창 필터 설정이라 그대로
+/// 조회 토큰은 검색창 필터 설정이라 그대로
 pub(crate) fn disconnect_account(a: &mut App) {
-    set_account_path(&mut a.popup, &mut a.side.model, None);
+    set_account_path(&mut a.popup, &mut a.side.model, None, &a.store);
     a.side.close_settings();
     a.side.card(&a.popup);
     save_settings(a);
@@ -704,10 +704,10 @@ pub(crate) fn disconnect_account(a: &mut App) {
 fn account_chosen(a: &mut App, path: Option<PathBuf>) {
     a.choosing_file = false;
     if let Some(path) = path {
-        set_account_path(&mut a.popup, &mut a.side.model, Some(path));
+        set_account_path(&mut a.popup, &mut a.side.model, Some(path), &a.store);
         save_settings(a);
-        if !a.popup.records.connected() {
-            a.toast.show("V-Archive 닉네임 연결 필요", Badge::None, Some(3.0));
+        if a.popup.uploaded.user_no().is_none() {
+            a.toast.show("계정 파일 확인 필요\nV-Archive 폴더의 account.txt를 골라 주세요", Badge::None, Some(4.0));
         }
     }
     // 확인하던 목록의 설정에서 같은 파일을 고르거나 그만두면 목록 그대로, 다른 파일이면 목록이 비어 시작 카드
@@ -868,6 +868,8 @@ fn on_message(a: &mut App, hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> (Opt
                 driver::Peek::Music { enough } => {
                     a.open_kind = None;
                     a.side.enough = enough;
+                    // 닫아 둔 사이 계정 파일이 바뀌거나 사라졌을 수 있음
+                    music::read_member(&mut a.popup, &a.store);
                     a.side.card(&a.popup);
                     return (Some(LRESULT(0)), None);
                 }
@@ -888,12 +890,7 @@ fn on_message(a: &mut App, hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> (Opt
     }
     if msg == varchive::READY {
         while let Some(reply) = a.records.take() {
-            let previous = a.popup.records.user_no();
             if a.popup.records_reply(reply) {
-                if a.popup.records.member_changed(previous) {
-                    a.popup.music_uploaded_at = 0;
-                    save_settings(a);
-                }
                 save_records(a);
                 music::records_arrived(a);
             }
@@ -999,7 +996,7 @@ fn main() -> Result<()> {
             let mut guard = app.borrow_mut();
             let a = &mut *guard;
             a.settings_unreadable = !load_settings(&mut a.popup, &settings_path());
-            a.popup.records = varchive::Cache::load(&a.store.join("varchive.json"), &a.popup.records.nickname);
+            a.popup.records = varchive::Cache::load(&a.store.join("varchive.json"), &a.popup.records.token);
             a.toast.set_glass(a.popup.glass);
             a.popup.load_history(store_dir());
             a.popup.warm_up();
@@ -1047,7 +1044,7 @@ fn main() -> Result<()> {
                         a.toast.frame();
                     }
                     if a.side.animating() {
-                        a.side.frame(&a.popup, a.music.edit_cache(&a.popup.records), a.toast.since());
+                        a.side.frame(&a.popup, a.music.edit_cache(music::base(&a.popup)), a.toast.since());
                     }
                     frame_wait(popup, frame_start.elapsed())
                 }).unwrap_or_default();

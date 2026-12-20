@@ -13,7 +13,7 @@ use super::{button, Cache, Record};
 use crate::http::{FailureKind, JsonPost};
 
 pub struct Account {
-    user_no: u64,
+    pub user_no: u64,
     token: String,
 }
 
@@ -48,6 +48,8 @@ pub struct Entry {
     pub rate: u16,
     pub max_combo: bool,
     pub previous: Option<Record>,
+    /// V-Archive에 없던 칸, 조회 토큰으로 받은 기록과 견준 게 아니면 알 수 없어서 거짓
+    pub first: bool,
 }
 
 impl Entry {
@@ -98,7 +100,7 @@ pub(crate) fn compare_tables<'a>(scan: impl IntoIterator<Item = (&'a SongId, &'a
                         let previous = cache.record(song, mode, diff);
                         // 레이트가 낮으면 MAX COMBO가 새로 생겨도 갱신 안 됨
                         if previous.is_none_or(|r| (rate, max_combo) > (r.rate(), r.max_combo)) {
-                            plan.entries.push(Entry { chart, rate, max_combo, previous: previous.cloned() });
+                            plan.entries.push(Entry { chart, rate, max_combo, previous: previous.cloned(), first: previous.is_none() && cache.connected() });
                         }
                     }
                 }

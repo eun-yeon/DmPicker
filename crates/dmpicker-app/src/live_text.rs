@@ -18,15 +18,17 @@ use crate::beam;
 use crate::gfx::{self, pt, rect, white, Gfx, TEXT};
 use crate::scene::Scene;
 
-/// 숫자 한 칸이 구르는 스프링 (칸 단위), 판 높이와 같은 값
-/// 끝에서 끌지 않아서 마지막 한 픽셀만 뒤늦게 따라오는 일이 없음
-const ROLL: (f32, f32) = (330.0, 29.0);
+/// 숫자 한 칸이 구르는 스프링 (칸 단위), 목표를 지나치지 않고 0.9초쯤에 걸쳐 느려지며 멈춤
+/// 판처럼 살짝 튀는 값을 쓰면 여러 칸을 구른 숫자가 2 px 넘게 지나쳤다 돌아와서 끝이 덜컥임
+const ROLL: (f32, f32) = (105.3, 20.52);
 /// 줄이 빠지고 들어오는 곡선, 느리게 출발해 느리게 멈춤
 const SWAP_EASE: Ease = Ease(0.42, 0.0, 0.58, 1.0);
 /// 빛 띠가 글을 한 번 훑는 시간 (초)
 const LIT_SECS: f32 = 2.0;
-/// 칸이 멈췄다고 보는 차, 한 칸의 1 %라 0.2 px 밑이고 멈출 때 맞춰도 안 보임
-const REST: f32 = 0.01;
+/// 칸이 멈췄다고 보는 차, 4K에서도 0.1 px 밑이라 멈출 때 맞춰도 안 보임
+const REST: f32 = 0.002;
+/// 구르는 거리를 끊는 단위 (px), 이보다 작은 차이는 안 보여서 느려진 뒤엔 같은 프레임을 다시 안 그림
+const ROLL_STEP: f32 = 0.125;
 /// 굴림 창 (글자 크기 배수): 줄 위 끝에서 창 위 끝과 아래 끝까지
 /// 멈춘 글자는 흐린 가장자리에 안 닿게 글자보다 크게 잡음, 창을 켜고 끌 때 달라지는 게 없음
 const WINDOW: (f32, f32) = (-0.09, 1.41);
@@ -104,10 +106,10 @@ impl Digit {
     }
 
     /// 위아래 두 숫자가 줄에서 비켜난 거리 (px, 칸 거리 `pitch`), 아래 숫자가 안 걸쳤으면 None
-    /// 구르는 거리는 정수 px로, 옆 글자와 반 픽셀 어긋난 채 보이는 일이 없음
-    fn places(&self, pitch: f32) -> (i32, Option<i32>) {
+    /// 정수 px로 끊으면 느려지는 끝에서 한 픽셀씩 뚝뚝 움직임
+    fn places(&self, pitch: f32) -> (f32, Option<f32>) {
         let turn = self.faces().2;
-        let px = |cells: f32| (cells * pitch).round() as i32;
+        let px = |cells: f32| (cells * pitch / ROLL_STEP).round() * ROLL_STEP;
         (px(self.offset() - turn), (turn > 0.001).then(|| px(self.offset() + 1.0 - turn)))
     }
 
@@ -244,6 +246,10 @@ fn renumber(digits: &mut Vec<Digit>, now: &[u8]) {
             let ahead = (digit as f32 - at).rem_euclid(10.0);
             d.wheel.target = at + if up || ahead == 0.0 { ahead } else { ahead - 10.0 };
             d.digit = digit;
+            // 구르다 되돌린 목표에 마침 서 있으면 더 안 굴러서 여기서 맞춤
+            if d.wheel.settled_to(REST) {
+                d.wheel.snap(d.wheel.target);
+            }
         }
     }
 }
@@ -424,7 +430,7 @@ impl LiveText {
         (!self.shone && self.lines.iter().any(|l| l.lit)).then(|| (self.lit_at.elapsed().as_secs_f32() / LIT_SECS).fract())
     }
 
-    /// 마지막으로 그린 모습과 다름, 숫자는 정수 px로 굴러서 앞 프레임과 똑같은 그림이 이어지기도 함
+    /// 마지막으로 그린 모습과 다름, 느리게 구르는 숫자는 앞 프레임과 똑같은 그림이 이어지기도 함 (`ROLL_STEP`)
     pub fn stale(&self) -> bool {
         self.face() != self.face.get()
     }
@@ -438,7 +444,8 @@ impl LiveText {
             (&l.text, l.lit, l.tone).hash(&mut h);
             [l.look.rise, l.look.blur, l.look.alpha].map(f32::to_bits).hash(&mut h);
             for d in l.digits() {
-                (d.faces().0, d.places(pitch), d.shown().to_bits(), d.moving()).hash(&mut h);
+                let (over, under) = d.places(pitch);
+                (d.faces().0, over.to_bits(), under.map(f32::to_bits), d.shown().to_bits(), d.moving()).hash(&mut h);
             }
         }
         h.finish()
@@ -531,6 +538,7 @@ unsafe fn draw_line(pen: &Pen, line: &Line, at: Vector2, band: Option<f32>) -> R
     let brush = g.brush(if line.lit { white(1.0) } else { tone })?;
     // 실패할 수 있는 준비는 그리기 전에 끝냄, 도중에 나가면 같이 쓰는 붓이 흐린 채로 남음
     let mut runs: Vec<(IDWriteTextLayout, Vector2, f32)> = Vec::new();
+    let mut rolls: Vec<(IDWriteTextLayout, Vector2, f32)> = Vec::new();
     if !span.fits {
         let l = g.layout_tabular(&line.text, pen.font, pen.width, box_h)?;
         l.SetTextAlignment(match pen.align {
@@ -550,7 +558,18 @@ unsafe fn draw_line(pen: &Pen, line: &Line, at: Vector2, band: Option<f32>) -> R
                     let ((over, under, _), (over_y, under_y)) = (d.faces(), d.places(pitch));
                     for (digit, dy) in [(over, Some(over_y)), (under, under_y)] {
                         let Some(dy) = dy else { continue };
-                        runs.push((g.layout_tabular(DIGITS[digit as usize], pen.font, WIDE, box_h)?, pt(dx, y + dy as f32), d.shown()));
+                        let l = g.layout_tabular(DIGITS[digit as usize], pen.font, WIDE, box_h)?;
+                        if dy == 0.0 {
+                            runs.push((l, pt(dx, y), d.shown()));
+                            continue;
+                        }
+                        // 글자는 1/4 px 자리에만 그려져서 그대로 옮기면 멈출 때 반 픽셀이 툭 튐
+                        // 위아래 정수 px 자리에 가까운 만큼 나눠 그리면 픽셀보다 작게도 이어서 움직임
+                        let part = dy - dy.floor();
+                        rolls.push((l.clone(), pt(dx, y + dy.floor()), d.shown() * (1.0 - part)));
+                        if part > 0.0 {
+                            rolls.push((l, pt(dx, y + dy.floor() + 1.0), d.shown() * part));
+                        }
                     }
                     dx += span.cell * d.shown();
                 }
@@ -568,7 +587,7 @@ unsafe fn draw_line(pen: &Pen, line: &Line, at: Vector2, band: Option<f32>) -> R
         let stops: Vec<_> = band_stops(tone).map(|(position, color)| D2D1_GRADIENT_STOP { position, color }).collect();
         veils.push((rect(area.left, y - pen.size, area.right, y + box_h), gfx::gradient(dc, &stops, pt(x, y), pt(x + BAND * span.width, y))?.cast()?));
     }
-    if span.fits && line.digits().any(Digit::moving) {
+    if !rolls.is_empty() || span.fits && line.digits().any(Digit::moving) {
         let edge = FADE / (WINDOW.1 - WINDOW.0);
         let stops = [(0.0, 0.0), (edge, 1.0), (1.0 - edge, 1.0), (1.0, 0.0)].map(|(position, a)| D2D1_GRADIENT_STOP { position, color: white(a) });
         veils.push((area, gfx::gradient(dc, &stops, pt(x0, top), pt(x0, bottom))?.cast()?));
@@ -580,6 +599,13 @@ unsafe fn draw_line(pen: &Pen, line: &Line, at: Vector2, band: Option<f32>) -> R
         brush.SetOpacity(*alpha);
         dc.DrawTextLayout(*at, layout, &brush, D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT);
     }
+    // 덮어 그리면 나눠 그린 두 장이 겹친 획이 어두워져서 더함, 위 레이어가 비어 있어서 바탕과는 안 섞임
+    dc.SetPrimitiveBlend(D2D1_PRIMITIVE_BLEND_ADD);
+    for (layout, at, alpha) in &rolls {
+        brush.SetOpacity(*alpha);
+        dc.DrawTextLayout(*at, layout, &brush, D2D1_DRAW_TEXT_OPTIONS_NONE);
+    }
+    dc.SetPrimitiveBlend(D2D1_PRIMITIVE_BLEND_SOURCE_OVER);
     brush.SetOpacity(1.0);
     for _ in &veils {
         dc.PopLayer();
@@ -632,10 +658,24 @@ impl LiveText {
 
     /// 합성기가 빛 띠를 비추는 줄을 흰 글로 그리고 그 자리를 돌려줌, 없으면 None
     /// 띠가 있는 글끼리 바뀌는 동안엔 두 줄 자리를 보이는 만큼 섞어서 띠가 튀지 않음
-    pub unsafe fn draw_shone(&self, pen: &Pen, at: Vector2) -> Result<Option<Lit>> {
-        if !self.shone {
+    pub unsafe fn paint_shine(&self, pen: &Pen, at: Vector2, xf: &Matrix3x2, alpha: f32) -> Result<Option<Lit>> {
+        if !self.shone || !self.lines.iter().any(|l| l.lit) {
             return Ok(None);
         }
+        let dc = &pen.g.dc;
+        Ok(pen.g.paint_shine(xf, || {
+            if alpha < 1.0 {
+                dc.PushLayer(&gfx::layer(alpha, None), None);
+            }
+            let lit = self.draw_shone(pen, at);
+            if alpha < 1.0 {
+                dc.PopLayer();
+            }
+            lit
+        })?.flatten())
+    }
+
+    unsafe fn draw_shone(&self, pen: &Pen, at: Vector2) -> Result<Option<Lit>> {
         self.draw_where(pen, at, |l| l.lit)?;
         let (mut x, mut width, mut sum) = (0.0, 0.0, 0.0);
         for l in self.lines.iter().filter(|l| l.lit) {
@@ -698,7 +738,7 @@ impl Drop for Shine {
 }
 
 impl Shine {
-    /// `size`는 창 크기 (px), 글 색은 `TEXT`
+    /// `size`는 빛을 비출 윗부분의 크기 (px), 글 색은 `TEXT`
     pub fn new(scene: &Scene, size: (f32, f32)) -> Result<Self> {
         let c = &scene.compositor;
         let props = c.CreatePropertySet()?;
@@ -721,6 +761,7 @@ impl Shine {
         let visual = c.CreateSpriteVisual()?;
         visual.SetSize(Vector2 { X: size.0, Y: size.1 })?;
         visual.SetBrush(&brush)?;
+        visual.SetIsVisible(false)?;
         let pass = c.CreateScalarKeyFrameAnimation()?;
         let linear = c.CreateLinearEasingFunction()?;
         for at in [0.0, 1.0] {
@@ -733,20 +774,23 @@ impl Shine {
     }
 
     /// 방금 그린 글 자리 (`draw_shone`)를 따라감, `xf`는 그 글을 창에 놓은 변환
-    /// 띠가 새로 생겼으면 처음부터 지나가고 None이면 멈춤, 글 모양 칸이 비어서 멈춘 띠는 안 보임
+    /// 띠가 새로 생겼으면 처음부터 지나가고 None이면 숨김, 숨긴 동안엔 글 모양 칸을 안 지워도 됨
     pub fn follow(&self, lit: Option<Lit>, xf: &Matrix3x2) -> Result<()> {
         let Some(Lit { x, width, since }) = lit else { return self.stop() };
         self.props.InsertScalar(&HSTRING::from("x"), x * xf.M11 + xf.M31)?;
         self.props.InsertScalar(&HSTRING::from("w"), width * xf.M11)?;
         if self.since.get() != Some(since) {
             self.props.StartAnimation(&HSTRING::from("t"), &self.pass)?;
+            self.visual.SetIsVisible(true)?;
             self.since.set(Some(since));
         }
         Ok(())
     }
 
     pub fn stop(&self) -> Result<()> {
-        if self.since.take().is_some() {
+        if self.since.get().is_some() {
+            self.visual.SetIsVisible(false)?;
+            self.since.set(None);
             self.props.StopAnimation(&HSTRING::from("t"))?;
         }
         Ok(())

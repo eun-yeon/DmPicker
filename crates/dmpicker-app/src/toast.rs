@@ -216,6 +216,7 @@ pub struct Toast {
     lights: Option<Lights>,
     /// 결과 빛을 띄운 끝 배지의 `end_at`, 같은 결과에 두 번 안 띄움
     glowed: Option<Instant>,
+    placement: Option<(i32, i32, i32, i32)>,
     scale: f32,
     text: String,
     /// 윗줄과 아랫줄, 숫자는 굴리고 글은 겹쳐 바꿈
@@ -454,6 +455,7 @@ impl Toast {
             still: None,
             lights: None,
             glowed: None,
+            placement: None,
             scale: 1.0,
             text: String::new(),
             lines: [LiveText::new(SWAP_LIT), LiveText::new(SWAP_LIT)],
@@ -538,12 +540,16 @@ impl Toast {
         let x = (anchor.left + anchor.right) / 2 - w / 2;
         // 캡슐 위 끝이 게임 위에서 24, 창은 여백만큼 게임 위로 나감 (클릭이 통과해서 괜찮음)
         let y = anchor.top + ((EDGE - MARGIN) * scale).floor() as i32;
-        unsafe {
-            let _ = SetWindowPos(self.hwnd, Some(HWND_TOPMOST), x, y, w, h, SWP_NOACTIVATE | SWP_SHOWWINDOW);
+        // 같은 진행 알림을 갱신할 때 창을 매번 맨 앞으로 옮기지 않음
+        let placement = (x, y, w, h);
+        let progress = lit && !snap && !moved && self.placement == Some(placement) && self.gfx.is_some();
+        if !progress {
+            let placed = unsafe { SetWindowPos(self.hwnd, Some(HWND_TOPMOST), x, y, w, h, SWP_NOACTIVATE | SWP_SHOWWINDOW) };
+            self.placement = placed.ok().map(|_| placement);
         }
         match &self.gfx {
             None => {
-                self.gfx = Gfx::new(self.hwnd, w as u32, h as u32, gfx::TOAST_MAX_FPS, true).ok();
+                self.gfx = Gfx::new(self.hwnd, w as u32, h as u32, gfx::TOAST_MAX_FPS, h as u32).ok();
                 self.fonts = self.gfx.as_ref().and_then(|g| {
                     let f = |size: f32| g.ui_format(size * scale, DWRITE_FONT_WEIGHT_MEDIUM).ok();
                     Some([f(14.0)?, f(11.0)?])
@@ -579,7 +585,11 @@ impl Toast {
             eprintln!("toast lights: {e:?}");
         }
         self.shown = true;
-        self.render();
+        // 연달아 들어온 진행률은 다음 프레임에 한 번만 그림
+        // 글이 그대로고 링만 움직이면 합성기가 이미 새 목표를 받아서 안 그려도 됨
+        if !progress {
+            self.render();
+        }
     }
 
     fn drop_gfx(&mut self) {
@@ -743,19 +753,13 @@ impl Toast {
             if !resting || self.still.as_ref().is_none_or(|(key, _)| *key != still) {
                 shadow.cast(g, &plates, &identity)?;
                 if resting {
-                    let _home = gfx::Retarget(dc, dc.GetTarget()?);
-                    let size = D2D_SIZE_U { width: g.size.0 as u32, height: g.size.1 as u32 };
-                    let bmp = dc.CreateBitmap(size, None, 0, &gfx::bitmap_props(D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_BITMAP_OPTIONS_TARGET))?;
-                    dc.SetTarget(&bmp);
-                    let d = gfx::Drawing::begin(dc, &identity);
-                    dc.Clear(None);
-                    gfx::draw_plates(g, shadow, &plates, &identity, glass)?;
-                    d.end()?;
-                    self.still = Some((still, bmp));
+                    self.still = g.cache_bitmap(g.size, || gfx::draw_plates(g, shadow, &plates, &identity, glass))?
+                        .map(|bmp| (still, bmp));
                 }
             }
             let d = gfx::Drawing::begin(dc, &identity);
-            g.begin_content();
+            let plate = self.still.as_ref().filter(|_| resting).map(|(_, bmp)| bmp);
+            g.begin_content(plate);
             let content = || -> Result<()> {
                 dc.SetTransform(&ride);
                 self.lines[0].draw(&pen1, at1)?;
@@ -766,32 +770,23 @@ impl Toast {
                 dc.SetTransform(&identity);
                 Ok(())
             };
-            match &self.still {
+            if plate.is_some() {
                 // 글은 캡슐 밖으로 안 나가서 자르지 않아도 같은 그림
-                Some((_, plate)) if resting => {
-                    dc.DrawBitmap(plate, None, 1.0, D2D1_INTERPOLATION_MODE_NEAREST_NEIGHBOR, None, None);
-                    content()?;
-                }
-                _ => {
-                    // 그림자도 판과 같은 레이어 안이라 같이 페이드
-                    dc.PushLayer(&gfx::layer(alpha, None), None);
-                    gfx::draw_plates(g, shadow, &plates, &identity, glass)?;
-                    let clip: ID2D1Geometry = g.factory.CreateRoundedRectangleGeometry(&shape)?.cast()?;
-                    dc.PushLayer(&gfx::layer(1.0, Some(&clip)), None);
-                    content()?;
-                    dc.PopLayer();
-                    dc.PopLayer();
-                }
+                content()?;
+            } else {
+                // 그림자도 판과 같은 레이어 안이라 같이 페이드
+                dc.PushLayer(&gfx::layer(alpha, None), None);
+                gfx::draw_plates(g, shadow, &plates, &identity, glass)?;
+                let clip: ID2D1Geometry = g.factory.CreateRoundedRectangleGeometry(&shape)?.cast()?;
+                dc.PushLayer(&gfx::layer(1.0, Some(&clip)), None);
+                content()?;
+                dc.PopLayer();
+                dc.PopLayer();
             }
             g.end_content();
             // 빛 띠를 비출 글, 판과 같은 변환과 페이드
-            let lit = g.paint_shine(&ride, || {
-                dc.PushLayer(&gfx::layer(alpha, None), None);
-                let lit = self.lines[0].draw_shone(&pen1, at1);
-                dc.PopLayer();
-                lit
-            })?;
-            if let Some(Err(e)) = self.lights.as_ref().and_then(|l| l.shine.as_ref()).map(|s| s.follow(lit.flatten(), &ride)) {
+            let lit = self.lines[0].paint_shine(&pen1, at1, &ride, alpha)?;
+            if let Some(Err(e)) = self.lights.as_ref().and_then(|l| l.shine.as_ref()).map(|s| s.follow(lit, &ride)) {
                 eprintln!("toast shine: {e:?}");
             }
             // 유리 효과 마스크: 판과 같은 캡슐, 같은 페이드

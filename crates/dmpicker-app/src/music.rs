@@ -1,6 +1,6 @@
 //! 성과 등록 작업과 창 메시지
 
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::path::Path;
 use std::sync::mpsc::{self, Receiver, Sender};
 
 use dmpicker_engine::music_data::Table;
@@ -10,6 +10,7 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{VIRTUAL_KEY, VK_PROCESSKEY};
 use windows::Win32::UI::WindowsAndMessaging::*;
 
 use crate::driver::{music_data, Stop};
+use crate::popup::Popup;
 use crate::side::{Command, Phase};
 use crate::toast::{self, Badge};
 use crate::upload::{self, Progress, Report};
@@ -17,6 +18,8 @@ use crate::varchive::Cache;
 use crate::{hand_over, request_records, save_settings, spawn_job, sys, After, App};
 
 pub const READY: u32 = WM_APP + 11;
+/// 조회 토큰 없이 올린 기록을 남기는 파일
+const UPLOADED: &str = "varchive-uploaded.json";
 
 enum Event {
     Position(music_data::Position),
@@ -38,6 +41,29 @@ impl Default for Jobs {
             tx,
             rx,
         }
+    }
+}
+
+/// 올릴 기록과 견줄 사본: 조회 토큰으로 받은 기록이 계정 파일과 같은 회원 것이면 그 기록, 아니면 이 앱이 올린 기록
+/// 등록은 계정 파일만 있으면 됨, 조회 토큰이 없거나 다른 회원 것이어도 막지 않음
+pub(crate) fn base(popup: &Popup) -> &Cache {
+    if popup.records.covers(popup.uploaded.user_no()) { &popup.records } else { &popup.uploaded }
+}
+
+/// 계정 파일을 다시 읽어 누구 계정인지 맞춤, 못 읽으면 연결 안 된 것으로 침
+/// 알던 회원이 바뀌었거나 못 읽게 됐으면 참
+pub(crate) fn read_member(popup: &mut Popup, store: &Path) -> bool {
+    let (before, user_no) = (popup.uploaded.user_no(), popup.account_path.as_deref().and_then(|file| upload::read_account(file).ok()).map(|account| account.user_no));
+    if before != user_no {
+        popup.uploaded = user_no.map_or_else(Cache::default, |no| Cache::uploaded(&store.join(UPLOADED), no));
+    }
+    before.is_some() && before != user_no
+}
+
+/// 견줄 사본이 조회 토큰으로 받는 것일 때만 새로 받음
+fn refresh_base(a: &mut App) {
+    if base(&a.popup).connected() {
+        request_records(a);
     }
 }
 
@@ -92,14 +118,14 @@ fn run_reader(a: &mut App) {
 
 fn register(a: &mut App) {
     let Some(file) = a.popup.account_path.clone() else { return };
-    let mut cache = Box::new(a.popup.records.clone());
+    let mut cache = Box::new(base(&a.popup).clone());
     let Ok(plan) = a.side.model.begin_upload(&cache) else {
         a.side.model.records_arrived(&cache);
         a.side.render(&a.popup);
         return;
     };
     a.side.render(&a.popup);
-    let path = a.store.join("varchive.json");
+    let path = a.store.join(if cache.connected() { "varchive.json" } else { UPLOADED });
     let songs = a.popup.songs().to_vec();
     let send = sender(a);
     spawn_job(a, move |cancel, _| {
@@ -158,8 +184,8 @@ fn upload_done(a: &mut App, result: Result<Report, String>) {
         a.toast.show(error, Badge::Failed, Some(3.0));
     }
     if refresh {
-        request_records(a);
-        a.side.model.records_arrived(&a.popup.records);
+        refresh_base(a);
+        a.side.model.records_arrived(base(&a.popup));
     }
     if hidden {
         close(a);
@@ -188,12 +214,12 @@ pub fn receive(a: &mut App) {
     while let Ok(event) = a.music.rx.try_recv() {
         match event {
             Event::Position(p) => {
-                a.side.model.positioned(p, &a.popup.records);
+                a.side.model.positioned(p, base(&a.popup));
                 a.side.render(&a.popup);
                 reading = true;
             }
             Event::Song(id, table) => {
-                a.side.model.queue_read(id, table, &a.popup.records);
+                a.side.model.queue_read(id, table, base(&a.popup));
                 reading = true;
             }
             Event::Read(scan, result) => {
@@ -206,7 +232,8 @@ pub fn receive(a: &mut App) {
                 a.side.render(&a.popup);
             }
             Event::Uploaded(cache, result) => {
-                a.popup.records.apply_upload(*cache);
+                let base = if cache.connected() { &mut a.popup.records } else { &mut a.popup.uploaded };
+                base.apply_upload(*cache);
                 upload_done(a, result);
             }
         }
@@ -223,39 +250,26 @@ pub fn records_arrived(a: &mut App) {
         close(a);
         return;
     }
-    let reading = a.side.model.phase == Phase::Reading;
-    if a.side.model.records_arrived(&a.popup.records) {
+    if a.side.model.records_arrived(base(&a.popup)) {
         run_reader(a);
-    } else if reading && !a.side.model.visible() {
-        a.music.discard_read(a.job.as_ref().map(|(cancel, _)| cancel.as_ref()));
-        a.side.close();
-        a.toast.show("회원번호가 바뀌어 읽기 중단\n다시 읽어 주세요", Badge::Failed, Some(4.0));
     } else if a.side.model.visible() {
         a.side.render(&a.popup);
     }
 }
 
 impl Jobs {
-    fn discard_read(&mut self, cancel: Option<&AtomicBool>) {
-        if let Some(flag) = cancel {
-            flag.store(true, Ordering::Relaxed);
-        }
-        // 대기 중인 진행 메시지와 취소 직후에 올 완료 메시지까지 같은 통로로 버림
-        (self.tx, self.rx) = mpsc::channel();
-    }
-
     pub(crate) fn edit_cache<'a>(&'a self, fallback: &'a Cache) -> &'a Cache {
         fallback
     }
 }
 
 pub fn close(a: &mut App) {
-    let _ = a.side.model.save_edit(a.music.edit_cache(&a.popup.records));
+    let _ = a.side.model.save_edit(a.music.edit_cache(base(&a.popup)));
     a.side.close();
 }
 
 fn command(a: &mut App, cmd: Command) -> Option<After> {
-    let cache = a.music.edit_cache(&a.popup.records);
+    let cache = a.music.edit_cache(base(&a.popup));
     let model = &mut a.side.model;
     match cmd {
         Command::Hover(index) => {
@@ -336,7 +350,7 @@ fn command(a: &mut App, cmd: Command) -> Option<After> {
                     if cmd != Command::Refresh {
                         a.side.model.start();
                     }
-                    request_records(a);
+                    refresh_base(a);
                     records_arrived(a);
                 }
                 Command::Upload => register(a),

@@ -269,10 +269,10 @@ pub enum Action {
     Release,
     /// 모드·난이도·토글·필터 바뀜 (저장해야 함)
     Choice,
-    /// 연결한 닉네임의 기록을 다시 받음
+    /// 연결한 조회 토큰의 기록을 다시 받음
     RefreshRecords,
-    /// 닉네임을 저장하고 기록을 받거나 연결을 끊음
-    Nickname,
+    /// 조회 토큰을 저장하고 기록을 받거나 연결을 끊음
+    Token,
     /// 새 단축키를 받음, 등록해 보고 [`Popup::hotkey_result`]로 알려야 함
     Hotkey(Hotkey),
 }
@@ -1548,8 +1548,8 @@ struct FilterLayout {
     sort: D2D_RECT_F,
     archive_title: f32,
     archive_note: f32,
-    /// 닉네임 (연결 전엔 기록 연동)과 연결 뒤에만 있는 새로고침
-    nickname: D2D_RECT_F,
+    /// 조회 토큰을 넣는 버튼 (연결 전엔 기록 연동, 뒤엔 닉네임)과 연결 뒤에만 있는 새로고침
+    token: D2D_RECT_F,
     refresh: Option<D2D_RECT_F>,
     rate_title: f32,
     rate_note: f32,
@@ -1617,7 +1617,7 @@ impl RowFold {
 }
 
 /// 떠 있는 동안 내용이 바뀌는 글줄, 그리는 자리에서 그 프레임의 내용을 넘기고 바로 그림
-/// 목록 부분이 통째로 겹쳐 바뀌는 검색 제외 탭·닉네임 연결은 상태마다 따로 둬서 글이 또 움직이지 않음
+/// 목록 부분이 통째로 겹쳐 바뀌는 검색 제외 탭·조회 토큰 연결은 상태마다 따로 둬서 글이 또 움직이지 않음
 struct Live {
     card: [LiveText; 2],
     /// 검색 제외 요약, 탭마다
@@ -1626,7 +1626,7 @@ struct Live {
     notes: [LiveText; 3],
     /// 설정 시트 머리 줄 오른쪽 곡 데이터 상태
     status: LiveText,
-    /// 필터 시트 기록 상태, 닉네임 연결 전후
+    /// 필터 시트 기록 상태, 조회 토큰 연결 전후
     archive: [LiveText; 2],
     rate: [LiveText; 2],
     rolls: LiveText,
@@ -1705,13 +1705,15 @@ pub struct Popup {
     pub record_filter: record_filter::Options,
     pub records: varchive::Cache,
     pub account_path: Option<std::path::PathBuf>,
+    /// 계정 파일의 회원번호로 이 앱이 올린 기록, 계정 파일을 못 읽으면 회원번호 없음 (`music::base`)
+    pub uploaded: varchive::Cache,
     pub music_count: usize,
     /// 성과를 마지막으로 등록한 때 (유닉스 초), 한 번도 없으면 0
     pub music_uploaded_at: u64,
     pub music_tabs: usize,
     filter_sheet: record_filter::FilterInput,
     filter_dirty: bool,
-    nickname_edit: Option<SavedQuery>,
+    token_edit: Option<SavedQuery>,
     /// 결과가 BPM 조건 검색이라 아랫줄에 DLC 표시와 상관없이 BPM
     bpm_rows: bool,
     /// 히스토리의 마지막 탭, 다시 열어도 그대로
@@ -1775,7 +1777,7 @@ pub struct Popup {
     cond_shown: Presence,   // 바 채보 칸, 나타나고 사라질 때 번지며 줄어듦 (아이콘 바꾸기와 같은 빠르기)
     cond_text: String,      // 바 채보 칸 글, 사라지는 동안엔 마지막 글 그대로
     lead_swap: IconSwap,    // 입력 칸 앞 아이콘, 바뀌면 번지며 바뀜
-    filter_connected: bool, // 지난 프레임 필터 시트가 닉네임을 연결한 모양, 바뀌면 버튼 하나가 둘로 바뀌는 것까지 겹쳐 바꿈
+    filter_connected: bool, // 지난 프레임 필터 시트가 조회 토큰을 연결한 모양, 바뀌면 버튼 하나가 둘로 바뀌는 것까지 겹쳐 바꿈
     sort_arrow: SortArrows, // 정렬 방향 화살표, 방향을 바꾸면 옛 것은 줄며 빠지고 새 것이 커지며 들어옴
     live: std::cell::RefCell<Live>,
     /// 그린 프레임 번호, 글줄이 바로 앞 프레임에도 보였는지 앎 (`LiveText::show`)
@@ -2035,12 +2037,13 @@ impl Popup {
             record_filter: record_filter::Options::default(),
             records: varchive::Cache::default(),
             account_path: None,
+            uploaded: varchive::Cache::default(),
             music_count: 0,
             music_uploaded_at: 0,
             music_tabs: 0,
             filter_sheet: record_filter::FilterInput::default(),
             filter_dirty: false,
-            nickname_edit: None,
+            token_edit: None,
             bpm_rows: false,
             history_tab: HistoryTab::Recent,
             history: Vec::new(),
@@ -2189,8 +2192,8 @@ impl Popup {
         self.kept_row = None;
         self.rolls_after_swap(&rolls);
         self.jackets.clear();
-        // 히스토리·검색 제외 시트나 닉네임 입력 뒤에 숨은 원래 검색도 돌아갈 때 새 목록으로 다시 찾음
-        for saved in [&mut self.list_edit, &mut self.nickname_edit].into_iter().flatten() {
+        // 히스토리·검색 제외 시트나 조회 토큰 입력 뒤에 숨은 원래 검색도 돌아갈 때 새 목록으로 다시 찾음
+        for saved in [&mut self.list_edit, &mut self.token_edit].into_iter().flatten() {
             saved.searched.clear();
         }
         self.fill_history();
@@ -2300,10 +2303,11 @@ impl Popup {
             Some(DataNotice::Outdated) => return Some(Card::Outdated),
             None => {}
         }
-        if !self.searched.trim().is_empty() {
-            None
-        } else if self.owned.is_none() {
+        // 인식한 목록이 없으면 찾아도 갈 수 없어서 검색어가 있어도 인식부터
+        if self.owned.is_none() {
             Some(Card::Scan)
+        } else if !self.searched.trim().is_empty() {
+            None
         } else if self.stale {
             Some(Card::Stale)
         } else {
@@ -2402,7 +2406,7 @@ impl Popup {
             let _ = SetWindowPos(self.hwnd, Some(HWND_TOPMOST), x, y, w, h, SWP_NOACTIVATE);
         }
         if self.gfx.is_none() {
-            match Gfx::new(self.hwnd, w as u32, h as u32, gfx::MAX_FPS, false) {
+            match Gfx::new(self.hwnd, w as u32, h as u32, gfx::MAX_FPS, 0) {
                 Ok(g) => self.gfx = Some(g),
                 Err(e) => {
                     eprintln!("gfx init failed: {e:?}");
@@ -2766,14 +2770,14 @@ impl Popup {
         cond_rect(self.bar_rect(), self.scale)
     }
 
-    /// 바에 채보 "4B · HD"가 보임, 키워드·프리셋 이름·닉네임 입력 중·뽑은 기록과 결과 화면의 플레이리스트 주소엔 안 보임
+    /// 바에 채보 "4B · HD"가 보임, 키워드·프리셋 이름·조회 토큰 입력 중·뽑은 기록과 결과 화면의 플레이리스트 주소엔 안 보임
     /// 주소는 검색을 기다리지 않고 지금 글로 봄, 붙여 넣는 순간 입력 칸도 같이 넓어져 글이 나중에 안 튐
     /// 모드를 적은 검색어는 같은 정보가 두 번 보이지 않게 채보 칸을 숨김
     fn shows_cond(&self) -> bool {
         match self.view {
             View::Keywords | View::Rolls | View::Preset => false,
             View::Results if playlist::id(self.edit.text()).is_some() => false,
-            View::Filter if self.nickname_edit.is_some() => false,
+            View::Filter if self.token_edit.is_some() => false,
             View::Results | View::History | View::Filter | View::Settings => !self.cond_label().is_empty(),
             View::Exclude => true,
         }
@@ -2943,7 +2947,7 @@ impl Popup {
         let (l, r) = (self.px(lay::MARGIN + lay::INSET), self.px(lay::MARGIN + lay::W - lay::INSET));
         let y = |v: f32| top + self.px(v);
         let connected = self.records.connected();
-        let (nickname, refresh) = if connected {
+        let (token, refresh) = if connected {
             (rect(r - self.px(184.0), y(128.0), r - self.px(96.0), y(158.0)), Some(rect(r - self.px(88.0), y(128.0), r, y(158.0))))
         } else {
             let w = (self.measure("기록 연동", |f| &f.item) + self.px(28.0)).max(self.px(88.0)).round();
@@ -2957,7 +2961,7 @@ impl Popup {
             sort: rect(l, y(72.0), r, y(104.0)),
             archive_title: y(126.0),
             archive_note: y(146.0),
-            nickname,
+            token,
             refresh,
             rate_title: y(180.0),
             rate_note: y(200.0),
@@ -2977,8 +2981,8 @@ impl Popup {
             Control::Reset
         } else if inside(&fl.sort, x, y) {
             Control::Sort(Sort::ALL[segment_at(&fl.sort, x, Sort::ALL.len())])
-        } else if inside(&fl.nickname, x, y) {
-            Control::Nickname
+        } else if inside(&fl.token, x, y) {
+            Control::Token
         } else if fl.refresh.is_some_and(|r| inside(&r, x, y)) {
             Control::Refresh
         } else if inside(&fl.lower, x, y) {
@@ -3998,9 +4002,9 @@ impl Popup {
         self.view == View::Settings && self.kb_focus.is_some()
     }
 
-    /// 필터 시트에서 Space는 포커스가 있는 컨트롤을 누름, 닉네임을 쓰는 동안엔 글자
+    /// 필터 시트에서 Space는 포커스가 있는 컨트롤을 누름, 조회 토큰을 쓰는 동안엔 글자
     fn space_presses_filter(&self) -> bool {
-        self.view == View::Filter && self.nickname_edit.is_none() && self.filter_sheet.focus.is_some()
+        self.view == View::Filter && self.token_edit.is_none() && self.filter_sheet.focus.is_some()
     }
 
     /// 처리하지 않은 편집 키는 입력 칸의 공통 처리로 넘김
@@ -4603,7 +4607,7 @@ impl Popup {
 
     /// 시트·히스토리에서 찾던 글을 다 버리고 원래 입력·검색어로 되돌림
     fn restore_queries(&mut self) {
-        self.cancel_nickname();
+        self.cancel_token();
         self.filter_sheet.rate_edit = None;
         // 히스토리에서 연 시트가 보관한 건 히스토리에서 찾던 글이라 먼저 되돌려야 원래 검색어가 남음
         self.restore_roll_query();
@@ -4793,6 +4797,7 @@ impl Popup {
         if q == self.searched {
             return false;
         }
+        let was = (self.sheet, self.blank());
         // 히스토리에선 결과는 그대로 두고 그 탭 안에서만 찾음
         // 검색어를 지우면 사라지는 동안 지난 결과를 시트에 남겨 둠
         if self.view == View::Rolls {
@@ -4801,7 +4806,7 @@ impl Popup {
             self.fill_exclude();
         } else if self.view == View::History {
             self.fill_history();
-        } else if !q.trim().is_empty() {
+        } else if !q.trim().is_empty() && self.owned.is_some() {
             if let Some(id) = playlist::id(&q) {
                 self.begin_playlist(id);
             } else {
@@ -4816,6 +4821,13 @@ impl Popup {
         }
         self.searched = q;
         self.retarget_panel();
+        // 안내 글과 줄 목록이 서로 바뀌면 탭을 바꿀 때처럼 겹쳐 바꿈, 줄끼리는 바로
+        if was != (self.sheet, self.blank()) && was.0 == self.sheet && self.sheet_geom().alpha >= 0.5 {
+            match self.sheet {
+                Sheet::History | Sheet::Exclude => self.list_swap.swap(),
+                _ => self.sheet_swap.swap(),
+            }
+        }
         true
     }
 
@@ -5475,7 +5487,7 @@ impl Popup {
     }
 
     /// 정렬 화살표를 지금 칸과 방향으로 보냄
-    /// 닉네임을 넣거나 지우면 기록 줄 버튼 수와 기록 칸 흐림이 한꺼번에 바뀌어서 기록 부분을 겹쳐 바꿈
+    /// 조회 토큰을 넣거나 지우면 기록 줄 버튼 수와 기록 칸 흐림이 한꺼번에 바뀌어서 기록 부분을 겹쳐 바꿈
     /// 정렬이 레이트와 제목 사이로 바뀌어도 정렬 줄은 칸을 누를 때와 같은 손잡이·화살표 모션
     fn retarget_filter_motion(&mut self) {
         self.sort_arrow.go(self.record_filter.effective_sort(&self.records).0 as usize, self.sort_arrow_icon());
@@ -5493,13 +5505,13 @@ impl Popup {
         self.filter_connected = self.records.connected();
     }
 
-    /// 입력 칸 앞 아이콘: 검색은 돋보기, 키워드 입력은 같은 자리에 #, 프리셋 이름은 책갈피, 닉네임 입력은 사람
+    /// 입력 칸 앞 아이콘: 검색은 돋보기, 키워드 입력은 같은 자리에 #, 프리셋 이름은 책갈피, 조회 토큰 입력은 사람
     fn lead_icon(&self) -> Icon {
         if self.view == View::Keywords {
             Icon::Keyword
         } else if self.view == View::Preset {
             Icon::Bookmark
-        } else if self.nickname_edit.is_some() {
+        } else if self.token_edit.is_some() {
             Icon::User
         } else {
             Icon::Search
@@ -5517,7 +5529,7 @@ impl Popup {
         pattern.label(self.mode_choice, self.diff_choice).unwrap_or_default()
     }
 
-    /// 필터 버튼 아이콘: 닉네임을 연결하고 레이트·기록 상태 조건을 정해 두면 채운 깔때기
+    /// 필터 버튼 아이콘: 조회 토큰을 연결하고 레이트·기록 상태 조건을 정해 두면 채운 깔때기
     /// 글자 검색처럼 조건을 안 쓰는 검색에서도 채움, 검색어마다 바꾸면 치는 동안 깜빡임
     fn filter_icon(&self) -> Icon {
         if self.filter_marked() {
@@ -5601,7 +5613,7 @@ impl Popup {
 
     fn input_hint(&self) -> &'static str {
         match self.view {
-            View::Filter if self.nickname_edit.is_some() => "V-Archive 닉네임",
+            View::Filter if self.token_edit.is_some() => "V-Archive 마이페이지의 조회 토큰",
             View::Exclude => match self.exclude_tab {
                 ExcludeTab::Dlc => "DLC 찾기",
                 ExcludeTab::Songs => "숨길 곡 찾기",
@@ -5614,6 +5626,16 @@ impl Popup {
             View::History => "최근 기록에서 찾기",
             _ => "곡 · 작곡가 · 디맥지지 플리",
         }
+    }
+
+    /// 줄 대신 안내 글이 보이는지와 거기 필터 초기화 버튼이 붙는지
+    fn blank(&self) -> (bool, bool) {
+        let empty = match self.sheet {
+            Sheet::Exclude => self.exclude_rows.is_empty(),
+            Sheet::History if self.history_tab == HistoryTab::Presets => self.preset_empty_text().is_some(),
+            sheet => self.rows_of(sheet).is_empty(),
+        };
+        (empty, self.filter_empty_state(self.sheet))
     }
 
     /// 줄이 없을 때 목록 자리 문구
@@ -5654,7 +5676,7 @@ impl Popup {
 
     /// 메시지를 처리했으면 Some(action)
     pub fn handle(&mut self, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<(isize, Action)> {
-        if self.view == View::Filter && self.nickname_edit.is_none() && cancel_rate_ime(self.hwnd, msg, lp) {
+        if self.view == View::Filter && self.token_edit.is_none() && cancel_rate_ime(self.hwnd, msg, lp) {
             return Some((0, Action::None));
         }
         match msg {
@@ -5680,7 +5702,7 @@ impl Popup {
                 Some((0, Action::None))
             }
             WM_CHAR => {
-                if self.view == View::Filter && self.nickname_edit.is_none() {
+                if self.view == View::Filter && self.token_edit.is_none() {
                     if let Some(ch) = char::from_u32(wp.0 as u32).filter(|c| c.is_ascii_digit() || *c == '.') {
                         self.filter_char(ch);
                     }
@@ -6158,7 +6180,7 @@ impl Popup {
             }
             Hit::Text => {
                 // 필터 시트에선 바가 글을 안 받아서 누르면 시트를 닫고 검색으로 돌아감, 치던 레이트는 닫을 때 확정
-                if self.view == View::Filter && self.nickname_edit.is_none() {
+                if self.view == View::Filter && self.token_edit.is_none() {
                     self.toggle_filter();
                     self.filter_keyed = false;
                 }
@@ -6488,9 +6510,9 @@ impl Popup {
     }
 
     /// 필터 시트 (다 편 시트 자리), `l0`·`r0`은 패널 안쪽 16 정렬선
-    /// 닉네임이 없으면 기록 칸 (정렬의 레이트, 레이트, 기록 상태)이 흐리고 안 눌림
+    /// 조회 토큰이 없으면 기록 칸 (정렬의 레이트, 레이트, 기록 상태)이 흐리고 안 눌림
     /// `records`면 기록 줄부터 아래만, 아니면 머리와 정렬 줄만
-    /// 닉네임을 넣거나 지우면 기록 부분만 따로 겹쳐 바꿈 (`filter_connected`), 정렬 줄까지 섞으면 손잡이가 옮겨 간 칸 글이 두 겹으로 보임
+    /// 조회 토큰을 넣거나 지우면 기록 부분만 따로 겹쳐 바꿈 (`filter_connected`), 정렬 줄까지 섞으면 손잡이가 옮겨 간 칸 글이 두 겹으로 보임
     fn draw_filter(&self, (l0, r0): (f32, f32), now: Instant, records: bool) -> Result<()> {
         use record_filter::{Bound, Control, Play, Sort};
         let (g, f) = (self.gfx.as_ref().unwrap(), self.fonts.as_ref().unwrap());
@@ -6502,7 +6524,7 @@ impl Popup {
         let sort_control = Control::Sort(Sort::Title);
         let play_control = Control::Play(Play::All);
         let sort_row = &rows[sort_control.row()];
-        let archive_row = &rows[Control::Nickname.row()];
+        let archive_row = &rows[Control::Token.row()];
         let rate_row = &rows[Control::Rate(Bound::Lower).row()];
         let play_row = &rows[play_control.row()];
         let on = if self.records.connected() { 1.0 } else { 0.0 };
@@ -6544,9 +6566,9 @@ impl Popup {
                 return draw_segment_set(g, f, fl.sort, &sort, lay::SEG_R, s);
             }
 
-            // 기록 줄: 설정의 내 곡 목록 줄과 같은 두 줄 묶음, 닉네임을 고치는 동안 닉네임 버튼은 눌린 채
+            // 기록 줄: 설정의 내 곡 목록 줄과 같은 두 줄 묶음, 조회 토큰을 고치는 동안 조회 토큰 버튼은 눌린 채
             label(archive_row.label, &f.item_bold, fl.archive_title, r0, &text_b)?;
-            let (status, note_right) = (self.filter_status(), fl.nickname.left - self.px(12.0));
+            let (status, note_right) = (self.filter_status(), fl.token.left - self.px(12.0));
             {
                 // 받는 동안 빛 띠가 지나감
                 let mut live = self.live.borrow_mut();
@@ -6555,12 +6577,12 @@ impl Popup {
                 let pen = Pen { g, font: &f.sub, size: 12.0 * s, scale: s, tones: &[FAINT], width: (note_right - l0).max(0.0), align: Align::Left };
                 line.draw(&pen, gfx::pt(l0t, fl.archive_note))?;
             }
-            let nickname = &archive_row.choices[0].text;
-            draw_button_fill(g, fl.nickname, lit(Control::Nickname) || self.nickname_edit.is_some(), s)?;
+            let member = &archive_row.choices[0].text;
+            draw_button_fill(g, fl.token, lit(Control::Token) || self.token_edit.is_some(), s)?;
             // 긴 닉네임은 양옆 10 안에서 말줄임
             let pad = self.px(10.0);
-            let nl = g.layout_centered(nickname, &f.item, fl.nickname.right - fl.nickname.left - pad * 2.0, fl.nickname.bottom - fl.nickname.top)?;
-            dc.DrawTextLayout(gfx::pt(fl.nickname.left + pad, fl.nickname.top), &nl, &text_b, D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT);
+            let nl = g.layout_centered(member, &f.item, fl.token.right - fl.token.left - pad * 2.0, fl.token.bottom - fl.token.top)?;
+            dc.DrawTextLayout(gfx::pt(fl.token.left + pad, fl.token.top), &nl, &text_b, D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT);
             if let Some(r) = fl.refresh {
                 if self.filter_enabled(Control::Refresh) {
                     draw_button(g, &f.item, r, "새로고침", lit(Control::Refresh), s)?;
@@ -6594,7 +6616,7 @@ impl Popup {
     }
 
     /// 레이트 숫자 칸: 버튼과 같은 30 높이·모서리 8, 비면 "최소"·"최대"를 흐리게
-    /// 고치는 중이면 진한 채움에 캐럿 (선택은 입력 칸처럼 밝은 띠), 닉네임이 없으면 누를 수 없는 버튼 색
+    /// 고치는 중이면 진한 채움에 캐럿 (선택은 입력 칸처럼 밝은 띠), 조회 토큰이 없으면 누를 수 없는 버튼 색
     fn draw_rate_field(&self, r: D2D_RECT_F, bound: record_filter::Bound, value: &str, hint: &str, lit: bool, now: Instant) -> Result<()> {
         let (g, f) = (self.gfx.as_ref().unwrap(), self.fonts.as_ref().unwrap());
         let dc = &g.dc;
@@ -6713,8 +6735,8 @@ impl Popup {
     /// 버튼이 들어가는 동안엔 글이 바와 같이 돌아오고 (`return_scroll`), 다 들어가 멈추면 원래대로
     fn draw_input(&self, bar: D2D_RECT_F, now: Instant) -> Result<f32> {
         let (tx, _) = self.text_origin();
-        // 필터 시트에선 글자가 입력 칸에 안 들어가서 닉네임을 넣을 때만, 숫자 칸 캐럿은 그 칸에
-        let typing = self.view != View::Filter || self.nickname_edit.is_some();
+        // 필터 시트에선 글자가 입력 칸에 안 들어가서 조회 토큰을 넣을 때만, 숫자 칸 캐럿은 그 칸에
+        let typing = self.view != View::Filter || self.token_edit.is_some();
         let caret = self.caret_visible(now) && typing && !self.closing;
         let fit = |caret_x, end, room| match self.text_return {
             Some((s0, r0)) => return_scroll(s0, r0, self.bar_reveal(), caret_x, room),
@@ -6832,41 +6854,58 @@ impl Popup {
             let target = dc.GetTarget()?;
             let _home = Retarget(dc, target.clone()); // 마스크와 빛은 다른 데 기록함, 끝나면 창으로 되돌림
 
-            // 1) 모양 마스크: 바 + 버튼들은 액체처럼 늘어나며 떨어지고 (`blob`), 패널은 선명함
-            // 누름으로 1배 넘게 부푼 버튼도 같은 경로 안, 녹이지 않아서 이웃 쪽으로 안 당겨짐
-            let mask_b = g.brush(white(1.0))?;
-            let cl = dc.CreateCommandList()?;
-            dc.SetTarget(&cl);
-            let d = Drawing::begin(dc, &shrink);
-            dc.FillGeometry(&blob, &mask_b, None);
-            d.end()?;
-            cl.Close()?;
-            gfx::set_input_image(&fx.sheets, 0, &cl.cast()?);
-            let pl = dc.CreateCommandList()?;
-            dc.SetTarget(&pl);
-            let d = Drawing::begin(dc, &shrink);
-            if has_panel {
-                dc.FillRoundedRectangle(&rounded(panel, pr), &g.brush(white(panel_a))?);
-            }
-            d.end()?;
-            pl.Close()?;
-            gfx::set_input_image(&fx.sheets, 1, &pl.cast()?);
+            let mut key = vec![bar.left, bar.top, bar.right, bar.bottom, gx, gr, open_t, k, glass];
+            key.extend(self.beads.key(s));
+            key.extend([panel.left, panel.top, panel.right, panel.bottom, panel_a, pr]);
+            let prepare = || -> Result<ID2D1Image> {
+                // 1) 모양 마스크: 바 + 버튼들은 액체처럼 늘어나며 떨어지고 (`blob`), 패널은 선명함
+                // 누름으로 1배 넘게 부푼 버튼도 같은 경로 안, 녹이지 않아서 이웃 쪽으로 안 당겨짐
+                let mask_b = g.brush(white(1.0))?;
+                let cl = dc.CreateCommandList()?;
+                dc.SetTarget(&cl);
+                let d = Drawing::begin(dc, &shrink);
+                dc.FillGeometry(&blob, &mask_b, None);
+                d.end()?;
+                cl.Close()?;
+                gfx::set_input_image(&fx.sheets, 0, &cl.cast()?);
+                let pl = dc.CreateCommandList()?;
+                dc.SetTarget(&pl);
+                let d = Drawing::begin(dc, &shrink);
+                if has_panel {
+                    dc.FillRoundedRectangle(&rounded(panel, pr), &g.brush(white(panel_a))?);
+                }
+                d.end()?;
+                pl.Close()?;
+                gfx::set_input_image(&fx.sheets, 1, &pl.cast()?);
 
-            // 2) 테두리 선의 빛: 바와 패널에 알림과 같은 그라데이션 하나씩 (`Gfx::rim_gradient`)
-            let light = dc.CreateCommandList()?;
-            dc.SetTarget(&light);
-            let d = Drawing::begin(dc, &shrink);
-            let pad = self.px(4.0);
-            let split = (bar.bottom + panel.top) / 2.0;
-            let lb = g.rim_gradient(bar.top, bar.bottom, 1.0)?;
-            dc.FillRectangle(&rect(bar.left - pad, bar.top - pad, gx + gr + pad, split), &lb);
-            if has_panel {
-                let pb = g.rim_gradient(panel.top, panel.bottom, panel_a)?;
-                dc.FillRectangle(&rect(panel.left - pad, split, panel.right + pad, panel.bottom + pad), &pb);
-            }
-            d.end()?;
-            light.Close()?;
-            gfx::set_input_image(&fx.rim_light, 0, &light.cast()?);
+                // 2) 테두리 선의 빛: 바와 패널에 알림과 같은 그라데이션 하나씩 (`Gfx::rim_gradient`)
+                let light = dc.CreateCommandList()?;
+                dc.SetTarget(&light);
+                let d = Drawing::begin(dc, &shrink);
+                let pad = self.px(4.0);
+                let split = (bar.bottom + panel.top) / 2.0;
+                let lb = g.rim_gradient(bar.top, bar.bottom, 1.0)?;
+                dc.FillRectangle(&rect(bar.left - pad, bar.top - pad, gx + gr + pad, split), &lb);
+                if has_panel {
+                    let pb = g.rim_gradient(panel.top, panel.bottom, panel_a)?;
+                    dc.FillRectangle(&rect(panel.left - pad, split, panel.right + pad, panel.bottom + pad), &pb);
+                }
+                d.end()?;
+                light.Close()?;
+                gfx::set_input_image(&fx.rim_light, 0, &light.cast()?);
+                if fx.flood_glass.get() != glass {
+                    set_plate(&fx.flood, glass)?;
+                    fx.flood_glass.set(glass);
+                }
+                fx.sheets.GetOutput()
+            };
+            let paint = || -> Result<()> {
+                for img in [fx.shadow.output(glass)?, fx.plate.GetOutput()?, fx.rim_light.GetOutput()?] {
+                    dc.DrawImage(&img, None, None, D2D1_INTERPOLATION_MODE_LINEAR, D2D1_COMPOSITE_MODE_SOURCE_OVER);
+                }
+                Ok(())
+            };
+            let (mask_image, background) = g.background(&key, prepare, paint)?;
 
             let text_b = g.brush(TEXT)?;
             let sub_b = g.brush(SUB)?;
@@ -6951,7 +6990,7 @@ impl Popup {
                             let (title, sub) = self.history_playlist_text(j).unwrap_or_default();
                             (Cow::Owned(title), Cow::Owned(sub), None)
                         }
-                        // 닉네임을 연결했고 그 패턴 기록이 있으면 꼬리 끝에 레이트 (`record_tail`)
+                        // 조회 토큰을 연결했고 그 패턴 기록이 있으면 꼬리 끝에 레이트 (`record_tail`)
                         Row::Unavailable(e) => {
                             let name = self.playlist_row_name(j).unwrap_or_default();
                             let song = self.unavailable_song(e);
@@ -7074,7 +7113,7 @@ impl Popup {
             };
 
             // 3) 패널 내용 기록: 바꾸는 중이면 옛 그림과 섞어서 7)에서 그리고, 다음 프레임에 보기·카드·탭이 바뀌면 이게 옛 그림이 됨 (`Crossfade`)
-            // 히스토리·검색 제외 줄 목록은 탭만 바뀔 때, 필터 기록 부분은 닉네임을 넣거나 지울 때 혼자 섞으려고 먼저 따로 기록
+            // 히스토리·검색 제외 줄 목록은 탭만 바뀔 때, 필터 기록 부분은 조회 토큰을 넣거나 지울 때 혼자 섞으려고 먼저 따로 기록
             if has_panel {
                 let list = match self.sheet {
                     Sheet::History => Some(self.list_swap.compose(g, record(dc, draw_list)?)?),
@@ -7144,17 +7183,16 @@ impl Popup {
                 None
             };
 
-            // 4) 합성: 그림자, 판, 테두리 빛 순 (효과 출력은 이미 제자리라 변환 없이 그림)
-            if fx.flood_glass.get() != glass {
-                fx.flood_glass.set(glass);
-                set_plate(&fx.flood, glass)?;
-            }
+            // 4) 합성: 모양이 멈추면 그림자와 판, 테두리만 한 장으로 재사용
             dc.SetTarget(&target);
             let d = Drawing::begin(dc, &IDENTITY);
-            g.begin_content();
-            dc.PushLayer(&gfx::layer(open_t, None), None);
-            for img in [fx.shadow.output(glass)?, fx.plate.GetOutput()?, fx.rim_light.GetOutput()?] {
-                dc.DrawImage(&img, None, None, D2D1_INTERPOLATION_MODE_LINEAR, D2D1_COMPOSITE_MODE_SOURCE_OVER);
+            let background = background.filter(|_| open_t == 1.0);
+            g.begin_content(background.as_ref());
+            if open_t < 1.0 {
+                dc.PushLayer(&gfx::layer(open_t, None), None);
+            }
+            if background.is_none() {
+                paint()?;
             }
             dc.SetTransform(&shrink);
             // 닫을 땐 글과 줄이 판보다 먼저 흐려짐, 뒤의 게임이 또렷이 비치기 전에 사라짐
@@ -7209,19 +7247,16 @@ impl Popup {
             if self.closing {
                 dc.PopLayer();
             }
-            dc.PopLayer();
+            if open_t < 1.0 {
+                dc.PopLayer();
+            }
             g.end_content();
 
             // 8) 유리 효과 마스크: 판과 같은 모양·불투명도, 모양 마스크는 닫을 때 줄어드는 변환까지 들어간 창 좌표
             if glass > 0.0 {
-                // 키는 1)의 모양 마스크를 정하는 값만: 바, 버튼들 (`Beads::key`), 패널
-                let panel_key = if has_panel { [panel.left, panel.top, panel.right, panel.bottom, panel_a] } else { [0.0; 5] };
-                let mut key = vec![bar.left, bar.top, bar.right, bar.bottom, open_t, k];
-                key.extend(self.beads.key(s));
-                key.extend(panel_key);
                 g.paint_mask(&key, || {
                     dc.PushLayer(&gfx::layer(open_t, None), None);
-                    dc.DrawImage(&fx.sheets.GetOutput()?, None, None, D2D1_INTERPOLATION_MODE_LINEAR, D2D1_COMPOSITE_MODE_SOURCE_OVER);
+                    dc.DrawImage(&mask_image, None, None, D2D1_INTERPOLATION_MODE_LINEAR, D2D1_COMPOSITE_MODE_SOURCE_OVER);
                     dc.PopLayer();
                     Ok(())
                 })?;

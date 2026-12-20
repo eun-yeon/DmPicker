@@ -40,7 +40,7 @@ pub enum Icon {
     SortDown,
     /// 프리셋 저장 줄, 프리셋 이름 입력 칸 앞
     Bookmark,
-    /// 닉네임 입력 칸 앞
+    /// 조회 토큰 입력 칸 앞
     User,
     /// 성과 등록 바 앞
     Upload,

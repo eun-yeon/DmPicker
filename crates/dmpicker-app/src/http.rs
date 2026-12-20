@@ -122,8 +122,16 @@ pub fn playlist(url: &str) -> Result<Vec<u8>, Failure> {
 const RECORD_BYTES: usize = 8_388_608;
 const RECORD_SECS: u64 = 30;
 
-pub fn varchive(url: &str, cancel: &AtomicBool) -> Result<Vec<u8>, Failure> {
-    download_inner(url, RECORD_BYTES, RECORD_SECS, None, DEFAULT_RECEIVE_TIMEOUT_MS, cancel)
+/// 조회 토큰이 다른 주소로 넘어가지 않게 이동 응답도 실패로 침
+pub fn varchive(url: &str, token: &str, cancel: &AtomicBool) -> Result<Vec<u8>, Failure> {
+    let url = Url::parse(url)?;
+    let deadline = deadline(RECORD_SECS)?;
+    let session = Session::for_url(&url, DEFAULT_RECEIVE_TIMEOUT_MS)?;
+    let request = session.request(&url, deadline, cancel, Some((token, None)))?;
+    match request.status()? {
+        200 => request.body(RECORD_BYTES, deadline, None, cancel),
+        _ => Err(request.status_failure()?),
+    }
 }
 
 // 등록은 같은 주소로 한 건씩 보내서 세션을 계속 씀
@@ -143,7 +151,7 @@ impl JsonPost {
         // 보낸 기록의 결과까지 받아야 해서 취소는 요청 사이에서만 확인
         let cancel = &AtomicBool::new(false);
         let deadline = deadline(RECORD_SECS)?;
-        let request = self.session.request(&self.url, deadline, cancel, Some((token, body)))?;
+        let request = self.session.request(&self.url, deadline, cancel, Some((token, Some(body))))?;
         // 인증 헤더가 다른 주소로 넘어가지 않게 이동 응답도 그대로 반환
         Ok((request.status()?, request.body(RECORD_BYTES, deadline, None, cancel)?))
     }
@@ -349,7 +357,7 @@ impl Session {
         url: &Url,
         deadline: Instant,
         cancel: &AtomicBool,
-        post: Option<(&str, String)>,
+        auth: Option<(&str, Option<String>)>,
     ) -> Result<Request, Failure> {
         check(deadline, cancel)?;
         unsafe {
@@ -363,7 +371,7 @@ impl Session {
             };
             let handle = Http::new(WinHttpOpenRequest(
                 connection.0,
-                if post.is_some() { w!("POST") } else { w!("GET") },
+                if matches!(auth, Some((_, Some(_)))) { w!("POST") } else { w!("GET") },
                 &path,
                 PCWSTR::null(),
                 PCWSTR::null(),
@@ -384,10 +392,10 @@ impl Session {
             // 헤더를 조금씩 보내도 전체 응답 헤더 대기는 10초로 제한
             option(&handle, WINHTTP_OPTION_RECEIVE_RESPONSE_TIMEOUT, 10_000)?;
             let (tx, rx) = mpsc::channel();
-            let (headers, payload) = match post {
+            let (headers, payload) = match auth {
                 Some((token, body)) => {
                     let headers = format!("Authorization: {token}\r\nContent-Type: application/json\r\n");
-                    (Some(headers.encode_utf16().collect::<Vec<_>>()), body)
+                    (Some(headers.encode_utf16().collect::<Vec<_>>()), body.unwrap_or_default())
                 }
                 None => (None, String::new()),
             };

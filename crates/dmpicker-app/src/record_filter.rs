@@ -237,7 +237,7 @@ pub enum Bound {
 pub enum Control {
     Reset,
     Sort(Sort),
-    Nickname,
+    Token,
     Refresh,
     Rate(Bound),
     Play(Play),
@@ -248,7 +248,7 @@ impl Control {
         match self {
             Self::Reset => 0,
             Self::Sort(_) => 1,
-            Self::Nickname | Self::Refresh => 2,
+            Self::Token | Self::Refresh => 2,
             Self::Rate(_) => 3,
             Self::Play(_) => 4,
         }
@@ -290,12 +290,13 @@ impl FilterInput {
 
     pub fn rows(&self, options: &Options, cache: &Cache) -> Vec<SheetRow> {
         let choice = |control, text: String, selected| Choice { control, text, selected, enabled: Self::enabled(control, options, cache) };
-        let nickname = if cache.connected() {
-            cache.nickname.clone()
-        } else {
-            "기록 연동".into()
+        // 닉네임은 기록과 같이 와서 첫 조회가 끝나야 앎
+        let member = match (cache.connected(), cache.nickname.as_str()) {
+            (false, _) => "기록 연동",
+            (true, "") => "조회 토큰",
+            (true, nickname) => nickname,
         };
-        let mut archive = vec![choice(Control::Nickname, nickname, false)];
+        let mut archive = vec![choice(Control::Token, member.into(), false)];
         if cache.connected() {
             archive.push(choice(Control::Refresh, "새로고침".into(), false));
         }
