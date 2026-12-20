@@ -294,6 +294,10 @@ pub struct Model {
     pub sending: Option<Chart>,
     resume_confirm: bool,
     stopped: Option<String>,
+    /// 방금 끝난 등록에서 올린 수와 건너뛴 수, 올리지 않은 줄이 남아 확인 상태로 돌아왔을 때만
+    outcome: Option<(usize, usize)>,
+    /// 이번 등록에서 올린 수, 끊겼다 이어서 보내면 앞서 올린 것까지
+    uploaded: usize,
     order: Vec<SongId>,
     feed: Feed,
     /// 목록을 대조한 기록 사본의 회원번호
@@ -324,7 +328,9 @@ impl Model {
     }
 
     fn candidate(&self, row: &Row) -> bool {
-        row.selected() || self.phase == Phase::Confirm && matches!(row, Row::Score { state: RowState::Failed(_), .. })
+        // 보내다 끊긴 줄만 이어서 보냄, 서버가 거절한 줄은 다시 보내도 같아서 직접 고를 때만
+        let cut = |why: &String| self.phase == Phase::Confirm && self.stopped.as_ref() == Some(why);
+        row.selected() || matches!(row, Row::Score { state: RowState::Failed(why), .. } if cut(why))
     }
 
     /// 지금 보이는 줄: 고른 탭, 바에서 찾은 곡, 보기에 다 맞는 줄
@@ -398,7 +404,8 @@ impl Model {
         }
         for i in 0..self.rows.len() {
             let row = &self.rows[i];
-            if self.in_tab(row) && self.candidate(row) != select {
+            let turn = if select { matches!(row, Row::Score { state: RowState::Excluded, .. }) } else { self.candidate(row) };
+            if turn && self.in_tab(row) {
                 self.toggle(i);
             }
         }
@@ -455,7 +462,8 @@ impl Model {
                 };
                 Header::new(title, format!("잠시 손을 쉬어 주세요 · 멈추려면 {hotkey}"), None)
             }
-            Phase::Confirm if self.records == Records::Waiting => Header::new("기록 불러오는 중", "", None),
+            // 등록 뒤의 새로고침은 결과를 덮지 않음
+            Phase::Confirm if self.records == Records::Waiting && self.outcome.is_none() => Header::new("기록 불러오는 중", "", None),
             Phase::Confirm if self.records == Records::Failed => {
                 Header::new("기록을 불러올 수 없음", "", Some(Refresh))
             }
@@ -465,7 +473,9 @@ impl Model {
                     // 못 알아본 곡이 있으면 쓰는 법 안내 대신 그 사실을 알림, 곡 데이터를 받은 뒤 다시 읽으면 들어옴
                     let unknown = self.scan.unknown_count();
                     let note = if self.tab == 0 && self.search.found.is_none() && self.view == 0 {
-                        if unknown > 0 {
+                        if let Some((_, skipped)) = self.outcome {
+                            self.outcome_note(skipped)
+                        } else if unknown > 0 {
                             format!("{unknown}곡은 곡 데이터가 없어 뺐어요")
                         } else if self.blind {
                             "이 계정의 조회 토큰을 넣으면 새 기록만 골라요".to_owned()
@@ -476,20 +486,39 @@ impl Model {
                         let count = self.rows.iter().filter(|r| self.in_tab(r) && self.candidate(r)).count();
                         format!("{count}개 · 올릴 기록 {total}개")
                     };
-                    Header::new(format!("{n}곡 읽기 완료"), note, register)
+                    let title = self.outcome.map_or_else(|| format!("{n}곡 읽기 완료"), |(uploaded, _)| format!("기록 {uploaded}개 등록 완료"));
+                    Header::new(title, note, register)
                 }
             },
             Phase::Uploading { done, total } => Header::new(format!("기록 등록 중 {done} / {total}"), format!("멈추려면 {hotkey}"), None),
-            Phase::Done { uploaded, skipped } => {
-                let note = if *skipped == 0 {
-                    "V-Archive 성과표에 반영됐어요".into()
-                } else {
-                    format!("{skipped}개는 등록하지 못해 남겨 뒀어요")
-                };
-                Header::new(format!("기록 {uploaded}개 등록 완료"), note, None)
-            }
+            Phase::Done { uploaded, skipped } => Header::new(format!("기록 {uploaded}개 등록 완료"), self.outcome_note(*skipped), None),
             Phase::Hidden => Header::new("", "", None),
         }
+    }
+
+    /// 등록에서 뺐던 줄 수
+    fn left(&self) -> usize {
+        self.rows.iter().filter(|r| matches!(r, Row::Score { state: RowState::Excluded | RowState::Pending, .. })).count()
+    }
+
+    fn outcome_note(&self, skipped: usize) -> String {
+        match (skipped, self.left()) {
+            (0, 0) => "V-Archive 성과표에 반영됐어요".into(),
+            (0, left) => format!("남은 {left}개는 골라서 더 올릴 수 있어요"),
+            _ => format!("{skipped}개는 등록하지 못해 남겨 뒀어요"),
+        }
+    }
+
+    pub(crate) fn registered(&self) -> impl Iterator<Item = &Entry> {
+        self.rows.iter().filter_map(|r| match r {
+            Row::Score { entry, state: RowState::Registered } => Some(entry),
+            _ => None,
+        })
+    }
+
+    /// 끝난 등록의 올린 수와 건너뛴 수
+    pub(crate) fn outcome(&self) -> Option<(usize, usize)> {
+        if let Phase::Done { uploaded, skipped } = self.phase { Some((uploaded, skipped)) } else { self.outcome }
     }
 
     pub(crate) fn card(&mut self, connected: bool, enough: bool, cache: &Cache) {
@@ -515,6 +544,10 @@ impl Model {
         }
         // 안내 카드를 거쳐도 확인하던 목록은 그대로 남김, 탭·찾던 글·보기는 처음으로
         self.resume_confirm |= self.phase == Phase::Confirm;
+        // 다시 열면 남은 줄만, 새로 받기에 실패하면 다시 대조하지 않아서 여기서 뺌
+        if self.outcome.take().is_some() {
+            self.rows.retain(|r| !matches!(r, Row::Score { state: RowState::Registered, .. }));
+        }
         self.feed = Feed::default();
         self.phase = Phase::Hidden;
         self.hover = None;
@@ -657,7 +690,7 @@ impl Model {
             }
         }
         // 이미 올린 칸은 사본에 들어가 대조에서 빠져도 원래 줄을 남김
-        if self.stopped.is_some() {
+        if self.stopped.is_some() || self.outcome.is_some() {
             self.rows.extend(old.into_values().filter(|r| matches!(r, Row::Score { state: RowState::Registered, .. })));
         }
         // 확인할 칸과 남긴 등록 줄은 끝에 따로 붙어서 읽은 곡 차례로 다시 세움, 안 그러면 보이던 줄이 바뀜
@@ -677,13 +710,13 @@ impl Model {
     }
 
     pub(crate) fn toggle(&mut self, index: usize) {
-        if self.can_edit() {
-            if let Some(Row::Score { state, .. }) = self.rows.get_mut(index) {
-                *state = match state {
-                    RowState::Registered => return,
-                    RowState::Excluded => RowState::Pending,
-                    _ => RowState::Excluded,
-                };
+        if !self.can_edit() {
+            return;
+        }
+        let Some(on) = self.rows.get(index).map(|row| self.candidate(row)) else { return };
+        if let Row::Score { state, .. } = &mut self.rows[index] {
+            if *state != RowState::Registered {
+                *state = if on { RowState::Excluded } else { RowState::Pending };
             }
         }
     }
@@ -757,8 +790,11 @@ impl Model {
         let mut plan = self.compare(cache)?;
         plan.retain(|chart| selected.contains(&chart));
         for row in &mut self.rows {
+            let picked = selected.contains(&row.chart());
             if let Row::Score { state: state @ RowState::Failed(_), .. } = row {
-                *state = RowState::Pending;
+                if picked {
+                    *state = RowState::Pending;
+                }
             }
         }
         // 목록이 보내는 줄을 따라 내려가서 다 보이게 탭·찾던 글·보기를 풂
@@ -766,7 +802,10 @@ impl Model {
         self.search = Search::default();
         self.view = 0;
         self.hover = None;
-        self.stopped = None;
+        if self.stopped.take().is_none() {
+            self.uploaded = 0;
+        }
+        self.outcome = None;
         self.sending = plan.entries().first().map(|entry| entry.chart);
         self.phase = Phase::Uploading { done: 0, total: plan.entries().len() };
         Ok(plan)
@@ -781,6 +820,7 @@ impl Model {
     pub(crate) fn sent(&mut self, done: usize, total: usize, progress: Progress) {
         self.phase = Phase::Uploading { done, total };
         self.sending = progress.next;
+        self.uploaded += usize::from(progress.skipped.is_none());
         let result = match progress.skipped {
             None => RowState::Registered,
             Some(201) => RowState::Failed("V-Archive에 아직 없는 곡".into()),
@@ -806,8 +846,14 @@ impl Model {
             }
             self.stop_upload(message);
         } else {
-            let uploaded = self.rows.iter().filter(|r| matches!(r, Row::Score { state: RowState::Registered, .. })).count();
-            self.phase = Phase::Done { uploaded, skipped: report.skipped.len() };
+            let (uploaded, skipped) = (self.uploaded, report.skipped.len());
+            // 뺐던 줄이 남았으면 다시 읽지 않고 이어서 고를 수 있게 목록을 열어 둠
+            if self.left() > 0 {
+                self.outcome = Some((uploaded, skipped));
+                self.phase = Phase::Confirm;
+            } else {
+                self.phase = Phase::Done { uploaded, skipped };
+            }
         }
     }
 }
@@ -2035,7 +2081,7 @@ impl Window {
             self.list = List::new();
         }
         // 등록이 끝난 뒤 탭을 바꿔도 빛은 마지막 바퀴를 마저 돌고 옅어짐
-        if self.model.phase == Phase::Confirm {
+        if self.model.phase == Phase::Confirm && self.model.outcome().is_none() {
             self.stop_sweep();
         }
         self.list.sync(&self.model, &self.names, !opening && !switching && !refind, row_h, self.page, self.sweep.is_some());
@@ -2187,7 +2233,15 @@ impl Window {
                 self.stop_sweep();
             }
         } else {
-            self.stop_sweep();
+            // 옅어지는 사이에 새 등록이 시작됐으면 (벌써 끝났어도) 그 바퀴를 마친 뒤 새로 돎, 도중에 다시 켜면 밝기가 튐
+            // 멈췄다 켜면 빛을 기다리던 새 결과가 한꺼번에 보여서 이어서 켬
+            if !done && alpha.is_none() {
+                self.start_sweep();
+            }
+            // 새로 못 켰으면 끝난 빛이 그대로 남아 있음
+            if self.sweep.as_ref().is_some_and(|sw| sw.last.is_some()) || alpha.is_some() {
+                self.stop_sweep();
+            }
         }
         shown
     }

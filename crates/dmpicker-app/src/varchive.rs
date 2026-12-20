@@ -145,7 +145,7 @@ impl Cache {
         cache
     }
 
-    /// 조회 토큰 없이 등록할 때 견줄 사본, 그렇게 이 앱이 올린 기록만 들어 있음
+    /// 조회 토큰 없이 등록할 때 견줄 사본, 이 앱이 올린 기록만 들어 있음
     /// 없으면 읽은 기록을 매번 전부 다시 보냄, 마지막으로 올린 회원 것만 남아서 다른 회원이면 빈 사본
     pub(crate) fn uploaded(path: &Path, user_no: u64) -> Self {
         let mut cache = Self::saved(path).filter(|c| c.token.is_empty() && c.user_no == Some(user_no)).unwrap_or_default();

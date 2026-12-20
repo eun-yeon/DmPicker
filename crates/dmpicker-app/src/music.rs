@@ -11,14 +11,14 @@ use windows::Win32::UI::WindowsAndMessaging::*;
 
 use crate::driver::{music_data, Stop};
 use crate::popup::Popup;
-use crate::side::{Command, Phase};
+use crate::side::{Command, Model, Phase};
 use crate::toast::{self, Badge};
-use crate::upload::{self, Progress, Report};
+use crate::upload::{self, Chart, Progress, Report};
 use crate::varchive::Cache;
 use crate::{hand_over, request_records, save_settings, spawn_job, sys, After, App};
 
 pub const READY: u32 = WM_APP + 11;
-/// 조회 토큰 없이 올린 기록을 남기는 파일
+/// 이 앱이 올린 기록을 남기는 파일
 const UPLOADED: &str = "varchive-uploaded.json";
 
 enum Event {
@@ -58,6 +58,23 @@ pub(crate) fn read_member(popup: &mut Popup, store: &Path) -> bool {
         popup.uploaded = user_no.map_or_else(Cache::default, |no| Cache::uploaded(&store.join(UPLOADED), no));
     }
     before.is_some() && before != user_no
+}
+
+/// 조회 토큰으로 견주며 올린 줄도 이 앱이 올린 기록에 남김, 안 남기면 토큰을 뺐을 때 올린 줄이 다시 올릴 줄로 나옴
+pub(crate) fn keep_sent(popup: &mut Popup, model: &Model, cache: &Cache, path: &Path) {
+    // 올리는 사이 계정 파일이 바뀌었을 수 있음
+    if popup.uploaded.user_no() != cache.user_no() {
+        return;
+    }
+    for entry in model.registered() {
+        let Chart { song, mode, diff } = entry.chart;
+        // 예전 MAX COMBO를 남긴 값은 등록하며 고친 사본에 있음
+        if let (Some(saved), Some(record)) = (&mut popup.uploaded.modes[mode.index()], cache.record(song, mode, diff)) {
+            saved.records.insert((song, diff), record.clone());
+        }
+    }
+    // 저장에 실패해도 다음에 같은 기록을 한 번 더 보낼 뿐이라 안 알림
+    let _ = popup.uploaded.save(path);
 }
 
 /// 견줄 사본이 조회 토큰으로 받는 것일 때만 새로 받음
@@ -199,12 +216,12 @@ fn upload_notice(model: &crate::side::Model, save_failed: bool) -> (String, Badg
     // 알림은 하나만 남고 완료 창을 닫으면 건너뛴 줄도 사라짐
     if save_failed {
         header.note = "받아 둔 기록은 저장하지 못했어요".into();
-    } else if let Phase::Done { skipped, .. } = model.phase {
+    } else if let Some((_, skipped)) = model.outcome() {
         if skipped > 0 {
             header.note = format!("{skipped}개는 등록하지 못했어요");
         }
     }
-    let done = !save_failed && matches!(model.phase, Phase::Done { skipped: 0, .. });
+    let done = !save_failed && matches!(model.outcome(), Some((_, 0)));
     let (badge, secs) = if done { (Badge::Done, 3.0) } else { (Badge::Failed, 4.0) };
     (format!("{}\n{}", header.title, header.note), badge, secs)
 }
@@ -232,8 +249,15 @@ pub fn receive(a: &mut App) {
                 a.side.render(&a.popup);
             }
             Event::Uploaded(cache, result) => {
-                let base = if cache.connected() { &mut a.popup.records } else { &mut a.popup.uploaded };
-                base.apply_upload(*cache);
+                if cache.connected() {
+                    // 하나도 못 올렸는데 저장하면 파일에 있던 다른 회원 것만 지워짐
+                    if result.as_ref().is_ok_and(Report::accepted) {
+                        keep_sent(&mut a.popup, &a.side.model, &cache, &a.store.join(UPLOADED));
+                    }
+                    a.popup.records.apply_upload(*cache);
+                } else {
+                    a.popup.uploaded.apply_upload(*cache);
+                }
                 upload_done(a, result);
             }
         }
