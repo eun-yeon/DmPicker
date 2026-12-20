@@ -185,13 +185,18 @@ impl Cache {
         let mut modes = serde_json::Map::new();
         for mode in Mode::ALL {
             if let Some(snapshot) = &self.modes[mode.index()] {
-                let records: Vec<_> = snapshot.records.iter().map(|(&(title, diff), record)| json!({
+                let records: Vec<Value> = snapshot.records.iter().map(|(&(title, diff), record)| json!({
                     "title": title, "pattern": diff.label(), "score": record.score, "maxCombo": record.max_combo,
                 })).collect();
-                modes.insert(mode.label().to_owned(), json!({ "received_at": snapshot.received_at, "records": records }));
+                // json!에 넣으면 기록 수천 개를 통째로 한 번 더 복사함
+                let mut mode_json = json!({ "received_at": snapshot.received_at });
+                mode_json["records"] = records.into();
+                modes.insert(mode.label().to_owned(), mode_json);
             }
         }
-        json!({ "version": 2, "tokenHash": mark(&self.token), "nickname": self.nickname, "userNo": self.user_no, "modes": modes })
+        let mut all = json!({ "version": 2, "tokenHash": mark(&self.token), "nickname": self.nickname, "userNo": self.user_no });
+        all["modes"] = modes.into();
+        all
     }
 
     pub fn save(&self, path: &Path) -> Result<(), &'static str> {

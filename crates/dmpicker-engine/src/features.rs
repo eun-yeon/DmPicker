@@ -15,6 +15,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::io;
+use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use crate::img::{apply_plane, apply_rgb, Op1d, Rgb, RgbView};
@@ -77,11 +78,11 @@ pub(crate) fn inset_view(v: RgbView) -> RgbView {
     ))
 }
 
-fn ops_for(v: RgbView, blur_at_70: f32) -> (Op1d, Op1d) {
+fn ops_for(v: RgbView, blur_at_70: f32) -> (Rc<Op1d>, Rc<Op1d>) {
     let sigma = blur_at_70 * v.width as f32 / 70.0;
     (
-        Op1d::blur_resize(v.width, FEAT_SIZE, sigma),
-        Op1d::blur_resize(v.height, FEAT_SIZE, sigma),
+        Op1d::shared(v.width, FEAT_SIZE, sigma),
+        Op1d::shared(v.height, FEAT_SIZE, sigma),
     )
 }
 

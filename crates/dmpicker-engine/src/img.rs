@@ -1,7 +1,10 @@
 //! packed RGB8 이미지 타입과 엔진에 필요한 필터 몇 개 (분리형 가우시안 블러, 안티앨리어싱 bilinear 축소)
 //! 필터는 직접 구현, 디코딩만 image 크레이트
 
+use std::cell::RefCell;
+use std::collections::HashMap;
 use std::path::Path;
+use std::rc::Rc;
 
 /// 픽셀 단위 사각형 (`x`,`y` = 왼쪽 위, 오른쪽·아래 끝은 미포함)
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
@@ -306,6 +309,22 @@ impl Op1d {
         Op1d { in_len, rows }
     }
 
+    /// [`Op1d::blur_resize`], 길이와 `sigma`가 같으면 만들어 둔 걸 다시 씀
+    /// 재킷과 숫자 칸은 한 화면에서 같은 계수가 수십 번 나옴
+    pub fn shared(in_len: usize, out_len: usize, sigma: f32) -> Rc<Op1d> {
+        thread_local! {
+            static MADE: RefCell<HashMap<(usize, usize, u32), Rc<Op1d>>> = RefCell::default();
+        }
+        let key = (in_len, out_len, sigma.to_bits());
+        MADE.with_borrow_mut(|made| {
+            // 해상도 하나에 스무 개 남짓, 창 크기를 계속 바꿔도 쌓이지 않게
+            if made.len() >= 128 && !made.contains_key(&key) {
+                made.clear();
+            }
+            made.entry(key).or_insert_with(|| Rc::new(Op1d::blur_resize(in_len, out_len, sigma))).clone()
+        })
+    }
+
     pub fn out_len(&self) -> usize {
         self.rows.len()
     }
@@ -314,8 +333,8 @@ impl Op1d {
 /// view를 블러(표준편차 `sigma`, 0이면 없음)하고 `out_w x out_h`로 리샘플
 /// 0..=255 범위 `f32` 값을 픽셀마다 RGB 순서로 이어서 돌려줌 (`out_h * out_w * 3`)
 pub fn resample(v: RgbView, out_w: usize, out_h: usize, sigma: f32) -> Vec<f32> {
-    let ox = Op1d::blur_resize(v.width, out_w, sigma);
-    let oy = Op1d::blur_resize(v.height, out_h, sigma);
+    let ox = Op1d::shared(v.width, out_w, sigma);
+    let oy = Op1d::shared(v.height, out_h, sigma);
     apply_rgb(v, &ox, &oy)
 }
 

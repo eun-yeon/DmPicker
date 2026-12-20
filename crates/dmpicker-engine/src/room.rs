@@ -40,10 +40,14 @@ fn template() -> &'static [f32] {
     })
 }
 
+/// 이 프레임의 곡 목록, 아래 두 검사가 같이 씀
+pub fn list(img: &Rgb) -> Option<ListGeom> {
+    find_list(img).filter(|g| g.rows_seen >= MIN_ROWS)
+}
+
 /// F4 칸의 밝은 회색 비율과 견본 상관계수, 온라인 방 목록이 아니면 None
-fn f4_scores(img: &Rgb) -> Option<(f32, f32)> {
-    let geom = find_list(img).filter(|g| g.rows_seen >= MIN_ROWS)?;
-    if layout_kind(&geom) != ScreenKind::OnlineList {
+fn f4_scores(img: &Rgb, geom: &ListGeom) -> Option<(f32, f32)> {
+    if layout_kind(geom) != ScreenKind::OnlineList {
         return None;
     }
     // 목록 막대에서 디자인 배치의 왼쪽 끝을 구함, 21:9처럼 판이 가운데로 밀려도 맞음
@@ -99,11 +103,16 @@ pub fn chat_open_at(img: &Rgb, geom: &ListGeom) -> bool {
 
 /// [`chat_open_at`], 목록을 찾아서 봄
 pub fn chat_open(img: &Rgb) -> bool {
-    find_list(img).filter(|g| g.rows_seen >= MIN_ROWS).is_some_and(|g| chat_open_at(img, &g))
+    list(img).is_some_and(|g| chat_open_at(img, &g))
 }
 
 /// 온라인 방인데 F4 키 표시가 안 보임 (방장 아님)
 /// 온라인 방이 아니면 false
+pub fn not_host_at(img: &Rgb, geom: &ListGeom) -> bool {
+    f4_scores(img, geom).is_some_and(|(lit, m)| lit < MIN_LIGHT || m < MIN_MATCH)
+}
+
+/// [`not_host_at`], 목록을 찾아서 봄
 pub fn not_host(img: &Rgb) -> bool {
-    f4_scores(img).is_some_and(|(lit, m)| lit < MIN_LIGHT || m < MIN_MATCH)
+    list(img).is_some_and(|g| not_host_at(img, &g))
 }

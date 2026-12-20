@@ -56,12 +56,20 @@ fn quant(f: &Feature) -> Vec<i8> {
     f.iter().map(|v| (v * QUANT).round().clamp(-127.0, 127.0) as i8).collect()
 }
 
+// `qdot`이 8개씩 묶고 남는 게 없어야 함
+const _: () = assert!(FEAT_LEN.is_multiple_of(8));
+
+/// 11줄을 목록 전체와 견줄 때마다 수천 번 불려서 [`features::dot`]처럼 8개씩 나눠 더함
 fn qdot(f: &Feature, q: &[i8]) -> f32 {
-    let mut s = 0.0f32;
-    for (a, b) in f.iter().zip(q) {
-        s += a * (*b as f32);
+    let (fs, _) = f.as_chunks::<8>();
+    let (qs, _) = q.as_chunks::<8>();
+    let mut acc = [0f32; 8];
+    for (a, b) in fs.iter().zip(qs) {
+        for i in 0..8 {
+            acc[i] += a[i] * b[i] as f32;
+        }
     }
-    s / QUANT
+    acc.iter().sum::<f32>() / QUANT
 }
 
 pub fn kind_name(k: ScreenKind) -> &'static str {
@@ -2715,22 +2723,25 @@ fn scan_job(ctx: &Ctx, whole: bool, cancel: &AtomicBool, mut progress: impl FnMu
     // 온라인 방은 LOCKED 칸이 풀렸는지, 새로 생겼는지를 다 봐야 알아서 목록을 다 읽음
     if let Some(l) = saved.as_ref().filter(|l| !whole && l.kind == ScreenKind::FreestyleList) {
         // 한 번 잘못 읽었을 수 있어서 프레임을 하나 더 보고, 그래도 안 맞으면 다른 정렬일 수 있음
-        if !near(&frame, l) {
+        let mut found = near(&frame, l);
+        if !found {
             match screen.settled(cancel, Duration::from_millis(1500)) {
                 Ok(Some(f)) => frame = f,
                 Ok(None) => {}
                 Err(e) => return Stop::from(e).into(),
             }
+            found = near(&frame, l);
         }
-        if !near(&frame, l) && hands.watching() {
+        if !found && hands.watching() {
             progress(ScanStage::Sorting);
             match sort_by_title(&mut LiveSort { screen: &screen, cancel }, &|| hands.check()) {
                 Ok(f) => frame = f,
                 Err(stop) => return stop.into(),
             }
             sorted = true;
+            found = near(&frame, l);
         }
-        if near(&frame, l) {
+        if found {
             match check_spots(&screen, ctx, l.clone(), t0, cancel, &hands, &mut progress) {
                 Ok(Some(done)) => return done,
                 Ok(None) => diagnostic!("scan: reading the whole list"),
@@ -2841,11 +2852,13 @@ fn pick_job(ctx: &Ctx, song: u32, mode: ButtonMode, diff: usize, cancel: &Atomic
     let hands = HandsOff::begin(screen.game, ctx.hotkey);
     // 방장이 아니거나 채팅 입력창이 열려 있으면 키를 하나도 안 누름, 화면을 못 읽으면 막지 않음
     if let Ok(img) = screen.grab() {
-        if room::not_host(&img) {
-            return JobResult::Failed(NOT_HOST.into());
-        }
-        if room::chat_open(&img) {
-            return JobResult::Failed(CHAT.into());
+        if let Some(g) = room::list(&img) {
+            if room::not_host_at(&img, &g) {
+                return JobResult::Failed(NOT_HOST.into());
+            }
+            if room::chat_open_at(&img, &g) {
+                return JobResult::Failed(CHAT.into());
+            }
         }
     }
     diagnostic!("job: focused, reading screen");
@@ -2866,14 +2879,16 @@ fn pick_job(ctx: &Ctx, song: u32, mode: ButtonMode, diff: usize, cancel: &Atomic
     // 프레임 하나에서 11줄, 목록 위치, 버튼 모드 표시
     let look = |img: &dmpicker_engine::Rgb, geom: &ListGeom| (read_window(img, geom, &ctx.refs), *geom, dmpicker_engine::panel::button_mode(img, kind, geom));
     let (mut rows, mut geom, mut mode_seen) = look(&first.0, &first.1);
-    if !placed(&rows, &learned) {
+    let mut found = placed(&rows, &learned);
+    if !found {
         match screen.settled(cancel, Duration::from_millis(1500)) {
             Ok(Some((img, g))) => (rows, geom, mode_seen) = look(&img, &g),
             Ok(None) => {}
             Err(e) => return Stop::from(e).into(),
         }
+        found = placed(&rows, &learned);
     }
-    if !placed(&rows, &learned) {
+    if !found {
         diagnostic!("job: the screen does not fit the list, sorting by title");
         // Enter 직전에 사용자가 키를 누르면 정렬 창이 먼저 닫힐 수 있음, 키 감시 없이는 안 바꿈
         if !hands.watching() {
