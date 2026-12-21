@@ -3052,10 +3052,21 @@ fn arrived_at(screen: &Screen, jackets: &Path, song: u32, cancel: &AtomicBool) -
     Ok(Prover::strict(jackets).vouch(song, place, img.sub(b)))
 }
 
-/// 목록이 멈춘 뒤 화면의 버튼 모드 (4, 5, 6, 8), 못 읽으면 `None`
-fn read_mode(screen: &Screen, cancel: &AtomicBool) -> Result<Option<u8>, Abort> {
-    let Some((img, geom)) = screen.settled(cancel, Duration::from_millis(1200))? else { return Ok(None) };
-    Ok(dmpicker_engine::panel::button_mode(&img, layout_kind(&geom), &geom))
+/// 목록이 멈춘 뒤 화면의 버튼 모드 (4, 5, 6, 8)와 같은 화면에서 고른 난이도
+/// 모드 키 뒤 0.1~0.45초는 배너가 바뀌는 중이라 못 읽어서 1초가 지날 때까지 다시 봄, 그래도 못 읽으면 `None`
+fn read_chart(screen: &Screen, cancel: &AtomicBool) -> Result<Option<(u8, Option<dmpicker_engine::panel::Difficulty>)>, Abort> {
+    let t0 = Instant::now();
+    loop {
+        if let Some((img, geom)) = screen.settled(cancel, Duration::from_millis(1200))? {
+            if let Some(m) = dmpicker_engine::panel::button_mode(&img, layout_kind(&geom), &geom) {
+                let shown = dmpicker_engine::analyze(&img).slot_states.as_ref().and_then(dmpicker_engine::panel::selected_difficulty);
+                return Ok(Some((m, shown)));
+            }
+        }
+        if t0.elapsed() >= Duration::from_secs(1) {
+            return Ok(None);
+        }
+    }
 }
 
 /// 난이도 키를 누른 뒤, 멈춘 화면에 목표 난이도 칸만 채워진 게 연속 두 번 보이면 true
@@ -3105,29 +3116,6 @@ fn apply_chart(io: &LiveIo, mode: ButtonMode, diff: usize, t: u32) -> Result<Opt
         io.hands.check_keys()?;
         press_engine(screen.game, k, t, t)
     };
-    let mut mode_failed = false;
-    for attempt in 0..3 {
-        // 모드는 곡을 바꿔도 그대로라 도착한 화면이 이미 그 모드면 안 누름
-        if attempt == 0 && io.mode_seen == Some(mode.buttons()) {
-            break;
-        }
-        press(NKey::Mode(mode))?;
-        // 모드가 바뀌면 난이도 칸이 늦게 다시 그려져서 기다렸다가 확인
-        std::thread::sleep(Duration::from_millis(250));
-        match read_mode(screen, cancel)? {
-            Some(m) if m != mode.buttons() => {
-                diagnostic!("chart: {m}B on screen after the {}B key", mode.buttons());
-                mode_failed = attempt == 2;
-            }
-            Some(_) => break,
-            // 곡을 바꾼 직후엔 키가 씹히기도 해서 모드를 확인 못 하면 사용자에게 맡김
-            None => {
-                diagnostic!("chart: mode not read after the {}B key", mode.buttons());
-                mode_failed = true;
-                break;
-            }
-        }
-    }
     let diff_note = || -> Result<Option<String>, Abort> {
         for _attempt in 0..3 {
             let Some(states) = read_slots(screen, cancel, io.pressed)? else { return Ok(Some(CHART_ASK.into())) };
@@ -3155,6 +3143,28 @@ fn apply_chart(io: &LiveIo, mode: ButtonMode, diff: usize, t: u32) -> Result<Opt
         }
         Ok(Some(CHART_ASK.into()))
     };
-    let note = diff_note()?;
-    Ok(if mode_failed { Some(CHART_ASK.into()) } else { note })
+    // 모드는 곡을 바꿔도 그대로라 도착한 화면이 이미 그 모드면 안 누름
+    if io.mode_seen == Some(mode.buttons()) {
+        return diff_note();
+    }
+    for _attempt in 0..3 {
+        press(NKey::Mode(mode))?;
+        // 모드가 바뀌면 난이도 칸이 늦게 다시 그려져서 기다렸다가 확인
+        std::thread::sleep(Duration::from_millis(250));
+        diff_note()?;
+        // 배너는 난이도를 맞추는 동안 다 바뀌어서 보통 바로 읽힘
+        match read_chart(screen, cancel)? {
+            // 바뀌기 전 모드의 칸을 보고 맞췄으면 모드가 바뀌며 난이도가 처음으로 돌아가 있음
+            Some((m, shown)) if m == mode.buttons() => {
+                return if shown == Some(dmpicker_engine::panel::Difficulty::ALL[diff]) { Ok(None) } else { diff_note() };
+            }
+            // 곡을 바꾼 직후엔 모드 키가 씹히기도 함, 모드를 바꾸면 난이도도 처음으로 돌아가 다시 맞춤
+            Some((m, _)) => diagnostic!("chart: {m}B on screen after the {}B key", mode.buttons()),
+            None => {
+                diagnostic!("chart: mode not read after the {}B key", mode.buttons());
+                return Ok(Some(CHART_ASK.into()));
+            }
+        }
+    }
+    Ok(Some(CHART_ASK.into()))
 }
