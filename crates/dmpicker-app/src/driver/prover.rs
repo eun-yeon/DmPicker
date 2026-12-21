@@ -15,6 +15,8 @@ use dmpicker_engine::{Rgb, RgbView, SongId};
 const PENDING: u32 = 3;
 /// 기준 특징은 곡마다 150KB라 화면에 보이는 만큼만 둠
 const KEPT: usize = 48;
+/// 창 크기에 따라 게임이 화면 전체를 반 픽셀 왼쪽에 그리기도 함 (1366×768)
+const SHIFT: f32 = -0.5;
 /// 스레드가 죽거나 멈춰도 읽기를 붙잡지 않음, 한 번 넘기면 그 뒤론 안 기다림
 const PATIENCE: Duration = Duration::from_millis(500);
 
@@ -31,6 +33,29 @@ struct Job {
 struct State {
     pending: u32,
     proven: bool,
+}
+
+/// 가로 자리 하나에 맞춘 기준 재킷들
+#[derive(Default)]
+struct Fit {
+    shrink: Option<Shrink>,
+    looks: HashMap<SongId, Option<Looks>>,
+}
+
+impl Fit {
+    /// 화면에서 자른 재킷과 `id`의 유사도, 기준 재킷을 못 읽으면 None
+    fn likeness(&mut self, place: Place, jackets: &Path, id: SongId, crop: &Rgb) -> Option<f32> {
+        if self.shrink.as_ref().is_none_or(|s| s.place() != place) {
+            self.shrink = Some(Shrink::new(place));
+            self.looks.clear();
+        }
+        let shrink = self.shrink.as_ref().unwrap();
+        if self.looks.len() >= KEPT && !self.looks.contains_key(&id) {
+            self.looks.clear();
+        }
+        let art = self.looks.entry(id).or_insert_with(|| shrink.looks(original(jackets, id)?.view()));
+        shrink.likeness(crop.view(), art.as_ref()?)
+    }
 }
 
 pub struct Prover {
@@ -63,21 +88,18 @@ impl Prover {
         let (tell, answers) = channel();
         let dir = jackets.to_path_buf();
         let started = std::thread::Builder::new().name("prover".into()).spawn(move || {
-            let mut shrink: Option<Shrink> = None;
-            let mut looks: HashMap<SongId, Option<Looks>> = HashMap::new();
+            let (mut straight, mut shifted) = (Fit::default(), Fit::default());
             for Job { spot, place, crop } in todo {
-                if shrink.as_ref().is_none_or(|s| s.place() != place) {
-                    shrink = Some(Shrink::new(place));
-                    looks.clear();
-                }
-                let shrink = shrink.as_ref().unwrap();
-                if looks.len() >= KEPT && !looks.contains_key(&spot.1) {
-                    looks.clear();
-                }
-                let art = looks.entry(spot.1).or_insert_with(|| shrink.looks(original(&dir, spot.1)?.view()));
-                // 기준 재킷을 못 읽으면 견줄 게 없음, 곡 목록 읽기는 처음 읽은 결과를 그대로 씀
-                let like = art.as_ref().and_then(|a| shrink.likeness(crop.view(), a));
-                if tell.send((spot, like.map_or(!strict, |v| v >= PROVEN))).is_err() {
+                let ok = match straight.likeness(place, &dir, spot.1, &crop) {
+                    // 기준 재킷을 못 읽으면 견줄 게 없음, 곡 목록 읽기는 처음 읽은 결과를 그대로 씀
+                    None => !strict,
+                    // 제자리에서 맞으면 밀린 자리는 안 봐서 대부분의 창 크기에선 계산이 안 늘어남
+                    Some(like) => like >= PROVEN || {
+                        let place = Place { left: place.left + SHIFT, ..place };
+                        shifted.likeness(place, &dir, spot.1, &crop).is_some_and(|like| like >= PROVEN)
+                    },
+                };
+                if tell.send((spot, ok)).is_err() {
                     return;
                 }
             }
