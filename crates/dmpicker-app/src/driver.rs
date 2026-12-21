@@ -46,6 +46,13 @@ pub struct LEntry {
     pub feat: Vec<i8>, // 게임 화면 재킷 특징, 양자화함
 }
 
+impl LEntry {
+    /// 무슨 곡인지 모르는 칸, LOCKED 칸은 이름이 없어도 모르는 곡이 아님
+    fn unknown(&self) -> bool {
+        self.id.is_none() && !self.random && !self.locked
+    }
+}
+
 #[derive(Clone)]
 pub struct Learned {
     pub kind: ScreenKind,
@@ -371,7 +378,7 @@ impl Learned {
         let Some(t) = titles.get(&song) else { return false };
         (0..self.entries.len()).any(|i| {
             let e = &self.entries[i];
-            e.id.is_none() && !e.random && !e.locked && self.bounds(i, titles).is_some_and(|b| b.fits(t))
+            e.unknown() && self.bounds(i, titles).is_some_and(|b| b.fits(t))
         })
     }
 }
@@ -1625,7 +1632,7 @@ pub fn ensure_both(store: &Path, title_of: &dyn Fn(u32) -> String) {
 pub fn searchable(store: &Path, k: ScreenKind, titles: &HashMap<u32, String>) -> Option<HashSet<u32>> {
     let l = Learned::load(store, k)?;
     let mut ids: HashSet<u32> = l.entries.iter().filter(|e| !e.locked).filter_map(|e| e.id).collect();
-    if l.entries.iter().any(|e| e.id.is_none() && !e.random && !e.locked) {
+    if l.entries.iter().any(LEntry::unknown) {
         let maybe: Vec<u32> = titles.keys().copied().filter(|id| !ids.contains(id) && l.might_hold(*id, titles)).collect();
         ids.extend(maybe);
     }
@@ -2590,7 +2597,7 @@ fn check_spots(
         ids.sort_unstable();
         ids
     };
-    let unknown: Vec<usize> = (0..l.entries.len()).filter(|&i| l.entries[i].id.is_none() && !l.entries[i].random && !l.entries[i].locked).collect();
+    let unknown: Vec<usize> = (0..l.entries.len()).filter(|&i| l.entries[i].unknown()).collect();
     let mut seen = HashSet::new();
     let Some(plan) = spans(&l, &missing(&l, &seen), &ctx.titles) else {
         diagnostic!("spots: no place for a missing song");
@@ -2598,8 +2605,6 @@ fn check_spots(
     };
     let total = unknown.len() + plan.len();
     let worth = worth_spots(unknown.len() as f32 * SPOT_SECS + spans_secs(&plan, l.entries.len()), l.entries.len());
-    let always = false;
-    let worth = worth || always;
     diagnostic!("spots: {} unknown entries, {} spans for {} missing songs", unknown.len(), plan.len(), plan.iter().map(|s| s.songs.len()).sum::<usize>());
     if total == 0 || !worth {
         return Ok(None);
@@ -2627,7 +2632,7 @@ fn check_spots(
         };
         let Some(span) = pick.cloned() else { break };
         // 모르던 칸의 이름을 알고 나면 구간이 훨씬 길어질 수 있음
-        if !always && !worth_spots(spans_secs(&plan, n), n) {
+        if !worth_spots(spans_secs(&plan, n), n) {
             diagnostic!("spots: the places left take too long");
             return Ok(None);
         }
@@ -2668,7 +2673,7 @@ fn check_spots(
     if let Err(e) = l.save_derived(&ctx.store, &|id| ctx.title(id)) {
         diagnostic!("derive {}: {e}", kind_name(other_kind(l.kind)));
     }
-    let unknown = l.entries.iter().filter(|e| e.id.is_none() && !e.random && !e.locked).count();
+    let unknown = l.entries.iter().filter(|e| e.unknown()).count();
     diagnostic!("spots: {} entries, {named} named, {added} added, {unknown} unknown", l.entries.len());
     Ok(Some(JobResult::Scanned { entries: l.entries.len(), unknown, secs: t0.elapsed().as_secs_f32(), added: Some(named + added) }))
 }
@@ -2820,7 +2825,7 @@ fn scan_job(ctx: &Ctx, whole: bool, cancel: &AtomicBool, mut progress: impl FnMu
             if let Err(stop) = hands.check() {
                 return stop.into();
             }
-            let blank: Vec<usize> = (0..l.entries.len()).filter(|&i| l.entries[i].id.is_none() && !l.entries[i].random && !l.entries[i].locked).collect();
+            let blank: Vec<usize> = (0..l.entries.len()).filter(|&i| l.entries[i].unknown()).collect();
             let (unknown, unread) = (blank.len(), blank.iter().filter(|i| !new.contains(i)).count());
             diagnostic!("learned: {} entries, {unknown} unknown after repair, {unread} of them unread", l.entries.len());
             // 방해받은 인식은 빈칸이 많음, 이번 것보다 기존 목록을 유지

@@ -937,7 +937,10 @@ fn on_message(a: &mut App, hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> (Opt
                 music::records_arrived(a);
             }
         }
-        let _ = a.popup.render();
+        // 성과 화면에서 받는 동안엔 검색창이 숨어 있음, 그리면 멈춘 빛 효과가 다시 돎
+        if a.popup.visible {
+            let _ = a.popup.render();
+        }
         return (Some(LRESULT(0)), None);
     }
     if msg == playlist::READY {

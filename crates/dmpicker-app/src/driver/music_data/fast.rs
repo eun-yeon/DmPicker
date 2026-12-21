@@ -280,8 +280,8 @@ impl Block {
         };
         let decision = self.decide(&scan.seen, &end.rows, &end.song, end.last, issue);
         if matches!(decision, Decision::Confirm | Decision::Missed) {
-            for (&id, reading) in self.ids.iter().zip(&self.tables).skip(1) {
-                scan.record(id, reading.clone(), progress);
+            for (&id, reading) in self.ids[1..].iter().zip(self.tables.drain(1..)) {
+                scan.record(id, reading, progress);
             }
         }
         decision
