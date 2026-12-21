@@ -2983,6 +2983,22 @@ fn pick_job(ctx: &Ctx, song: u32, mode: ButtonMode, diff: usize, cancel: &Atomic
                         Some(CHART_ASK.into())
                     }
                 };
+                // 이동은 목록 자리만 맞춤, 보유 곡이 바뀌었거나 목록이 틀리면 다른 곡일 수 있음
+                let arrived = arrived_at(&screen, &ctx.jackets, song, cancel);
+                if cancel.load(Ordering::Relaxed) {
+                    return JobResult::Cancelled;
+                }
+                if let Err(stop) = hands.check() {
+                    return stop.into();
+                }
+                match arrived {
+                    Ok(true) => {}
+                    Ok(false) => {
+                        diagnostic!("job: the selected song is not {song}");
+                        return JobResult::ListMismatch;
+                    }
+                    Err(e) => return Stop::from(e).into(),
+                }
                 return JobResult::Arrived { presses: o.presses, ms: o.elapsed_ms, diff_note };
             }
             Err(NavError::Aborted(Abort::ListChanged)) => {
@@ -3029,6 +3045,13 @@ fn read_slots(screen: &Screen, cancel: &AtomicBool, moved: Option<Instant>) -> R
     Ok(dmpicker_engine::analyze(&screen.grab()?).slot_states)
 }
 
+/// 멈춘 화면에서 선택한 곡이 `song`의 원본 재킷과 맞는지, 화면이나 재킷 자리를 못 찾아도 false
+fn arrived_at(screen: &Screen, jackets: &Path, song: u32, cancel: &AtomicBool) -> Result<bool, Abort> {
+    let Some((img, geom)) = screen.settled(cancel, Duration::from_millis(1200))? else { return Ok(false) };
+    let Some((b, place)) = jacket_place(&geom, SEL_ROW) else { return Ok(false) };
+    Ok(Prover::strict(jackets).vouch(song, place, img.sub(b)))
+}
+
 /// 목록이 멈춘 뒤 화면의 버튼 모드 (4, 5, 6, 8), 못 읽으면 `None`
 fn read_mode(screen: &Screen, cancel: &AtomicBool) -> Result<Option<u8>, Abort> {
     let Some((img, geom)) = screen.settled(cancel, Duration::from_millis(1200))? else { return Ok(None) };
@@ -3071,7 +3094,7 @@ pub(crate) const CHART_ASK: &str = "버튼 모드·난이도 확인 필요\n게�
 
 /// 곡에 도착한 뒤 버튼 모드와 난이도를 맞추고 화면으로 확인, 하나라도 못 맞추면 사용자용 안내 문구를 돌려줌
 /// 모드 키는 모드를 바로 지정하니 표시가 아직 다른 모드면 다시 눌러도 됨 (최대 두 번 더)
-/// 모드 표시를 못 읽으면 확인 안 함, `io`는 도착한 이동 (마지막 멈춘 화면의 모드 표시와 마지막 키 시각을 씀)
+/// `io`는 도착한 이동 (마지막 멈춘 화면의 모드 표시와 마지막 키 시각을 씀)
 fn apply_chart(io: &LiveIo, mode: ButtonMode, diff: usize, t: u32) -> Result<Option<String>, Abort> {
     use dmpicker_engine::SlotState;
     let (screen, cancel) = (io.screen, io.cancel);
@@ -3097,8 +3120,10 @@ fn apply_chart(io: &LiveIo, mode: ButtonMode, diff: usize, t: u32) -> Result<Opt
                 mode_failed = attempt == 2;
             }
             Some(_) => break,
+            // 곡을 바꾼 직후엔 키가 씹히기도 해서 모드를 확인 못 하면 사용자에게 맡김
             None => {
                 diagnostic!("chart: mode not read after the {}B key", mode.buttons());
+                mode_failed = true;
                 break;
             }
         }

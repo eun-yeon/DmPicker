@@ -435,7 +435,7 @@ impl Scan {
         }
     }
 
-    // 선택 줄을 못 봤거나 대기를 줄이는 경우엔 확정한 16칸과 완전히 같아야 함
+    // 대기를 줄이는 경우엔 확정한 16칸과 완전히 같아야 함
     fn same_table(&self, from: &Song, table: &Table, allow_partial: bool) -> bool {
         if from.selection.id == md::UNKNOWN {
             self.last.is_none() && from.table == *table
@@ -580,6 +580,10 @@ impl Reader<'_> {
         loop {
             if self.cancel.load(Ordering::Relaxed) {
                 return Err(Stop::Cancelled);
+            }
+            // 시간 초과 뒤에는 다음 재킷도 확인할 수 없음
+            if self.prover.lost() {
+                return Err(unreadable());
             }
             let contact = look(&self.cursor)?;
             self.hands.check()?;
@@ -737,7 +741,14 @@ impl Reader<'_> {
         let v = area(&frame)?;
         let mut before = None;
         let pending = scan.unfinished.take();
-        let position = start_position(scan, v, self.refs);
+        let mut position = start_position(scan, v, self.refs);
+        // 직전 곡과 표가 같은 닮은 신곡일 수 있음
+        if let Start::Resume(song) = &position {
+            if !self.prover.vouch(song.selection.id, self.place, v.sub(song.selection.jacket)) {
+                scan.reset_filter = true;
+                position = start_position(scan, v, self.refs);
+            }
+        }
         let mut learned = None;
         let path = crate::store_dir().join("music_tabs.bin");
         let mut visited = Vec::new();
@@ -901,38 +912,30 @@ impl Reader<'_> {
                 if empty_since.is_some_and(|(id, _)| selected.as_ref().is_none_or(|s| s.id != id)) {
                     empty_since = None;
                 }
-                let steps = if let Some(now) = &selected {
-                    let movement = scan.movement(v, &prev.selection, now, skipped.as_ref(), self.pointer.retries > 0)?;
-                    if !sent && movement == Some(0) {
-                        continue 'press;
+                let Some(now) = selected else {
+                    // 선택을 못 찾으면 움직였는지 모름, 표가 같은 이웃이면 마지막 곡을 남기고 끝난 것으로 보게 됨
+                    if elapsed >= READ_LIMIT {
+                        return Err(unreadable());
                     }
-                    let Some(steps) = scan.steps_after_wait(now.id, movement, elapsed)? else {
-                        continue;
-                    };
-                    steps
-                } else {
-                    // 포인터를 비킨 직후나 두 칸 이동에서 복귀 중이면 실제 선택이 필요함
-                    if !sent || skipped.is_some() || self.pointer.retries > 0 {
-                        if elapsed >= READ_LIMIT {
-                            return Err(unreadable());
-                        }
-                        continue;
-                    }
-                    if elapsed < WAIT_KEY {
-                        continue;
-                    }
-                    0
+                    continue;
+                };
+                let movement = scan.movement(v, &prev.selection, &now, skipped.as_ref(), self.pointer.retries > 0)?;
+                if !sent && movement == Some(0) {
+                    continue 'press;
+                }
+                let Some(steps) = scan.steps_after_wait(now.id, movement, elapsed)? else {
+                    continue;
                 };
                 if steps == 0 {
                     // 다음 줄이 없을 때만 대기를 줄이고, 키가 씹힐 수 있어 긴 누름까지 두 번 확인
                     let early = elapsed < WAIT_KEY;
-                    let last_ok = (!early && !retry) || md::is_last_row(v, selected.as_ref().unwrap_or(&from.selection));
+                    let last_ok = (!early && !retry) || md::is_last_row(v, &now);
                     if early && (!last_ok || skipped.is_some() || self.pointer.retries > 0) {
                         continue;
                     }
                     let table = md::read_table(v);
                     let same = waiting.is_none() && !(retry && skipped.is_some())
-                        && visible(v, &table) && scan.same_table(from, &table, !early && selected.is_some());
+                        && visible(v, &table) && scan.same_table(from, &table, !early);
                     if !still_ready(previous_still, elapsed, same, last_ok)? {
                         still = same && last_ok;
                         continue;
@@ -943,7 +946,6 @@ impl Reader<'_> {
                     retry = true;
                     continue 'press;
                 }
-                let now = selected.ok_or_else(unreadable)?;
                 if retry {
                     if steps == 1 && self.pointer.retries == 0 {
                         self.missed_step();
@@ -1060,7 +1062,7 @@ pub fn run(
         tuner: TIMING.lock().unwrap().clone(),
         next_press: None,
         last_capture: Duration::ZERO,
-        prover: Prover::new(jackets),
+        prover: Prover::strict(jackets),
         jackets,
         place: md::jacket_place(frame),
         size: (frame.w as usize, frame.h as usize),

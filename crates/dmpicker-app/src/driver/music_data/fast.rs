@@ -149,8 +149,9 @@ impl Block {
         if has_review(table) {
             return Err(Issue::Review);
         }
+        // 점수가 같은 이웃은 보조 숫자로 가름, 이전 곡 표 위를 게임 커서가 스치면 커서 자리만 바뀌어서 서로 먼 두 칸이 바뀌어야 인정
         let last = self.tables.last().unwrap();
-        if !updated((&last.table, &last.counts), (table, &reading.counts)) {
+        if !md::table_changed(&last.table, table) && !md::counts_spread(&last.counts, &reading.counts) {
             return Err(Issue::Same);
         }
         // 순간적으로 재킷이 끊겨도 멈춘 뒤 대조할 마지막 표는 필요함
@@ -429,12 +430,14 @@ impl Reader<'_> {
         if !block.resume_path(scan, &end) {
             return Ok(None);
         }
-        let Reading { table, counts, .. } = block.tables.swap_remove(0);
-        let selection = self.rewind(end.song.selection, &block.ids, &table)?;
-        Ok(selection.map(|selection| Song { selection, table, counts }))
+        // 중단한 사이 해상도를 바꿨으면 남겨 둔 보조 숫자는 크기가 달라 비교가 안 됨, 돌아온 장면에서 다시 읽음
+        let table = block.tables.swap_remove(0).table;
+        Ok(self.rewind(end.song.selection, &block.ids, &table)?.map(|(selection, counts)| Song { selection, table, counts }))
     }
 
-    fn rewind(&mut self, mut from: Selection, ids: &[SongId], anchor: &Table) -> Result<Option<Selection>, Stop> {
+    /// 구간 첫 곡까지 한 칸씩 올라감, 첫 곡으로 돌아온 장면의 보조 숫자도 돌려줌
+    fn rewind(&mut self, mut from: Selection, ids: &[SongId], anchor: &Table) -> Result<Option<(Selection, Vec<u8>)>, Stop> {
+        let mut counts = Vec::new();
         'row: for &id in ids.iter().rev().skip(1) {
             self.pointer.retries = 0;
             let target = (id == ids[0]).then_some(anchor);
@@ -450,6 +453,9 @@ impl Reader<'_> {
                     let selected = self.selected(v, elapsed).map(|s| self.vouch(v, s));
                     if let Some(now) = selected {
                         if returned(v, &from, &now, id, target) {
+                            if target.is_some() {
+                                counts = md::counts(v);
+                            }
                             if hold > self.step_hold() && self.pointer.retries == 0 {
                                 self.missed_step();
                             }
@@ -474,7 +480,7 @@ impl Reader<'_> {
                 }
             }
         }
-        Ok(Some(from))
+        Ok(Some((from, counts)))
     }
 
     pub(super) fn fast(
@@ -547,7 +553,7 @@ impl Reader<'_> {
                             current.table = block.tables[0].table;
                             current.counts.clone_from(&block.tables[0].counts);
                         }
-                        if let Some(selection) = self.rewind(end.song.selection, &block.ids, &current.table)? {
+                        if let Some((selection, _)) = self.rewind(end.song.selection, &block.ids, &current.table)? {
                             current.selection = selection;
                             for &expected in &block.ids[1..] {
                                 // 어두운 줄에서만 놓친 재킷은 밝은 선택 줄에서 다시 식별

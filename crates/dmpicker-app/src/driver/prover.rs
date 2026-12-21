@@ -39,6 +39,8 @@ pub struct Prover {
     spots: HashMap<Spot, State>,
     once: i64,
     lost: bool,
+    /// 확인하지 못한 자리를 안 맞은 것으로 봄, 다른 곡으로 확정하느니 멈춤
+    strict: bool,
 }
 
 /// 곡의 원본 재킷, `jackets`는 곡 번호로 된 폴더
@@ -48,6 +50,15 @@ pub fn original(jackets: &Path, id: SongId) -> Option<Rgb> {
 
 impl Prover {
     pub fn new(jackets: &Path) -> Self {
+        Self::start(jackets, false)
+    }
+
+    /// 엄격한 [`Prover::new`], 원본을 못 읽거나 답이 늦으면 통과시키지 않음 (기록 읽기와 곡 찾기 도착 확인)
+    pub fn strict(jackets: &Path) -> Self {
+        Self::start(jackets, true)
+    }
+
+    fn start(jackets: &Path, strict: bool) -> Self {
         let (jobs, todo) = channel::<Job>();
         let (tell, answers) = channel();
         let dir = jackets.to_path_buf();
@@ -64,9 +75,9 @@ impl Prover {
                     looks.clear();
                 }
                 let art = looks.entry(spot.1).or_insert_with(|| shrink.looks(original(&dir, spot.1)?.view()));
-                // 기준 재킷을 못 읽으면 견줄 게 없음, 처음 읽은 결과를 그대로 씀
+                // 기준 재킷을 못 읽으면 견줄 게 없음, 곡 목록 읽기는 처음 읽은 결과를 그대로 씀
                 let like = art.as_ref().and_then(|a| shrink.likeness(crop.view(), a));
-                if tell.send((spot, like.is_none_or(|v| v >= PROVEN))).is_err() {
+                if tell.send((spot, like.map_or(!strict, |v| v >= PROVEN))).is_err() {
                     return;
                 }
             }
@@ -80,6 +91,7 @@ impl Prover {
             spots: HashMap::new(),
             once: i64::MIN,
             lost: false,
+            strict,
         }
     }
 
@@ -90,12 +102,16 @@ impl Prover {
         if state.proven || state.pending >= PENDING {
             return;
         }
-        // 답이 안 오는 동안엔 더 안 쌓고 처음 읽은 결과를 그대로 씀
+        // 답이 안 오는 동안엔 더 안 쌓음, 곡 목록 읽기는 처음 읽은 결과를 그대로 씀
         if !self.lost && self.jobs.send(Job { spot, place, crop: crop.to_rgb() }).is_ok() {
             state.pending += 1;
-        } else {
+        } else if !self.strict {
             state.proven = true;
         }
+    }
+
+    pub fn lost(&self) -> bool {
+        self.lost
     }
 
     /// 그 자리의 조각을 넘긴 적이 있는지
@@ -113,7 +129,7 @@ impl Prover {
                 return state.proven;
             }
             if self.lost {
-                return true;
+                return !self.strict;
             }
             match self.answers.recv_timeout(until.saturating_duration_since(Instant::now())) {
                 Ok(answer) => self.take(answer),

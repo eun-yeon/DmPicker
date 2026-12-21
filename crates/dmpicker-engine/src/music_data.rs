@@ -58,8 +58,11 @@ pub fn area_rect(frame: Rect) -> Rect {
 /// 포인터가 들어오면 게임이 그린 커서가 표나 목록을 가리는 자리
 /// 커서 그림은 1440p에서 포인터 오른쪽 아래로 80×114px이고 화면 크기에 비례함
 pub fn pointer_rect(frame: Rect) -> Rect {
-    right_of(frame, FIRST_COLUMN - 90, 130)
+    right_of(frame, FIRST_COLUMN - CURSOR[0], CURSOR[1])
 }
+
+// 1440p에서 커서 그림 80×114px에 여유를 둔 크기
+const CURSOR: [i32; 2] = [90, 130];
 
 /// 마우스를 올리기만 해도 곡이 바뀌는 오른쪽 목록
 /// 1440p에서 잰 범위는 (1195, 90)부터 (1655, 880)까지, 사방으로 조금 넉넉하게 잡음
@@ -93,11 +96,19 @@ const SECTION: i32 = 160;
 const FIRST_COLUMN: i32 = 449;
 const FIELD_H: i32 = 29;
 const FIELD_PITCH: i32 = 32;
+// 보조 숫자는 플레이 수·콤보·DJ POWER, 콤보 칸은 오른쪽 MAX 배지 앞까지라 160px 중 100px만 봄
+const COUNT_SECTIONS: [i32; 3] = [-1, 2, 3];
+const COUNT_W: i32 = 100;
 
 /// 한 패턴의 점수부터 콤보까지, 확인할 때 원본을 잘라 쓸 영역
 pub fn cell_rect(area: RgbView<'_>, mode: usize, diff: usize) -> Rect {
-    // 4B NORMAL 점수 칸 (449, 294), 모드마다 오른쪽 166px, 난이도마다 아래로 32px
-    scaled(area, FIRST_COLUMN + 166 * mode as i32, 294 + FIELD_PITCH * diff as i32, 160, 2 * SECTION + FIELD_H)
+    let [x, y] = cell_origin(mode, diff);
+    scaled(area, x, y, 160, 2 * SECTION + FIELD_H)
+}
+
+// 4B NORMAL 점수 칸 (449, 294), 모드마다 오른쪽 166px, 난이도마다 아래로 32px
+fn cell_origin(mode: usize, diff: usize) -> [i32; 2] {
+    [FIRST_COLUMN + 166 * mode as i32, 294 + FIELD_PITCH * diff as i32]
 }
 
 fn field_rects(area: RgbView<'_>, mode: usize, diff: usize) -> [Rect; 3] {
@@ -157,11 +168,10 @@ pub fn counts(area: RgbView<'_>) -> Vec<u8> {
     let mut out = Vec::new();
     for i in 0..16 {
         let r = cell_rect(area, i / 4, i % 4);
-        for section in [-1, 2, 3] {
-            // 콤보 칸은 오른쪽 MAX 배지 앞까지
+        for section in COUNT_SECTIONS {
             let v = area.sub(Rect {
                 y: r.y + ((SECTION * section) as f32 * scale(area)).round() as i32,
-                w: r.w * 100 / 160,
+                w: r.w * COUNT_W / 160,
                 h: (FIELD_H as f32 * scale(area)).round() as i32,
                 ..r
             });
@@ -177,6 +187,30 @@ pub fn counts(area: RgbView<'_>) -> Vec<u8> {
 /// 숫자 하나만 달라도 720p에서 4픽셀은 바뀜
 pub fn counts_changed(prev: &[u8], now: &[u8]) -> bool {
     prev.len() == now.len() && prev.iter().zip(now).filter(|(a, b)| a.abs_diff(**b) > 100).nth(3).is_some()
+}
+
+/// 커서 하나로는 같이 못 가리는 두 칸에서 보조 숫자가 바뀌었는지
+/// 표 위를 지나는 게임 커서는 1440p에서 76×104px 안만 바꿈, 곡이 바뀌면 표 곳곳이 같이 바뀜
+pub fn counts_spread(prev: &[u8], now: &[u8]) -> bool {
+    let blocks = 16 * COUNT_SECTIONS.len();
+    if prev.len() != now.len() || prev.is_empty() || prev.len() % blocks != 0 {
+        return false;
+    }
+    let size = prev.len() / blocks;
+    let changed: Vec<[i32; 2]> = prev
+        .chunks_exact(size)
+        .zip(now.chunks_exact(size))
+        .enumerate()
+        .filter(|(_, (a, b))| counts_changed(a, b))
+        .map(|(k, _)| {
+            let cell = k / COUNT_SECTIONS.len();
+            let [x, y] = cell_origin(cell / 4, cell % 4);
+            [x, y + SECTION * COUNT_SECTIONS[k % COUNT_SECTIONS.len()]]
+        })
+        .collect();
+    changed.iter().any(|a| {
+        changed.iter().any(|b| (a[0] - b[0]).abs() - COUNT_W >= CURSOR[0] || (a[1] - b[1]).abs() - FIELD_H >= CURSOR[1])
+    })
 }
 
 struct Label {
