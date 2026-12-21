@@ -3047,9 +3047,17 @@ fn read_slots(screen: &Screen, cancel: &AtomicBool, moved: Option<Instant>) -> R
 
 /// 멈춘 화면에서 선택한 곡이 `song`의 원본 재킷과 맞는지, 화면이나 재킷 자리를 못 찾아도 false
 fn arrived_at(screen: &Screen, jackets: &Path, song: u32, cancel: &AtomicBool) -> Result<bool, Abort> {
-    let Some((img, geom)) = screen.settled(cancel, Duration::from_millis(1200))? else { return Ok(false) };
-    let Some((b, place)) = jacket_place(&geom, SEL_ROW) else { return Ok(false) };
-    Ok(Prover::strict(jackets).vouch(song, place, img.sub(b)))
+    let mut prover = Prover::strict(jackets);
+    let mut shows = |img: &dmpicker_engine::Rgb, geom: ListGeom| {
+        jacket_place(&geom, SEL_ROW).is_some_and(|(b, place)| prover.vouch(song, place, img.sub(b)))
+    };
+    // 버튼 모드와 난이도를 맞추는 동안 목록은 이미 멈춰 있어서 보통 한 장으로 끝남
+    let img = screen.grab()?;
+    let info = dmpicker_engine::analyze(&img);
+    if !screen.repeated() && info.at_rest && info.list.is_some_and(|g| g.on_grid() && shows(&img, g)) {
+        return Ok(true);
+    }
+    Ok(screen.settled(cancel, Duration::from_millis(1200))?.is_some_and(|(img, geom)| shows(&img, geom)))
 }
 
 /// 목록이 멈춘 뒤 화면의 버튼 모드 (4, 5, 6, 8)와 같은 화면에서 고른 난이도
