@@ -245,21 +245,33 @@ impl Label {
     }
 }
 
-fn markers(area: RgbView<'_>) -> usize {
+/// 보이는 머리글 수와 전환 키가 보이는지
+fn markers(area: RgbView<'_>) -> (usize, bool) {
     static BUTTON: Label = Label::new(include_bytes!("../assets/music_button.png"));
     static SPACE: Label = Label::new(include_bytes!("../assets/music_space.png"));
     let headers = (0..3).filter(|i| BUTTON.matches(area, 459, 266 + i * SECTION, 0.80)).count();
-    headers + usize::from(SPACE.matches(area, 1179, 62, 0.80))
+    (headers, SPACE.matches(area, 1179, 62, 0.80))
 }
 
 pub fn is_music_data(area: RgbView<'_>) -> bool {
     // 단축키를 누를 때는 마우스가 머리글 하나나 전환 키를 가릴 수 있음
-    markers(area) >= 3
+    let (headers, space) = markers(area);
+    headers + usize::from(space) >= 3
 }
 
 pub fn can_scan(area: RgbView<'_>) -> bool {
-    // 키 입력 전엔 포인터를 비운 상태라 네 곳 모두 확인 가능
-    markers(area) == 4
+    // 키 입력 전엔 포인터를 비운 상태라 네 곳 모두 확인 가능, 전환 키는 넘친 곡명이 덮기도 함
+    let (headers, space) = markers(area);
+    headers == 3 && (space || title_spills(area))
+}
+
+/// 긴 곡명이 칸에서 잘리지 않고 전환 키와 탭 이름까지 덮었는지
+/// 창 크기를 바꾼 뒤 가끔 나오고 다른 곡으로 옮길 때까지 그대로임
+pub fn title_spills(area: RgbView<'_>) -> bool {
+    // 곡명 칸과 전환 키 사이, 평소엔 흰 글자가 없음
+    let gap = area.sub(scaled(area, 1102, 40, 74, 32));
+    let white = (0..gap.height).flat_map(|y| gap.row(y).chunks_exact(3)).filter(|p| p.iter().all(|&c| c > 170)).count();
+    white * 50 > gap.width * gap.height
 }
 
 fn play_markers(frame: &Rgb) -> usize {

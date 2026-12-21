@@ -627,6 +627,8 @@ impl Reader<'_> {
             // 같은 키에서 다시 확인할 때까지 표도 재킷도 쓰지 않음
             match all_area(&frame) {
                 Ok(_) => return Ok((frame, elapsed)),
+                // 곡명이 넘친 채 남으면 다른 곡으로 옮기기 전엔 ALL이 안 보임
+                Err(_) if elapsed >= WAIT_TABLE && area(&frame).is_ok_and(md::title_spills) => return Ok((frame, elapsed)),
                 Err(reason) if elapsed >= WAIT_KEY => return Err(reason),
                 Err(_) => {}
             }
