@@ -1,6 +1,7 @@
 //! 성과 등록 작업과 창 메시지
 
 use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::Mutex;
 
 use dmpicker_engine::music_data::Table;
 use dmpicker_engine::SongId;
@@ -24,8 +25,8 @@ enum Event {
     Song(SongId, Table),
     Read(Box<music_data::Scan>, Result<(), Stop>),
     Sent(usize, usize, Progress),
-    /// 서버가 갱신한 칸 하나, 등록한 회원
-    Registered(u64, upload::Entry),
+    /// 서버가 갱신한 칸 하나, 등록한 회원과 때
+    Registered(u64, u64, upload::Entry),
     Uploaded(Box<Cache>, Result<Report, String>),
 }
 
@@ -101,12 +102,16 @@ fn run_reader(a: &mut App) {
     });
 }
 
-/// 갱신된 기록을 내역에 남김, 자동 등록과 성과 등록 창이 겹쳐도 목록 차례가 파일과 같게 한 통로로 알림
+/// 갱신된 기록을 내역에 남김, 자동 등록을 끄거나 계정을 바꿔도 안 빠지게 두 등록이 한 통로로 알림
 pub(crate) fn logger(a: &App) -> impl Fn(u64, &upload::Entry, &history::Origin) + Send + 'static {
     let (store, send) = (a.store.clone(), sender(a));
     move |user, entry, origin| {
-        history::append(&store, user, entry, origin);
-        send(Event::Registered(user, entry.clone()));
+        // 자동 등록이 답을 받는 사이 성과 등록 창이 등록을 시작할 수 있음, 파일과 목록의 차례와 날이 같게 묶음
+        static LOCK: Mutex<()> = Mutex::new(());
+        let _guard = LOCK.lock();
+        let at = crate::varchive::now();
+        history::append(&store, user, at, entry, origin);
+        send(Event::Registered(user, at, entry.clone()));
     }
 }
 
@@ -224,7 +229,7 @@ pub fn receive(a: &mut App) {
                 a.side.model.sent(done, total, sent);
                 a.side.render(&a.popup);
             }
-            Event::Registered(user, entry) => a.auto.log(Some(user), &entry, None),
+            Event::Registered(user, at, entry) => a.auto.log(Some(user), at, &entry, None),
             Event::Uploaded(cache, result) => {
                 a.popup.records.apply_upload(*cache);
                 a.auto.settle(&a.popup.records);

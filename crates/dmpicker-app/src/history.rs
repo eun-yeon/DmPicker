@@ -4,14 +4,13 @@
 use std::fs::OpenOptions;
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::Path;
-use std::sync::Mutex;
 
 use dmpicker_engine::result::versus::Judge;
 use dmpicker_search::{Diff, Mode};
 use serde_json::{json, Value};
 
 use crate::upload::{judge_code, Chart, Entry};
-use crate::varchive::{self, Record};
+use crate::varchive::Record;
 
 const FILE: &str = "varchive-history.jsonl";
 
@@ -23,6 +22,12 @@ pub struct Origin {
     pub played: Option<u64>,
     /// 레이트로 줄이기 전 점수
     pub score: Option<u32>,
+}
+
+pub struct Saved {
+    pub user: u64,
+    pub at: u64,
+    pub entry: Entry,
 }
 
 fn line(user: u64, at: u64, entry: &Entry, origin: &Origin) -> String {
@@ -48,7 +53,7 @@ fn line(user: u64, at: u64, entry: &Entry, origin: &Origin) -> String {
     format!("{v}\n")
 }
 
-fn parse(raw: &[u8]) -> Option<(u64, Entry)> {
+fn parse(raw: &[u8]) -> Option<Saved> {
     let v: Value = serde_json::from_slice(raw).ok()?;
     if v["v"].as_u64()? != 1 {
         return None;
@@ -68,20 +73,17 @@ fn parse(raw: &[u8]) -> Option<(u64, Entry)> {
         old => Some(Record::from_rate(rate(old)?, old["maxCombo"].as_bool()?)),
     };
     let entry = Entry { chart, judge, rate: rate(&v)?, max_combo: v["maxCombo"].as_bool()?, previous, replaces: v["replaces"].as_bool()? };
-    Some((v["user"].as_u64()?, entry))
+    Some(Saved { user: v["user"].as_u64()?, at: v["at"].as_u64()?, entry })
 }
 
 /// 서버가 갱신했다고 답한 직후에 등록한 스레드가 부름, 창에 알리기 전에 앱이 꺼져도 남음
-pub fn append(store: &Path, user: u64, entry: &Entry, origin: &Origin) {
-    if let Err(e) = write(&store.join(FILE), &line(user, varchive::now(), entry, origin)) {
+pub fn append(store: &Path, user: u64, at: u64, entry: &Entry, origin: &Origin) {
+    if let Err(e) = write(&store.join(FILE), &line(user, at, entry, origin)) {
         eprintln!("등록 내역 저장 실패 {e}");
     }
 }
 
 fn write(path: &Path, line: &str) -> io::Result<()> {
-    // 자동 등록이 답을 받는 사이 성과 등록 창이 등록을 시작할 수 있음
-    static LOCK: Mutex<()> = Mutex::new(());
-    let _guard = LOCK.lock();
     let mut file = OpenOptions::new().read(true).append(true).create(true).open(path)?;
     let mut last = *b"\n";
     if file.seek(SeekFrom::End(0))? > 0 {
@@ -94,8 +96,12 @@ fn write(path: &Path, line: &str) -> io::Result<()> {
     file.sync_data()
 }
 
-/// 오래된 것부터 (회원, 기록), 깨진 줄과 모르는 형식은 건너뜀
-pub fn load(store: &Path) -> Vec<(u64, Entry)> {
-    let raw = std::fs::read(store.join(FILE)).unwrap_or_default();
-    raw.split(|&b| b == b'\n').filter_map(parse).collect()
+/// 쌓이면 읽는 것보다 푸는 게 오래 걸려서 (`parse_all`) 둘로 나눔
+pub fn read(store: &Path) -> Vec<u8> {
+    std::fs::read(store.join(FILE)).unwrap_or_default()
+}
+
+/// 최근 것부터, 깨진 줄과 모르는 형식은 건너뜀
+pub fn parse_all(raw: &[u8]) -> impl Iterator<Item = Saved> + '_ {
+    raw.rsplit(|&b| b == b'\n').filter_map(parse)
 }

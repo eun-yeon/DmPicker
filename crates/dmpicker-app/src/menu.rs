@@ -8,7 +8,7 @@ use windows::Win32::Graphics::Dwm::{DwmSetWindowAttribute, DWMWA_WINDOW_CORNER_P
 use windows::Win32::UI::Input::KeyboardAndMouse::{VIRTUAL_KEY, VK_DOWN, VK_ESCAPE, VK_RETURN, VK_SPACE, VK_UP};
 use windows::Win32::UI::WindowsAndMessaging::*;
 
-use crate::gfx::{self, rect, rounded, white, Gfx, DISABLED, FAINT, FILL_FRAME, FILL_HOVER, SUB, TEXT, TINT};
+use crate::gfx::{self, rect, rounded, white, Gfx, DISABLED, FAINT, FILL_HOVER, FILL_OVER, SUB, TEXT, TINT};
 use crate::hotkey::Hotkey;
 use crate::icons::Icon;
 use crate::popup::{lay, Fonts, Paint, Toggle, WM_MOUSELEAVE};
@@ -31,8 +31,7 @@ struct Style {
 
 const TRAY: Style = Style { w: 224.0, edge: 6.0, gap: 0.0, inset: lay::INSET, fill: 0.0 };
 /// 폭은 계정 칸과 같고 글과 아이콘도 그 칸과 세로로 맞음, 줄 높이와 사이는 창 메뉴와 같음
-/// 창 메뉴 위에 떠서 그보다 한 단계 더 밝음
-const SITES: Style = Style { w: 0.0, edge: 4.0, gap: 4.0, inset: client::ACCOUNT_INSET, fill: 2.0 * FILL_FRAME };
+const SITES: Style = Style { w: 0.0, edge: 4.0, gap: 4.0, inset: client::ACCOUNT_INSET, fill: FILL_OVER };
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Pick {
@@ -265,7 +264,7 @@ pub(crate) fn open(a: &mut App, x: i32, y: i32) {
     }
     a.menu.show(x, y, (TRAY, None), vec![vec![item("클라이언트 열기", Pick::Open)], info, settings, vec![item("종료", Pick::Quit)]]);
     // 트레이 클릭은 더블클릭을 기다렸다 떠서 그 사이 연 계정 메뉴를 덮을 수 있음
-    a.client.set_picking(false);
+    a.client.covered();
 }
 
 /// 폭이 `w`인 계정 칸에서 여는 메뉴, 왼쪽 아래가 `x`, `y`

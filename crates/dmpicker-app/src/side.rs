@@ -24,8 +24,8 @@ use crate::anim::{open_scale, Ease, Spring, Tween, OPEN, OPEN_FADE, OPEN_KICK};
 use crate::beam::{self, Beam, Glow};
 use crate::edit::Editor;
 use crate::gfx::{
-    self, alpha_step, rect, rounded, white, with_alpha, Gfx, Plate, BEARING, DISABLED, FAINT, FILL_SELECTED, FILL_STRONG, FILL_TRACK, MARGIN, SUB,
-    TEXT, TINT,
+    self, alpha_step, rect, rounded, white, Gfx, Plate, BEARING, DISABLED, FAINT, FILL_SELECTED, FILL_STRONG, FILL_TRACK, MARGIN, SUB,
+    TEXT,
 };
 use crate::icons::Icon;
 use crate::link;
@@ -2859,12 +2859,8 @@ impl Window {
         let paint = || -> WinResult<()> {
             gfx::draw_plates(g, &res.shadow, rest, &win, glass)?;
             if let (Some(blob), Some(bar)) = (blob, plates.first()) {
-                // 둥근 판과 같은 바탕, 테두리 선은 2 px 선을 모양 안으로 잘라 안쪽 1 px 띠만
                 dc.SetTransform(&win);
-                dc.FillGeometry(blob, &g.brush(with_alpha(TINT, gfx::plate_alpha(glass)))?, None);
-                dc.PushLayer(&gfx::layer(1.0, Some(blob)), None);
-                dc.DrawGeometry(blob, &g.rim_gradient(bar.rect.top, bar.rect.bottom, 1.0)?, 2.0, None);
-                dc.PopLayer();
+                gfx::draw_blob(g, blob, (bar.rect.top, bar.rect.bottom), glass)?;
             }
             Ok(())
         };
@@ -3723,8 +3719,9 @@ type Pictures<'a> = (Option<&'a ID2D1Bitmap1>, Option<&'a Badges>);
 pub(crate) fn draw_row(p: &Paint, (jacket, badges): Pictures, left: f32, y: f32, right: f32, look: &RowLook, (a, band): (f32, f32)) -> WinResult<()> {
     let g = p.g;
     let slot = popup::jacket_slot(p.s, left, y);
-    if let Some(bmp) = jacket {
-        popup::draw_jacket(g, bmp, &slot, a)?;
+    match jacket {
+        Some(bmp) => popup::draw_jacket(g, bmp, &slot, a)?,
+        None => unsafe { g.dc.FillRoundedRectangle(&slot, &g.brush(white(alpha_step(FILL_TRACK * a)))?) },
     }
     if let (Some(b), Some(badge)) = (badges, look.badge) {
         popup::draw_row_badge(g, b, badge, &slot, p.s, a);

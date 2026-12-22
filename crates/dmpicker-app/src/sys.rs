@@ -385,18 +385,33 @@ pub fn notify(hwnd: isize, message: u32) {
     }
 }
 
-/// 유닉스 초를 이 PC 시간대의 "12월 19일 20:15"로
-pub fn local_label(secs: u64) -> Option<String> {
-    // FILETIME은 1601년부터 100ns 단위, 1970년까지 11,644,473,600초
-    let ticks = secs.checked_add(11_644_473_600)?.checked_mul(10_000_000)?;
-    filetime_label(&FILETIME { dwLowDateTime: ticks as u32, dwHighDateTime: (ticks >> 32) as u32 })
+/// 유닉스 초가 이 PC 시간대로 며칠인지 (`day`)
+pub fn local_day(secs: u64) -> Option<i32> {
+    let local = local_time(&filetime(secs)?)?;
+    Some(crate::day::number((local.wYear.into(), local.wMonth.into(), local.wDay.into())))
 }
 
-pub fn filetime_label(stamp: &FILETIME) -> Option<String> {
+/// 유닉스 초를 이 PC 시간대의 "12월 19일 20:15"로
+pub fn local_label(secs: u64) -> Option<String> {
+    filetime_label(&filetime(secs)?)
+}
+
+fn local_time(stamp: &FILETIME) -> Option<SYSTEMTIME> {
     let (mut utc, mut local) = (SYSTEMTIME::default(), SYSTEMTIME::default());
     unsafe {
         FileTimeToSystemTime(stamp, &mut utc).ok()?;
         SystemTimeToTzSpecificLocalTime(None, &utc, &mut local).ok()?;
     }
+    Some(local)
+}
+
+fn filetime(secs: u64) -> Option<FILETIME> {
+    // FILETIME은 1601년부터 100ns 단위, 1970년까지 11,644,473,600초
+    let ticks = secs.checked_add(11_644_473_600)?.checked_mul(10_000_000)?;
+    Some(FILETIME { dwLowDateTime: ticks as u32, dwHighDateTime: (ticks >> 32) as u32 })
+}
+
+pub fn filetime_label(stamp: &FILETIME) -> Option<String> {
+    let local = local_time(stamp)?;
     Some(format!("{}월 {}일 {:02}:{:02}", local.wMonth, local.wDay, local.wHour, local.wMinute))
 }

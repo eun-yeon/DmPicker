@@ -83,7 +83,7 @@ const PRESS_EASE: Ease = Ease(0.33, 1.0, 0.68, 1.0);
 pub(crate) const CLOSE_TEXT_GONE: f32 = 0.5;
 /// 패널 페이드, 높이는 그동안 바 아래에서 펼쳐지고 접힘 (`panel_h`)
 pub(crate) const SHEET_IN_SECS: f32 = 0.22;
-const SHEET_OUT_SECS: f32 = 0.16;
+pub(crate) const SHEET_OUT_SECS: f32 = 0.16;
 /// 판 높이가 멈췄다고 보는 차 (px), 0에서 펼 때 0.56초에 멈춤
 /// 스프링 기준 0.01이면 0.85초까지 그리고 끝 0.35초는 0.25 px도 안 남은 움직임
 pub(crate) const PANEL_REST: f32 = 0.1;
@@ -167,7 +167,6 @@ pub(crate) mod lay {
     /// 바 왼쪽 아이콘 가운데와 입력 글 시작, 바 왼쪽 끝에서
     pub const LEAD_X: f32 = 24.0;
     pub const TEXT_X: f32 = 46.0;
-    pub const BTN_D: f32 = 46.0;
     pub const BTN_GAP: f32 = 8.0;
     pub const BEADS: usize = 3; // 필터, 히스토리, 톱니 버튼 (하나당 바가 54 줄어듦)
     pub const GAP: f32 = 8.0; // 바와 패널 사이
@@ -762,11 +761,23 @@ impl SortArrows {
 pub(crate) type Parts = Vec<(ID2D1CommandList, f32)>;
 type BlobShapes = (Vec<blob::Shape>, Vec<blob::Shape>);
 
+/// 버튼을 내보내는 바의 자리 (DIP): 버튼이 다 들어갔을 때 오른쪽 끝, 위쪽, 높이 (= 버튼 지름), 아이콘 크기
+#[derive(Clone, Copy)]
+pub(crate) struct Place {
+    pub right: f32,
+    pub top: f32,
+    pub h: f32,
+    pub icon: f32,
+}
+
+const BAR_PLACE: Place = Place { right: lay::MARGIN + lay::W, top: lay::MARGIN, h: lay::BAR_H, icon: lay::ICON };
+
 /// 바 오른쪽 버튼 `N`개: 머무르면 바 끝에서 사슬처럼 짜내듯 하나씩 나오고 떠나면 거꾸로 들어감
 /// 바와 녹아 붙은 한 덩어리 (`geometry`), 누르면 부풀고 움직이는 동안 가로로 늘어남
-/// 검색창은 필터·히스토리·톱니, 성과 등록 창은 톱니 하나, `T`는 누를 때의 보기
+/// 검색창은 필터·히스토리·톱니, 성과 등록 창은 톱니 하나, 최근 등록은 필터 하나, `T`는 누를 때의 보기
 pub(crate) struct Beads<const N: usize, T> {
-    reveal: [Spring; N],                 // 버튼별 0 숨김 .. 1 표시 (하나당 바가 54 줄어듦), 튐
+    pub place: Place,
+    reveal: [Spring; N],                 // 버튼별 0 숨김 .. 1 표시, 튐
     out: bool,                           // 버튼들을 내보내는 중 (스프링은 시차를 두고 따라감)
     follow: [Option<(Instant, f32)>; N], // 버튼별로 시차 뒤에 움직일 때와 목표
     press: [Spring; N],                  // 버튼별 배율, 마우스로 누르는 동안 부풂
@@ -782,7 +793,12 @@ pub(crate) struct Beads<const N: usize, T> {
 
 impl<const N: usize, T: Copy + PartialEq> Beads<N, T> {
     pub(crate) fn new() -> Self {
+        Self::at(BAR_PLACE)
+    }
+
+    pub(crate) fn at(place: Place) -> Self {
         Self {
+            place,
             reveal: [Spring::new(0.0, BEAD_SPRING.0, BEAD_SPRING.1); N],
             out: false,
             follow: [None; N],
@@ -801,7 +817,13 @@ impl<const N: usize, T: Copy + PartialEq> Beads<N, T> {
     /// 창을 새로 열 때: 다 들어간 채, 누름·머무름 없이 (만든 경로는 그대로 씀)
     pub(crate) fn reset(&mut self) {
         let path = self.path.take();
-        *self = Self { path, ..Self::new() };
+        *self = Self { path, ..Self::at(self.place) };
+    }
+
+    pub(crate) fn snap_out(&mut self) {
+        self.out = true;
+        self.reveal.iter_mut().for_each(|r| r.snap(1.0));
+        self.icon_alpha.snap(1.0);
     }
 
     /// 그리기 장치를 버리면 경로도 버림
@@ -816,15 +838,15 @@ impl<const N: usize, T: Copy + PartialEq> Beads<N, T> {
 
     /// 바가 버튼에 내준 폭 (px)
     pub(crate) fn bar_cut(&self, s: f32) -> f32 {
-        ((lay::BTN_D + lay::BTN_GAP) * s).round() * self.bar_reveal()
+        ((self.place.h + lay::BTN_GAP) * s).round() * self.bar_reveal()
     }
 
     /// 버튼 `k`의 최종 (고정) 위치, 마지막 버튼이 바 오른쪽 끝이고 앞 버튼은 그 왼쪽으로 하나씩
     pub(crate) fn circle(&self, k: usize, s: f32) -> (f32, f32, f32) {
         let px = |v: f32| (v * s).round();
-        let r = px(lay::BTN_D) / 2.0;
-        let x = px(lay::MARGIN + lay::W) - r - px(lay::BTN_D + lay::BTN_GAP) * (N - 1 - k) as f32;
-        (x, px(lay::MARGIN) + px(lay::BAR_H) / 2.0, r)
+        let Place { right, top, h, .. } = self.place;
+        let r = px(h) / 2.0;
+        (px(right) - r - px(h + lay::BTN_GAP) * (N - 1 - k) as f32, px(top) + r, r)
     }
 
     /// 버튼 `k`가 지금 그려지는 위치, 사슬처럼 차례로 짜내듯 나와 살짝 넘침
@@ -835,7 +857,7 @@ impl<const N: usize, T: Copy + PartialEq> Beads<N, T> {
         let (gx, gy, rad) = self.circle(N - 1, s);
         let r = self.reveal.map(|s| s.value);
         let slide: f32 = r[k + 1..].iter().map(|v| v.clamp(-0.15, 1.15)).sum();
-        let x = gx - (1.0 - r[0]) * px(lay::BTN_D) * 0.65 - px(lay::BTN_D + lay::BTN_GAP) * slide;
+        let x = gx - (1.0 - r[0]) * px(self.place.h) * 0.65 - px(self.place.h + lay::BTN_GAP) * slide;
         (x, gy, rad * (0.55 + 0.45 * r[k].clamp(0.0, 1.2)))
     }
 
@@ -869,9 +891,10 @@ impl<const N: usize, T: Copy + PartialEq> Beads<N, T> {
         // 커서가 가만히 있어도 버튼이 움직여 누른 자리가 원 밖이 될 수 있음
         self.follow_press(s);
         // `now`의 x를 시간으로 미분 (DIP/초), 앞 버튼은 뒤 버튼들이 나오는 만큼 왼쪽으로 비켜남
-        let lead = 0.65 * lay::BTN_D * self.reveal[0].velocity;
+        let d = self.place.h;
+        let lead = 0.65 * d * self.reveal[0].velocity;
         for k in 0..N {
-            let slide: f32 = self.reveal[k + 1..].iter().filter(|s| (-0.15..=1.15).contains(&s.value)).map(|s| (lay::BTN_D + lay::BTN_GAP) * s.velocity).sum();
+            let slide: f32 = self.reveal[k + 1..].iter().filter(|s| (-0.15..=1.15).contains(&s.value)).map(|s| (d + lay::BTN_GAP) * s.velocity).sum();
             let v = lead - slide;
             // 끝이 꺾이지 않게 tanh로 포화
             self.stretch[k].target = BEAD_STRETCH_MAX * (v.abs() / BEAD_STRETCH_SPEED).tanh();
@@ -931,7 +954,7 @@ impl<const N: usize, T: Copy + PartialEq> Beads<N, T> {
                 return Ok(path.clone());
             }
         }
-        let cy = (lay::MARGIN * s).round() + (lay::BAR_H * s).round() / 2.0;
+        let cy = self.circle(0, s).1;
         let parts = blob::outline(&shapes.0, &shapes.1, (BLOB_K * s) as f64, s as f64);
         let path = unsafe { g.factory.CreatePathGeometry()? };
         unsafe {
@@ -1142,7 +1165,7 @@ impl<const N: usize, T: Copy + PartialEq> Beads<N, T> {
         }
         if let Some(icon) = icon {
             let ink = if lit { TEXT } else { SUB };
-            g.fill_icon(icon, bx, by, (lay::ICON * s).round() * self.press[k].value, &g.brush(with_alpha(ink, ia))?)?;
+            g.fill_icon(icon, bx, by, (self.place.icon * s).round() * self.press[k].value, &g.brush(with_alpha(ink, ia))?)?;
         }
         Ok(true)
     }
@@ -5214,7 +5237,7 @@ impl Popup {
     fn song_name(&self, id: u32) -> String {
         match self.catalog.songs.iter().find(|s| s.id == id) {
             Some(s) => s.name.clone(),
-            None => format!("알 수 없는 곡 ({id})"),
+            None => unknown_song(id),
         }
     }
 
@@ -7490,6 +7513,16 @@ impl Paint<'_> {
         Ok(())
     }
 
+    pub fn text_right(&self, text: &str, font: &IDWriteTextFormat, (top, h): (f32, f32), b: &ID2D1SolidColorBrush, right: f32) -> Result<()> {
+        let l = self.g.layout(text, font, right, h)?;
+        unsafe {
+            l.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER)?;
+            l.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_TRAILING)?;
+            self.g.dc.DrawTextLayout(gfx::pt(0.0, top), &l, b, D2D1_DRAW_TEXT_OPTIONS_NONE);
+        }
+        Ok(())
+    }
+
     /// 줄 강조 왼쪽이 `left`, 위쪽이 `y`인 줄의 제목과 아랫줄, 재킷 자리 오른쪽 10부터 `right`까지 (넘치면 말줄임)
     /// 꼬리 끝 몇 바이트 (레이트)는 제목 색 (`draw_sub`), 제목은 `indent`만큼 들여 씀
     /// 오른쪽 칸이 맞추게 제목·아랫줄의 글자 기준선 y를 돌려줌
@@ -7697,6 +7730,10 @@ pub(crate) fn load_jacket(g: &Gfx, dir: &std::path::Path, id: u32) -> Option<ID2
     g.bitmap_from_rgba(im.width(), im.height(), im.as_raw()).ok()
 }
 
+pub(crate) fn unknown_song(id: u32) -> String {
+    format!("알 수 없는 곡 ({id})")
+}
+
 /// 휠 값을 모아 칸 수로, 정밀 휠과 터치패드는 한 칸이 될 때까지 모음
 pub(crate) fn wheel_steps(acc: &mut i32, delta: i32) -> i32 {
     if delta.signum() != acc.signum() {
@@ -7804,16 +7841,16 @@ fn gaussian_blur(v: &[f32], n: usize, sigma: f32) -> Vec<f32> {
 /// 패널 버튼: 둥근 채움 (`draw_button_fill`)과 가운데 글
 pub(crate) fn draw_button(g: &Gfx, font: &IDWriteTextFormat, r: D2D_RECT_F, label: &str, lit: bool, s: f32) -> Result<()> {
     draw_button_fill(g, r, lit, s)?;
-    draw_button_label(g, font, r, label, TEXT)
+    draw_centered(g, font, r, label, TEXT)
 }
 
 /// 바 안 글 버튼, 반지름이 높이 절반이라 바 모서리 23에서 안쪽 여백 8을 뺀 15와 같아 바 곡선과 나란함
 pub(crate) fn draw_pill_button(g: &Gfx, font: &IDWriteTextFormat, r: D2D_RECT_F, label: &str, lit: bool) -> Result<()> {
     fill_button(g, &rounded(r, (r.bottom - r.top) / 2.0), lit)?;
-    draw_button_label(g, font, r, label, TEXT)
+    draw_centered(g, font, r, label, TEXT)
 }
 
-fn draw_button_label(g: &Gfx, font: &IDWriteTextFormat, r: D2D_RECT_F, label: &str, ink: D2D1_COLOR_F) -> Result<()> {
+pub(crate) fn draw_centered(g: &Gfx, font: &IDWriteTextFormat, r: D2D_RECT_F, label: &str, ink: D2D1_COLOR_F) -> Result<()> {
     unsafe {
         let l = g.layout_centered(label, font, r.right - r.left, r.bottom - r.top)?;
         g.dc.DrawTextLayout(gfx::pt(r.left, r.top), &l, &g.brush(ink)?, D2D1_DRAW_TEXT_OPTIONS_NONE);
@@ -7850,7 +7887,7 @@ pub(crate) fn card_button(right: f32, top: f32, s: f32) -> D2D_RECT_F {
 /// 누를 수 없는 패널 버튼: 세그먼트 트랙만큼 옅은 채움에 고를 수 없는 줄 글자색, 호버 없음
 pub(crate) fn draw_button_off(g: &Gfx, font: &IDWriteTextFormat, r: D2D_RECT_F, label: &str, s: f32) -> Result<()> {
     draw_button_off_fill(g, r, s)?;
-    draw_button_label(g, font, r, label, DISABLED)
+    draw_centered(g, font, r, label, DISABLED)
 }
 
 pub(crate) fn draw_button_off_fill(g: &Gfx, r: D2D_RECT_F, s: f32) -> Result<()> {

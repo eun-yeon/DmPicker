@@ -11,7 +11,7 @@ use windows::core::{w, Interface, Result, BOOL, PCWSTR};
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows::Win32::Graphics::Direct2D::Common::{D2D1_COLOR_F, D2D1_COMPOSITE_MODE_SOURCE_OVER, D2D_RECT_F};
 use windows::Win32::Graphics::Direct2D::{
-    ID2D1Bitmap1, ID2D1Geometry, ID2D1Image, D2D1_ANTIALIAS_MODE_ALIASED, D2D1_DRAW_TEXT_OPTIONS_NONE,
+    ID2D1Bitmap1, ID2D1Geometry, ID2D1Image, ID2D1SolidColorBrush, D2D1_ANTIALIAS_MODE_ALIASED, D2D1_DRAW_TEXT_OPTIONS_NONE,
     D2D1_INTERPOLATION_MODE_LINEAR, D2D1_LAYER_PARAMETERS1,
 };
 use windows::Win32::Graphics::Dwm::{DwmExtendFrameIntoClientArea, DwmSetWindowAttribute, DWMWA_USE_IMMERSIVE_DARK_MODE};
@@ -23,12 +23,13 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 use windows::Win32::UI::WindowsAndMessaging::*;
 
 use crate::anim::{Ease, Spring, Tween};
-use crate::gfx::{self, alpha_step, rect, rounded, white, Gfx, Retarget, BEARING, DISABLED, FAINT, FILL_FRAME, FILL_HOVER, FILL_SELECTED, FILL_TRACK, SUB, TEXT, TINT};
+use crate::gfx::{self, alpha_step, rect, rounded, white, Gfx, Retarget, BEARING, DISABLED, FAINT, FILL_FRAME, FILL_HOVER, FILL_OVER, FILL_SELECTED, FILL_TRACK, SUB, TEXT, TINT};
 use crate::icons::Icon;
 use crate::live_text::{self, Align, LiveText, Pen, LIT_SECS, SWAP};
 use crate::popup::{self, lay, Badges, Crossfade, Fonts, Paint, Toggle, ToggleMotion};
+use crate::recent_filter::{self as filter, Filter, Part};
 use crate::side::{List, RowLook, RowState, Search};
-use crate::{auto_record, link, side, sys, tray, varchive, After, App, APP_NAME};
+use crate::{auto_record, day, link, side, sys, tray, varchive, After, App, APP_NAME};
 
 const STYLE: WINDOW_STYLE = WINDOW_STYLE(WS_CAPTION.0 | WS_SYSMENU.0 | WS_MINIMIZEBOX.0);
 const EX_STYLE: WINDOW_EX_STYLE = WINDOW_EX_STYLE(WS_EX_APPWINDOW.0 | WS_EX_NOREDIRECTIONBITMAP.0);
@@ -143,6 +144,7 @@ enum Hit {
     Close,
     Page(Page),
     Account,
+    Filter(Part),
     MyPage,
     Switch(usize),
     Link(link::Button),
@@ -184,9 +186,8 @@ pub(crate) struct Window {
     res: Option<Res>,
     look: Look,
     list: List,
-    /// 줄을 만든 때의 등록 내역 차례, 회원, 검색 조건 차례 (`Popup::find_rev`), 그때 내역 전체 수
-    made: (usize, Option<u64>, u32),
-    total: usize,
+    made: Made,
+    filter: filter::Menu,
     search: Search,
     /// 검색바에 입력하는 중
     typing: bool,
@@ -213,6 +214,7 @@ pub(crate) struct Window {
     frame: u64,
     toggles: [ToggleMotion; SWITCHES.len()],
     hover: Option<Hit>,
+    cursor: Option<(f32, f32)>,
     down: Option<Hit>,
     /// 판정 이름을 지나가는 빛 띠 (초), 게임이 앞에 있으면 (`resting`) 다 지나간 자리에서 쉼
     band: f32,
@@ -247,8 +249,8 @@ impl Window {
             res: None,
             look: Look::default(),
             list: List::new(),
-            made: (0, None, 0),
-            total: 0,
+            made: Made::default(),
+            filter: filter::Menu::new(popup::Place { right: W - lay::INSET, top: H - lay::INSET - FIELD_H, h: FIELD_H, icon: CELL_ICON }),
             search: Search::default(),
             typing: false,
             picking: false,
@@ -270,6 +272,7 @@ impl Window {
             frame: 0,
             toggles: std::array::from_fn(|_| ToggleMotion::new()),
             hover: None,
+            cursor: None,
             down: None,
             band: 0.0,
             resting: false,
@@ -324,10 +327,11 @@ impl Window {
 
     fn hide(&mut self) {
         self.shown = false;
-        self.hover = None;
+        (self.hover, self.cursor) = (None, None);
         self.release();
         self.end_search();
         self.list.scroll.snap(0.0);
+        self.filter.reset();
         let _ = unsafe { ShowWindow(self.hwnd, SW_HIDE) };
         // 다시 열 때까지 그래픽 메모리를 안 쥐고 있음, 숨기기 전에 버리면 빈 창이 하얗게 비침
         self.drop_res();
@@ -337,6 +341,7 @@ impl Window {
     fn drop_res(&mut self) {
         self.judged.set(false);
         self.swap.reset();
+        self.filter.beads.drop_path();
         self.live.get_mut().all().for_each(LiveText::unbind);
         self.res = None;
     }
@@ -346,6 +351,7 @@ impl Window {
             if let Hit::Switch(i) = down {
                 self.toggles[i].release();
             }
+            self.filter.beads.lost_capture();
             let _ = unsafe { ReleaseCapture() };
         }
     }
@@ -356,7 +362,7 @@ impl Window {
 
     /// 판정 이름의 빛 띠 말고 움직이는 게 있음
     fn moving(&self) -> bool {
-        self.dirty || self.swap.animating() || !self.nav.settled_to(1e-3) || !self.menu.settled_to(1e-3) || self.list.moving()
+        self.dirty || self.searchable() && self.filter.moving() || self.swap.animating() || !self.nav.settled_to(1e-3) || !self.menu.settled_to(1e-3) || self.list.moving()
             || self.toggles.iter().any(|t| !t.done())
             || self.inks.iter().any(|t| !t.done())
             // 최소화한 동안엔 빛 띠를 안 그림, 되돌리면 (WM_SIZE) 이어짐
@@ -417,6 +423,13 @@ impl Window {
         self.look = look;
     }
 
+    /// 트레이 메뉴가 위에 뜸, 앞에서 밀려난 알림은 띄우는 동안 와서 못 받음
+    pub fn covered(&mut self) {
+        self.set_picking(false);
+        self.filter.set_open(false);
+        self.wake();
+    }
+
     /// 여기서 연 메뉴가 닫힘, `back`이면 이 창이 다시 앞으로 옴
     pub fn menu_closed(&mut self, back: bool) {
         self.active = back;
@@ -451,6 +464,7 @@ impl Window {
     fn turn(&mut self, page: Page) {
         self.wake();
         self.end_search();
+        self.filter.reset();
         self.page = page;
         self.nav.target = page as usize as f32;
         self.swap.swap();
@@ -459,6 +473,10 @@ impl Window {
     /// 검색바에 입력을 시작하거나 끝냄
     fn focus(&mut self, on: bool) {
         self.typing = on;
+        // 열린 달력이 찾은 결과를 가림
+        if on {
+            self.filter.set_open(false);
+        }
         self.caret_t0 = Instant::now();
         self.wake();
         unsafe {
@@ -558,6 +576,11 @@ impl Window {
     }
 
     fn field(&self) -> D2D_RECT_F {
+        let r = self.full_field();
+        rect(r.left, r.top, r.right - self.filter.beads.bar_cut(self.scale), r.bottom)
+    }
+
+    fn full_field(&self) -> D2D_RECT_F {
         let bottom = self.px(H - lay::INSET);
         rect(self.menu_w() + self.px(lay::INSET), bottom - self.px(FIELD_H), self.px(W - lay::INSET), bottom)
     }
@@ -569,9 +592,8 @@ impl Window {
         (x, r.right - self.px(FIELD_H / 2.0) - x)
     }
 
-    /// 찾을 기록이 있는 화면
     fn searchable(&self) -> bool {
-        self.page == Page::Recent && self.total > 0
+        self.page == Page::Recent
     }
 
     /// 마이페이지 줄의 버튼, 토큰을 복사하는 곳이라 연결 줄보다 위
@@ -621,8 +643,13 @@ impl Window {
         if !self.swap.fresh() {
             return None;
         }
-        if self.searchable() && inside(self.field()) {
-            return Some(Hit::Search);
+        if self.searchable() {
+            if let Some(part) = self.filter.hit(at, self.full_field(), self.scale) {
+                return Some(Hit::Filter(part));
+            }
+            if inside(self.field()) {
+                return Some(Hit::Search);
+            }
         }
         if let Some(i) = (0..self.switches()).find(|&i| self.look.switches[i].1.is_some() && inside(popup::toggle_zone(self.switch_rect(i), self.scale))) {
             return Some(Hit::Switch(i));
@@ -634,6 +661,28 @@ impl Window {
             return Some(Hit::MyPage);
         }
         self.look.link.hit(&self.sheet(), self.scale, at).map(Hit::Link)
+    }
+
+    fn point(&mut self, at: (f32, f32)) {
+        self.cursor = Some(at);
+        let hover = self.hit(at);
+        if self.hover != hover {
+            self.wake();
+            self.hover = hover;
+            let shape = if hover == Some(Hit::Search) { IDC_IBEAM } else { IDC_ARROW };
+            unsafe { SetCursor(LoadCursorW(None, shape).ok()) };
+        }
+    }
+
+    fn follow(&mut self, at: (f32, f32)) {
+        self.point(at);
+        if self.searchable() {
+            let part = if let Some(Hit::Filter(part)) = self.hover { Some(part) } else { None };
+            self.filter.track(at, part, self.full_field(), self.scale);
+            if self.filter.moving() {
+                self.wake();
+            }
+        }
     }
 
     /// 목록을 끝까지 내린 자리, 마지막 줄이 검색바 위까지 올라옴
@@ -655,6 +704,15 @@ impl Window {
         self.list.step(dt);
         self.nav.step(dt);
         self.menu.step(dt);
+        if self.searchable() {
+            self.filter.step(dt, self.scale);
+            // 가만히 있는 커서 밑으로 버튼이나 메뉴가 올 수 있음
+            if let Some(at) = self.cursor.filter(|_| self.down.is_none() && self.filter.moving()) {
+                if self.hit(at) != self.hover {
+                    self.follow(at);
+                }
+            }
+        }
         self.pass_band(dt);
         self.frame += 1;
         self.live.get_mut().all().for_each(|t| t.step(dt));
@@ -698,9 +756,11 @@ impl Window {
                 res.jackets.entry(song).or_insert_with(|| popup::load_jacket(&res.gfx, &self.jacket_dir, song));
             }
         }
+        let (bar, searchable) = (self.field(), self.searchable());
         let Some(res) = &self.res else { return Ok(()) };
         self.judged.set(false);
         let p = Paint { g: &res.gfx, f: &res.fonts, s };
+        let blob = if searchable { Some(self.filter.beads.geometry(p.g, bar, s)?.cast()?) } else { None };
         let (g, dc) = (p.g, &p.g.dc);
         unsafe {
             // 번지며 바뀌는 글은 기록을 시작하기 전에 미리 그려 둠
@@ -710,7 +770,10 @@ impl Window {
             let (page, parts) = {
                 let _home = Retarget(dc, dc.GetTarget()?);
                 // 기록하는 중엔 또 기록할 수 없어서 줄부터 따로
-                let rows = if self.page == Page::Recent { Some(popup::record(dc, || self.draw_rows(&p, res))?.cast()?) } else { None };
+                let rows = match blob {
+                    Some(blob) => Some(self.layers(&p, res, blob)?),
+                    None => None,
+                };
                 let list = popup::record(dc, || self.draw_page(&p, rows.as_ref()))?;
                 self.swap.compose(g, list)?
             };
@@ -765,7 +828,11 @@ impl Window {
             let ink = D2D1_COLOR_F { a: SUB.a + (TEXT.a - SUB.a) * alpha_step(self.inks[i].value()), ..TEXT };
             let size = p.px(CELL_ICON);
             g.fill_icon(icon, x + size / 2.0, (r.top + r.bottom) / 2.0, size, &g.brush(ink)?)?;
-            p.text_line(name, &f.item, (r.top, r.bottom - r.top), &g.brush(faded(ink))?, (x + size + p.px(lay::PAD), right))?;
+            let (left, band) = (x + size + p.px(lay::PAD), (r.top, r.bottom - r.top));
+            p.text_line(name, &f.item, band, &g.brush(faded(ink))?, (left, right))?;
+            if i == Page::Recent as usize {
+                self.draw_picked(p, band, &g.brush(faded(SUB))?, (left + p.measure(name, &f.item), right))?;
+            }
         }
         // 계정 칸, 다른 칸과 떨어져 있어 호버에 판을 깖
         let r = self.account_rect();
@@ -776,6 +843,12 @@ impl Window {
         g.fill_icon(Icon::UpDown, right - p.px(3.0), cy, p.px(14.0), &g.brush(faded(white(FAINT.a + (TEXT.a - FAINT.a) * lit)))?)?;
         let (name, ink) = if self.look.nickname.is_empty() { ("연동 전", SUB) } else { (self.look.nickname.as_str(), TEXT) };
         p.text_line(name, &f.item, (r.top, r.bottom - r.top), &g.brush(faded(ink))?, (x, right - p.px(14.0)))
+    }
+
+    /// 달력에서 고른 날을 화면 이름 옆에 작게, 오늘이면 안 씀, 같은 띠 가운데라 이름과 높이 가운데가 맞음
+    fn draw_picked(&self, p: &Paint, band: (f32, f32), b: &ID2D1SolidColorBrush, (left, right): (f32, f32)) -> Result<()> {
+        let Some(day) = self.filter.filter.day else { return Ok(()) };
+        p.text_line(&day::short(day, self.filter.today), &p.f.small, band, b, (left + p.px(lay::CHIP_GAP), right))
     }
 
     /// 제목 줄 버튼, 뒤에 있는 창도 마우스를 올린 버튼은 또렷하게
@@ -802,33 +875,63 @@ impl Window {
         Ok(())
     }
 
-    /// 검색바, 뒤로 지나가는 줄 (`rows`)이 흐리게 비침, 입력 중이거나 마우스를 올리면 조금 밝아짐
-    fn draw_field(&self, p: &Paint, rows: &ID2D1Image) -> Result<()> {
-        let (g, dc, r) = (p.g, &p.g.dc, self.field());
+    unsafe fn layers(&self, p: &Paint, res: &Res, blob: ID2D1Geometry) -> Result<Layers> {
+        let (dc, over) = (&p.g.dc, self.over());
+        let rows = popup::record(dc, || self.draw_rows(p, res))?.cast()?;
+        let bar = self.full_field();
+        // 메뉴와 달력은 바탕까지 한 그림으로 만들어 통째로 흐려짐
+        let panel = |shown: Option<(D2D_RECT_F, f32)>, draw: &dyn Fn() -> Result<()>| -> Result<Option<Panel>> {
+            let Some((r, alpha)) = shown else { return Ok(None) };
+            Ok(Some((popup::record(dc, || draw_panel(p, r, draw))?.cast()?, alpha)))
+        };
+        let menu = panel(self.filter.menu(bar, p.s), &|| self.filter.draw_menu(p, over))?;
+        let dates = panel(self.filter.calendar(bar, p.s), &|| self.filter.draw_dates(p, over))?;
+        Ok(Layers { rows, blob, menu, dates })
+    }
+
+    fn over(&self) -> Option<Part> {
+        match self.hover {
+            Some(hit @ Hit::Filter(part)) if self.lit(hit) => Some(part),
+            _ => None,
+        }
+    }
+
+    fn filter_icon(&self) -> Icon {
+        if self.filter.filter.active() { Icon::FilterOn } else { Icon::Filter }
+    }
+
+    /// 검색바와 녹아 붙은 필터 버튼, 뒤로 지나가는 줄이 흐리게 비침, 입력 중이거나 마우스를 올리면 조금 밝아짐
+    fn draw_field(&self, p: &Paint, l: &Layers) -> Result<()> {
+        let (g, dc, r, area) = (p.g, &p.g.dc, self.field(), self.full_field());
         let half = (r.bottom - r.top) / 2.0;
-        let plate = gfx::Plate { rect: r, radius: half, alpha: 1.0, xf: windows_numerics::Matrix3x2::identity() }.shape();
         let fill = if self.typing || self.lit(Hit::Search) { FILL_HOVER } else { FILL_TRACK };
         unsafe {
-            let blur = gfx::blurred(dc, rows, FIELD_BLUR * p.s)?;
-            let shape: ID2D1Geometry = g.factory.CreateRoundedRectangleGeometry(&plate)?.cast()?;
-            // 둥근 모서리 밖까지 덮음, 뒤 줄의 재킷과 레벨이 조각만 삐져나옴
-            dc.FillRectangle(&r, &g.brush(TINT)?);
-            dc.PushLayer(&D2D1_LAYER_PARAMETERS1 { contentBounds: r, ..gfx::layer(1.0, Some(&shape)) }, None);
-            dc.DrawImage(&blur.GetOutput()?, None, None, D2D1_INTERPOLATION_MODE_LINEAR, D2D1_COMPOSITE_MODE_SOURCE_OVER);
+            // 흐린 그림은 빈 데가 투명해서 먼저 덮지 않으면 뒤 글이 또렷하게 겹침
+            dc.FillGeometry(&l.blob, &g.brush(TINT)?, None);
+            dc.PushLayer(&D2D1_LAYER_PARAMETERS1 { contentBounds: area, ..gfx::layer(1.0, Some(&l.blob)) }, None);
+            dc.DrawImage(&gfx::blurred(dc, &l.rows, FIELD_BLUR * p.s)?.GetOutput()?, None, None, D2D1_INTERPOLATION_MODE_LINEAR, D2D1_COMPOSITE_MODE_SOURCE_OVER);
             dc.PopLayer();
-            gfx::draw_plate(g, &plate, 1.0, 1.0)?;
-            dc.FillRoundedRectangle(&plate, &g.brush(white(fill))?);
+            gfx::draw_blob(g, &l.blob, (r.top, r.bottom), 1.0)?;
+            dc.FillGeometry(&l.blob, &g.brush(white(fill))?, None);
         }
+        self.filter.beads.draw(g, 0, Some(self.filter_icon()), (self.over() == Some(Part::Button), self.filter.open), p.s)?;
         g.fill_icon(Icon::Search, r.left + half, r.top + half, p.px(CELL_ICON), &g.brush(SUB)?)?;
         let caret = self.typing && self.active && popup::caret_on(self.caret_t0, Instant::now());
         let fit = |caret_x, end, room| popup::fit_scroll(self.text_scroll.get(), caret_x, end, room);
         let moved = p.draw_input(r, self.field_text(), side::SEARCH_HINT, (&self.search.edit, &self.search.preedit), caret, fit)?;
         self.text_scroll.set(moved);
+        for (image, alpha) in l.menu.iter().chain(&l.dates) {
+            unsafe {
+                dc.PushLayer(&gfx::layer(*alpha, None), None);
+                dc.DrawImage(image, None, None, D2D1_INTERPOLATION_MODE_LINEAR, D2D1_COMPOSITE_MODE_SOURCE_OVER);
+                dc.PopLayer();
+            }
+        }
         Ok(())
     }
 
-    /// 제목과 내용, 화면을 바꾸면 통째로 섞임, `rows`는 최근 등록 화면의 줄 (`draw_rows`)
-    fn draw_page(&self, p: &Paint, rows: Option<&ID2D1Image>) -> Result<()> {
+    /// 제목과 내용, 화면을 바꾸면 통째로 섞임, `recent`는 최근 등록 화면에서 먼저 기록한 그림
+    fn draw_page(&self, p: &Paint, recent: Option<&Layers>) -> Result<()> {
         let (g, f) = (p.g, p.f);
         let x = self.menu_w() + p.px(lay::INSET);
         let text_b = g.brush(TEXT)?;
@@ -836,7 +939,12 @@ impl Window {
         // 펼친 메뉴엔 고른 이름이 보여서 제목은 메뉴 글이 사라지는 만큼만 나타남
         let title = D2D1_COLOR_F { a: TEXT.a * alpha_step(1.0 - self.menu.value), ..TEXT };
         let title_x = p.px(TITLE_X + (MENU_W + lay::INSET - TITLE_X) * self.menu.value);
-        p.text_line(PAGES[self.page as usize].2, &f.page, (0.0, p.px(BAR_H)), &g.brush(title)?, (title_x, p.px(W)))?;
+        let name = PAGES[self.page as usize].2;
+        p.text_line(name, &f.page, (0.0, p.px(BAR_H)), &g.brush(title)?, (title_x, p.px(W)))?;
+        if self.page == Page::Recent {
+            let sub = D2D1_COLOR_F { a: SUB.a * alpha_step(1.0 - self.menu.value), ..SUB };
+            self.draw_picked(p, (0.0, p.px(BAR_H)), &g.brush(sub)?, (title_x + p.measure(name, &f.page), p.px(W)))?;
+        }
         for (i, switch) in SWITCHES.into_iter().take(self.switches()).enumerate() {
             let (note, on) = self.look.switches[i];
             let r = self.switch_rect(i);
@@ -866,10 +974,10 @@ impl Window {
             popup::draw_button(g, &f.item, r, "열기", self.lit(Hit::MyPage), p.s)?;
             self.look.link.draw(p, &self.sheet(), (&mut live.link, self.frame), |b| self.lit(Hit::Link(b)))?;
         }
-        let Some(rows) = rows else { return Ok(()) };
+        let Some(l) = recent else { return Ok(()) };
         // 줄은 떠 있는 검색바 뒤를 지나 창 아래 끝까지 이어짐, 끝을 흐리면 바 밑에서 끊겨 보임
-        unsafe { popup::draw_scrolled(&g.dc, rows, self.list_rect(), (p.px(lay::PAD), 0.0))? };
-        if self.searchable() { self.draw_field(p, rows) } else { Ok(()) }
+        unsafe { popup::draw_scrolled(&g.dc, &l.rows, self.list_rect(), (p.px(lay::PAD), 0.0))? };
+        self.draw_field(p, l)
     }
 
     fn list_rect(&self) -> D2D_RECT_F {
@@ -879,7 +987,13 @@ impl Window {
     fn draw_rows(&self, p: &Paint, res: &Res) -> Result<()> {
         let (g, area) = (p.g, self.list_rect());
         if self.list.items.is_empty() {
-            let empty = if self.total == 0 { auto_record::NO_UPLOADS } else { popup::NO_MATCH };
+            let empty = if self.filter.filter.active() || !self.search.text().is_empty() {
+                popup::NO_MATCH
+            } else if self.filter.marks.is_empty() {
+                auto_record::NO_UPLOADS
+            } else {
+                "오늘 등록한 기록 없음"
+            };
             let l = g.layout_centered(empty, &p.f.item, area.right - area.left, area.bottom - area.top)?;
             unsafe { g.dc.DrawTextLayout(gfx::pt(area.left, area.top), &l, &g.brush(SUB)?, D2D1_DRAW_TEXT_OPTIONS_NONE) };
         }
@@ -899,17 +1013,56 @@ impl Window {
     }
 }
 
+/// 줄을 만든 조건, 하나라도 달라지면 다시 만듦
+#[derive(Clone, Copy, PartialEq, Default)]
+struct Made {
+    /// 등록 내역 차례 (`Jobs::serial`)
+    serial: usize,
+    member: Option<u64>,
+    /// 검색 조건 차례 (`Popup::find_rev`)
+    find_rev: u32,
+    filter: Filter,
+    today: i32,
+}
+
+/// 최근 등록 화면에서 먼저 기록해 두는 그림, `blob`은 바와 필터 버튼이 녹아 붙은 모양
+struct Layers {
+    rows: ID2D1Image,
+    blob: ID2D1Geometry,
+    menu: Option<Panel>,
+    dates: Option<Panel>,
+}
+
+/// 그림과 불투명도
+type Panel = (ID2D1Image, f32);
+
+/// 메뉴나 달력의 판, `draw`는 판 왼쪽 위가 (0, 0)
+unsafe fn draw_panel(p: &Paint, r: D2D_RECT_F, draw: &dyn Fn() -> Result<()>) -> Result<()> {
+    let (g, dc) = (p.g, &p.g.dc);
+    let shape: ID2D1Geometry = g.factory.CreateRoundedRectangleGeometry(&rounded(r, p.px(filter::RADIUS)))?.cast()?;
+    dc.FillGeometry(&shape, &g.brush(TINT)?, None);
+    dc.FillGeometry(&shape, &g.brush(white(FILL_OVER))?, None);
+    gfx::draw_rim(g, &shape, (r.top, r.bottom))?;
+    dc.SetTransform(&windows_numerics::Matrix3x2 { M31: r.left, M32: r.top, ..windows_numerics::Matrix3x2::identity() });
+    let drawn = draw();
+    dc.SetTransform(&windows_numerics::Matrix3x2::identity());
+    drawn
+}
+
 fn visible(list: &List, area: D2D_RECT_F, s: f32) -> impl Iterator<Item = side::Band> + '_ {
     list.shown(area.top + (lay::PAD * s).round(), (lay::ROW_H * s).round(), (area.top, area.bottom))
 }
 
 /// 등록 기록 한 줄, 오른쪽 칸은 검색 결과처럼 난이도와 레벨, 레벨을 모르면 난이도만
-fn row(done: &auto_record::Done, title: String, songs: &HashMap<SongId, &Song>) -> (side::Row, RowLook) {
+fn row(done: &auto_record::Done, songs: &HashMap<SongId, &Song>) -> (side::Row, RowLook) {
     let state = done.failed.clone().map_or(RowState::Pending, RowState::Failed);
     let row = side::Row::Score { entry: done.entry.clone(), state };
-    let mut look = RowLook::of(&row, title);
     let chart = done.entry.chart;
-    let level = songs.get(&chart.song).and_then(|s| s.level(chart.mode, chart.diff));
+    let song = songs.get(&chart.song);
+    // 새 곡이 나온 뒤에 친 기록을 옛 곡 데이터로 열 수 있음, 데이터를 받으면 폴더가 바뀌어 다시 만듦
+    let title = song.map_or_else(|| popup::unknown_song(chart.song), |s| s.name.clone());
+    let mut look = RowLook::of(&row, title);
+    let level = song.and_then(|s| s.level(chart.mode, chart.diff));
     look.chart = crate::catalog::chart_text(None, chart.diff, level);
     look.mode = Some(chart.mode);
     look.judge = auto_record::glow(done.entry.judge);
@@ -943,7 +1096,13 @@ fn refresh(a: &mut App) {
     }
     // 계정 파일과 조회 토큰의 회원이 다르면 누구 기록인지 헷갈려서 비움
     // 키워드나 기본 모드가 바뀌면 찾은 줄도 달라짐
-    let made = (a.auto.serial, a.popup.account_no.filter(|_| auto_record::switch(a).is_some()), a.popup.find_rev);
+    let today = sys::local_day(varchive::now()).unwrap_or_default();
+    let member = a.popup.account_no.filter(|_| auto_record::switch(a).is_some());
+    // 전 회원 때 고른 날이 남으면 새 회원의 목록이 비어 보임
+    if a.client.made.member != member {
+        a.client.filter.filter = Filter::default();
+    }
+    let made = Made { serial: a.auto.serial, member, find_rev: a.popup.find_rev, filter: a.client.filter.filter, today };
     // 곡 데이터를 새로 받으면 폴더가 달라짐, 제목과 재킷이 바뀌었을 수 있음
     let dir = a.popup.jacket_dir();
     let moved = a.client.jacket_dir != dir;
@@ -951,32 +1110,40 @@ fn refresh(a: &mut App) {
         a.client.jacket_dir = dir.to_owned();
     }
     if moved || a.client.made != made || a.client.refind {
-        let App { client: c, auto, popup, titles, .. } = a;
+        let App { client: c, auto, popup, .. } = a;
         c.wake();
         // 다른 회원의 목록이나 찾은 결과는 처음부터 보이고 줄도 바로 바뀜
-        let same = !moved && c.made.1 == made.1 && !c.refind;
+        let still = !moved && c.made.member == member && !c.refind;
+        let midnight = c.made.today != today && made.filter.day.is_none();
+        let same = still && c.made.filter == made.filter && !midnight;
         if !same {
             c.list = List::new();
         }
         c.made = made;
-        c.total = auto.done(made.1).count();
-        // 검색바도 같이 없어져서 친 글이 안 보이는 채로 남음
-        if c.total == 0 {
-            c.end_search();
-        }
+        let judged = || auto.done(member).filter(|d| made.filter.judge.is_none_or(|j| j == d.entry.judge));
+        c.filter.marks = judged().map(|d| d.day).collect();
+        // 쌓여도 하루치만 만듦
+        let day = made.filter.day.unwrap_or(today);
+        let shown = || judged().filter(|d| d.day == day);
         c.refind = false;
-        c.search.run(popup, auto.done(made.1).map(|d| d.entry.chart.song));
-        let rows = auto.done(made.1).filter(|d| c.search.keeps(d.entry.chart));
+        c.filter.today = today;
+        let watched = still && c.shown && c.page == Page::Recent;
+        if midnight {
+            // 열린 메뉴도 옛 화면에 담겨 목록과 같이 겹쳐 사라짐
+            c.filter.reset();
+            if watched {
+                c.swap.swap();
+            }
+        }
+        c.search.run(popup, shown().map(|d| d.entry.chart.song));
         let songs = popup.songs().iter().map(|s| (s.id, s)).collect();
-        let rows = rows.map(|d| row(d, titles.get(&d.entry.chart.song).cloned().unwrap_or_default(), &songs)).collect();
+        let rows: Vec<_> = shown().filter(|d| c.search.keeps(d.entry.chart)).map(|d| row(d, &songs)).collect();
         let row_h = c.px(lay::ROW_H);
-        c.list.merge(rows, same && c.shown && c.page == Page::Recent, row_h);
+        c.list.merge(rows, same && watched, row_h);
         // 못 보냈던 줄이 지워지면 끝이 당겨짐
         c.list.scroll.target = c.list.scroll.target.min(c.scroll_end());
-        if let Some(res) = &mut c.res {
-            if moved {
-                res.jackets.clear();
-            }
+        if let Some(res) = c.res.as_mut().filter(|_| moved) {
+            res.jackets.clear();
         }
     }
 }
@@ -990,6 +1157,7 @@ pub(crate) fn open(a: &mut App) {
     if a.popup.records.needs_member() {
         crate::request_records(a);
     }
+    a.auto.take_history();
     refresh(a);
     a.client.present();
 }
@@ -1013,6 +1181,9 @@ fn press(a: &mut App, hit: Hit) -> Option<After> {
             let _ = unsafe { GetWindowRect(a.client.hwnd, &mut r) };
             crate::menu::open_sites(a, r.left + cell.left as i32, r.top + (cell.top - a.client.px(CELL_GAP)) as i32, MENU_W - 2.0 * lay::PAD);
             a.client.set_picking(a.menu.sites_open());
+        }
+        Hit::Filter(part) => {
+            a.client.filter.press(part);
         }
         Hit::MyPage => return Some(After::Open(varchive::MY_PAGE.to_owned())),
         Hit::Switch(i) => match SWITCHES[i] {
@@ -1045,6 +1216,9 @@ pub(crate) fn message(a: &mut App, msg: u32, wp: WPARAM, lp: LPARAM) -> (Option<
         }
         WM_ACTIVATE => {
             w.active = (wp.0 & 0xFFFF) as u32 != WA_INACTIVE;
+            if !w.active {
+                w.filter.set_open(false);
+            }
             w.wake();
             return (None, None);
         }
@@ -1065,6 +1239,9 @@ pub(crate) fn message(a: &mut App, msg: u32, wp: WPARAM, lp: LPARAM) -> (Option<
             }
         }
         WM_SIZE => {
+            if wp.0 as u32 == SIZE_MINIMIZED {
+                w.filter.reset();
+            }
             w.wake();
             return (None, None);
         }
@@ -1085,24 +1262,28 @@ pub(crate) fn message(a: &mut App, msg: u32, wp: WPARAM, lp: LPARAM) -> (Option<
         }
         WM_MOUSEMOVE if w.down == Some(Hit::Search) => w.place_caret(sys::mouse_at(lp).0, true),
         WM_MOUSEMOVE => {
-            let hover = w.hit(sys::mouse_at(lp));
-            if w.hover != hover {
-                w.wake();
-                w.hover = hover;
-            }
+            w.follow(sys::mouse_at(lp));
             sys::track_leave(w.hwnd);
         }
         popup::WM_MOUSELEAVE => {
             w.wake();
-            w.hover = None;
+            (w.hover, w.cursor) = (None, None);
+            w.filter.left();
         }
         // 연결하면 붙여넣기 자리에 연결 해제가 와서 두 번 누르면 바로 풀림, 마이페이지는 두 번 열림
         WM_LBUTTONDBLCLK if matches!(w.hit(sys::mouse_at(lp)), Some(Hit::Link(_) | Hit::MyPage)) => {}
         WM_LBUTTONDOWN | WM_LBUTTONDBLCLK => {
             w.wake();
             w.down = w.hit(sys::mouse_at(lp)).filter(|&h| h != Hit::Account || !a.menu.just_left());
-            if w.down.is_some() {
-                unsafe { SetCapture(w.hwnd) };
+            match w.down {
+                Some(Hit::Filter(Part::Button)) => w.filter.hold(sys::mouse_at(lp), w.hwnd),
+                Some(_) => unsafe {
+                    SetCapture(w.hwnd);
+                },
+                None => {}
+            }
+            if !matches!(w.down, Some(Hit::Filter(_))) {
+                w.filter.set_open(false);
             }
             if let Some(Hit::Switch(i)) = w.down {
                 w.toggles[i].press();
@@ -1120,7 +1301,12 @@ pub(crate) fn message(a: &mut App, msg: u32, wp: WPARAM, lp: LPARAM) -> (Option<
         WM_LBUTTONUP => {
             w.wake();
             pressed = w.down.filter(|&d| w.hit(sys::mouse_at(lp)) == Some(d));
+            // 글을 끌어 고르는 동안엔 호버를 안 봤음
+            let dragged = w.down == Some(Hit::Search);
             w.release();
+            if dragged {
+                w.follow(sys::mouse_at(lp));
+            }
         }
         WM_CAPTURECHANGED => {
             w.wake();
@@ -1155,12 +1341,17 @@ pub(crate) fn message(a: &mut App, msg: u32, wp: WPARAM, lp: LPARAM) -> (Option<
             }
         }
         WM_KEYDOWN => match key(w, VIRTUAL_KEY(wp.0 as u16)) {
+            VK_ESCAPE if w.filter.back() => {
+                w.release();
+                w.wake();
+            }
             VK_ESCAPE if w.typing || w.search.changed() || !w.search.text().is_empty() => {
                 w.end_search();
                 sync(a);
             }
             VK_ESCAPE => w.hide(),
             key if w.searchable() && w.edit_key(key) => {}
+            VK_UP | VK_DOWN if w.filter.open => {}
             key @ (VK_UP | VK_DOWN) if !w.typing => {
                 let next = (w.page as usize).wrapping_add_signed(if key == VK_DOWN { 1 } else { -1 });
                 pressed = PAGES.get(next).map(|page| Hit::Page(page.0));

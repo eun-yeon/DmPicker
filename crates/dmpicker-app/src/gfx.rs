@@ -43,6 +43,8 @@ pub const TINT: D2D1_COLOR_F = D2D1_COLOR_F { r: 0.090, g: 0.098, b: 0.114, a: 1
 /// 클라이언트 창의 제목 줄과 메뉴, 내용 바탕보다 이만큼 밝음
 /// 3 %는 어두운 쪽이 눌리는 모니터에서 내용과 거의 같은 색으로 보임
 pub const FILL_FRAME: f32 = 0.08;
+/// 창 메뉴 위에 뜨는 메뉴와 달력, 그보다 한 단계 더 밝음
+pub const FILL_OVER: f32 = FILL_FRAME * 2.0;
 /// 유리 효과가 꺼졌을 때 판 진하기
 pub const PLATE_ALPHA: f32 = 0.92;
 /// 유리 효과일 때 판 진하기, 판 뒤는 흐린 게임 화면이라 더 비쳐도 글자가 읽힘
@@ -668,10 +670,27 @@ impl Plate {
 }
 
 /// 판 바탕과 위가 밝은 1 px 테두리 선
-pub fn draw_plate(g: &Gfx, shape: &D2D1_ROUNDED_RECT, glass: f32, a: f32) -> Result<()> {
+fn draw_plate(g: &Gfx, shape: &D2D1_ROUNDED_RECT, glass: f32, a: f32) -> Result<()> {
     unsafe {
         g.dc.FillRoundedRectangle(shape, &g.brush(with_alpha(TINT, plate_alpha(glass) * a))?);
         g.dc.DrawRoundedRectangle(shape, &g.rim_gradient(shape.rect.top, shape.rect.bottom, a)?, 1.0, None);
+    }
+    Ok(())
+}
+
+/// [`draw_plate`]를 아무 모양으로
+pub fn draw_blob(g: &Gfx, shape: &ID2D1Geometry, light: (f32, f32), glass: f32) -> Result<()> {
+    unsafe { g.dc.FillGeometry(shape, &g.brush(with_alpha(TINT, plate_alpha(glass)))?, None) };
+    draw_rim(g, shape, light)
+}
+
+/// 아무 모양의 테두리 선, 2 px 선을 모양 안으로 잘라 안쪽 1 px 띠만
+/// `top`과 `bottom`은 테두리 빛이 흐르는 범위
+pub fn draw_rim(g: &Gfx, shape: &ID2D1Geometry, (top, bottom): (f32, f32)) -> Result<()> {
+    unsafe {
+        g.dc.PushLayer(&layer(1.0, Some(shape)), None);
+        g.dc.DrawGeometry(shape, &g.rim_gradient(top, bottom, 1.0)?, 2.0, None);
+        g.dc.PopLayer();
     }
     Ok(())
 }

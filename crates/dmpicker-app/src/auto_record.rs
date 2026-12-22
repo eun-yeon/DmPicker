@@ -440,8 +440,15 @@ fn ready(item: &Entry, cache: &varchive::Cache) -> bool {
 /// 등록한 기록 하나, 못 보냈으면 그 이유
 pub struct Done {
     user: Option<u64>,
+    /// 등록하거나 못 보낸 날 (`day`)
+    pub day: i32,
     pub entry: upload::Entry,
     pub failed: Option<String>,
+}
+
+fn saved(raw: &[u8]) -> Vec<Done> {
+    let done = |s: history::Saved| Done { user: Some(s.user), day: sys::local_day(s.at).unwrap_or_default(), entry: s.entry, failed: None };
+    history::parse_all(raw).map(done).collect()
 }
 
 #[derive(Default)]
@@ -457,6 +464,8 @@ pub struct Jobs {
     notices: VecDeque<(Instant, String, Badge, upload::Entry)>,
     /// 이 앱으로 등록한 기록, 최근 것부터, 못 보낸 줄은 앱을 끄면 사라짐
     done: VecDeque<Done>,
+    /// 켜기 전까지 등록한 기록을 푸는 중, 창을 열 때 받음 (`take_history`)
+    old: Option<thread::JoinHandle<Vec<Done>>>,
     /// `done`이 바뀔 때마다 하나씩 늘어남
     pub serial: usize,
 }
@@ -502,15 +511,25 @@ impl Jobs {
     }
 
     /// 성과 등록 창은 자동 등록을 꺼도 쓸 수 있어서 회원을 따로 받음
-    pub fn log(&mut self, user: Option<u64>, entry: &upload::Entry, failed: Option<String>) {
+    pub fn log(&mut self, user: Option<u64>, at: u64, entry: &upload::Entry, failed: Option<String>) {
         self.clear_failed(user, entry);
-        self.done.push_front(Done { user, entry: entry.clone(), failed });
+        let day = sys::local_day(at).unwrap_or_default();
+        self.done.push_front(Done { user, day, entry: entry.clone(), failed });
         self.serial += 1;
     }
 
+    /// 파일은 바로 읽고 푸는 건 다른 스레드에 맡김, 그 뒤에 덧붙는 기록은 따로 알려서 (`music::logger`) 두 번 안 들어감
     pub fn load_history(&mut self, store: &Path) {
-        let saved = history::load(store).into_iter().rev();
-        self.done = saved.map(|(user, entry)| Done { user: Some(user), entry, failed: None }).collect();
+        let raw = history::read(store);
+        self.old = Some(thread::spawn(move || saved(&raw)));
+    }
+
+    /// 덜 풀렸으면 기다림, 창이 먼저 뜨면 빈 목록이 잠깐 보임
+    pub fn take_history(&mut self) {
+        if let Some(old) = self.old.take() {
+            self.done.extend(old.join().unwrap_or_default());
+            self.serial += 1;
+        }
     }
 
     pub fn load_judges(&mut self, store: &Path) {
@@ -618,7 +637,7 @@ impl Jobs {
         }
         // 갱신된 기록은 `music::logger`가 따로 알림, 그사이 자동 등록을 끄거나 계정을 바꿔도 안 빠짐
         if let Err(problem) = reply {
-            self.log(self.account, entry, Some(side::reason(problem)));
+            self.log(self.account, varchive::now(), entry, Some(side::reason(problem)));
             self.failed.push(item);
             // 연결이 끊겼으면 나머지도 하나씩 시간 제한까지 기다리게 돼서, 바로 다음 기록 때로 미룸
             if matches!(problem, Problem::Network(FailureKind::Network | FailureKind::Timeout)) {
