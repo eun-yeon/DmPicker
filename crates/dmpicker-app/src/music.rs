@@ -64,12 +64,12 @@ fn read_progress(a: &mut App) {
     // 첫 읽기엔 전에 센 곡 수가 없어서 전체 곡으로 고리만 어림함
     let total = if a.popup.music_count == 0 { a.popup.songs().len() } else { a.popup.music_count };
     let badge = Badge::progress(a.side.model.read_count(), total);
-    a.toast.show(&format!("{}\n{}", header.title, header.note), badge, None);
+    a.toast.show(&header.notice(), badge, None);
 }
 
 fn finish_read(a: &mut App) {
     let model = &a.side.model;
-    let text = format!("{}곡 읽기 완료\n올릴 기록 {}개", model.read_count(), model.selected_count());
+    let text = format!("{}\n올릴 기록 {}개", crate::side::read_title(model.read_count()), model.selected_count());
     a.toast.show_done(&text, toast::MORPH_MS / 1000.0);
     a.side.finish_read();
 }
@@ -185,7 +185,7 @@ fn upload_notice(model: &crate::side::Model, save_failed: bool) -> (String, Badg
     }
     let done = !save_failed && matches!(model.outcome(), Some((_, 0)));
     let (badge, secs) = if done { (Badge::Done, 3.0) } else { (Badge::Failed, 4.0) };
-    (format!("{}\n{}", header.title, header.note), badge, secs)
+    (header.notice(), badge, secs)
 }
 
 pub fn receive(a: &mut App) {

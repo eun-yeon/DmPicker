@@ -3,7 +3,7 @@
 use dmpicker_search::{Diff, Mode};
 use serde_json::{json, Value};
 
-use crate::catalog::Catalog;
+use crate::catalog::{chart_text, Catalog};
 use crate::record_filter::{Direction, Options, Play, Sort};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -44,9 +44,9 @@ impl QueryPattern {
     pub fn label(self, mode: Mode, diff: Diff) -> Option<String> {
         match self {
             Self::Hidden => None,
-            Self::Level(diff) => Some(format!("{} · {}", mode.label(), diff.label())),
+            Self::Level(diff) => Some(chart_text(Some(mode), diff, None)),
             Self::Mode => Some(mode.label().to_owned()),
-            Self::Settings => Some(format!("{} · {}", mode.label(), diff.label())),
+            Self::Settings => Some(chart_text(Some(mode), diff, None)),
         }
     }
 }

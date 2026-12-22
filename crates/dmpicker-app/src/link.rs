@@ -26,6 +26,8 @@ pub const TOKEN_HEAD: &str = "varc_";
 /// 잘못 붙여넣었다는 설명이 보이는 시간
 pub const REJECTED: std::time::Duration = std::time::Duration::from_secs(3);
 pub const NO_TOKEN: &str = "복사한 조회 토큰이 없어요";
+pub(crate) const UNLINK: &str = "연결 해제";
+pub(crate) const PASTE: &str = "붙여넣기";
 const LABELS: [&str; 2] = ["조회 토큰", "계정 파일"];
 /// 줄마다 (연결 해제, 연결) 버튼
 const BUTTONS: [(Button, Button); 2] = [(Button::DropToken, Button::Paste), (Button::DropFile, Button::File)];
@@ -72,8 +74,8 @@ impl Look {
 
     fn label(&self, button: Button) -> &'static str {
         match button {
-            Button::DropToken | Button::DropFile => "연결 해제",
-            Button::Paste if !self.linked[0] => "붙여넣기",
+            Button::DropToken | Button::DropFile => UNLINK,
+            Button::Paste if !self.linked[0] => PASTE,
             Button::File if !self.linked[1] => "파일 선택",
             Button::Paste | Button::File => "변경",
         }

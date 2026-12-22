@@ -6,10 +6,10 @@ use dmpicker_search::{Diff, Mode, Song};
 use serde_json::{json, Value};
 
 use windows::Win32::Foundation::HWND;
-use windows::Win32::UI::Input::KeyboardAndMouse::{VIRTUAL_KEY, VK_BACK, VK_DELETE, VK_END, VK_HOME, VK_LEFT, VK_RIGHT};
+use windows::Win32::UI::Input::KeyboardAndMouse::{VIRTUAL_KEY, VK_BACK, VK_DELETE};
 
 use crate::edit::Editor;
-use crate::sys;
+use crate::{link, popup, sys};
 use crate::varchive::{valid_rate, Cache};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -278,6 +278,8 @@ pub struct RateEdit {
     pub edit: Editor,
 }
 
+pub(crate) const RESET_LABEL: &str = "초기화";
+
 impl FilterInput {
     pub fn enabled(control: Control, options: &Options, cache: &Cache) -> bool {
         match control {
@@ -290,14 +292,14 @@ impl FilterInput {
 
     pub fn rows(&self, options: &Options, cache: &Cache) -> Vec<SheetRow> {
         let choice = |control, text: String, selected| Choice { control, text, selected, enabled: Self::enabled(control, options, cache) };
-        let token = if cache.connected() { "연결 해제" } else { "붙여넣기" };
+        let token = if cache.connected() { link::UNLINK } else { link::PASTE };
         let mut archive = vec![choice(Control::Token, token.into(), false)];
         if cache.connected() {
             archive.push(choice(Control::Refresh, "새로고침".into(), false));
         }
         let (sort, _) = options.effective_sort(cache);
         vec![
-            SheetRow { label: "필터", choices: vec![choice(Control::Reset, "초기화".into(), false)] },
+            SheetRow { label: "필터", choices: vec![choice(Control::Reset, RESET_LABEL.into(), false)] },
             SheetRow { label: "정렬", choices: Sort::ALL.map(|s| choice(Control::Sort(s), s.label().into(), s == sort)).into() },
             SheetRow { label: "V-Archive 기록", choices: archive },
             SheetRow { label: "레이트", choices: [Bound::Lower, Bound::Upper].map(|b| choice(Control::Rate(b), self.rate_text(b, options), false)).into() },
@@ -398,23 +400,16 @@ pub(crate) fn insert_rate(edit: &mut Editor, text: &str) {
 }
 
 pub(crate) fn rate_key(edit: &mut Editor, hwnd: HWND, vk: VIRTUAL_KEY, ctrl: bool, shift: bool) -> bool {
+    if popup::move_caret(edit, vk, ctrl, shift) {
+        return true;
+    }
     match vk {
-        VK_LEFT => edit.left(ctrl, shift),
-        VK_RIGHT => edit.right(ctrl, shift),
-        VK_HOME => edit.home(shift),
-        VK_END => edit.end(shift),
-        VK_BACK => {
-            edit.backspace(ctrl);
-        }
-        VK_DELETE => {
-            edit.delete(ctrl);
+        VK_BACK | VK_DELETE => {
+            popup::erase(edit, vk, ctrl);
         }
         _ if ctrl && !shift => match vk.0 as u8 {
-            b'A' => edit.select_all(),
-            b'C' | b'X' => {
-                if !edit.selected().is_empty() && sys::set_clipboard_text(hwnd, edit.selected()) && vk.0 as u8 == b'X' {
-                    edit.delete_selection();
-                }
+            letter @ (b'A' | b'C' | b'X') => {
+                popup::clipboard_key(hwnd, edit, letter);
             }
             b'V' => {
                 if let Some(text) = sys::clipboard_text(hwnd) {

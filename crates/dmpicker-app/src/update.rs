@@ -1288,11 +1288,7 @@ fn published_label(published: &str) -> Option<String> {
         dwLowDateTime: ticks as u32,
         dwHighDateTime: (ticks >> 32) as u32,
     };
-    let local = crate::sys::local_time(&stamp)?;
-    Some(format!(
-        "{}월 {}일 {:02}:{:02}",
-        local.wMonth, local.wDay, local.wHour, local.wMinute
-    ))
+    crate::sys::filetime_label(&stamp)
 }
 
 /// 받은 세대가 있으면 실패 간격과 Retry-After 중 늦은 쪽까지 확인을 안 함

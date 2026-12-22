@@ -405,10 +405,10 @@ fn on_pick(a: &mut App, id: u32, chart: Option<(dmpicker_search::Mode, dmpicker_
             }
         }
         driver::JobResult::NotFound => say(&format!("내 목록에서 찾지 못한 곡\n{name} · 다시 인식해 보세요"), Badge::None, Some(3.0)),
-        driver::JobResult::NeedScan => say(&format!("곡 목록 인식 필요\n{hk} → 목록 인식 시작"), Badge::None, Some(3.0)),
+        driver::JobResult::NeedScan => say(&format!("{}\n{hk} → {}", popup::SCAN_REQUIRED, popup::START_SCAN), Badge::None, Some(3.0)),
         driver::JobResult::ListMismatch => {
             stale.store(true, Ordering::Relaxed);
-            say(&format!("곡 목록과 화면 불일치\n계정이나 DLC가 바뀌었다면 {hk} → 다시 인식"), Badge::None, Some(5.0))
+            say(&format!("{}\n계정이나 DLC가 바뀌었다면 {hk} → {}", popup::LIST_MISMATCH, popup::RESCAN), Badge::None, Some(5.0))
         }
         // 이동을 시작한 곡은 히스토리에 이미 있음
         driver::JobResult::Touched(why) => say(&format!("{}\n히스토리에서 다시 고를 수 있어요", driver::stopped_line(why)), Badge::None, Some(3.0)),
@@ -428,7 +428,7 @@ fn scan_status(s: driver::ScanStage, hk: &str) -> String {
         driver::ScanStage::Rechecking(done, of) => format!("다시 확인 중 {done}/{of}"),
         driver::ScanStage::Checking(done, of) => format!("새 곡 자리 확인 중 {done}/{of}"),
     };
-    format!("{head}\n잠시 손을 쉬어 주세요 · 멈추려면 {hk}")
+    format!("{head}\n{}", driver::reading_note(hk))
 }
 
 fn on_scan(a: &mut App) {
@@ -934,8 +934,9 @@ fn on_message(a: &mut App, hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> (Opt
         update_tick(a);
         a.toast.tick();
         auto_record::receive(a);
+        let expired = a.popup.expire_rejected(std::time::Instant::now());
         client::sync(a);
-        if a.popup.expire_rejected(std::time::Instant::now()) {
+        if expired {
             if a.side.model.visible() {
                 a.side.render(&a.popup);
             } else if a.popup.visible {
@@ -993,6 +994,7 @@ fn on_message(a: &mut App, hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> (Opt
                 music::records_arrived(a);
             }
         }
+        client::sync(a);
         // 성과 화면에서 받는 동안엔 검색창이 숨어 있음, 그리면 멈춘 빛 효과가 다시 돎
         if a.popup.visible {
             let _ = a.popup.render();

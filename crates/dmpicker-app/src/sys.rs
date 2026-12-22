@@ -107,6 +107,19 @@ pub fn create_popup(class: PCWSTR, style: WNDCLASS_STYLES, title: &str, ex_style
 /// 클립보드의 유니코드 글 형식
 const CF_UNICODETEXT: u32 = 13;
 
+/// 마우스 메시지의 자리 (창 px, 휠과 WM_NCHITTEST는 화면 px), 왼쪽이나 위 모니터는 음수
+pub fn mouse_at(lp: LPARAM) -> (f32, f32) {
+    (lp.0 as i16 as f32, (lp.0 >> 16) as i16 as f32)
+}
+
+/// 화면 px로 온 마우스 자리를 창 px로
+pub fn mouse_in(hwnd: HWND, lp: LPARAM) -> (f32, f32) {
+    let (x, y) = mouse_at(lp);
+    let mut at = POINT { x: x as i32, y: y as i32 };
+    let _ = unsafe { ScreenToClient(hwnd, &mut at) };
+    (at.x as f32, at.y as f32)
+}
+
 /// 마우스가 창을 벗어날 때 한 번 WM_MOUSELEAVE를 받음, 받고 나면 다시 불러야 함
 pub fn track_leave(hwnd: HWND) {
     let mut track = TRACKMOUSEEVENT { cbSize: size_of::<TRACKMOUSEEVENT>() as u32, dwFlags: TME_LEAVE, hwndTrack: hwnd, dwHoverTime: 0 };
@@ -376,15 +389,14 @@ pub fn notify(hwnd: isize, message: u32) {
 pub fn local_label(secs: u64) -> Option<String> {
     // FILETIME은 1601년부터 100ns 단위, 1970년까지 11,644,473,600초
     let ticks = secs.checked_add(11_644_473_600)?.checked_mul(10_000_000)?;
-    let local = local_time(&FILETIME { dwLowDateTime: ticks as u32, dwHighDateTime: (ticks >> 32) as u32 })?;
-    Some(format!("{}월 {}일 {:02}:{:02}", local.wMonth, local.wDay, local.wHour, local.wMinute))
+    filetime_label(&FILETIME { dwLowDateTime: ticks as u32, dwHighDateTime: (ticks >> 32) as u32 })
 }
 
-pub fn local_time(stamp: &FILETIME) -> Option<SYSTEMTIME> {
+pub fn filetime_label(stamp: &FILETIME) -> Option<String> {
     let (mut utc, mut local) = (SYSTEMTIME::default(), SYSTEMTIME::default());
     unsafe {
         FileTimeToSystemTime(stamp, &mut utc).ok()?;
         SystemTimeToTzSpecificLocalTime(None, &utc, &mut local).ok()?;
     }
-    Some(local)
+    Some(format!("{}월 {}일 {:02}:{:02}", local.wMonth, local.wDay, local.wHour, local.wMinute))
 }

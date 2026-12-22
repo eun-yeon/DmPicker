@@ -588,7 +588,7 @@ unsafe fn measure(pen: &Pen, line: &Line) -> Result<Span> {
 type Glyphs = (IDWriteTextLayout, Vector2, f32, Option<(f32, f32)>);
 
 /// 줄 하나를 `at` (자리 왼쪽 위)에 그림, 불투명도와 번짐은 부르는 쪽이 씌움
-/// 빛 띠가 있는 줄은 흰 글로 그리고 `band`가 있으면 그 자리의 띠를 씌움, 없으면 합성기가 비춤
+/// 빛 띠가 있는 줄은 `band`가 있으면 그 자리의 띠를 씌우고, 없으면 흰 글로 그려 합성기가 비춤
 unsafe fn draw_line(pen: &Pen, line: &Line, at: Vector2, band: Option<f32>) -> Result<()> {
     let (g, dc) = (pen.g, &pen.g.dc);
     let tone = pen.tones.get(line.tone as usize).copied().unwrap_or(TEXT);
@@ -596,7 +596,13 @@ unsafe fn draw_line(pen: &Pen, line: &Line, at: Vector2, band: Option<f32>) -> R
     let y = at.Y + line.look.rise * pen.scale;
     let span = measure(pen, line)?;
     let x0 = at.X + span.x;
-    let brush = g.brush(if line.lit { white(1.0) } else { tone })?;
+    let lit = band.filter(|_| line.lit);
+    // 흰 글은 가림막으로 비추고, 색이 있는 글 (판정)은 가림막으론 색이 안 나와서 띠 붓으로 바로 칠함
+    let tinted = tone.r != tone.g || tone.g != tone.b;
+    let brush: ID2D1Brush = match lit {
+        Some(t) if tinted => band_brush(g, (x0, span.width), tone, t)?,
+        _ => g.brush(if line.lit { white(1.0) } else { tone })?.cast()?,
+    };
     // 실패할 수 있는 준비는 그리기 전에 끝냄, 도중에 나가면 같이 쓰는 붓이 흐린 채로 남음
     let mut runs: Vec<Glyphs> = Vec::new();
     let mut rolls: Vec<Glyphs> = Vec::new();
@@ -643,11 +649,9 @@ unsafe fn draw_line(pen: &Pen, line: &Line, at: Vector2, band: Option<f32>) -> R
     let (top, bottom) = (y + WINDOW.0 * pen.size, y + WINDOW.1 * pen.size);
     let area = rect(x0 - span.cell, top, x0 + span.width + span.cell, bottom);
     let mut veils: Vec<(D2D_RECT_F, ID2D1Brush)> = Vec::new();
-    if let Some(t) = band.filter(|_| line.lit) {
+    if let Some(t) = lit.filter(|_| !tinted) {
         // 글을 그라데이션 붓으로 바로 칠하면 획이 12 % 굵어져서 흰 글에 씌움
-        let x = x0 - (BAND - 1.0) * span.width * (1.0 - t);
-        let stops: Vec<_> = band_stops(tone).map(|(position, color)| D2D1_GRADIENT_STOP { position, color }).collect();
-        veils.push((rect(area.left, y - pen.size, area.right, y + box_h), gfx::gradient(dc, &stops, pt(x, y), pt(x + BAND * span.width, y))?.cast()?));
+        veils.push((rect(area.left, y - pen.size, area.right, y + box_h), band_brush(g, (x0, span.width), lit_base(tone), t)?));
     }
     if !rolls.is_empty() || span.fits && line.numbers().any(Number::moving) {
         let edge = FADE / (WINDOW.1 - WINDOW.0);
@@ -681,10 +685,9 @@ unsafe fn draw_line(pen: &Pen, line: &Line, at: Vector2, band: Option<f32>) -> R
     Ok(())
 }
 
-/// 빛 띠 색: 띠 밖은 글 색과 `LIT_BASE` 중 어두운 쪽, 띠 가운데는 가장 밝은 글 색
-fn band_stops(tone: D2D1_COLOR_F) -> impl Iterator<Item = (f32, D2D1_COLOR_F)> {
-    let base = gfx::with_alpha(tone, LIT_BASE.min(tone.a) / tone.a);
-    BAND_AT.into_iter().zip([base, TEXT, base])
+/// 흰 글의 띠 밖 색, 글 색과 `LIT_BASE` 중 어두운 쪽
+fn lit_base(tone: D2D1_COLOR_F) -> D2D1_COLOR_F {
+    gfx::with_alpha(tone, LIT_BASE.min(tone.a) / tone.a)
 }
 
 /// 글 폭을 1로 본 띠 자리 (왼쪽 끝, 가운데, 오른쪽 끝)
@@ -698,8 +701,8 @@ pub fn band_seen(t: f32) -> bool {
     hi > 0.0 && lo < 1.0
 }
 
-/// 여러 줄에 같이 지나가는 빛 띠의 붓: `x`부터 폭 `w`인 `color` 글을 비춤, `t`는 `LiveText::band`와 같음
-/// 색이 있는 글이라 띠 밖도 `Shine::tone`처럼 안 흐려짐
+/// 앱이 그리는 빛 띠의 붓: `x`부터 폭 `w`인 글을 비춤, 띠 밖은 `color`, 띠 가운데는 가장 밝은 글 색
+/// `t`는 `LiveText::band`와 같음
 pub fn band_brush(g: &Gfx, (x, w): (f32, f32), color: D2D1_COLOR_F, t: f32) -> Result<ID2D1Brush> {
     let [lo, mid, hi] = band_at(t);
     let at = |p: f32| {
@@ -841,8 +844,8 @@ impl Shine {
         let light = c.CreateLinearGradientBrush()?;
         light.SetMappingMode(CompositionMappingMode::Absolute)?;
         let mut stops = Vec::new();
-        for (at, color) in band_stops(TEXT) {
-            let stop = c.CreateColorGradientStopWithOffsetAndColor(at, beam::rgb([255.0; 3], color.a))?;
+        for at in BAND_AT {
+            let stop = c.CreateColorGradientStopWithOffsetAndColor(at, beam::rgb([255.0; 3], TEXT.a))?;
             light.ColorStops()?.Append(&stop)?;
             stops.push(stop);
         }
@@ -866,7 +869,9 @@ impl Shine {
         pass.SetDuration(beam::ts(LIT_SECS))?;
         pass.SetIterationBehavior(AnimationIterationBehavior::Forever)?;
         scene.over.Children()?.InsertAtBottom(&visual)?;
-        Ok(Shine { over: scene.over.clone(), visual, props, stops, pass, since: Cell::new(None) })
+        let shine = Shine { over: scene.over.clone(), visual, props, stops, pass, since: Cell::new(None) };
+        shine.tone(None)?;
+        Ok(shine)
     }
 
     /// 방금 그린 글 자리 (`draw_shone`)를 따라감, `xf`는 그 글을 창에 놓은 변환
@@ -885,9 +890,8 @@ impl Shine {
 
     /// 띠 밖의 글 색, None이면 진행 중인 글처럼 흐린 흰색
     pub fn tone(&self, color: Option<D2D1_COLOR_F>) -> Result<()> {
-        for (stop, (_, normal)) in self.stops.iter().zip(band_stops(TEXT)) {
-            let lit = normal.a == TEXT.a;
-            let c = color.filter(|_| !lit).unwrap_or(normal);
+        let c = color.unwrap_or(lit_base(TEXT));
+        for stop in self.stops.iter().step_by(2) {
             stop.SetColor(beam::rgb([c.r, c.g, c.b].map(|v| v * 255.0), c.a))?;
         }
         Ok(())

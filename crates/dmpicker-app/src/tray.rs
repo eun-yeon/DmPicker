@@ -155,7 +155,8 @@ pub fn autostart_on() -> bool {
 }
 
 /// 시작 시 실행 값을 따옴표로 감싼 지금 exe 경로로 쓰거나 지움
-pub fn set_autostart(on: bool) {
+pub fn toggle_autostart() {
+    let on = !autostart_on();
     let name = HSTRING::from(APP_NAME);
     let r = if on {
         let Ok(exe) = std::env::current_exe() else { return };

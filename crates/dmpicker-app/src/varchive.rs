@@ -29,6 +29,10 @@ pub enum Badge {
 }
 
 impl Record {
+    pub(crate) fn from_rate(rate: u16, max_combo: bool) -> Self {
+        Self { score: f64::from(rate) / 100.0, max_combo }
+    }
+
     pub fn badge(&self) -> Option<Badge> {
         if self.score == 100.0 { Some(Badge::Perfect) } else { self.max_combo.then_some(Badge::MaxCombo) }
     }
@@ -100,7 +104,9 @@ fn mark(token: &str) -> String {
 }
 
 /// 받는 동안의 기록 줄 상태 글
-const LOADING: &str = "기록 불러오는 중";
+pub(crate) const LOADING: &str = "기록 불러오는 중";
+pub(crate) const LOAD_FAILED: &str = "기록을 불러올 수 없음";
+const TOKEN_DENIED: &str = "사용할 수 없는 토큰";
 
 pub fn now() -> u64 {
     SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs()
@@ -222,10 +228,10 @@ impl Cache {
             return "확인하는 중".into();
         }
         if self.denied {
-            return "사용할 수 없는 토큰".into();
+            return TOKEN_DENIED.into();
         }
         if self.user_no.is_none() {
-            return "기록을 불러올 수 없음".into();
+            return LOAD_FAILED.into();
         }
         let other = account.zip(self.user_no).is_some_and(|(a, b)| a != b);
         if other { "계정 파일과 조회 토큰 불일치".into() } else { self.nickname.clone() }
@@ -242,6 +248,11 @@ impl Cache {
 
     pub(crate) fn verified_member(&self) -> Option<u64> {
         self.user_no.filter(|_| self.connected() && !self.denied)
+    }
+
+    /// 확인된 회원의 닉네임, 아직 모르거나 거절된 토큰이면 빈 글
+    pub(crate) fn member_name(&self) -> &str {
+        if self.verified_member().is_some() { &self.nickname } else { "" }
     }
 
     pub(crate) fn complete(&self) -> bool {
@@ -300,11 +311,11 @@ impl Cache {
             return LOADING.into();
         }
         if self.denied {
-            return "조회 토큰 확인 필요".into();
+            return TOKEN_DENIED.into();
         }
         let snapshot = self.modes[mode.index()].as_ref();
         if self.failed[mode.index()] {
-            return snapshot.map_or_else(|| "기록을 불러올 수 없음".into(), |s| format!("갱신 실패 · {} 기록 사용 중", ago(s.received_at, now)));
+            return snapshot.map_or_else(|| LOAD_FAILED.into(), |s| format!("갱신 실패 · {} 기록 사용 중", ago(s.received_at, now)));
         }
         let Some(snapshot) = snapshot else {
             return "새로고침으로 기록 불러오기".into();

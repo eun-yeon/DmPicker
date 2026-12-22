@@ -46,6 +46,14 @@ impl Spring {
         }
     }
 
+    /// `step`하고 다 왔으면 목표에 딱 맞춤
+    pub fn run(&mut self, dt: f32) {
+        self.step(dt);
+        if self.settled() {
+            self.snap(self.target);
+        }
+    }
+
     pub fn settled(&self) -> bool {
         (self.target - self.value).abs() < 0.01 && self.velocity.abs() < 0.01
     }

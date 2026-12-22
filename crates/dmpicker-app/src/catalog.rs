@@ -10,6 +10,16 @@ use dmpicker_update::store::JACKETS_DIR;
 
 use crate::keywords::{Keywords, UNREADABLE};
 
+pub(crate) fn chart_text(mode: Option<Mode>, diff: Diff, level: Option<u8>) -> String {
+    let diff = diff.label();
+    match (mode.map(Mode::label), level) {
+        (Some(mode), Some(level)) => format!("{mode} · {diff} {level}"),
+        (Some(mode), None) => format!("{mode} · {diff}"),
+        (None, Some(level)) => format!("{diff} {level}"),
+        (None, None) => diff.to_owned(),
+    }
+}
+
 /// 설정에 보이는 팩 하나, `count`는 고를 수 있는 곡 중 그 팩 곡 수
 #[derive(Debug, PartialEq, Eq)]
 pub struct DlcPack {

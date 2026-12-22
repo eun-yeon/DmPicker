@@ -324,9 +324,6 @@ fn morph(t: f32) -> (f32, f32, f32, f32, f32, f32) {
     (1.0 - EASE.apply(at(245.0)), 1.0 - EASE.apply(at(175.0)), disc, 1.0 + 0.09 * POP.apply(at(350.0)), hop, check)
 }
 
-/// 진행 링 스프링 (300, 34)과 같은 합성기 스프링: 감쇠비 34 / (2√300), 감쇠 없을 때 주기 2π / √300
-const ARC_DAMPING: f32 = 0.9815;
-const ARC_PERIOD: f32 = 0.3628;
 /// 결과 빛을 보여 주는 초, 그 뒤 0.5초 동안 사라짐
 const GLOW_SECS: f32 = 2.3;
 
@@ -404,8 +401,10 @@ impl Lights {
     /// 링 스프링의 지금 값·속도에서 목표까지를 합성기 스프링으로 이어 감
     fn aim(&self, ring: &Spring) -> Result<()> {
         let a = self.compositor.CreateSpringScalarAnimation()?;
-        a.SetDampingRatio(ARC_DAMPING)?;
-        a.SetPeriod(beam::ts(ARC_PERIOD))?;
+        // 합성기는 강성과 감쇠 대신 감쇠비와 감쇠 없을 때 주기를 받음
+        let root = ring.stiffness.sqrt();
+        a.SetDampingRatio(ring.damping / (2.0 * root))?;
+        a.SetPeriod(beam::ts(std::f32::consts::TAU / root))?;
         a.SetInitialValue(&PropertyValue::CreateSingle(ring.value)?.cast::<IReference<f32>>()?)?;
         a.SetInitialVelocity(ring.velocity)?;
         a.SetFinalValue(&PropertyValue::CreateSingle(ring.target)?.cast::<IReference<f32>>()?)?;
@@ -523,7 +522,7 @@ impl Toast {
 
     /// 판 뒤 흐림이 보이는 정도 (0..1), 흐림 층을 못 만들었으면 0
     fn glass_mix(&self) -> f32 {
-        if self.gfx.as_ref().is_some_and(Gfx::has_glass) { glass_level(&self.glass_fade) } else { 0.0 }
+        glass_level(self.gfx.as_ref(), &self.glass_fade)
     }
 
     /// `badge` 뒤에 `text` 표시, `secs` 뒤 자동으로 숨김 (None이면 계속 표시)
@@ -557,7 +556,7 @@ impl Toast {
         // 진행 중인 일의 윗줄엔 빛 띠가 지나감
         let lit = matches!(badge, Badge::Progress(_));
         let judge = self.judge().map_or("", Glow::judge_name);
-        self.tag.snap(judge, true, 0);
+        self.tag.snap(judge, !judge.is_empty(), 0);
         if moved {
             self.lines[0].snap(line1, lit, 0);
             self.lines[1].snap(line2.unwrap_or_default(), false, 0);

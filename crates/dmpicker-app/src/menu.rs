@@ -95,7 +95,7 @@ impl Window {
     }
 
     fn row_at(&self, lp: LPARAM) -> Option<usize> {
-        let (x, y) = (lp.0 as i16 as f32, (lp.0 >> 16) as i16 as f32);
+        let (x, y) = sys::mouse_at(lp);
         let row = self.tops().iter().position(|&top| y >= top && y < top + self.px(ROW_H))?;
         (x >= 0.0 && x < self.px(W) && self.picks(row).is_some()).then_some(row)
     }
@@ -211,7 +211,7 @@ pub(crate) fn open(a: &mut App, x: i32, y: i32) {
     let auto = auto_record::switch(a);
     let mut info = vec![note(auto_record::summary(a))];
     if auto.is_some() {
-        info.insert(0, note(a.popup.records.nickname.clone()));
+        info.insert(0, note(a.popup.records.member_name().to_owned()));
     }
     let mut settings = vec![
         Item { text: Toggle::AutoRecord.text().0.into(), pick: auto.map(|_| Pick::AutoRecord), on: Some(auto == Some(true)) },
@@ -254,7 +254,7 @@ pub(crate) fn message(a: &mut App, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<L
                 crate::flip(a, Toggle::AutoRecord);
                 client::sync(a);
             }
-            Pick::Autostart => tray::set_autostart(!tray::autostart_on()),
+            Pick::Autostart => tray::toggle_autostart(),
             Pick::ResetHotkey => crate::reset_hotkey(a),
             Pick::Quit => crate::quit(a),
         }

@@ -223,6 +223,9 @@ impl Popup {
         self.record_filter = preset.filter;
         if let Some(mode) = preset.mode {
             self.mode_choice = mode;
+            self.find_rev += 1;
+            self.find_rev += 1;
+            self.find_rev += 1;
         }
         if let Some(diff) = preset.diff {
             self.diff_choice = diff;
@@ -383,7 +386,7 @@ impl Popup {
             self.draw_preset_row(self.panel_top() + self.px(lay::PAD), pl.delete.left - self.px(8.0), &shown)?;
         }
         draw_button(g, &f.item, pl.delete, DELETE_LABEL, self.hover == Hit::PresetDelete, self.scale)?;
-        draw_button(g, &f.item, pl.done, "완료", self.hover == Hit::DonePreset, self.scale)?;
+        draw_button(g, &f.item, pl.done, DONE_LABEL, self.hover == Hit::DonePreset, self.scale)?;
         self.text_line("비워 두면 검색어를 제목으로 사용", &f.sub, pl.note, self.px(16.0), &g.brush(FAINT)?, (l0, r0))?;
         Ok(())
     }

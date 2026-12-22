@@ -1099,9 +1099,16 @@ impl From<Abort> for Stop {
     }
 }
 
+pub(crate) const READ_NOTE: &str = "읽는 동안 잠시 손을 쉬어 주세요";
+
+pub(crate) fn reading_note(hotkey: &str) -> String {
+    format!("잠시 손을 쉬어 주세요 · 멈추려면 {hotkey}")
+}
+
 const FOCUS_LEFT: &str = "다른 창으로 바뀌었어요";
 const MOVED: &str = "키보드나 마우스 입력이 있었어요";
 const NO_FRAME: &str = "게임 화면을 읽지 못했어요";
+const LIST_SAVE_FAILED: &str = "목록을 저장하지 못했어요";
 /// 채팅 입력창이 열린 채로는 키가 글자로 들어가서 아무 키도 안 보냄, 사용자가 닫아야 해서 실패 기록엔 안 남김
 pub(crate) const CHAT: &str = "채팅 입력창을 닫고 다시 시도해 주세요";
 /// 곡 목록이 없음, 작업 시작 때부터 없거나 도중에 사라짐
@@ -1589,7 +1596,7 @@ fn peek_frame(img: &dmpicker_engine::Rgb) -> Option<Peek> {
     if let Some((kind, _)) = tabs::empty_tab(img) {
         return Some(Peek::List(kind));
     }
-    music_data::inspect(img).map(|_| Peek::Music { enough: img.height >= 720 })
+    music_data::inspect(img).map(|_| Peek::Music { enough: img.height >= music_data::MIN_HEIGHT as usize })
 }
 
 /// 지금 화면에 보이는 그대로 읽음 (전용 전체 화면에선 PrintWindow가 지난 프레임을 줄 수 있음)
@@ -2671,7 +2678,7 @@ fn check_spots(
     }
     if let Err(e) = l.save(&ctx.store) {
         diagnostic!("save: {e}");
-        return Err(Stop::Failed("목록을 저장하지 못했어요".into()));
+        return Err(Stop::Failed(LIST_SAVE_FAILED.into()));
     }
     if let Err(e) = l.save_derived(&ctx.store, &|id| ctx.title(id)) {
         diagnostic!("derive {}: {e}", kind_name(other_kind(l.kind)));
@@ -2851,7 +2858,7 @@ fn scan_job(ctx: &Ctx, whole: bool, cancel: &AtomicBool, mut progress: impl FnMu
             }
             if let Err(e) = l.save(&ctx.store) {
                 diagnostic!("save: {e}");
-                return JobResult::Failed("목록을 저장하지 못했어요".into());
+                return JobResult::Failed(LIST_SAVE_FAILED.into());
             }
             // 다른 모드 목록도 새 인식에 맞춤
             if let Err(e) = l.save_derived(&ctx.store, &|id| ctx.title(id)) {

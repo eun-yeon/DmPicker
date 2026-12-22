@@ -25,6 +25,7 @@ use crate::upload::{self, Chart, Outcome, Problem};
 use crate::{music, side, sys, varchive, App, Badge};
 
 pub const READY: u32 = WM_APP + 12;
+pub(crate) const NO_UPLOADS: &str = "등록한 기록 없음";
 
 #[derive(Debug, PartialEq, Eq)]
 struct Entry {
@@ -501,7 +502,7 @@ impl Jobs {
         };
         let key = judge_key(self.account?, chart, code);
         let last = self.judged.get(&key);
-        let previous = last.map(|&(rate, max_combo, _)| varchive::Record { score: f64::from(rate) / 100.0, max_combo });
+        let previous = last.map(|&(rate, max_combo, _)| varchive::Record::from_rate(rate, max_combo));
         let mut entry = upload::Entry::better(chart, item.judge, score, max_combo, previous.as_ref())?;
         // 갱신되지 않은 값은 재전송을 거르는 데만 씀
         if let Some((_, _, false)) = last {
@@ -513,8 +514,9 @@ impl Jobs {
     fn remember(&mut self, entry: &upload::Entry, updated: bool, store: &Path) {
         let Some((code, user)) = upload::judge_code(entry.judge).zip(self.account) else { return };
         let key = judge_key(user, entry.chart, code);
-        // 낮은 레이트에서 갱신되지 않은 맥스 콤보를 더 높은 레이트에 합치지 않음
-        self.judged.insert(key, (entry.rate, entry.max_combo, updated));
+        // 서버는 레이트가 올라도 예전 맥스 콤보를 지우지 않음, 갱신되지 않은 기록의 맥스 콤보는 안 합침
+        let had = updated && entry.previous.as_ref().is_some_and(|r| r.max_combo);
+        self.judged.insert(key, (entry.rate, entry.max_combo || had, updated));
         if let Err(e) = sys::save_file(&store.join(JUDGE_FILE), &serde_json::to_vec(&self.judged).unwrap()) {
             eprintln!("판정별 기록 저장 실패 {e}");
         }
@@ -600,7 +602,7 @@ impl Jobs {
 
 /// 자동 등록 토글 값, V-Archive를 연결하지 않아 못 켜면 None
 pub fn switch(a: &App) -> Option<bool> {
-    a.popup.records.matches_account(a.popup.account_no).then_some(a.popup.auto_record)
+    a.popup.toggle_status(crate::popup::Toggle::AutoRecord).1
 }
 
 /// 트레이 메뉴 줄: 연결이 없거나 못 보낸 기록이 있으면 그 안내, 아니면 마지막으로 등록한 때
@@ -615,7 +617,7 @@ pub fn summary(a: &App) -> String {
 }
 
 fn last_upload(at: u64, now: u64) -> String {
-    if at == 0 { "등록한 기록 없음".into() } else { format!("{}에 등록됨", varchive::ago(at, now)) }
+    if at == 0 { NO_UPLOADS.into() } else { format!("{}에 등록됨", varchive::ago(at, now)) }
 }
 
 pub fn sync(a: &mut App) {

@@ -16,6 +16,7 @@ const BUFFER_BYTES: usize = 8192;
 const POLL: Duration = Duration::from_millis(50);
 const DEFAULT_RECEIVE_TIMEOUT_MS: i32 = 30_000;
 const PLAYLIST_RECEIVE_TIMEOUT_MS: i32 = 3_000;
+pub(crate) const CHECK_INTERNET: &str = "인터넷 연결을 확인해 주세요";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum FailureKind {

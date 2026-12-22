@@ -36,6 +36,8 @@ const FILTER_HOLD: u64 = 50;
 const FILTER_SETTLE: Duration = Duration::from_millis(240);
 const FILTER_LIMIT: usize = 64;
 const POINTER_LIMIT: u8 = 5;
+pub(super) const MIN_HEIGHT: i32 = 720;
+pub(crate) const RESOLUTION_NOTE: &str = "1280×720 이상에서 기록을 읽을 수 있어요";
 const COVERED: &str = "마우스가 기록을 가렸어요";
 const MOUSE_SELECTION: &str = "마우스가 곡 목록을 건드렸어요";
 
@@ -1045,8 +1047,8 @@ pub fn run(
     let screen = focused_screen()?;
     let hands = HandsOff::begin(screen.game, stop);
     let frame = capture::frame_rect_screen(screen.game).ok_or_else(|| Stop::Failed(super::NO_FRAME.into()))?;
-    if frame.h < 720 {
-        return Err(Stop::Failed("1280×720 이상에서 기록을 읽을 수 있어요".into()));
+    if frame.h < MIN_HEIGHT {
+        return Err(Stop::Failed(RESOLUTION_NOTE.into()));
     }
     let cursor = MusicPointer::new(md::pointer_rect(frame), md::list_rect(frame)).ok_or_else(|| Stop::Failed(super::NO_FRAME.into()))?;
     hands.check()?;

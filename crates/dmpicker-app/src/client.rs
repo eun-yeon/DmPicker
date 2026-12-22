@@ -7,14 +7,13 @@ use std::time::{Duration, Instant};
 
 use dmpicker_engine::SongId;
 use windows::core::{w, Interface, Result, BOOL, PCWSTR};
-use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
+use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows::Win32::Graphics::Direct2D::Common::{D2D1_COLOR_F, D2D1_COMPOSITE_MODE_SOURCE_OVER, D2D_RECT_F};
 use windows::Win32::Graphics::Direct2D::{
-    ID2D1Bitmap1, ID2D1Geometry, ID2D1Image, D2D1_ANTIALIAS_MODE_ALIASED, D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT,
+    ID2D1Bitmap1, ID2D1Geometry, ID2D1Image, D2D1_ANTIALIAS_MODE_ALIASED, D2D1_DRAW_TEXT_OPTIONS_NONE,
     D2D1_INTERPOLATION_MODE_LINEAR,
 };
 use windows::Win32::Graphics::Dwm::{DwmExtendFrameIntoClientArea, DwmSetWindowAttribute, DWMWA_USE_IMMERSIVE_DARK_MODE};
-use windows::Win32::Graphics::Gdi::ScreenToClient;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Controls::MARGINS;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
@@ -59,9 +58,10 @@ const FIELD_H: f32 = 40.0;
 const FIELD_BLUR: f32 = 12.0;
 /// 줄 간격, 연결 줄과 설정 줄이 같음
 const LINE_H: f32 = 54.0;
-/// 마지막 줄은 반만 보여서 더 있는 게 보임
-const ROWS: f32 = 9.5;
-const LIST_H: f32 = lay::PAD + lay::ROW_H * ROWS;
+/// 검색바 위에 다 보이는 줄 수, 다음 줄부터는 검색바 뒤로 지나감
+const ROWS: usize = 8;
+/// 휠 한 칸이 한 줄이라 어디서 멈춰도 제목 줄 아래와 검색바 위의 여백이 같음
+const LIST_H: f32 = lay::ROW_H * ROWS as f32 + lay::PAD * 2.0 + FIELD_H + lay::INSET;
 const H: f32 = BAR_H + LIST_H;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -137,8 +137,8 @@ pub(crate) struct Window {
     res: Option<Res>,
     look: Look,
     list: List,
-    /// 줄을 만든 때의 등록 내역 차례와 회원, 그때 내역 전체 수
-    made: (usize, Option<u64>),
+    /// 줄을 만든 때의 등록 내역 차례, 회원, 검색 조건 차례 (`Popup::find_rev`), 그때 내역 전체 수
+    made: (usize, Option<u64>, u32),
     total: usize,
     search: Search,
     /// 검색바에 입력하는 중
@@ -179,7 +179,7 @@ pub(crate) struct Window {
 
 impl Window {
     pub fn new(wndproc: WNDPROC) -> Result<Self> {
-        let hwnd = sys::create_popup(w!("DmPickerClient"), WNDCLASS_STYLES::default(), APP_NAME, EX_STYLE, wndproc)?;
+        let hwnd = sys::create_popup(w!("DmPickerClient"), CS_DBLCLKS, APP_NAME, EX_STYLE, wndproc)?;
         unsafe {
             SetWindowLongPtrW(hwnd, GWL_STYLE, STYLE.0 as isize);
             // exe 아이콘 (dmpicker.rc의 1번)
@@ -198,7 +198,7 @@ impl Window {
             res: None,
             look: Look::default(),
             list: List::new(),
-            made: (0, None),
+            made: (0, None, 0),
             total: 0,
             search: Search::default(),
             typing: false,
@@ -232,10 +232,11 @@ impl Window {
     }
 
     /// 있는 모니터의 배율, 작업 영역보다 크면 그만큼 줄임
+    /// 목록 간격이 모두 4의 배수라 0.25 단위로 줄여야 반올림 오차 없이 간격이 맞음
     fn rescale(&mut self, area: RECT) -> (i32, i32) {
         let fit = ((area.right - area.left) as f32 / W).min((area.bottom - area.top) as f32 / H);
         let row = self.list.scroll.value / self.px(lay::ROW_H);
-        self.scale = sys::ui_scale(&area, false).min(fit);
+        self.scale = sys::ui_scale(&area, false).min((fit * 4.0).floor() / 4.0);
         self.list.scroll.snap(row * self.px(lay::ROW_H));
         (self.px(W) as i32, self.px(H) as i32)
     }
@@ -353,8 +354,14 @@ impl Window {
             return;
         }
         self.wake();
-        for (motion, (_, on)) in self.toggles.iter_mut().zip(&look.switches) {
-            motion.go(*on == Some(true));
+        for ((motion, (_, old)), (_, on)) in self.toggles.iter_mut().zip(&self.look.switches).zip(&look.switches) {
+            // 못 쓰다가 쓸 수 있게 된 건 켠 게 아니라서 노브가 안 움직임
+            if old.is_some() && on.is_some() { motion.go(*on == Some(true)) } else { motion.snap(*on == Some(true)) }
+        }
+        // 연결하면 같은 자리에 다른 버튼이 와서 섞어 바꾸고 옛 버튼의 호버를 지움
+        if self.shown && self.page == Page::Link && self.look.link.linked != look.link.linked {
+            self.swap.swap();
+            self.hover = None;
         }
         self.menu.target = !look.folded as u8 as f32;
         self.look = look;
@@ -546,7 +553,7 @@ impl Window {
         if self.searchable() && inside(self.field()) {
             return Some(Hit::Search);
         }
-        if let Some(i) = (0..self.switches()).find(|&i| self.look.switches[i].1.is_some() && inside(self.switch_rect(i))) {
+        if let Some(i) = (0..self.switches()).find(|&i| self.look.switches[i].1.is_some() && inside(popup::toggle_zone(self.switch_rect(i), self.scale))) {
             return Some(Hit::Switch(i));
         }
         if self.page != Page::Link {
@@ -555,18 +562,9 @@ impl Window {
         self.look.link.hit(&self.sheet(), self.scale, at).map(Hit::Link)
     }
 
-    /// 화면 좌표로 온 마우스 자리를 창 안 좌표로
-    fn local(&self, lp: LPARAM) -> (f32, f32) {
-        let (x, y) = point(lp);
-        let mut at = POINT { x: x as i32, y: y as i32 };
-        let _ = unsafe { ScreenToClient(self.hwnd, &mut at) };
-        (at.x as f32, at.y as f32)
-    }
-
     /// 목록을 끝까지 내린 자리, 마지막 줄이 검색바 위까지 올라옴
     fn scroll_end(&self) -> f32 {
-        let rows = self.list.rows() as f32 * self.px(lay::ROW_H);
-        (rows + self.px(lay::PAD * 2.0 + FIELD_H + lay::INSET) - self.px(LIST_H)).max(0.0)
+        self.list.rows().saturating_sub(ROWS) as f32 * self.px(lay::ROW_H)
     }
 
     fn scroll_by(&mut self, delta: i32) {
@@ -777,15 +775,9 @@ impl Window {
             self.look.link.draw(p, &self.sheet(), (&mut live.link, self.frame), |b| self.lit(Hit::Link(b)))?;
         }
         let Some(rows) = rows else { return Ok(()) };
-        let mut area = self.list_rect();
-        if !self.searchable() {
-            return unsafe { popup::draw_scrolled(&g.dc, rows, area, (p.px(lay::PAD), p.px(lay::PAD))) };
-        }
-        // 줄은 검색바 뒤에서 다 사라짐, 바 아래 틈으로 잘린 글이 안 비침
-        let bar = self.field();
-        area.bottom = bar.bottom;
-        unsafe { popup::draw_scrolled(&g.dc, rows, area, (p.px(lay::PAD), bar.bottom - bar.top))? };
-        self.draw_field(p, rows)
+        // 줄은 떠 있는 검색바 뒤를 지나 창 아래 끝까지 이어짐, 끝을 흐리면 바 밑에서 끊겨 보임
+        unsafe { popup::draw_scrolled(&g.dc, rows, self.list_rect(), (p.px(lay::PAD), 0.0))? };
+        if self.searchable() { self.draw_field(p, rows) } else { Ok(()) }
     }
 
     fn list_rect(&self) -> D2D_RECT_F {
@@ -794,33 +786,22 @@ impl Window {
 
     fn draw_rows(&self, p: &Paint, res: &Res) -> Result<()> {
         let (g, area) = (p.g, self.list_rect());
-        if self.list.rows() == 0 {
-            let l = g.layout_centered(if self.total == 0 { "등록한 기록 없음" } else { side::NO_MATCH }, &p.f.item, area.right - area.left, area.bottom - area.top)?;
-            unsafe { g.dc.DrawTextLayout(gfx::pt(area.left, area.top), &l, &g.brush(FAINT)?, D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT) };
+        if self.list.items.is_empty() {
+            let empty = if self.total == 0 { auto_record::NO_UPLOADS } else { popup::NO_MATCH };
+            let l = g.layout_centered(empty, &p.f.item, area.right - area.left, area.bottom - area.top)?;
+            unsafe { g.dc.DrawTextLayout(gfx::pt(area.left, area.top), &l, &g.brush(SUB)?, D2D1_DRAW_TEXT_OPTIONS_NONE) };
         }
         let row_h = p.px(lay::ROW_H);
-        let scroll = self.list.scroll.value;
-        for b in self.list.bands_from(area.top + p.px(lay::PAD) - scroll, row_h, (scroll / row_h) as usize) {
-            if b.top >= area.bottom {
-                break;
-            }
+        for b in self.list.shown(area.top + p.px(lay::PAD), row_h, (area.top, area.bottom)) {
             let it = &self.list.items[b.index];
             let row = &it.look;
             let jacket = res.jackets.get(&row.song).and_then(Option::as_ref);
             self.judged.set(self.judged.get() || row.judge.is_some());
-            // 들어오고 빠지는 줄은 벌어진 틈까지만 보임
-            let clip = rect(area.left, b.top, area.right, b.bottom);
-            let cut = b.top > b.y || b.bottom < b.y + row_h;
-            if cut {
-                unsafe { g.dc.PushAxisAlignedClip(&clip, D2D1_ANTIALIAS_MODE_ALIASED) };
-            }
             // 재킷이 위 글과 같은 세로선에 오게 줄 강조 여백만큼 왼쪽에서 시작
             let look = (alpha_step(it.alpha()), self.band / LIT_SECS);
-            let drawn = side::draw_row(p, (jacket, res.badges.as_ref()), area.left + p.px(lay::PAD), b.y.round(), area.right - p.px(lay::INSET), row, look);
-            if cut {
-                unsafe { g.dc.PopAxisAlignedClip() };
-            }
-            drawn?;
+            b.clipped(&g.dc, (area.left, area.right), row_h, || {
+                side::draw_row(p, (jacket, res.badges.as_ref()), area.left + p.px(lay::PAD), b.y, area.right - p.px(lay::INSET), row, look)
+            })?;
         }
         Ok(())
     }
@@ -833,7 +814,7 @@ fn row(done: &auto_record::Done, title: String, popup: &popup::Popup) -> (side::
     let mut look = RowLook::of(&row, title);
     let chart = done.entry.chart;
     let level = popup.songs().iter().find(|s| s.id == chart.song).and_then(|s| s.level(chart.mode, chart.diff));
-    look.chart = level.map_or_else(|| chart.diff.label().to_owned(), |l| format!("{} {l}", chart.diff.label()));
+    look.chart = crate::catalog::chart_text(None, chart.diff, level);
     look.mode = Some(chart.mode);
     look.judge = auto_record::glow(done.entry.judge);
     (row, look)
@@ -849,14 +830,11 @@ pub(crate) fn sync(a: &mut App) {
 fn refresh(a: &mut App) {
     let popup = &a.popup;
     let switches = SWITCHES.map(|switch| match switch {
-        Switch::Popup(toggle) => match popup.toggle_unavailable(toggle) {
-            Some(why) => (why, None),
-            None => (toggle.text().1, Some(popup.toggle_value(toggle))),
-        },
+        Switch::Popup(toggle) => popup.toggle_status(toggle),
         Switch::Autostart => ("로그인하면 트레이에서 바로 시작", Some(tray::autostart_on())),
     });
     let look = Look {
-        nickname: if popup.records.verified_member().is_some() { popup.records.nickname.clone() } else { String::new() },
+        nickname: popup.records.member_name().to_owned(),
         switches,
         link: link::Look::new(popup),
         folded: popup.menu_folded,
@@ -868,7 +846,8 @@ fn refresh(a: &mut App) {
         a.client.resting = resting;
     }
     // 계정 파일과 조회 토큰의 회원이 다르면 누구 기록인지 헷갈려서 비움
-    let made = (a.auto.serial, a.popup.account_no.filter(|_| auto_record::switch(a).is_some()));
+    // 키워드나 기본 모드가 바뀌면 찾은 줄도 달라짐
+    let made = (a.auto.serial, a.popup.account_no.filter(|_| auto_record::switch(a).is_some()), a.popup.find_rev);
     // 곡 데이터를 새로 받으면 폴더가 달라짐, 제목과 재킷이 바뀌었을 수 있음
     let dir = a.popup.jacket_dir();
     let moved = a.client.jacket_dir != dir;
@@ -932,7 +911,7 @@ fn press(a: &mut App, hit: Hit) -> Option<After> {
         Hit::Page(page) => a.client.go(page),
         Hit::Switch(i) => match SWITCHES[i] {
             Switch::Popup(toggle) => crate::flip(a, toggle),
-            Switch::Autostart => tray::set_autostart(!tray::autostart_on()),
+            Switch::Autostart => tray::toggle_autostart(),
         },
         Hit::Link(button) => return crate::press_link(a, button, a.client.hwnd),
     }
@@ -948,17 +927,13 @@ fn key(w: &mut Window, key: VIRTUAL_KEY) -> VIRTUAL_KEY {
     real
 }
 
-fn point(lp: LPARAM) -> (f32, f32) {
-    (lp.0 as i16 as f32, (lp.0 >> 16) as i16 as f32)
-}
-
 pub(crate) fn message(a: &mut App, msg: u32, wp: WPARAM, lp: LPARAM) -> (Option<LRESULT>, Option<After>) {
     let w = &mut a.client;
     let mut pressed = None;
     match msg {
         WM_CLOSE => w.hide(),
         WM_NCHITTEST => {
-            let at = w.local(lp);
+            let at = sys::mouse_in(w.hwnd, lp);
             let bar = at.1 < w.px(BAR_H) && w.hit(at).is_none();
             return (Some(LRESULT(if bar { HTCAPTION } else { HTCLIENT } as isize)), None);
         }
@@ -1002,9 +977,9 @@ pub(crate) fn message(a: &mut App, msg: u32, wp: WPARAM, lp: LPARAM) -> (Option<
             sync(a);
             return (Some(LRESULT(0)), None);
         }
-        WM_MOUSEMOVE if w.down == Some(Hit::Search) => w.place_caret(point(lp).0, true),
+        WM_MOUSEMOVE if w.down == Some(Hit::Search) => w.place_caret(sys::mouse_at(lp).0, true),
         WM_MOUSEMOVE => {
-            let hover = w.hit(point(lp));
+            let hover = w.hit(sys::mouse_at(lp));
             if w.hover != hover {
                 w.wake();
                 w.hover = hover;
@@ -1015,9 +990,11 @@ pub(crate) fn message(a: &mut App, msg: u32, wp: WPARAM, lp: LPARAM) -> (Option<
             w.wake();
             w.hover = None;
         }
-        WM_LBUTTONDOWN => {
+        // 연결하면 붙여넣기 자리에 연결 해제가 와서 두 번 누르면 바로 풀림
+        WM_LBUTTONDBLCLK if matches!(w.hit(sys::mouse_at(lp)), Some(Hit::Link(_))) => {}
+        WM_LBUTTONDOWN | WM_LBUTTONDBLCLK => {
             w.wake();
-            w.down = w.hit(point(lp));
+            w.down = w.hit(sys::mouse_at(lp));
             if w.down.is_some() {
                 unsafe { SetCapture(w.hwnd) };
             }
@@ -1031,12 +1008,12 @@ pub(crate) fn message(a: &mut App, msg: u32, wp: WPARAM, lp: LPARAM) -> (Option<
                 w.focus(false);
             }
             if w.down == Some(Hit::Search) {
-                w.place_caret(point(lp).0, unsafe { GetKeyState(VK_SHIFT.0 as i32) } < 0);
+                w.place_caret(sys::mouse_at(lp).0, unsafe { GetKeyState(VK_SHIFT.0 as i32) } < 0);
             }
         }
         WM_LBUTTONUP => {
             w.wake();
-            pressed = w.down.filter(|&d| w.hit(point(lp)) == Some(d));
+            pressed = w.down.filter(|&d| w.hit(sys::mouse_at(lp)) == Some(d));
             w.release();
         }
         WM_CAPTURECHANGED => {
@@ -1044,7 +1021,7 @@ pub(crate) fn message(a: &mut App, msg: u32, wp: WPARAM, lp: LPARAM) -> (Option<
             w.release();
         }
         WM_MOUSEWHEEL => {
-            let at = w.local(lp);
+            let at = sys::mouse_in(w.hwnd, lp);
             if w.page == Page::Recent && side::inside(&w.list_rect(), at) {
                 w.scroll_by((wp.0 >> 16) as i16 as i32);
             }
@@ -1082,7 +1059,10 @@ pub(crate) fn message(a: &mut App, msg: u32, wp: WPARAM, lp: LPARAM) -> (Option<
                 let next = (w.page as usize).wrapping_add_signed(if key == VK_DOWN { 1 } else { -1 });
                 pressed = PAGES.get(next).map(|page| Hit::Page(page.0));
             }
-            VK_V if w.page == Page::Link && unsafe { GetKeyState(VK_CONTROL.0 as i32) } < 0 => pressed = Some(Hit::Link(link::Button::Paste)),
+            VK_V if w.page == Page::Link && unsafe { GetKeyState(VK_CONTROL.0 as i32) } < 0 => {
+                // 누르고 있어도 한 번만
+                pressed = (lp.0 >> 30 & 1 == 0).then_some(Hit::Link(link::Button::Paste));
+            }
             _ => return (None, None),
         },
         _ => return (None, None),

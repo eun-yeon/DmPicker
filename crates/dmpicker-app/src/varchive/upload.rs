@@ -89,7 +89,7 @@ impl Entry {
     }
 
     pub(crate) fn record(&self) -> Record {
-        Record { score: self.rate as f64 / 100.0, max_combo: self.max_combo }
+        Record::from_rate(self.rate, self.max_combo)
     }
 
     pub(crate) fn apply(&self, cache: &mut Cache) {
