@@ -238,7 +238,9 @@ impl Menu {
     }
 
     pub fn hit(&self, at: (f32, f32), bar: D2D_RECT_F, s: f32) -> Option<Part> {
-        if self.beads.hit(at, s).is_some() {
+        // 다 나온 자리로 봄, 버튼이 튀어나오며 커서 밑을 지나갔다 돌아와서 지금 자리로 보면 강조가 깜빡임
+        let (x, y, r) = self.beads.circle(0, s);
+        if self.beads.shown(0) > 0.0 && (at.0 - x).powi(2) + (at.1 - y).powi(2) <= r * r {
             return Some(Part::Button);
         }
         if !self.open {

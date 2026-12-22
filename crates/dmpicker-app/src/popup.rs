@@ -956,18 +956,19 @@ impl<const N: usize, T: Copy + PartialEq> Beads<N, T> {
         }
         let cy = self.circle(0, s).1;
         let parts = blob::outline(&shapes.0, &shapes.1, (BLOB_K * s) as f64, s as f64);
+        // 떨어진 덩어리도 폭 0인 선으로 이어 한 도형으로 둠
+        // 도형 수가 바뀌면 D2D가 가장자리를 다르게 다듬어서 버튼이 떨어지는 순간 바 반대쪽 끝까지 튐
+        let line = parts.concat();
         let path = unsafe { g.factory.CreatePathGeometry()? };
         unsafe {
             let sink = path.Open()?;
-            for part in &parts {
-                // 위쪽은 왼쪽에서 오른쪽으로, 아래쪽은 거꾸로 돌아와 닫음
-                let top = part.iter().map(|&(x, t)| gfx::pt(x as f32, cy - t as f32));
-                let bottom = part[1..part.len() - 1].iter().rev().map(|&(x, t)| gfx::pt(x as f32, cy + t as f32));
-                let pts: Vec<_> = top.chain(bottom).collect();
-                sink.BeginFigure(pts[0], D2D1_FIGURE_BEGIN_FILLED);
-                sink.AddLines(&pts[1..]);
-                sink.EndFigure(D2D1_FIGURE_END_CLOSED);
-            }
+            // 위쪽은 왼쪽에서 오른쪽으로, 아래쪽은 거꾸로 돌아와 닫음
+            let top = line.iter().map(|&(x, t)| gfx::pt(x as f32, cy - t as f32));
+            let bottom = line[1..line.len() - 1].iter().rev().map(|&(x, t)| gfx::pt(x as f32, cy + t as f32));
+            let pts: Vec<_> = top.chain(bottom).collect();
+            sink.BeginFigure(pts[0], D2D1_FIGURE_BEGIN_FILLED);
+            sink.AddLines(&pts[1..]);
+            sink.EndFigure(D2D1_FIGURE_END_CLOSED);
             sink.Close()?;
         }
         self.path = Some((shapes, path.clone()));

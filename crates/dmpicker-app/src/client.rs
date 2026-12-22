@@ -944,11 +944,11 @@ impl Window {
         if self.filter.filter.active() { Icon::FilterOn } else { Icon::Filter }
     }
 
-    /// 검색바와 녹아 붙은 필터 버튼, 뒤로 지나가는 줄이 흐리게 비침, 입력 중이거나 마우스를 올리면 조금 밝아짐
+    /// 검색바와 녹아 붙은 필터 버튼, 뒤로 지나가는 줄이 흐리게 비침
+    /// 한 모양이라 바에 호버 밝기를 넣으면 버튼까지 같이 깜빡임, 곡 검색 바처럼 안 넣음
     fn draw_field(&self, p: &Paint, l: &Layers) -> Result<()> {
         let (g, dc, r, area) = (p.g, &p.g.dc, self.field(), self.full_field());
         let half = (r.bottom - r.top) / 2.0;
-        let fill = if self.typing || self.lit(Hit::Search) { FILL_HOVER } else { FILL_TRACK };
         unsafe {
             // 흐린 그림은 빈 데가 투명해서 먼저 덮지 않으면 뒤 글이 또렷하게 겹침
             dc.FillGeometry(&l.blob, &g.brush(TINT)?, None);
@@ -956,7 +956,7 @@ impl Window {
             dc.DrawImage(&gfx::blurred(dc, &l.rows, FIELD_BLUR * p.s)?.GetOutput()?, None, None, D2D1_INTERPOLATION_MODE_LINEAR, D2D1_COMPOSITE_MODE_SOURCE_OVER);
             dc.PopLayer();
             gfx::draw_blob(g, &l.blob, (r.top, r.bottom), 1.0)?;
-            dc.FillGeometry(&l.blob, &g.brush(white(fill))?, None);
+            dc.FillGeometry(&l.blob, &g.brush(white(FILL_TRACK))?, None);
         }
         self.filter.beads.draw(g, 0, Some(self.filter_icon()), (self.over() == Some(Part::Button), self.filter.open), p.s)?;
         g.fill_icon(Icon::Search, r.left + half, r.top + half, p.px(CELL_ICON), &g.brush(SUB)?)?;
