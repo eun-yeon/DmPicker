@@ -5,6 +5,7 @@ use std::time::{Duration, Instant};
 use windows::core::{w, Result};
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows::Win32::Graphics::Dwm::{DwmSetWindowAttribute, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND};
+use windows::Win32::UI::Accessibility::NotifyWinEvent;
 use windows::Win32::UI::Input::KeyboardAndMouse::{VIRTUAL_KEY, VK_DOWN, VK_ESCAPE, VK_RETURN, VK_SPACE, VK_UP};
 use windows::Win32::UI::WindowsAndMessaging::*;
 
@@ -151,14 +152,25 @@ impl Window {
             if self.res.is_none() {
                 return; // 못 그림, 빈 창이 포커스를 가져가지 않게
             }
-            let _ = ShowWindow(self.hwnd, SW_SHOW);
+            let was = ShowWindow(self.hwnd, SW_SHOW).as_bool();
             // 앞으로 가져와야 메뉴 밖을 눌렀을 때 닫힘
             let _ = SetForegroundWindow(self.hwnd);
+            if !was {
+                self.tell(EVENT_SYSTEM_MENUPOPUPSTART);
+            }
         }
     }
 
     pub fn hide(&mut self) {
-        let _ = unsafe { ShowWindow(self.hwnd, SW_HIDE) };
+        if unsafe { ShowWindow(self.hwnd, SW_HIDE) }.as_bool() {
+            self.tell(EVENT_SYSTEM_MENUPOPUPEND);
+        }
+    }
+
+    /// 메뉴가 열리고 닫힌 걸 윈도우에 알림, 기본 메뉴가 아니면 직접 알려야 함
+    /// 안 알리면 펼쳐 둔 숨겨진 아이콘 칸에서 마우스가 나올 때 그 칸이 닫힘
+    fn tell(&self, event: u32) {
+        unsafe { NotifyWinEvent(event, self.hwnd, OBJID_WINDOW.0, CHILDID_SELF as i32) };
     }
 
     /// 계정 칸에서 연 메뉴가 떠 있음
@@ -263,7 +275,6 @@ pub(crate) fn open(a: &mut App, x: i32, y: i32) {
         settings.push(item(&format!("단축키를 {}로 되돌리기", Hotkey::DEFAULT.label()), Pick::ResetHotkey));
     }
     a.menu.show(x, y, (TRAY, None), vec![vec![item("클라이언트 열기", Pick::Open)], info, settings, vec![item("종료", Pick::Quit)]]);
-    // 트레이 클릭은 더블클릭을 기다렸다 떠서 그 사이 연 계정 메뉴를 덮을 수 있음
     a.client.covered();
 }
 
