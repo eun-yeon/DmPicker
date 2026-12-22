@@ -6,7 +6,7 @@
 
 use std::sync::LazyLock;
 
-use crate::features::dot;
+use crate::features::{dot, BAND_CELLS, CORNER_CELLS, INSET};
 use crate::img::{apply_horizontal, apply_plane, apply_rgb, apply_vertical, Op1d, RgbView};
 use crate::Rect;
 
@@ -31,7 +31,7 @@ static KEPT: LazyLock<Vec<usize>> = LazyLock::new(|| {
     (0..N * N)
         .filter(|i| {
             let (x, y) = ((i % N) as f32 * 0.75, (i / N) as f32 * 0.75);
-            x + y >= 8.0 && !(x < 14.0 && y >= 18.0)
+            x + y >= CORNER_CELLS as f32 && !(x < BAND_CELLS.0 as f32 && y >= BAND_CELLS.1 as f32)
         })
         .collect()
 });
@@ -60,7 +60,7 @@ pub struct Shrink {
 }
 
 fn inset(width: usize) -> usize {
-    (width as f32 * 0.06) as usize
+    (width as f32 * INSET) as usize
 }
 
 impl Shrink {

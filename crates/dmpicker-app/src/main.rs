@@ -511,7 +511,7 @@ fn on_action(a: &mut App, act: Action) -> Option<After> {
 }
 
 fn save_records(a: &mut App) {
-    if let Err(note) = a.popup.records.save(&a.store.join("varchive.json")) {
+    if let Err(note) = a.popup.records.save(&a.store.join(varchive::CACHE_FILE)) {
         a.toast.show(note, Badge::None, Some(3.0));
     }
 }
@@ -1106,7 +1106,7 @@ fn main() -> Result<()> {
             let mut guard = app.borrow_mut();
             let a = &mut *guard;
             a.settings_unreadable = !load_settings(&mut a.popup, &settings_path());
-            a.popup.records = varchive::Cache::load(&a.store.join("varchive.json"), &a.popup.records.token);
+            a.popup.records = varchive::Cache::load(&a.store.join(varchive::CACHE_FILE), &a.popup.records.token);
             a.auto.load_judges(&a.store);
             music::read_member(&mut a.popup);
             a.toast.set_glass(a.popup.glass);

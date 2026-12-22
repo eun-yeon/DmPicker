@@ -3,7 +3,7 @@
 //! 안티치트에 걸리지 않게 `FindWindowW`, `GetClientRect`/`ClientToScreen`, `PrintWindow`, GDI `BitBlt`만 씀
 //! 프로세스 핸들은 절대 안 엶
 //!
-//! * 창 모드 / 테두리 없는 창: [`capture_window`] (`PrintWindow(PW_CLIENTONLY | PW_RENDERFULLCONTENT)`)
+//! * 창 모드 / 테두리 없는 창: [`capture`] (`PrintWindow(PW_CLIENTONLY | PW_RENDERFULLCONTENT)`)
 //!   창이 가려져 있거나 포커스가 없어도 됨
 //! * 전용 전체 화면(Full Screen): PrintWindow가 지난 프레임을 돌려줌
 //!   대신 [`client_rect_screen`] 영역을 [`capture_screen_rect`]로 캡처
@@ -206,10 +206,6 @@ fn dib_region(px: &[u8], w: i32, h: i32, r: Rect) -> Result<Rgb, CaptureError> {
 /// `PrintWindow(PW_CLIENTONLY | PW_RENDERFULLCONTENT)`로 게임 클라이언트 영역 캡처
 /// 창 모드 / 테두리 없는 창이면 창이 가려져 있거나 포커스가 없어도 됨
 /// 창이 있는지·최소화됐는지는 [`capture`]에서 봄
-pub fn capture_window(hwnd: Hwnd) -> Result<Rgb, CaptureError> {
-    capture_window_part(hwnd, |r| r)
-}
-
 fn capture_window_part(hwnd: Hwnd, part: impl FnOnce(Rect) -> Rect) -> Result<Rgb, CaptureError> {
     let (w, h) = client_size(hwnd).ok_or(CaptureError::Empty)?;
     let region = part(Rect::new(0, 0, w as i32, h as i32));

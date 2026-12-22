@@ -26,6 +26,7 @@ use crate::{music, side, sys, varchive, App, Badge};
 
 pub const READY: u32 = WM_APP + 12;
 pub(crate) const NO_UPLOADS: &str = "등록한 기록 없음";
+pub(crate) const NEEDS_LINK: &str = "V-Archive 연결 후 사용 가능";
 
 #[derive(Debug, PartialEq, Eq)]
 struct Entry {
@@ -610,7 +611,7 @@ pub fn summary(a: &App) -> String {
     // 더 좋은 기록이 이미 올라간 건 다시 안 보냄
     let failed = a.auto.failed.iter().filter(|item| a.auto.candidate(item, &a.popup.records).is_some()).count();
     match switch(a) {
-        None => "V-Archive 연결 후 사용 가능".into(),
+        None => NEEDS_LINK.into(),
         Some(true) if failed > 0 => format!("못 보낸 기록 {failed}개 · 다음에 다시 등록"),
         _ => last_upload(a.popup.music_uploaded_at, varchive::now()),
     }

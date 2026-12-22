@@ -35,6 +35,10 @@ const ALIGN_SIM: f32 = 0.85;
 const GOOD_READ: f32 = 0.6;
 /// 저장된 게임 내 특징이 계산 방식과 안 맞게 되면 `dmpicker_engine::features::FEATURE_VERSION`과 같이 올림
 const LEARN_MAGIC: &[u8; 8] = b"PICKLST3";
+/// 표식과 칸 수
+const LEARN_HEAD: usize = LEARN_MAGIC.len() + 4;
+/// 칸 하나: 곡 id, 상태, 특징
+const LEARN_ENTRY: usize = 8 + 1 + FEAT_LEN;
 
 // ------------------------------------------------------------------ 저장 목록
 
@@ -100,7 +104,7 @@ impl Learned {
     }
 
     pub fn save(&self, dir: &Path) -> std::io::Result<()> {
-        let mut b = Vec::with_capacity(16 + self.entries.len() * (FEAT_LEN + 8));
+        let mut b = Vec::with_capacity(LEARN_HEAD + self.entries.len() * LEARN_ENTRY);
         b.extend_from_slice(LEARN_MAGIC);
         b.extend_from_slice(&(self.entries.len() as u32).to_le_bytes());
         for e in &self.entries {
@@ -113,17 +117,15 @@ impl Learned {
 
     pub fn load(dir: &Path, k: ScreenKind) -> Option<Self> {
         let b = std::fs::read(Self::path(dir, k)).ok()?;
-        if b.len() < 12 || &b[..8] != LEARN_MAGIC {
+        if b.len() < LEARN_HEAD || &b[..8] != LEARN_MAGIC {
             return None;
         }
-        let n = u32::from_le_bytes(b[8..12].try_into().ok()?) as usize;
-        let rec = 8 + 1 + FEAT_LEN;
-        if b.len() != 12 + n * rec {
+        let n = u32::from_le_bytes(b[8..LEARN_HEAD].try_into().ok()?) as usize;
+        if b.len() != LEARN_HEAD + n * LEARN_ENTRY {
             return None;
         }
         let mut entries = Vec::with_capacity(n);
-        for i in 0..n {
-            let r = &b[12 + i * rec..12 + (i + 1) * rec];
+        for r in b[LEARN_HEAD..].chunks_exact(LEARN_ENTRY) {
             let id = i64::from_le_bytes(r[..8].try_into().ok()?);
             let fl = r[8];
             let feat: Vec<i8> = r[9..].iter().map(|v| *v as i8).collect();
@@ -1347,7 +1349,8 @@ fn scan_timed(
 ) -> Result<PendingLearned, Stop> {
     let mut pace = Pace::new();
     let first = screen.settled_timed(cancel, Duration::from_secs(3), &mut t.settle)?;
-    let Some((_, geom0)) = first else { return Err(Stop::Failed(NOT_HERE.into())) };
+    // 화면은 바로 놓음, 끝까지 쥐고 있으면 1440p 한 장이 10 MB
+    let Some(geom0) = first.map(|f| f.1) else { return Err(Stop::Failed(NOT_HERE.into())) };
     let kind = layout_kind(&geom0);
     let mut seq: HashMap<i64, Seen> = HashMap::new();
     let mut pos: i64 = 0;
@@ -1843,6 +1846,7 @@ fn goto_all_track(screen: &Screen, store: &Path, cancel: &AtomicBool, hands: &Ha
     // 첫 프레임에 목록이 없으면 목록을 기다리지 않고 바로 빈 탭인지 봄
     let first = screen.grab()?;
     let empty = if dmpicker_engine::analyze(&first).list.is_none() { nominal(&first) } else { None };
+    drop(first); // 목록을 기다리는 동안엔 안 씀
     let (mut img, geom) = match empty {
         Some(k) => {
             press(EKey::RShift, k)?;
@@ -2808,6 +2812,7 @@ fn scan_job(ctx: &Ctx, whole: bool, cancel: &AtomicBool, mut progress: impl FnMu
         diagnostic!("scan: the sort is unknown and the keys are not watched");
         return JobResult::Failed(SORT_ASK.into());
     }
+    drop(frame); // 목록을 읽는 동안엔 안 씀
     // 저장된 목록 길이, 처음이면 곡 데이터의 모든 곡과 RANDOM (ALL TRACK엔 가진 곡만 있어서 더 길게 잡힘)
     // 그리고 끝을 지나 더 읽는 구간
     let songs = saved.map_or(ctx.titles.len() + 1, |l| l.entries.len());
@@ -2928,6 +2933,7 @@ fn pick_job(ctx: &Ctx, song: u32, mode: ButtonMode, diff: usize, cancel: &Atomic
     // 프레임 하나에서 11줄, 목록 위치, 버튼 모드 표시
     let look = |img: &dmpicker_engine::Rgb, geom: &ListGeom| (read_window(img, geom, &ctx.refs), *geom, dmpicker_engine::panel::button_mode(img, kind, geom));
     let (mut rows, mut geom, mut mode_seen) = look(&first.0, &first.1);
+    drop(first); // 이동하는 동안엔 안 씀
     let mut found = placed(&rows, &learned);
     if !found {
         match screen.settled(cancel, Duration::from_millis(1500)) {
@@ -3081,8 +3087,9 @@ fn read_chart(screen: &Screen, cancel: &AtomicBool) -> Result<Option<(u8, Option
     let t0 = Instant::now();
     loop {
         if let Some((img, geom)) = screen.settled(cancel, Duration::from_millis(1200))? {
-            if let Some(m) = dmpicker_engine::panel::button_mode(&img, layout_kind(&geom), &geom) {
-                let shown = dmpicker_engine::analyze(&img).slot_states.as_ref().and_then(dmpicker_engine::panel::selected_difficulty);
+            let kind = layout_kind(&geom);
+            if let Some(m) = dmpicker_engine::panel::button_mode(&img, kind, &geom) {
+                let shown = dmpicker_engine::panel::slots_for(kind, &geom).and_then(|s| dmpicker_engine::panel::selected_difficulty(&dmpicker_engine::slot_states(&img, &s)));
                 return Ok(Some((m, shown)));
             }
         }

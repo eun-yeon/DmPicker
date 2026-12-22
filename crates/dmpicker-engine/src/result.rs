@@ -11,6 +11,7 @@ use crate::img::{apply_rgb, luma_feature, luma_shifts, Op1d};
 use crate::music_data::digits::{match_digit, read_near};
 use crate::panel::{self, Difficulty};
 use crate::proof::Place;
+use crate::state::DESIGN_W;
 use crate::{read, state, ListGeom, Rect, RefSet, Rgb, RgbView, ScreenKind, SongId, REF_H, SEL_ROW};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -40,7 +41,7 @@ pub enum Screen {
 fn scaled(frame: Rect, x: i32, y: i32, w: i32, h: i32) -> Rect {
     let s = frame.h as f32 / REF_H;
     let px = |v: i32| (v as f32 * s).round() as i32;
-    let dx = ((frame.w as f32 - 2560.0 * s) / 2.0).round() as i32;
+    let dx = ((frame.w as f32 - DESIGN_W * s) / 2.0).round() as i32;
     Rect::new(frame.x + dx + px(x), frame.y + px(y), px(w), px(h))
 }
 
@@ -48,7 +49,7 @@ fn scaled(frame: Rect, x: i32, y: i32, w: i32, h: i32) -> Rect {
 /// 정수 픽셀로 자르면 810p에서 반 픽셀 어긋나 작은 숫자를 못 읽음
 pub(crate) fn part(frame: &Rgb, x: i32, y: i32, w: i32, h: i32) -> Option<Rgb> {
     let s = frame.height as f64 / f64::from(REF_H);
-    let left = (frame.width as f64 - 2560.0 * s) / 2.0 + f64::from(x) * s;
+    let left = (frame.width as f64 - f64::from(DESIGN_W) * s) / 2.0 + f64::from(x) * s;
     let top = f64::from(y) * s;
     let span = |at: f64, len: i32| (at.floor() as i32, (at + f64::from(len) * s).ceil() as i32);
     let ((x0, x1), (y0, y1)) = (span(left, w), span(top, h));
@@ -104,8 +105,13 @@ fn likeness(v: RgbView<'_>, name: usize) -> f32 {
         f
     };
     // 거의 한 색인 칸은 밝기를 맞추면 옅은 얼룩도 글자처럼 닮아 보임, 어두워지는 중인 글자도 밝기 폭이 20은 넘음
-    let tones = || (0..v.height).flat_map(|y| v.row(y).chunks_exact(3)).map(|p| p.iter().map(|&c| u32::from(c)).sum::<u32>() / 3);
-    if tones().max().zip(tones().min()).is_none_or(|(high, low)| high - low < 12) {
+    let mut tones = (0..v.height).flat_map(|y| v.row(y).chunks_exact(3)).map(|p| p.iter().map(|&c| u32::from(c)).sum::<u32>() / 3);
+    let Some(first) = tones.next() else { return 0.0 };
+    let (mut low, mut high) = (first, first);
+    if !tones.any(|t| {
+        (low, high) = (low.min(t), high.max(t));
+        high - low >= 12
+    }) {
         return 0.0;
     }
     let samples = SAMPLES.get_or_init(|| {
@@ -344,7 +350,7 @@ fn verified(counts: &[u32; 12], score: u32, continued: bool) -> Option<Record> {
 pub fn jacket_place(frame: Rect) -> (Rect, Place) {
     let s = frame.h as f32 / REF_H;
     let r = scaled(frame, 940, 19, 80, 80);
-    let left = frame.x as f32 + (frame.w as f32 - 2560.0 * s) / 2.0 + 940.0 * s;
+    let left = frame.x as f32 + (frame.w as f32 - DESIGN_W * s) / 2.0 + 940.0 * s;
     (r, Place { width: r.w as usize, size: 80.0 * s, left: left - r.x as f32 })
 }
 

@@ -802,15 +802,15 @@ impl Toast {
             (None, _) => BADGE_TEXT_X,
         };
         let (x0, tw) = (left + lead * s - BEARING, cw - (lead + INSET) * s);
-        let pen = |font, size: f32, tones| Pen { g, font, size: size * s, scale: s, tones, width: tw, align: Align::Left };
-        let (pen1, pen2) = (pen(f1, 14.0, &[TEXT]), pen(f2, 11.0, &[SUB]));
+        let pen = |font, tones| Pen { g, font, scale: s, tones, width: tw, align: Align::Left };
+        let (pen1, pen2) = (pen(f1, &[TEXT]), pen(f2, &[SUB]));
         unsafe {
             let dc = &g.dc;
             // 한 줄이면 캡슐 가운데, 두 줄이면 정해진 자리
             let y1 = if self.two { top + (15.5 * s).round() } else { top + (ch - live_text::line_height(g, f1)?) / 2.0 };
             let (at1, at2) = (gfx::pt(x0, y1), gfx::pt(x0, top + (36.0 * s).round()));
             let tone = self.judge().map(|j| [j.judge_text()]);
-            let pen3 = tone.as_ref().map(|t| pen(f2, 11.0, t));
+            let pen3 = tone.as_ref().map(|t| pen(f2, t));
             // 띄어쓰기 한 칸만큼 띄움
             let at3 = match &pen3 {
                 Some(_) => {

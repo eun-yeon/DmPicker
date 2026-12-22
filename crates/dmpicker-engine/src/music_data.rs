@@ -47,12 +47,16 @@ pub struct Selection {
     pub feature: Box<Feature>,
 }
 
+/// 기록 영역의 폭과 그 안에서 재킷 왼쪽 끝 (1440p)
+const AREA_W: f32 = 1690.0;
+const JACKET_X: i32 = 1190;
+
 /// 2560×1440에서 (790, 340)부터 1690×910px, 가로가 긴 창은 가운데 16:9 기준
 /// 나머지 좌표는 모두 이 영역 왼쪽 위 기준
 pub fn area_rect(frame: Rect) -> Rect {
     let s = frame.h as f32 / REF_H;
     let left = (frame.w as f32 / 2.0 - 490.0 * s).floor() as i32;
-    Rect::new(frame.x + left, frame.y + (340.0 * s).round() as i32, (1690.0 * s).round() as i32, (910.0 * s).round() as i32)
+    Rect::new(frame.x + left, frame.y + (340.0 * s).round() as i32, (AREA_W * s).round() as i32, (910.0 * s).round() as i32)
 }
 
 /// 포인터가 들어오면 게임이 그린 커서가 표나 목록을 가리는 자리
@@ -83,7 +87,7 @@ pub fn area(frame: &Rgb) -> Option<RgbView<'_>> {
 }
 
 fn scale(area: RgbView<'_>) -> f32 {
-    area.width as f32 / 1690.0
+    area.width as f32 / AREA_W
 }
 
 fn scaled(area: RgbView<'_>, x: i32, y: i32, w: i32, h: i32) -> Rect {
@@ -425,8 +429,8 @@ pub fn jacket_rows(area: RgbView<'_>) -> impl Iterator<Item = Rect> + '_ {
     let s = scale(area);
     let first = first_row(area);
     (0..9).map_while(move |k| {
-        // 재킷은 x 1190부터 한 변 80px, 세로 위치만 스크롤에 따라 달라짐
-        let mut r = scaled(area, 1190, 0, 80, 80);
+        // 재킷은 한 변 80px, 세로 위치만 스크롤에 따라 달라짐
+        let mut r = scaled(area, JACKET_X, 0, 80, 80);
         r.y = ((first? + PITCH * k as f32) * s).round() as i32;
         (r.y + r.h <= area.height as i32).then_some(r)
     })
@@ -436,10 +440,10 @@ pub fn jacket_rows(area: RgbView<'_>) -> impl Iterator<Item = Rect> + '_ {
 pub fn jacket_place(frame: Rect) -> Place {
     let s = frame.h as f32 / REF_H;
     let area = area_rect(Rect::new(0, 0, frame.w, frame.h));
-    let scale = area.w as f32 / 1690.0;
+    let scale = area.w as f32 / AREA_W;
     // 재킷 왼쪽 끝은 화면 가운데에서 오른쪽으로 700px
     let left = frame.w as f32 / 2.0 + 700.0 * s + 0.25;
-    Place { width: (80.0 * scale).round() as usize, size: 80.0 * s, left: left - (area.x as f32 + (1190.0 * scale).round()) }
+    Place { width: (80.0 * scale).round() as usize, size: 80.0 * s, left: left - (area.x as f32 + (JACKET_X as f32 * scale).round()) }
 }
 
 fn sure_id(read: &RowRead) -> Option<SongId> {

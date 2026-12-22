@@ -1,6 +1,7 @@
 //! 버서스와 래더의 라운드 판과 점수표 판독
 
 use super::{edges, header, lift, near, part, scaled, score_digits_in, white, width, with_jacket, Pattern};
+use crate::geom::value;
 use crate::img::resize_bands;
 use crate::panel::Difficulty;
 use crate::proof::Place;
@@ -127,9 +128,9 @@ fn band(im: &Rgb, x: i32, y: i32) -> Option<(u8, Difficulty)> {
     let [buttons, levels] = header::samples();
     let digit = lift(&im.crop(Rect::new(x + 12, y + 356, 26, 33)), |p| p[0].min(p[1]).min(p[2]));
     let mode = header::only(header::around(digit.view(), Rect::new(0, 0, 22, 29), (34, 44), buttons), 0.82)?;
-    let text = lift(&im.crop(Rect::new(x + 431, y + 361, 130, 26)), |p| p[0].max(p[1]).max(p[2]));
+    let text = lift(&im.crop(Rect::new(x + 431, y + 361, 130, 26)), value);
     let diff = header::only(header::around(text.view(), Rect::new(0, 0, 126, 22), (60, 11), levels), 0.78)?;
-    Some(([4, 5, 6, 8][mode], Difficulty::ALL[diff]))
+    Some((header::BUTTONS[mode], Difficulty::ALL[diff]))
 }
 
 fn number(im: &Rgb, cx: i32, cy: i32, rate: bool) -> Option<u32> {

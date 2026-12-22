@@ -493,7 +493,7 @@ impl LiveText {
     /// 화면에 보이는 모습을 한 값으로
     fn face(&self) -> u64 {
         let mut h = DefaultHasher::new();
-        let pitch = self.pen.borrow().as_ref().map_or(0.0, |p| PITCH * p.size);
+        let pitch = self.pen.borrow().as_ref().map_or(0.0, |p| PITCH * unsafe { p.font.GetFontSize() });
         (self.shone, self.band().map(f32::to_bits)).hash(&mut h);
         for l in &self.lines {
             (&l.text, l.lit, l.tone).hash(&mut h);
@@ -520,7 +520,6 @@ pub enum Align {
 /// `Pen`에서 글꼴·크기·색·폭만 떼어 둔 것
 struct PenSpec {
     font: IDWriteTextFormat,
-    size: f32,
     scale: f32,
     tones: Vec<D2D1_COLOR_F>,
     width: f32,
@@ -531,14 +530,20 @@ struct PenSpec {
 pub struct Pen<'a> {
     pub g: &'a Gfx,
     pub font: &'a IDWriteTextFormat,
-    /// 글자 크기와 화면 배율 (px)
-    pub size: f32,
+    /// 화면 배율
     pub scale: f32,
     /// 글 색, 줄의 색 번호로 고름
     pub tones: &'a [D2D1_COLOR_F],
     /// 줄 자리 폭 (px), 넘는 줄은 굴리지 않고 말줄임
     pub width: f32,
     pub align: Align,
+}
+
+impl Pen<'_> {
+    /// 글자 크기 (px)
+    fn size(&self) -> f32 {
+        unsafe { self.font.GetFontSize() }
+    }
 }
 
 /// 한 줄의 높이 (px), 자리 가운데에 놓을 때 씀
@@ -565,7 +570,7 @@ struct Span {
 }
 
 unsafe fn measure(pen: &Pen, line: &Line) -> Result<Span> {
-    let box_h = pen.size * 2.0;
+    let box_h = pen.size() * 2.0;
     let cell = advance(&pen.g.layout_tabular("0", pen.font, WIDE, box_h)?)?;
     let mut widths = Vec::with_capacity(line.parts.len());
     for part in &line.parts {
@@ -592,7 +597,7 @@ type Glyphs = (IDWriteTextLayout, Vector2, f32, Option<(f32, f32)>);
 unsafe fn draw_line(pen: &Pen, line: &Line, at: Vector2, band: Option<f32>) -> Result<()> {
     let (g, dc) = (pen.g, &pen.g.dc);
     let tone = pen.tones.get(line.tone as usize).copied().unwrap_or(TEXT);
-    let (box_h, pitch) = (pen.size * 2.0, PITCH * pen.size);
+    let (box_h, pitch) = (pen.size() * 2.0, PITCH * pen.size());
     let y = at.Y + line.look.rise * pen.scale;
     let span = measure(pen, line)?;
     let x0 = at.X + span.x;
@@ -646,12 +651,12 @@ unsafe fn draw_line(pen: &Pen, line: &Line, at: Vector2, band: Option<f32>) -> R
         x += w;
     }
     // 빛 띠와 구르는 숫자의 위아래 흐림, 붓은 PopLayer까지 살아 있어야 함
-    let (top, bottom) = (y + WINDOW.0 * pen.size, y + WINDOW.1 * pen.size);
+    let (top, bottom) = (y + WINDOW.0 * pen.size(), y + WINDOW.1 * pen.size());
     let area = rect(x0 - span.cell, top, x0 + span.width + span.cell, bottom);
     let mut veils: Vec<(D2D_RECT_F, ID2D1Brush)> = Vec::new();
     if let Some(t) = lit.filter(|_| !tinted) {
         // 글을 그라데이션 붓으로 바로 칠하면 획이 12 % 굵어져서 흰 글에 씌움
-        veils.push((rect(area.left, y - pen.size, area.right, y + box_h), band_brush(g, (x0, span.width), lit_base(tone), t)?));
+        veils.push((rect(area.left, y - pen.size(), area.right, y + box_h), band_brush(g, (x0, span.width), lit_base(tone), t)?));
     }
     if !rolls.is_empty() || span.fits && line.numbers().any(Number::moving) {
         let edge = FADE / (WINDOW.1 - WINDOW.0);
@@ -665,7 +670,7 @@ unsafe fn draw_line(pen: &Pen, line: &Line, at: Vector2, band: Option<f32>) -> R
         for (layout, at, alpha, clip) in glyphs {
             brush.SetOpacity(*alpha);
             if let Some((left, right)) = clip {
-                dc.PushAxisAlignedClip(&rect(*left, y - pen.size, *right, y + box_h), D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+                dc.PushAxisAlignedClip(&rect(*left, y - pen.size(), *right, y + box_h), D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
             }
             dc.DrawTextLayout(*at, layout, &brush, options);
             if clip.is_some() {
@@ -729,7 +734,7 @@ impl LiveText {
         soft.clear();
         let pen = self.pen.borrow();
         let Some(spec) = pen.as_ref().filter(|_| self.lines.iter().any(|l| l.look.blur > 0.0 && l.look.alpha > 0.0)) else { return Ok(()) };
-        let pen = Pen { g, font: &spec.font, size: spec.size, scale: spec.scale, tones: &spec.tones, width: spec.width, align: spec.align };
+        let pen = Pen { g, font: &spec.font, scale: spec.scale, tones: &spec.tones, width: spec.width, align: spec.align };
         // 기록하느라 바꾼 타깃을 끝나면 되돌림
         let _home = gfx::Retarget(&g.dc, g.dc.GetTarget()?);
         for line in &self.lines {
@@ -746,7 +751,7 @@ impl LiveText {
     /// 합성기가 빛 띠를 비추는 줄은 빼고 그림, 그 줄은 글 모양 칸에 따로 (`draw_shone`)
     pub unsafe fn draw(&self, pen: &Pen, at: Vector2) -> Result<()> {
         self.drawn.set(self.frame);
-        *self.pen.borrow_mut() = Some(PenSpec { font: pen.font.clone(), size: pen.size, scale: pen.scale, tones: pen.tones.to_vec(), width: pen.width, align: pen.align });
+        *self.pen.borrow_mut() = Some(PenSpec { font: pen.font.clone(), scale: pen.scale, tones: pen.tones.to_vec(), width: pen.width, align: pen.align });
         self.face.set(self.face());
         self.draw_where(pen, at, |l| !(self.shone && l.lit))
     }

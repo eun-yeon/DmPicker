@@ -42,7 +42,7 @@ pub const FREESTYLE_BAR_X: f32 = 1026.0;
 pub const ONLINE_BAR_X: f32 = 965.0;
 /// 재킷 왼쪽 끝에서 목록 막대까지 (1440p)
 const JACKET_TO_BAR: f32 = 79.8;
-const DESIGN_W: f32 = 2560.0;
+pub(crate) const DESIGN_W: f32 = 2560.0;
 
 /// 곡 목록으로 치려면 격자에 있어야 하는 최소 줄 수
 pub const MIN_ROWS: u32 = 9;

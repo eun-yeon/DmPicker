@@ -111,8 +111,3 @@ pub fn chat_open(img: &Rgb) -> bool {
 pub fn not_host_at(img: &Rgb, geom: &ListGeom) -> bool {
     f4_scores(img, geom).is_some_and(|(lit, m)| lit < MIN_LIGHT || m < MIN_MATCH)
 }
-
-/// [`not_host_at`], 목록을 찾아서 봄
-pub fn not_host(img: &Rgb) -> bool {
-    list(img).is_some_and(|g| not_host_at(img, &g))
-}

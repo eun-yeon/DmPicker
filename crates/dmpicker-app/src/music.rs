@@ -108,7 +108,7 @@ fn register(a: &mut App) {
         return;
     };
     a.side.render(&a.popup);
-    let path = a.store.join("varchive.json");
+    let path = a.store.join(crate::varchive::CACHE_FILE);
     let songs = a.popup.songs().to_vec();
     let send = sender(a);
     spawn_job(a, move |cancel, _| {

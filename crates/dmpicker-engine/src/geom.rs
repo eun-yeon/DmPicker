@@ -96,7 +96,8 @@ impl ListGeom {
 }
 
 #[inline]
-fn value(p: &[u8]) -> u8 {
+/// 가장 밝은 채널
+pub(crate) fn value(p: &[u8]) -> u8 {
     p[0].max(p[1]).max(p[2])
 }
 
@@ -106,11 +107,7 @@ fn value(p: &[u8]) -> u8 {
 /// 막대 왼쪽 끝과 폭은 잡힌 줄 전부로 다듬음
 /// 첫 구간의 절대 줄 번호는 0번 줄 기본 위치로 정함, 0번 줄 막대가 어두워도 격자가 안 밀림
 pub fn find_list(img: &Rgb) -> Option<ListGeom> {
-    find_list_view(img.view())
-}
-
-/// view를 받는 [`find_list`]
-pub fn find_list_view(v: RgbView) -> Option<ListGeom> {
+    let v = img.view();
     let (w, h) = (v.width, v.height);
     if w < 16 || h < 64 {
         return None;

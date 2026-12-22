@@ -1,5 +1,6 @@
 //! 프리스타일 선곡 화면과 온라인 방의 기록 판독
 
+use crate::geom::value;
 use crate::music_data::digits::{find_digit, max_badge};
 use crate::result::{lift, part, Record};
 use crate::{Rect, Rgb};
@@ -26,7 +27,7 @@ fn number(row: &Rgb, n: i32, decimals: i32) -> Option<u32> {
 /// 점수와 레이트 두 칸이 서로 맞을 때만
 fn score(high: &Rgb, rate: &Rgb) -> Option<u32> {
     // 팩마다 글자 색이 달라 가장 밝은 채널을 씀
-    let [high, rate] = [high, rate].map(|im| lift(im, |p| p[0].max(p[1]).max(p[2])));
+    let [high, rate] = [high, rate].map(|im| lift(im, value));
     let right = (0..high.width).rev().find(|&x| (0..high.height).any(|y| high.pixel(x, y)[0] > 110))? as i32 + 1;
     let n = (right - FIRST + STEP / 2) / STEP;
     if !(1..=7).contains(&n) {

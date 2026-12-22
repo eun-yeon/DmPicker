@@ -56,8 +56,6 @@ const ACCOUNT_H: f32 = lay::FOOT_PAD * 2.0 + 36.0;
 const FIELD_H: f32 = 40.0;
 /// 검색바 뒤로 지나가는 줄을 흐리는 정도
 const FIELD_BLUR: f32 = 12.0;
-/// 줄 간격, 연결 줄과 설정 줄이 같음
-const LINE_H: f32 = 54.0;
 /// 검색바 위에 다 보이는 줄 수, 다음 줄부터는 검색바 뒤로 지나감
 const ROWS: usize = 8;
 /// 휠 한 칸이 한 줄이라 어디서 멈춰도 제목 줄 아래와 검색바 위의 여백이 같음
@@ -517,7 +515,7 @@ impl Window {
 
     /// `i`번째 설정 줄 위쪽 (DIP)
     fn line_top(i: usize) -> f32 {
-        BAR_H + lay::INSET + LINE_H * i as f32
+        BAR_H + lay::INSET + lay::LINE_H * i as f32
     }
 
     fn switch_rect(&self, i: usize) -> D2D_RECT_F {
@@ -763,7 +761,7 @@ impl Window {
             let span = (x, r.left - p.px(12.0));
             p.text_line(name, &f.item_bold, (p.px(top - 2.0), p.px(20.0)), &text_b, span)?;
             line.show(note, false, 0, self.frame);
-            let pen = Pen { g, font: &f.sub, size: 12.0 * p.s, scale: p.s, tones: &[FAINT], width: span.1 - span.0, align: Align::Left };
+            let pen = Pen { g, font: &f.sub, scale: p.s, tones: &[FAINT], width: span.1 - span.0, align: Align::Left };
             unsafe { line.draw(&pen, gfx::pt(x - BEARING, p.px(top + 20.0)))? };
             if on.is_some() {
                 popup::draw_toggle(g, r, self.toggles[i].values(), self.lit(Hit::Switch(i)), p.s)?;

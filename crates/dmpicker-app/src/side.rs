@@ -2989,7 +2989,7 @@ impl Window {
         let mut live = self.card_live.borrow_mut();
         let loading = self.model.phase == Phase::Card(Card::Loading) && self.model.records != Records::Failed;
         let lines = CardLive { lines: &mut live, lit: loading, swap: true, frame: self.frame_no };
-        p.draw_card_text(card.left + p.px(lay::INSET) - BEARING, card.top, tw, &self.texts.title, &self.texts.note, Some(lines))?;
+        p.draw_card_text(card.left + p.px(lay::INSET) - BEARING, card.top, tw, &self.texts.title, &self.texts.note, lines)?;
         match button {
             Some((cmd, r)) => popup::draw_button(p.g, &p.f.item_bold, r, cmd.label(), self.lit == Some(cmd), p.s),
             None => Ok(()),
@@ -3000,11 +3000,11 @@ impl Window {
     fn head_pen<'a>(&self, p: &Paint<'a>, i: usize) -> (Pen<'a>, windows_numerics::Vector2) {
         let side = self.side_rect();
         let (left, y) = (side.left + p.px(lay::PAD), side.top + p.px(lay::PAD));
-        let x = popup::jacket_slot(p.s, left, y).rect.right + p.px(10.0);
+        let x = popup::jacket_slot(p.s, left, y).rect.right + p.px(lay::JACKET_GAP);
         let buttons = alpha_step(self.button.alpha.value()) > 0.0;
         let right = if buttons { self.rescan_rect().left - p.px(lay::GAP) } else { self.head_button_rect().right };
-        let (font, size, tones, dy): (_, _, &[_], _) = if i == 0 { (&p.f.title, 15.0, &[TEXT], 6.67) } else { (&p.f.sub, 12.0, &[SUB], 26.67) };
-        (Pen { g: p.g, font, size: size * p.s, scale: p.s, tones, width: right - x, align: Align::Left }, gfx::pt(x, y + p.px(dy)))
+        let (font, tones, dy): (_, &[_], _) = if i == 0 { (&p.f.title, &[TEXT], lay::TITLE_Y) } else { (&p.f.sub, &[SUB], lay::SUB_Y) };
+        (Pen { g: p.g, font, scale: p.s, tones, width: right - x, align: Align::Left }, gfx::pt(x, y + p.px(dy)))
     }
 
     fn draw_head(&self, p: &Paint) -> WinResult<()> {
@@ -3053,7 +3053,7 @@ impl Window {
                 // 색 번호까지 바꾸면 0개와 1개 사이에서 숫자가 안 구르고 글 전체가 사라졌다 나타남
                 let line = &mut self.head_live.borrow_mut()[2];
                 line.show(&self.button.label, false, 0, self.frame_no);
-                let pen = Pen { g, font: &p.f.item_bold, size: 13.0 * p.s, scale: p.s, tones: &[ink], width: button.right - button.left, align: Align::Center };
+                let pen = Pen { g, font: &p.f.item_bold, scale: p.s, tones: &[ink], width: button.right - button.left, align: Align::Center };
                 unsafe {
                     let top = (button.top + button.bottom - live_text::line_height(g, pen.font)?) / 2.0;
                     line.draw(&pen, gfx::pt(button.left, top))
@@ -3140,7 +3140,7 @@ impl Window {
             // 들어오며 흐려지는 줄은 각 글·배지의 원래 불투명도 계산을 유지
             b.clipped(dc, (side.left, side.right), row_h, || if let Some((_, bmp)) = res.rows.get(&b.index).filter(|_| a == 1.0) {
                 // 재킷은 소수점까지 따라오고 글은 DirectWrite처럼 정수 픽셀에 맞춤
-                let cut = popup::jacket_slot(p.s, 0.0, 0.0).rect.right + p.px(10.0) - BEARING;
+                let cut = popup::jacket_slot(p.s, 0.0, 0.0).rect.right + p.px(lay::JACKET_GAP) - BEARING;
                 let text_y = y.round();
                 unsafe {
                     dc.DrawBitmap(bmp, Some(&rect(left, y, left + cut, y + row_h)), 1.0, D2D1_INTERPOLATION_MODE_LINEAR,
@@ -3715,11 +3715,11 @@ fn cell_rect(r: D2D_RECT_F, s: f32, mode: usize, diff: usize) -> D2D_RECT_F {
     rect(x, y, x + px(CELL_W), y + px(lay::CHIP_H))
 }
 
-/// 줄 하나: 재킷·배지, 제목과 이전·새 레이트, 오른쪽 칸에 패턴과 오른 만큼
-/// `left`는 줄 강조 왼쪽, `right`는 오른쪽 칸 오른쪽 끝, 불투명도와 판정 이름을 지나가는 빛 띠 자리
 /// 줄에 쓸 재킷과 기록 배지
 type Pictures<'a> = (Option<&'a ID2D1Bitmap1>, Option<&'a Badges>);
 
+/// 줄 하나: 재킷·배지, 제목과 이전·새 레이트, 오른쪽 칸에 패턴과 오른 만큼
+/// `left`는 줄 강조 왼쪽, `right`는 오른쪽 칸 오른쪽 끝, 불투명도와 판정 이름을 지나가는 빛 띠 자리
 pub(crate) fn draw_row(p: &Paint, (jacket, badges): Pictures, left: f32, y: f32, right: f32, look: &RowLook, (a, band): (f32, f32)) -> WinResult<()> {
     let g = p.g;
     let slot = popup::jacket_slot(p.s, left, y);
@@ -3739,7 +3739,7 @@ pub(crate) fn draw_row(p: &Paint, (jacket, badges): Pictures, left: f32, y: f32,
     let (sub, tail) = if look.lit > 0 { ("", Some((look.sub.as_str(), look.lit))) } else { (look.sub.as_str(), None) };
     let gain = Some(look.gain.as_str()).filter(|g| !g.is_empty());
     let mode = look.mode.map_or("", Mode::label);
-    let (x, gap) = (slot.rect.right + p.px(10.0), p.px(lay::CHIP_GAP));
+    let (x, gap) = (slot.rect.right + p.px(lay::JACKET_GAP), p.px(lay::CHIP_GAP));
     let indent = if mode.is_empty() { 0.0 } else { p.measure(mode, &p.f.small) + gap };
     let bases = p.draw_row_text(left, y, text_r, (&look.title, indent), sub, tail, (&text_b, &sub_b))?;
     // 제목 앞 모드와 레이트 뒤 판정, 옆의 큰 글 `beside`와 대문자 가운데 높이가 같음 (대문자 키는 글자 크기의 0.727)

@@ -29,7 +29,7 @@ pub const GRAY_LEN: usize = FEAT_SIZE * FEAT_SIZE;
 /// 만드는 법이 바뀌면 올림 (특징 캐시 무효화)
 pub const FEATURE_VERSION: u32 = 4;
 
-const INSET: f32 = 0.06;
+pub(crate) const INSET: f32 = 0.06;
 const BLUR_AT_70: f32 = 2.0;
 /// 썸네일에서 빼는 넓은 블러 (sigma 기준은 위와 같음)
 /// 재킷 모양은 남기고 위에 깔린 완만한 음영만 지움
@@ -37,10 +37,10 @@ const WIDE_AT_70: f32 = 10.0;
 const STD_EPS: f32 = 4.0;
 /// 즐겨찾기 곡은 재킷 왼쪽 위 모서리에 노란 삼각형이 붙음 (변 길이는 재킷의 1/4)
 /// 썸네일에서 `x + y`가 이 값보다 작은 칸
-const CORNER_CELLS: usize = 8;
+pub(crate) const CORNER_CELLS: usize = 8;
 /// CLEAR PASS+ 곡(며칠마다 바뀜)은 왼쪽 아래에 주황색 CP+ 띠가 붙음, 폭은 재킷 절반, 높이는 1/5
 /// `y` 18부터 아래, `x` 14 왼쪽 칸 (띠는 썸네일의 0..13 x 19..23, 블러 몫으로 한 칸 더)
-const BAND_CELLS: (usize, usize) = (14, 18);
+pub(crate) const BAND_CELLS: (usize, usize) = (14, 18);
 
 /// 썸네일 칸 (`x`, `y`)를 특징에 쓰는지
 /// 게임이 일부 재킷에 붙이는 표시는 기준 재킷까지 포함해 모든 특징에서 뺌

@@ -268,7 +268,7 @@ impl Report {
 }
 
 fn client(account: &Account) -> Result<RecordClient, Problem> {
-    let url = format!("https://v-archive.net/client/open/{}/score", account.user_no);
+    let url = format!("{}/client/open/{}/score", crate::varchive::SITE, account.user_no);
     RecordClient::new(&url).map_err(|e| Problem::Network(e.kind))
 }
 

@@ -4,8 +4,12 @@ use std::sync::OnceLock;
 
 use super::part;
 use crate::features::dot;
+use crate::geom::value;
 use crate::img::{luma_feature, luma_shifts, Rect, Rgb, RgbView};
 use crate::panel::Difficulty;
+
+/// 견본 차례대로의 버튼 수
+pub(super) const BUTTONS: [u8; 4] = [4, 5, 6, 8];
 
 fn sheet() -> Rgb {
     Rgb::decode(include_bytes!("../../assets/result_header.png")).expect("header")
@@ -35,7 +39,7 @@ pub(super) fn pattern(frame: &Rgb) -> Option<(u8, Difficulty)> {
     // 난이도 배지 테두리와 별을 빼고 안쪽 글자만 비교
     let mode = read(104, 38, 68, 88, buttons)?;
     let diff = read(945, 116, 120, 22, levels)?;
-    Some(([4, 5, 6, 8][mode], Difficulty::ALL[diff]))
+    Some((BUTTONS[mode], Difficulty::ALL[diff]))
 }
 
 pub(super) fn band(frame: &Rgb, x: i32) -> Option<(u8, Difficulty)> {
@@ -44,7 +48,7 @@ pub(super) fn band(frame: &Rgb, x: i32) -> Option<(u8, Difficulty)> {
     static LEVELS: OnceLock<[Vec<f32>; 4]> = OnceLock::new();
     let bright = |mut im: Rgb| {
         for p in im.data.chunks_exact_mut(3) {
-            let v = p[0].max(p[1]).max(p[2]);
+            let v = value(p);
             p.fill(v);
         }
         im
@@ -64,7 +68,7 @@ pub(super) fn band(frame: &Rgb, x: i32) -> Option<(u8, Difficulty)> {
         let (_, _, left, w) = TEXT[i];
         around(words.view(), Rect::new(left, 0, w, 24), (w as usize / 2, 12), std::slice::from_ref(&levels[i]))[0]
     });
-    Some(([4, 5, 6, 8][mode], Difficulty::ALL[only(diffs, 0.70)?]))
+    Some((BUTTONS[mode], Difficulty::ALL[only(diffs, 0.70)?]))
 }
 
 /// 720p의 한 픽셀인 두 칸씩 사방으로 더 잘라 온 조각에서 자리마다 본 가장 닮은 값

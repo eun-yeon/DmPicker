@@ -348,9 +348,9 @@ impl Popup {
                 let drawn = match band.row {
                     Some(Row::PresetSave) => self.draw_preset_save(y, right),
                     Some(Row::Preset(i)) => self.presets.get(i).map_or(Ok(()), |p| self.draw_preset_row(y, right, p)),
-                    Some(Row::PresetEmpty) => self.preset_empty_text().map_or(Ok(()), |text| self.draw_preset_empty(y, panel, text)),
+                    Some(Row::PresetEmpty) => self.preset_empty_text().map_or(Ok(()), |text| self.draw_empty(rect(panel.left, y, panel.right, y), (text, None))),
                     Some(_) => Ok(()),
-                    None => self.draw_preset_empty(y, panel, NO_PRESETS),
+                    None => self.draw_empty(rect(panel.left, y, panel.right, y), (NO_PRESETS, None)),
                 };
                 if band.moving {
                     unsafe {
@@ -396,21 +396,6 @@ impl Popup {
         let g = self.gfx.as_ref().unwrap();
         self.draw_slot_icon(y, Icon::Bookmark)?;
         self.draw_row_text(y, right, SAVE_LABEL, &self.preset_save_sub(), None, (&g.brush(TEXT)?, &g.brush(SUB)?))?;
-        Ok(())
-    }
-
-    /// 빈 목록 안내: 검색 제외의 빈 목록처럼 띠 가운데
-    fn draw_preset_empty(&self, y: f32, panel: D2D_RECT_F, text: &str) -> Result<()> {
-        let (g, f) = (self.gfx.as_ref().unwrap(), self.fonts.as_ref().unwrap());
-        let h = self.px(lay::EXCLUDE_EMPTY_H);
-        let l = g.layout(text, &f.item, panel.right - panel.left, h)?;
-        let mut m = DWRITE_TEXT_METRICS::default();
-        unsafe {
-            l.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER)?;
-            l.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_NEAR)?;
-            l.GetMetrics(&mut m)?;
-            g.dc.DrawTextLayout(gfx::pt(panel.left, y + ((h - m.height) / 2.0).round()), &l, &g.brush(SUB)?, D2D1_DRAW_TEXT_OPTIONS_NONE);
-        }
         Ok(())
     }
 }

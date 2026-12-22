@@ -86,12 +86,16 @@ fn parse_response(raw: &[u8], mode: Mode, received_at: u64) -> Option<(Member, S
     Some((member, Snapshot { received_at, records: records(values)? }))
 }
 
+pub(crate) const SITE: &str = "https://v-archive.net";
+/// 받아 둔 기록 사본
+pub(crate) const CACHE_FILE: &str = "varchive.json";
+
 pub fn button(mode: Mode) -> u8 {
-    [4, 5, 6, 8][mode.index()]
+    crate::nav_mode(mode).buttons()
 }
 
 fn url(mode: Mode) -> String {
-    format!("https://v-archive.net/api/v2/open-token/archive/button/{}", button(mode))
+    format!("{SITE}/api/v2/open-token/archive/button/{}", button(mode))
 }
 
 pub fn valid_rate(rate: f64) -> bool {

@@ -179,8 +179,10 @@ pub(crate) mod lay {
     pub const LEVEL_W: f32 = 60.0; // 줄 오른쪽 끝의 레벨 칸
     pub const PLAYLIST_LEVEL_W: f32 = 72.0; // 줄마다 모드가 다를 수 있는 목록은 모드까지, 가장 긴 "8B · MX 15"가 약 66
     pub const SETTINGS_H: f32 = 510.0; // 맨 아래 줄(464..494) 아래 16
+    /// 제목과 설명 두 줄에 오른쪽 컨트롤이 있는 묶음끼리의 간격
+    pub const LINE_H: f32 = 54.0;
     /// 설정 시트 휠 한 칸, 내 곡 목록부터 아래 묶음끼리의 간격
-    pub const SETTINGS_WHEEL: f32 = 54.0;
+    pub const SETTINGS_WHEEL: f32 = LINE_H;
     /// 키워드 칩·결과 줄 수 한도 기준 높이
     pub const CONTENT_H: f32 = 402.0;
     /// 탭 아래 끝, 제목·요약은 다른 시트 첫 줄 띠(위 8, 높이 48)에 두고 탭은 그 아래 8부터 높이 32
@@ -201,6 +203,13 @@ pub(crate) mod lay {
     /// 글 버튼, 모서리는 키워드 칩과 같음
     pub const BUTTON_H: f32 = 30.0;
     pub const BUTTON_R: f32 = 8.0;
+    /// 줄 끝 버튼의 가장 좁은 폭
+    pub const BUTTON_W: f32 = 88.0;
+    /// 재킷과 글 사이
+    pub const JACKET_GAP: f32 = 10.0;
+    /// 줄 (`ROW_H`) 안에서 제목과 아랫줄의 위쪽
+    pub const TITLE_Y: f32 = 6.67;
+    pub const SUB_Y: f32 = 26.67;
     /// 키워드 칩, 줄 사이·칩 사이가 같음
     pub const CHIP_H: f32 = 28.0;
     pub const CHIP_GAP: f32 = 6.0;
@@ -2436,7 +2445,7 @@ impl Popup {
     fn toggle_unavailable(&self, toggle: Toggle) -> Option<&'static str> {
         match toggle {
             Toggle::KeepQuery | Toggle::ShowDlc => return None,
-            Toggle::AutoRecord => return (!self.records.matches_account(self.account_no)).then_some("성과 등록에서 V-Archive 연결 후 사용 가능"),
+            Toggle::AutoRecord => return (!self.records.matches_account(self.account_no)).then_some(crate::auto_record::NEEDS_LINK),
             Toggle::Glass => {}
         }
         if !self.glass_ok {
@@ -2915,17 +2924,17 @@ impl Popup {
         // 그 아래는 글자 기준 한 리듬 (글자는 텍스트 박스보다 ~2 아래): 라벨에서 컨트롤까지 8,
         // 컨트롤에서 다음 라벨까지 16, 묶음 사이 24 (구분선 없이 따로 묶음), 맨 아래 버튼 아래는 오른쪽 여백과 같은 16
         SettingsLayout {
-            title: y(lay::PAD + 6.67),
+            title: y(lay::PAD + lay::TITLE_Y),
             labels: [y(52.0), y(118.0)],
             mode: rect(l, y(72.0), r, y(104.0)),
             diff: rect(l, y(138.0), r, y(170.0)),
             list_title: y(192.0),
-            rescan: rect(r - self.px(88.0), y(194.0), r, y(224.0)), // 두 줄 묶음의 가운데
+            rescan: rect(r - self.px(lay::BUTTON_W), y(194.0), r, y(224.0)), // 두 줄 묶음의 가운데
             exclude: rect(r - self.px(184.0), y(194.0), r - self.px(96.0), y(224.0)),
             list_note: y(212.0),
             // 단축키도 따로 묶음 (목록에서 24), 버튼은 글 좌우로 14, 다시 인식 버튼보다 좁진 않게
             hotkey_title: y(246.0),
-            hotkey: rect(r - (self.measure(&self.hotkey_text(), |f| &f.item) + self.px(28.0)).max(self.px(88.0)).round(), y(248.0), r, y(278.0)),
+            hotkey: rect(r - head_button_width(self.measure(&self.hotkey_text(), |f| &f.item), self.scale).max(self.px(lay::BUTTON_W)), y(248.0), r, y(278.0)),
             hotkey_note: y(266.0),
             // 같은 두 줄 묶음, 토글은 버튼 줄(302..332) 가운데
             keep_title: y(300.0),
@@ -3056,11 +3065,11 @@ impl Popup {
         let (token, refresh) = if connected {
             (rect(r - self.px(126.0), y(128.0), r - self.px(38.0), y(158.0)), Some(rect(r - self.px(30.0), y(128.0), r, y(158.0))))
         } else {
-            (rect(r - self.px(88.0), y(128.0), r, y(158.0)), None)
+            (rect(r - self.px(lay::BUTTON_W), y(128.0), r, y(158.0)), None)
         };
         let field = |right: f32| rect(right - self.px(56.0), y(182.0), right, y(212.0));
         FilterLayout {
-            title: y(lay::PAD + 6.67),
+            title: y(lay::PAD + lay::TITLE_Y),
             reset: self.head_button(r, record_filter::RESET_LABEL),
             sort_label: y(52.0),
             sort: rect(l, y(72.0), r, y(104.0)),
@@ -3108,7 +3117,7 @@ impl Popup {
         let line = self.text_height(filter::FILTER_EMPTY_TEXT, |f| &f.item);
         let total = line + self.px(12.0) + self.px(30.0);
         let text_top = self.panel_top() + ((self.px(lay::EXCLUDE_EMPTY_H) - total) / 2.0).round();
-        let w = (self.measure(filter::FILTER_RESET_LABEL, |f| &f.item) + self.px(28.0)).round();
+        let w = head_button_width(self.measure(filter::FILTER_RESET_LABEL, |f| &f.item), self.scale);
         let cx = self.px(lay::MARGIN + lay::W / 2.0);
         let top = text_top + (line + self.px(12.0)).round();
         (text_top, rect((cx - w / 2.0).round(), top, (cx - w / 2.0).round() + w, top + self.px(30.0)))
@@ -3118,7 +3127,7 @@ impl Popup {
     /// 즐겨찾기 무작위 줄의 필터 초기화
     fn row_button(&self, y: f32, label: &str) -> D2D_RECT_F {
         let right = self.px(lay::MARGIN + lay::W) - self.px(lay::PAD) - self.px(8.0);
-        let w = (self.measure(label, |f| &f.item) + self.px(28.0)).round();
+        let w = head_button_width(self.measure(label, |f| &f.item), self.scale);
         let cy = y + self.px(lay::ROW_H) / 2.0;
         rect(right - w, cy - self.px(15.0), right, cy + self.px(15.0))
     }
@@ -4026,8 +4035,11 @@ impl Popup {
     /// (지금 목록의 팩 수, 그중 꺼 둔 팩 수, 숨긴 곡 수), 찾는 글과 상관없이 전체 목록 기준
     /// 데이터에서 사라진 팩·곡은 설정에만 남기고 안내 숫자에선 뺌
     fn exclude_counts(&self) -> (usize, usize, usize) {
-        let packs = self.owned_packs();
-        let off = packs.iter().filter(|p| self.hidden_dlc().contains(&p.code)).count();
+        // 그릴 때마다 세서 팩 이름은 안 만듦
+        let packs: HashSet<&str> = self.owned.as_ref().map_or_else(HashSet::new, |ids| {
+            self.catalog.songs.iter().filter(|s| ids.contains(&s.id)).map(|s| s.dlc_code.as_str()).collect()
+        });
+        let off = packs.iter().filter(|&&code| self.hidden_dlc().contains(code)).count();
         let songs = self.catalog.songs.iter().filter(|s| self.hidden_songs().contains(&s.id)).count();
         (packs.len(), off, songs)
     }
@@ -4504,7 +4516,7 @@ impl Popup {
         let right = self.px(lay::MARGIN + lay::W - lay::INSET);
         let cy = (row.top + row.bottom) / 2.0;
         let (w, half) = if self.exclude_rows[i].kind.song().is_some() {
-            (self.px(88.0), self.px(30.0) / 2.0)
+            (self.px(lay::BUTTON_W), self.px(lay::BUTTON_H) / 2.0)
         } else {
             (self.px(lay::TOGGLE_W), self.px(lay::TOGGLE_H / 2.0))
         };
@@ -4557,7 +4569,7 @@ impl Popup {
         let left = self.px(lay::MARGIN + lay::INSET);
         let title = g.layout(EXCLUDE_TITLE, &f.title, done.left - left, self.px(19.0))?;
         unsafe {
-            g.dc.DrawTextLayout(gfx::pt(left - BEARING, self.panel_top() + self.px(lay::PAD + 6.67)), &title, &g.brush(TEXT)?, D2D1_DRAW_TEXT_OPTIONS_NONE);
+            g.dc.DrawTextLayout(gfx::pt(left - BEARING, self.panel_top() + self.px(lay::PAD + lay::TITLE_Y)), &title, &g.brush(TEXT)?, D2D1_DRAW_TEXT_OPTIONS_NONE);
         }
         draw_button(g, &f.item, done, DONE_LABEL, self.hover == Hit::DoneExclude, self.scale)?;
         draw_segments(g, f, self.exclude_tabs_rect(), &["DLC", "숨긴 곡"], self.seg[SEG_EXCLUDE].ends(), lay::PANEL_R - lay::PAD, self.scale)
@@ -4573,15 +4585,15 @@ impl Popup {
             let mut live = self.live.borrow_mut();
             let line = &mut live.exclude[(self.exclude_tab == ExcludeTab::Songs) as usize];
             line.show(&self.exclude_summary(), false, 0, self.frame_no);
-            let pen = Pen { g, font: &f.sub, size: 12.0 * self.scale, scale: self.scale, tones: &[FAINT], width: self.exclude_done().left - left - self.px(12.0), align: Align::Left };
-            unsafe { line.draw(&pen, gfx::pt(left - BEARING, self.panel_top() + self.px(lay::PAD + 26.67)))? };
+            let pen = Pen { g, font: &f.sub, scale: self.scale, tones: &[FAINT], width: self.exclude_done().left - left - self.px(12.0), align: Align::Left };
+            unsafe { line.draw(&pen, gfx::pt(left - BEARING, self.panel_top() + self.px(lay::PAD + lay::SUB_Y)))? };
         }
         let clip = self.exclude_clip();
         unsafe { dc.PushAxisAlignedClip(&clip, D2D1_ANTIALIAS_MODE_ALIASED) };
         let result = (|| -> Result<()> {
-            if self.exclude_empty_text().is_some() {
+            if let Some((title, sub)) = self.exclude_empty_text() {
                 unsafe { dc.PushLayer(&gfx::layer(self.exclude_empty_alpha(), None), None) };
-                let result = self.draw_exclude_empty(clip);
+                let result = self.draw_empty(clip, (title, sub));
                 unsafe { dc.PopLayer() };
                 result?;
             }
@@ -4589,7 +4601,7 @@ impl Popup {
             if let (Some(i), Some(hl)) = (self.exclude_lit(), self.exclude_hl) {
                 let r = self.exclude_row_rect(i);
                 let top = clip.top + hl.value - self.exclude_scroll_s.value;
-                unsafe { dc.FillRoundedRectangle(&rounded(rect(r.left, top, r.right, top + (r.bottom - r.top)), self.px(12.0)), &g.brush(white(FILL_HOVER))?) };
+                unsafe { dc.FillRoundedRectangle(&rounded(rect(r.left, top, r.right, top + (r.bottom - r.top)), self.px(lay::PANEL_R - lay::PAD)), &g.brush(white(FILL_HOVER))?) };
             }
             for (i, jacket) in shown {
                 let row = &self.exclude_rows[*i];
@@ -4616,8 +4628,7 @@ impl Popup {
     }
 
     /// 빈 목록 띠 가운데에 문구, 아랫줄이 있으면 두 줄 묶음을 가운데에 두고 사이 6
-    fn draw_exclude_empty(&self, clip: D2D_RECT_F) -> Result<()> {
-        let Some((title, sub)) = self.exclude_empty_text() else { return Ok(()) };
+    fn draw_empty(&self, clip: D2D_RECT_F, (title, sub): (&str, Option<&str>)) -> Result<()> {
         let (g, f) = (self.gfx.as_ref().unwrap(), self.fonts.as_ref().unwrap());
         let (w, h) = (clip.right - clip.left, self.px(lay::EXCLUDE_EMPTY_H));
         let gap = self.px(6.0);
@@ -6550,7 +6561,7 @@ impl Popup {
                 let st = g.layout(line, &f.sub, (r0 - left).max(0.0), self.px(18.0))?;
                 let mut live = self.live.borrow_mut();
                 live.status.show(line, false, *bright as u8, self.frame_no);
-                let pen = Pen { g, font: &f.sub, size: 12.0 * s, scale: s, tones: &[FAINT, SUB], width: (r0 - left).max(0.0), align: Align::Right };
+                let pen = Pen { g, font: &f.sub, scale: s, tones: &[FAINT, SUB], width: (r0 - left).max(0.0), align: Align::Right };
                 live.status.draw(&pen, gfx::pt(left, sl.title + baseline(&t) - baseline(&st)))?;
             }
             // 화살표로 바꾸는 컨트롤은 (한 번 쓴 뒤로) 테두리 없이 라벨 밝기로만 표시
@@ -6572,7 +6583,7 @@ impl Popup {
                 draw_button_off(g, &f.item, sl.exclude, EXCLUDE_TITLE, s)?;
             }
             // 설명 줄은 내용이 바뀌면 숫자는 굴리고 글은 바꿈 (`Live`)
-            let note_pen = |width: f32| Pen { g, font: &f.sub, size: 12.0 * s, scale: s, tones: &[FAINT, TEXT], width, align: Align::Left };
+            let note_pen = |width: f32| Pen { g, font: &f.sub, scale: s, tones: &[FAINT, TEXT], width, align: Align::Left };
             {
                 let mut live = self.live.borrow_mut();
                 live.notes[0].show(&self.exclude_note(), false, 0, self.frame_no);
@@ -6685,7 +6696,7 @@ impl Popup {
                 let mut live = self.live.borrow_mut();
                 let line = &mut live.archive;
                 line.show(&status, self.records.loading && self.link_rejected.is_none(), 0, self.frame_no);
-                let pen = Pen { g, font: &f.sub, size: 12.0 * s, scale: s, tones: &[FAINT], width: (note_right - l0).max(0.0), align: Align::Left };
+                let pen = Pen { g, font: &f.sub, scale: s, tones: &[FAINT], width: (note_right - l0).max(0.0), align: Align::Left };
                 line.draw(&pen, gfx::pt(l0t, fl.archive_note))?;
             }
             draw_button(g, &f.item, fl.token, &archive_row.choices[0].text, lit(Control::Token), s)?;
@@ -6732,14 +6743,14 @@ impl Popup {
         };
         let h = r.bottom - r.top;
         unsafe {
-            dc.FillRoundedRectangle(&rounded(r, self.px(8.0)), &g.brush(white(fill))?);
+            dc.FillRoundedRectangle(&rounded(r, self.px(lay::BUTTON_R)), &g.brush(white(fill))?);
             let Some(edit) = editing else {
                 // 휠로 바꾸면 숫자가 구름, 빈 칸 안내 글은 가장 흐리게
                 let mut live = self.live.borrow_mut();
                 let line = &mut live.rate[matches!(bound, record_filter::Bound::Upper) as usize];
                 line.show(if value.is_empty() { hint } else { value }, false, value.is_empty() as u8, self.frame_no);
                 let tones = [white(DISABLED.a + (TEXT.a - DISABLED.a) * on), DISABLED];
-                let pen = Pen { g, font: &f.item, size: 13.0 * self.scale, scale: self.scale, tones: &tones, width: r.right - r.left, align: Align::Center };
+                let pen = Pen { g, font: &f.item, scale: self.scale, tones: &tones, width: r.right - r.left, align: Align::Center };
                 return line.draw(&pen, gfx::pt(r.left, r.top + (h - live_text::line_height(g, &f.item)?) / 2.0));
             };
             self.paint().draw_field(r, edit, self.caret_visible(now) && !self.closing)
@@ -7068,7 +7079,7 @@ impl Popup {
                             if self.sheet == Sheet::History && self.filter_empty_state(self.sheet) {
                                 self.draw_slot_icon(y, Icon::Random)?;
                                 let button = self.row_button(y, filter::FILTER_RESET_LABEL);
-                                let x = self.jacket_slot(y).rect.right + self.px(10.0);
+                                let x = self.jacket_slot(y).rect.right + self.px(lay::JACKET_GAP);
                                 let l = g.layout(filter::FILTER_EMPTY_TEXT, &f.item, (button.left - self.px(8.0) - x).max(0.0), pitch)?;
                                 l.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER)?;
                                 dc.DrawTextLayout(gfx::pt(x, y), &l, &sub_b, D2D1_DRAW_TEXT_OPTIONS_NONE);
@@ -7151,7 +7162,7 @@ impl Popup {
                 let tw = r0 - l0 - if button.is_some() { self.px(lay::CARD_BTN_W + 12.0) } else { 0.0 };
                 let mut live = self.live.borrow_mut();
                 let lines = CardLive { lines: &mut live.card, lit: card == Card::Loading, swap: false, frame: self.frame_no };
-                self.paint().draw_card_text(l0t, ct, tw, title, sub, Some(lines))?;
+                self.paint().draw_card_text(l0t, ct, tw, title, sub, lines)?;
                 if let Some(button) = button {
                     draw_button(g, &f.item_bold, self.card_button(), button, matches!(self.hover, Hit::CardButton), s)?;
                 }
@@ -7187,7 +7198,7 @@ impl Popup {
                     {
                         let mut live = self.live.borrow_mut();
                         live.rolls.show(&self.roll_count_text(), false, 0, self.frame_no);
-                        let pen = Pen { g, font: &f.sub, size: 12.0 * self.scale, scale: self.scale, tones: &[FAINT], width: r0 - l0, align: Align::Right };
+                        let pen = Pen { g, font: &f.sub, scale: self.scale, tones: &[FAINT], width: r0 - l0, align: Align::Right };
                         live.rolls.draw(&pen, gfx::pt(l0, rl.label + (self.px(16.0) - live_text::line_height(g, &f.sub)?) / 2.0))?;
                     }
                     draw_list()?;
@@ -7484,8 +7495,8 @@ impl Paint<'_> {
     /// 오른쪽 칸이 맞추게 제목·아랫줄의 글자 기준선 y를 돌려줌
     #[allow(clippy::too_many_arguments)]
     pub fn draw_row_text(&self, left: f32, y: f32, right: f32, (title, indent): (&str, f32), sub: &str, tail: Option<(&str, usize)>, (title_b, sub_b): (&ID2D1Brush, &ID2D1Brush)) -> Result<(f32, f32)> {
-        let x = jacket_slot(self.s, left, y).rect.right + self.px(10.0);
-        let (title_y, sub_y) = (y + self.px(6.67), y + self.px(26.67));
+        let x = jacket_slot(self.s, left, y).rect.right + self.px(lay::JACKET_GAP);
+        let (title_y, sub_y) = (y + self.px(lay::TITLE_Y), y + self.px(lay::SUB_Y));
         let tl = self.g.layout(title, &self.f.title, right - x - indent, self.px(19.0))?;
         unsafe { self.g.dc.DrawTextLayout(gfx::pt(x + indent, title_y), &tl, title_b, D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT) };
         let sl = self.draw_sub(x, sub_y, right - x, sub, tail, (sub_b, title_b))?;
@@ -7570,17 +7581,15 @@ impl Paint<'_> {
             dc.PushAxisAlignedClip(&field, D2D1_ANTIALIAS_MODE_ALIASED);
             // 글이 가려진 쪽 가장자리는 잘린 끝 대신 흐리게, 캐럿은 빼고
             let (fl, fr) = edge_fades((field.left, field.right), (ox, ox + end), (ox + text_x(&l, &q, c), ox + caret_x), self.px(lay::TEXT_FADE));
-            // 레이어 브러시 참조, 있으면 레이어를 넣은 것
-            // PopLayer 뒤 이 함수가 끝날 때 해제
+            // 있으면 레이어를 넣은 것, PopLayer까지 쥐고 있어야 함
             let edge_brush = if fl > 0.0 || fr > 0.0 {
                 let w = field.right - field.left;
                 let edge = |f: f32| if f > 0.0 { 0.0 } else { 1.0 };
                 let stops = [(0.0, edge(fl)), (fl / w, 1.0), (1.0 - fr / w, 1.0), (1.0, edge(fr))]
                     .map(|(position, a)| D2D1_GRADIENT_STOP { position, color: white(a) });
-                let ob = gfx::gradient(&g.dc, &stops, gfx::pt(field.left, 0.0), gfx::pt(field.right, 0.0))?;
-                let mut lp = D2D1_LAYER_PARAMETERS1 { contentBounds: field, opacityBrush: std::mem::ManuallyDrop::new(Some(ob.into())), ..gfx::layer(1.0, None) };
-                dc.PushLayer(&lp, None);
-                std::mem::ManuallyDrop::into_inner(std::mem::replace(&mut lp.opacityBrush, std::mem::ManuallyDrop::new(None)))
+                let edge: ID2D1Brush = gfx::gradient(&g.dc, &stops, gfx::pt(field.left, 0.0), gfx::pt(field.right, 0.0))?.into();
+                dc.PushLayer(&gfx::fade_layer(field, &edge), None);
+                Some(edge)
             } else {
                 None
             };
@@ -7613,8 +7622,8 @@ impl Paint<'_> {
     }
 
     /// 안내 카드 글: 제목과 설명을 한 덩어리로 카드 높이 가운데, 글자 x가 `x`, 폭 `w`
-    /// `live`가 있으면 그 글줄로 그림, 숫자가 구르고 제목에 빛 띠가 지나갈 수 있음
-    pub fn draw_card_text(&self, x: f32, top: f32, w: f32, title: &str, sub: &str, live: Option<CardLive>) -> Result<()> {
+    /// 숫자가 구르고 제목에 빛 띠가 지나갈 수 있음
+    pub fn draw_card_text(&self, x: f32, top: f32, w: f32, title: &str, sub: &str, live: CardLive) -> Result<()> {
         let (g, f) = (self.g, self.f);
         unsafe {
             let tl = g.layout(title, &f.title, w, self.px(40.0))?;
@@ -7624,11 +7633,7 @@ impl Paint<'_> {
             sl.GetMetrics(&mut sm)?;
             let gap = self.px(4.0);
             let y0 = top + ((self.px(lay::CARD_H) - (tm.height + gap + sm.height)) / 2.0).round();
-            let Some(CardLive { lines, lit, swap, frame }) = live else {
-                g.dc.DrawTextLayout(gfx::pt(x, y0), &tl, &g.brush(TEXT)?, D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT);
-                g.dc.DrawTextLayout(gfx::pt(x, y0 + tm.height + gap), &sl, &g.brush(SUB)?, D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT);
-                return Ok(());
-            };
+            let CardLive { lines, lit, swap, frame } = live;
             let [head, note] = lines;
             for (line, text, lit) in [(head, title, lit), (note, sub, false)] {
                 if swap {
@@ -7637,9 +7642,9 @@ impl Paint<'_> {
                     line.put(text, lit, 0, frame);
                 }
             }
-            let pen = |font, size: f32, tones| Pen { g, font, size: size * self.s, scale: self.s, tones, width: w, align: Align::Left };
-            lines[0].draw(&pen(&f.title, 15.0, &[TEXT]), gfx::pt(x, y0))?;
-            lines[1].draw(&pen(&f.sub, 12.0, &[SUB]), gfx::pt(x, y0 + tm.height + gap))?;
+            let pen = |font, tones| Pen { g, font, scale: self.s, tones, width: w, align: Align::Left };
+            lines[0].draw(&pen(&f.title, &[TEXT]), gfx::pt(x, y0))?;
+            lines[1].draw(&pen(&f.sub, &[SUB]), gfx::pt(x, y0 + tm.height + gap))?;
         }
         Ok(())
     }

@@ -32,7 +32,7 @@ const LABELS: [&str; 2] = ["조회 토큰", "계정 파일"];
 /// 줄마다 (연결 해제, 연결) 버튼
 const BUTTONS: [(Button, Button); 2] = [(Button::DropToken, Button::Paste), (Button::DropFile, Button::File)];
 /// 묶음 제목 위쪽 (시트 위 기준 DIP), 위아래 여백은 양옆과 같은 16, 묶음 사이는 필터 시트와 같은 54
-const ROWS: [f32; 2] = [lay::INSET, lay::INSET + 54.0];
+const ROWS: [f32; 2] = [lay::INSET, lay::INSET + lay::LINE_H];
 pub const HEIGHT: f32 = ROWS[1] + 2.0 + lay::BUTTON_H + lay::INSET;
 
 /// 시트에 보일 글과 연결 여부, 조회 토큰과 계정 파일 차례
@@ -88,11 +88,12 @@ impl Look {
         let right = sheet.right - px(lay::INSET);
         let mut out = Vec::new();
         for (i, top) in ROWS.into_iter().enumerate() {
-            let (top, bottom) = (sheet.top + px(top + 2.0), sheet.top + px(top + 2.0 + lay::BUTTON_H));
+            let top = sheet.top + px(top + 2.0);
+            let bottom = top + px(lay::BUTTON_H);
             let mut right = right;
             for button in self.row(i).into_iter().rev() {
                 let change = self.linked[i] && button == BUTTONS[i].1;
-                let left = right - if change { px(52.0) } else { px(88.0) };
+                let left = right - if change { px(52.0) } else { px(lay::BUTTON_W) };
                 out.push((button, D2D_RECT_F { left, top, right, bottom }));
                 right = left - px(8.0);
             }
@@ -147,7 +148,7 @@ impl Look {
             let width = (right - x).max(0.0);
             let l = g.layout(LABELS[i], &p.f.item_bold, width, p.px(20.0))?;
             note.show(&self.notes[i], self.busy && i == 0, 0, frame);
-            let pen = Pen { g, font: &p.f.sub, size: 12.0 * p.s, scale: p.s, tones: &[FAINT], width, align: Align::Left };
+            let pen = Pen { g, font: &p.f.sub, scale: p.s, tones: &[FAINT], width, align: Align::Left };
             unsafe {
                 g.dc.DrawTextLayout(gfx::pt(x, sheet.top + p.px(top)), &l, &g.brush(TEXT)?, D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT);
                 note.draw(&pen, gfx::pt(x, sheet.top + p.px(top + 20.0)))?;
