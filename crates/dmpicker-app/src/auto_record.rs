@@ -22,7 +22,7 @@ use crate::driver::{frame_method, Prover};
 use crate::http::FailureKind;
 use crate::toast::Art;
 use crate::upload::{self, Chart, Outcome, Problem};
-use crate::{music, side, sys, varchive, App, Badge};
+use crate::{history, music, side, sys, varchive, App, Badge};
 
 pub const READY: u32 = WM_APP + 12;
 pub(crate) const NO_UPLOADS: &str = "등록한 기록 없음";
@@ -33,7 +33,10 @@ struct Entry {
     pattern: Pattern,
     judge: Judge,
     record: Record,
+    /// 읽은 화면
     source: &'static str,
+    /// 읽은 때, 재시도해도 그대로라 친 때로 침
+    at: u64,
 }
 
 
@@ -75,7 +78,7 @@ impl Watch {
         }
         let record = record?;
         self.written = true;
-        Some(Entry { pattern, judge: Judge::Standard, record, source: "result" })
+        Some(Entry { pattern, judge: Judge::Standard, record, source: "result", at: 0 })
     }
 
     /// 완료창에서 벗어남, 선곡 화면에서 읽을 게 남았으면 참
@@ -104,7 +107,7 @@ impl Watch {
         }
         // 다 봤거나 친 곡에서 커서를 옮김
         *self = Self::default();
-        best.filter(|r| played && r.rate != 0).map(|record| Entry { pattern, judge: Judge::Standard, record, source: "list" })
+        best.filter(|r| played && r.rate != 0).map(|record| Entry { pattern, judge: Judge::Standard, record, source: "list", at: 0 })
     }
 }
 
@@ -223,7 +226,7 @@ impl Versus {
         self.round = None;
         self.seen = None;
         let record = Record { score, rate: round.rate, max_combo: round.breaks == 0 };
-        Some(Entry { pattern: round.pattern, judge: round.judge, record, source: "versus" })
+        Some(Entry { pattern: round.pattern, judge: round.judge, record, source: "versus", at: 0 })
     }
 
     fn observe(&mut self, reader: &mut Reader, game: capture::Hwnd, area: Rect, control: &Control) -> Option<Entry> {
@@ -376,7 +379,7 @@ impl Monitor {
         thread::spawn(move || {
             let reader = Reader { refs: shared, prover: Prover::strict(&jackets), jackets };
             let _ = monitor(reader, &flag, |entry| {
-                send(entry);
+                send(Entry { at: varchive::now(), ..entry });
                 Ok(())
             });
         });
@@ -441,9 +444,6 @@ pub struct Done {
     pub failed: Option<String>,
 }
 
-/// 등록 내역에 남기는 수
-const KEPT: usize = 50;
-
 #[derive(Default)]
 pub struct Jobs {
     monitor: Option<Monitor>,
@@ -455,7 +455,7 @@ pub struct Jobs {
     failed: Vec<Entry>,
     sending: Option<Sending>,
     notices: VecDeque<(Instant, String, Badge, upload::Entry)>,
-    /// 이번 실행에서 등록한 기록, 최근 것부터
+    /// 이 앱으로 등록한 기록, 최근 것부터, 못 보낸 줄은 앱을 끄면 사라짐
     done: VecDeque<Done>,
     /// `done`이 바뀔 때마다 하나씩 늘어남
     pub serial: usize,
@@ -467,10 +467,10 @@ impl Jobs {
     }
 
     /// 다시 보낸 기록이나 더 좋은 기록이 답을 받으면 못 보냈던 줄은 지움
-    fn clear_failed(&mut self, entry: &upload::Entry) {
+    fn clear_failed(&mut self, user: Option<u64>, entry: &upload::Entry) {
         let kept = self.done.len();
         self.done.retain(|d| {
-            d.failed.is_none() || d.user != self.account || (d.entry.chart, d.entry.judge) != (entry.chart, entry.judge)
+            d.failed.is_none() || d.user != user || (d.entry.chart, d.entry.judge) != (entry.chart, entry.judge)
                 || (d.entry.rate, d.entry.max_combo) > (entry.rate, entry.max_combo)
         });
         self.serial += usize::from(self.done.len() < kept);
@@ -480,7 +480,7 @@ impl Jobs {
     fn clear_uploaded(&mut self, item: &Entry) {
         let Record { score, max_combo, .. } = item.record;
         if let Some(entry) = chart(item.pattern).and_then(|c| upload::Entry::better(c, item.judge, score, max_combo, None)) {
-            self.clear_failed(&entry);
+            self.clear_failed(self.account, &entry);
         }
     }
 
@@ -501,11 +501,16 @@ impl Jobs {
         self.serial += usize::from(self.done.len() < kept);
     }
 
-    fn log(&mut self, entry: &upload::Entry, failed: Option<String>) {
-        self.clear_failed(entry);
-        self.done.push_front(Done { user: self.account, entry: entry.clone(), failed });
-        self.done.truncate(KEPT);
+    /// 성과 등록 창은 자동 등록을 꺼도 쓸 수 있어서 회원을 따로 받음
+    pub fn log(&mut self, user: Option<u64>, entry: &upload::Entry, failed: Option<String>) {
+        self.clear_failed(user, entry);
+        self.done.push_front(Done { user, entry: entry.clone(), failed });
         self.serial += 1;
+    }
+
+    pub fn load_history(&mut self, store: &Path) {
+        let saved = history::load(store).into_iter().rev();
+        self.done = saved.map(|(user, entry)| Done { user: Some(user), entry, failed: None }).collect();
     }
 
     pub fn load_judges(&mut self, store: &Path) {
@@ -607,12 +612,13 @@ impl Jobs {
             if reply.is_ok() || self.failed.is_empty() {
                 self.notices.push_back((at, text, badge, entry.clone()));
             }
-            self.log(entry, reply.as_ref().err().map(side::reason));
         } else {
             // 등록되고 답만 못 받은 기록은 다시 보내면 갱신이 아니라고 옴
-            self.clear_failed(entry);
+            self.clear_failed(self.account, entry);
         }
+        // 갱신된 기록은 `music::logger`가 따로 알림, 그사이 자동 등록을 끄거나 계정을 바꿔도 안 빠짐
         if let Err(problem) = reply {
+            self.log(self.account, entry, Some(side::reason(problem)));
             self.failed.push(item);
             // 연결이 끊겼으면 나머지도 하나씩 시간 제한까지 기다리게 돼서, 바로 다음 기록 때로 미룸
             if matches!(problem, Problem::Network(FailureKind::Network | FailureKind::Timeout)) {
@@ -673,7 +679,8 @@ fn start_next(a: &mut App) {
     let Some(user) = a.auto.account else { return };
     let Some(path) = &a.popup.account_path else { return };
     let Some((item, mut entry)) = a.auto.next(&a.popup.records) else { return };
-    let (path, token) = (path.clone(), a.popup.records.token.clone());
+    let (path, token, log) = (path.clone(), a.popup.records.token.clone(), music::logger(a));
+    let origin = history::Origin { source: item.source, played: Some(item.at), score: Some(item.record.score) };
     let body = upload::single_body(&entry, a.popup.songs());
     let (send, rx) = channel(a.popup.hwnd.0 as isize);
     a.auto.sending = Some(Sending { rx, item: Some(item) });
@@ -684,6 +691,9 @@ fn start_next(a: &mut App) {
             }
             upload::upload_one(&account, &token, &mut entry, body?)
         });
+        if matches!(result, Ok(Outcome::Success(true))) {
+            log(user, &entry, &origin);
+        }
         send((Instant::now(), entry, result));
     });
 }

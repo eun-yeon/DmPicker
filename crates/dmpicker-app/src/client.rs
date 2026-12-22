@@ -6,7 +6,7 @@ use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 use dmpicker_engine::SongId;
-use dmpicker_search::Mode;
+use dmpicker_search::{Mode, Song};
 use windows::core::{w, Interface, Result, BOOL, PCWSTR};
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows::Win32::Graphics::Direct2D::Common::{D2D1_COLOR_F, D2D1_COMPOSITE_MODE_SOURCE_OVER, D2D_RECT_F};
@@ -688,9 +688,13 @@ impl Window {
             let (fonts, badges) = (Fonts::new(&gfx, s)?.with_small_input(), popup::badge_bitmaps(&gfx, lay::BADGE, s));
             self.res = Some(Res { gfx, fonts, badges, jackets, scale: s });
         }
+        let area = self.list_rect();
         if let Some(res) = &mut self.res {
-            for it in &self.list.items {
-                let song = it.look.song;
+            let songs: Vec<_> = visible(&self.list, area, s).map(|b| self.list.items[b.index].look.song).collect();
+            if res.jackets.len() > ROWS * 8 {
+                res.jackets.retain(|id, _| songs.contains(id));
+            }
+            for song in songs {
                 res.jackets.entry(song).or_insert_with(|| popup::load_jacket(&res.gfx, &self.jacket_dir, song));
             }
         }
@@ -880,7 +884,7 @@ impl Window {
             unsafe { g.dc.DrawTextLayout(gfx::pt(area.left, area.top), &l, &g.brush(SUB)?, D2D1_DRAW_TEXT_OPTIONS_NONE) };
         }
         let row_h = p.px(lay::ROW_H);
-        for b in self.list.shown(area.top + p.px(lay::PAD), row_h, (area.top, area.bottom)) {
+        for b in visible(&self.list, area, p.s) {
             let it = &self.list.items[b.index];
             let row = &it.look;
             let jacket = res.jackets.get(&row.song).and_then(Option::as_ref);
@@ -895,13 +899,17 @@ impl Window {
     }
 }
 
+fn visible(list: &List, area: D2D_RECT_F, s: f32) -> impl Iterator<Item = side::Band> + '_ {
+    list.shown(area.top + (lay::PAD * s).round(), (lay::ROW_H * s).round(), (area.top, area.bottom))
+}
+
 /// 등록 기록 한 줄, 오른쪽 칸은 검색 결과처럼 난이도와 레벨, 레벨을 모르면 난이도만
-fn row(done: &auto_record::Done, title: String, popup: &popup::Popup) -> (side::Row, RowLook) {
+fn row(done: &auto_record::Done, title: String, songs: &HashMap<SongId, &Song>) -> (side::Row, RowLook) {
     let state = done.failed.clone().map_or(RowState::Pending, RowState::Failed);
     let row = side::Row::Score { entry: done.entry.clone(), state };
     let mut look = RowLook::of(&row, title);
     let chart = done.entry.chart;
-    let level = popup.songs().iter().find(|s| s.id == chart.song).and_then(|s| s.level(chart.mode, chart.diff));
+    let level = songs.get(&chart.song).and_then(|s| s.level(chart.mode, chart.diff));
     look.chart = crate::catalog::chart_text(None, chart.diff, level);
     look.mode = Some(chart.mode);
     look.judge = auto_record::glow(done.entry.judge);
@@ -959,13 +967,16 @@ fn refresh(a: &mut App) {
         c.refind = false;
         c.search.run(popup, auto.done(made.1).map(|d| d.entry.chart.song));
         let rows = auto.done(made.1).filter(|d| c.search.keeps(d.entry.chart));
-        let rows = rows.map(|d| row(d, titles.get(&d.entry.chart.song).cloned().unwrap_or_default(), popup)).collect();
+        let songs = popup.songs().iter().map(|s| (s.id, s)).collect();
+        let rows = rows.map(|d| row(d, titles.get(&d.entry.chart.song).cloned().unwrap_or_default(), &songs)).collect();
         let row_h = c.px(lay::ROW_H);
         c.list.merge(rows, same && c.shown && c.page == Page::Recent, row_h);
-        // 내역이 꽉 차면 새 줄만큼 옛 줄이 빠져서 끝은 그대로임
+        // 못 보냈던 줄이 지워지면 끝이 당겨짐
         c.list.scroll.target = c.list.scroll.target.min(c.scroll_end());
         if let Some(res) = &mut c.res {
-            res.jackets.retain(|id, _| !moved && c.list.items.iter().any(|it| it.look.song == *id));
+            if moved {
+                res.jackets.clear();
+            }
         }
     }
 }

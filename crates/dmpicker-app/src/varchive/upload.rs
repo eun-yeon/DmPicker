@@ -304,12 +304,15 @@ fn recheck(entry: &mut Entry, user: u64, raw: &[u8]) -> bool {
     true
 }
 
+/// `updated`는 서버가 갱신했다고 답한 칸마다 바로 부름
+#[allow(clippy::too_many_arguments)]
 pub fn upload(
     plan: &Plan,
     account: &Account,
     songs: &[Song],
     cache: &mut Cache,
     path: &Path,
+    mut updated: impl FnMut(&Entry),
     progress: impl FnMut(usize, usize, Progress),
     cancel: &AtomicBool,
 ) -> Result<Report, Problem> {
@@ -322,7 +325,13 @@ pub fn upload(
     let mut report = send(
         plan,
         cache,
-        |entry| submit(&post, account, request_body(entry, &names)?),
+        |entry| {
+            let reply = submit(&post, account, request_body(entry, &names)?)?;
+            if matches!(reply, Outcome::Success(true)) {
+                updated(entry);
+            }
+            Ok(reply)
+        },
         progress,
         cancel,
     );

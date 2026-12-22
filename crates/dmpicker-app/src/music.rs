@@ -15,7 +15,7 @@ use crate::side::{Card, Command, Phase};
 use crate::toast::{self, Badge};
 use crate::upload::{self, Progress, Report};
 use crate::varchive::Cache;
-use crate::{hand_over, request_records, save_settings, spawn_job, sys, After, App};
+use crate::{hand_over, history, request_records, save_settings, spawn_job, sys, After, App};
 
 pub const READY: u32 = WM_APP + 11;
 
@@ -24,6 +24,8 @@ enum Event {
     Song(SongId, Table),
     Read(Box<music_data::Scan>, Result<(), Stop>),
     Sent(usize, usize, Progress),
+    /// 서버가 갱신한 칸 하나, 등록한 회원
+    Registered(u64, upload::Entry),
     Uploaded(Box<Cache>, Result<Report, String>),
 }
 
@@ -99,6 +101,15 @@ fn run_reader(a: &mut App) {
     });
 }
 
+/// 갱신된 기록을 내역에 남김, 자동 등록과 성과 등록 창이 겹쳐도 목록 차례가 파일과 같게 한 통로로 알림
+pub(crate) fn logger(a: &App) -> impl Fn(u64, &upload::Entry, &history::Origin) + Send + 'static {
+    let (store, send) = (a.store.clone(), sender(a));
+    move |user, entry, origin| {
+        history::append(&store, user, entry, origin);
+        send(Event::Registered(user, entry.clone()));
+    }
+}
+
 fn register(a: &mut App) {
     let Some(file) = a.popup.account_path.clone() else { return };
     let mut cache = Box::new(a.popup.records.clone());
@@ -110,11 +121,14 @@ fn register(a: &mut App) {
     a.side.render(&a.popup);
     let path = a.store.join(crate::varchive::CACHE_FILE);
     let songs = a.popup.songs().to_vec();
-    let send = sender(a);
+    let (send, log) = (sender(a), logger(a));
     spawn_job(a, move |cancel, _| {
         let progress = |done, total, sent| send(Event::Sent(done, total, sent));
         let result = upload::read_account(&file).map_err(str::to_owned).and_then(|account| {
-            upload::upload(&plan, &account, &songs, &mut cache, &path, progress, cancel).map_err(|e| crate::side::reason(&e))
+            let updated = |entry: &upload::Entry| {
+                log(account.user_no, entry, &history::Origin { source: "info", played: None, score: None });
+            };
+            upload::upload(&plan, &account, &songs, &mut cache, &path, updated, progress, cancel).map_err(|e| crate::side::reason(&e))
         });
         send(Event::Uploaded(cache, result));
     });
@@ -210,6 +224,7 @@ pub fn receive(a: &mut App) {
                 a.side.model.sent(done, total, sent);
                 a.side.render(&a.popup);
             }
+            Event::Registered(user, entry) => a.auto.log(Some(user), &entry, None),
             Event::Uploaded(cache, result) => {
                 a.popup.records.apply_upload(*cache);
                 a.auto.settle(&a.popup.records);

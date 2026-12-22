@@ -16,6 +16,7 @@ mod edit;
 mod fail_log;
 mod gfx;
 mod hands;
+mod history;
 mod hotkey;
 mod http;
 mod icons;
@@ -1109,6 +1110,7 @@ fn main() -> Result<()> {
             a.settings_unreadable = !load_settings(&mut a.popup, &settings_path());
             a.popup.records = varchive::Cache::load(&a.store.join(varchive::CACHE_FILE), &a.popup.records.token);
             a.auto.load_judges(&a.store);
+            a.auto.load_history(&a.store);
             music::read_member(&mut a.popup);
             a.toast.set_glass(a.popup.glass);
             a.popup.load_history(store_dir());
