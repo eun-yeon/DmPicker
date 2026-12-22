@@ -872,6 +872,9 @@ impl Window {
         }
         // 계정 칸, 다른 칸과 떨어져 있어 호버에 판을 깖
         let r = self.account_rect();
+        // 제목 줄 아래와 같은 선, 칸 위아래가 똑같이 비어 제목 줄과 높이가 같음
+        let y = r.top - p.px(lay::PAD);
+        unsafe { g.dc.FillRectangle(&rect(0.0, y - p.px(1.0), self.menu_w(), y), &g.brush(faded(white(FILL_HOVER)))?) };
         let lit = alpha_step(self.inks[PAGES.len()].value());
         unsafe { g.dc.FillRoundedRectangle(&rounded(r, p.px(lay::BUTTON_R)), &g.brush(faded(white(FILL_HOVER * lit)))?) };
         let (x, right, cy) = (r.left + p.px(ACCOUNT_INSET), r.right - p.px(ACCOUNT_INSET), (r.top + r.bottom) / 2.0);
