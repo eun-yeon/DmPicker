@@ -9,6 +9,7 @@ mod auto_record;
 mod beam;
 mod blob;
 mod catalog;
+mod client;
 mod driver;
 use driver::music_data;
 mod edit;
@@ -21,6 +22,7 @@ mod icons;
 mod keywords;
 mod link;
 mod live_text;
+mod menu;
 mod music;
 mod pace;
 mod playlist;
@@ -77,6 +79,8 @@ struct App {
     side: side::Window,
     music: music::Jobs,
     auto: auto_record::Jobs,
+    client: client::Window,
+    menu: menu::Window,
     choosing_file: bool,
     toast: Toast,
     tray: tray::Tray,
@@ -114,6 +118,7 @@ thread_local! {
     static APP: Cell<Option<&'static RefCell<App>>> = const { Cell::new(None) };
     static POPUP: Cell<HWND> = const { Cell::new(HWND(std::ptr::null_mut())) };
     static SIDE: Cell<HWND> = const { Cell::new(HWND(std::ptr::null_mut())) };
+    static CLIENT: Cell<HWND> = const { Cell::new(HWND(std::ptr::null_mut())) };
 }
 
 /// 아직 초기화 전이거나 이미 빌린 상태면 건너뜀
@@ -317,6 +322,7 @@ fn apply_settings(p: &mut Popup, v: &serde_json::Value) {
     if let Some(b) = v["glass"].as_bool() {
         p.glass = b;
     }
+    p.menu_folded = v["menu_folded"].as_bool().unwrap_or(false);
     if let Some(codes) = v["hidden_dlc"].as_array() {
         p.set_hidden_dlc(codes.iter().filter_map(|code| code.as_str().map(str::to_owned)).collect());
     }
@@ -331,7 +337,7 @@ fn settings_json(p: &Popup) -> serde_json::Value {
     let mut hidden_songs: Vec<_> = p.hidden_songs().iter().collect();
     hidden_songs.sort();
     serde_json::json!({ "mode": p.mode_choice.label(), "diff": p.diff_choice.label(), "hotkey": p.hotkey.label(), "keep_query": p.keep_query, "show_dlc": p.show_dlc, "glass": p.glass, "hidden_dlc": hidden_dlc, "hidden_songs": hidden_songs, "varchive_token": p.records.token,
-        "auto_record": p.auto_record, "account_path": p.account_path, "music_count": p.music_count, "music_uploaded_at": p.music_uploaded_at, "music_tabs": p.music_tabs, "filter": p.record_filter.json(), "presets": p.presets_json() })
+        "auto_record": p.auto_record, "account_path": p.account_path, "music_count": p.music_count, "music_uploaded_at": p.music_uploaded_at, "music_tabs": p.music_tabs, "menu_folded": p.menu_folded, "filter": p.record_filter.json(), "presets": p.presets_json() })
 }
 
 /// 저장하지 못하면 알림 (다시 켜면 예전 값으로 돌아감)
@@ -476,7 +482,7 @@ fn on_action(a: &mut App, act: Action) -> Option<After> {
             let _ = a.popup.render();
         }
         Action::Link(button) => {
-            after = press_link(a, button);
+            after = press_link(a, button, a.side.hwnd);
             let _ = a.popup.render();
         }
         Action::Choice => {
@@ -685,6 +691,12 @@ fn quit(a: &mut App) {
     unsafe { PostQuitMessage(0) };
 }
 
+/// 검색창 설정 시트에 있는 토글을 다른 곳에서 누름 (트레이 메뉴와 클라이언트 창)
+pub(crate) fn flip(a: &mut App, toggle: popup::Toggle) {
+    a.popup.set_toggle(toggle, !a.popup.toggle_value(toggle));
+    settings_chosen(a);
+}
+
 /// 토글이나 고르는 값이 바뀜, 바로 적용하고 저장
 fn settings_chosen(a: &mut App) {
     auto_record::settings_changed(a);
@@ -692,8 +704,13 @@ fn settings_chosen(a: &mut App) {
     save_settings(a);
 }
 
-/// V-Archive 연결 버튼, 필터 시트와 성과 등록 창 어디서 눌러도 같음, 누른 창은 부른 쪽이 다시 그림
-pub(crate) fn press_link(a: &mut App, button: link::Button) -> Option<After> {
+/// V-Archive 연결 버튼, 어느 창에서 눌러도 같음, 누른 창은 부른 쪽이 다시 그림
+/// `owner`는 파일 고르는 창을 띄울 창
+pub(crate) fn press_link(a: &mut App, button: link::Button, owner: HWND) -> Option<After> {
+    // 읽거나 등록하는 중에 계정이 바뀌면 남은 기록이 누구 것인지 어긋남
+    if a.side.model.busy() || a.choosing_file {
+        return None;
+    }
     a.popup.link_rejected = None;
     match button {
         link::Button::Paste => match sys::clipboard_text(a.popup.hwnd).as_deref().and_then(link::token) {
@@ -705,7 +722,7 @@ pub(crate) fn press_link(a: &mut App, button: link::Button) -> Option<After> {
         link::Button::File => {
             // 고르는 동안 창이 포커스를 잃어도 안 닫힘
             a.choosing_file = true;
-            return Some(After::Account(a.side.hwnd));
+            return Some(After::Account(owner));
         }
     }
     None
@@ -758,6 +775,12 @@ fn set_account_path(popup: &mut Popup, model: &mut side::Model, path: Option<Pat
 
 fn account_chosen(a: &mut App, path: Option<PathBuf>) {
     a.choosing_file = false;
+    // 클라이언트 창에서 고르는 사이 성과 등록 창에서 읽거나 등록하기 시작함
+    if a.side.model.busy() {
+        return;
+    }
+    // 계정이 바뀌면 모델이 비워져서 미리 봄
+    let shown = a.side.model.visible();
     let first = a.side.model.phase == side::Phase::Card(side::Card::Account);
     if let Some(path) = path {
         // 다른 파일을 골랐으면 쓰던 연결을 그대로 둠
@@ -767,21 +790,28 @@ fn account_chosen(a: &mut App, path: Option<PathBuf>) {
             a.popup.link_rejected = Some((link::Button::File, std::time::Instant::now()));
         }
     }
-    a.side.account_chosen(&a.popup, first);
+    // 클라이언트 창에서 골랐으면 닫혀 있는 성과 등록 창을 열지 않음
+    if shown {
+        a.side.account_chosen(&a.popup, first);
+    }
+    client::sync(a);
 }
 
 /// 모달 대화상자에서도 창 메시지가 들어와 앱 빌림을 먼저 놓아야 함
 enum After {
     Account(HWND),
-    Menu { tray: HWND, x: i32, y: i32, hotkey: Hotkey },
     Open(String),
 }
 
 extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
-    if msg == WM_IME_SETCONTEXT && (hwnd == POPUP.with(Cell::get) || hwnd == SIDE.with(Cell::get)) {
+    if msg == WM_IME_SETCONTEXT && (hwnd == POPUP.with(Cell::get) || hwnd == SIDE.with(Cell::get) || hwnd == CLIENT.with(Cell::get)) {
         // 조합 중인 글자는 직접 그림, 후보 창 (한자)은 남겨 둠
         let lp = LPARAM(lp.0 & !(ISC_SHOWUICOMPOSITIONWINDOW as isize));
         return unsafe { DefWindowProcW(hwnd, msg, wp, lp) };
+    }
+    if msg == WM_NCCALCSIZE && wp.0 != 0 && hwnd == CLIENT.with(Cell::get) {
+        // 윈도우가 그리는 제목 줄과 테두리를 없앰, 앱이 창을 띄우는 도중에도 와서 앱 상태 없이 답함
+        return LRESULT(0);
     }
     if msg == WM_DESTROY {
         unsafe { PostQuitMessage(0) };
@@ -795,14 +825,6 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
     }
     drop(guard);
     match after {
-        Some(After::Menu { tray, x, y, hotkey }) => {
-            let pick = tray::Tray::menu(tray, x, y, hotkey);
-            with_app(|a| match pick {
-                Some(tray::Menu::ResetHotkey) => reset_hotkey(a),
-                Some(tray::Menu::Quit) => quit(a),
-                None => {}
-            });
-        }
         Some(After::Account(owner)) => {
             let path = account_file::choose(owner);
             with_app(|a| account_chosen(a, path));
@@ -830,7 +852,8 @@ fn reentered(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
             }
         }
         // 버리면 안 되는 메시지, 빌림이 풀린 뒤 다시 받음 (WM_APP_OPEN을 잃으면 peeking이 안 풀림)
-        msg if matches!(msg, WM_HOTKEY | WM_ENDSESSION | WM_APP..=0xBFFF) || msg == tray::taskbar_created() => {
+        // WM_CLOSE를 기본 처리로 넘기면 창이 없어지면서 앱이 꺼짐
+        msg if matches!(msg, WM_CLOSE | WM_HOTKEY | WM_ENDSESSION | WM_APP..=0xBFFF) || msg == tray::taskbar_created() => {
             unsafe { let _ = PostMessageW(Some(hwnd), msg, wp, lp); }
             LRESULT(0)
         }
@@ -847,18 +870,26 @@ fn on_message(a: &mut App, hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> (Opt
         music::receive(a);
         return (Some(LRESULT(0)), None);
     }
+    // 파일을 고르는 중에도 메뉴는 다른 창을 누르면 닫힘
+    if hwnd == a.menu.hwnd && msg != WM_ENDSESSION {
+        return (menu::message(a, msg, wp, lp), None);
+    }
     if a.choosing_file && matches!(msg, WM_HOTKEY | WM_ACTIVATE | WM_APP_INACTIVE) {
         return (Some(LRESULT(0)), None);
     }
     if hwnd == a.side.hwnd && msg != WM_ENDSESSION {
         return music::message(a, msg, wp, lp);
     }
+    if hwnd == a.client.hwnd && msg != WM_ENDSESSION {
+        return client::message(a, msg, wp, lp);
+    }
     if hwnd == a.tray.hwnd {
-        if let Some((x, y)) = a.tray.clicked(msg, wp, lp) {
-            // 메뉴가 떠 있는 동안은 메시지 루프가 멈춰 닫기 애니메이션이 안 돎
-            a.popup.hide_now();
-            a.updates.closed();
-            return (Some(LRESULT(0)), Some(After::Menu { tray: a.tray.hwnd, x, y, hotkey: a.popup.hotkey }));
+        if let Some(click) = a.tray.clicked(msg, wp, lp) {
+            match click {
+                tray::Click::Menu(x, y) => menu::open(a, x, y),
+                tray::Click::Open => client::open(a),
+            }
+            return (Some(LRESULT(0)), None);
         }
     }
     if msg == WM_SETCURSOR && hwnd == a.popup.hwnd && (lp.0 & 0xFFFF) as u32 == HTCLIENT && a.popup.wants_ibeam() {
@@ -903,6 +934,7 @@ fn on_message(a: &mut App, hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> (Opt
         update_tick(a);
         a.toast.tick();
         auto_record::receive(a);
+        client::sync(a);
         if a.popup.expire_rejected(std::time::Instant::now()) {
             if a.side.model.visible() {
                 a.side.render(&a.popup);
@@ -1040,6 +1072,12 @@ fn main() -> Result<()> {
             },
             music: music::Jobs::default(),
             auto: auto_record::Jobs::default(),
+            client: {
+                let client = client::Window::new(Some(wndproc))?;
+                CLIENT.with(|c| c.set(client.hwnd));
+                client
+            },
+            menu: menu::Window::new(Some(wndproc))?,
             choosing_file: false,
             toast,
             tray,
@@ -1088,7 +1126,7 @@ fn main() -> Result<()> {
         let timer = CreateWaitableTimerExW(None, windows::core::PCWSTR::null(), CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_ALL_ACCESS.0).ok();
         let mut frame_start = std::time::Instant::now();
         loop {
-            let animating = with_app(|a| a.popup.animating() || a.toast.animating() || a.side.animating()).unwrap_or(false);
+            let animating = with_app(|a| a.popup.animating() || a.toast.animating() || a.side.animating() || a.client.animating()).unwrap_or(false);
             if animating {
                 while PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
                     if msg.message == WM_QUIT {
@@ -1118,6 +1156,9 @@ fn main() -> Result<()> {
                     }
                     if a.side.animating() {
                         a.side.frame(&a.popup, a.music.edit_cache(&a.popup.records), a.toast.since());
+                    }
+                    if a.client.animating() {
+                        a.client.step();
                     }
                     frame_wait(popup, frame_start.elapsed())
                 }).unwrap_or_default();

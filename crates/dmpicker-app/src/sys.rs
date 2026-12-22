@@ -16,6 +16,7 @@ use windows::Win32::System::SystemInformation::OSVERSIONINFOW;
 use windows::Win32::System::Time::{FileTimeToSystemTime, SystemTimeToTzSpecificLocalTime};
 use windows::Win32::UI::Accessibility::{HIGHCONTRASTW, HCF_HIGHCONTRASTON};
 use windows::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
+use windows::Win32::UI::Input::KeyboardAndMouse::{TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT};
 use windows::Win32::UI::WindowsAndMessaging::*;
 
 /// 유리 효과를 켤 수 있는 윈도우 11 (빌드 22000 이상), 처음 한 번만 확인함
@@ -105,6 +106,12 @@ pub fn create_popup(class: PCWSTR, style: WNDCLASS_STYLES, title: &str, ex_style
 
 /// 클립보드의 유니코드 글 형식
 const CF_UNICODETEXT: u32 = 13;
+
+/// 마우스가 창을 벗어날 때 한 번 WM_MOUSELEAVE를 받음, 받고 나면 다시 불러야 함
+pub fn track_leave(hwnd: HWND) {
+    let mut track = TRACKMOUSEEVENT { cbSize: size_of::<TRACKMOUSEEVENT>() as u32, dwFlags: TME_LEAVE, hwndTrack: hwnd, dwHoverTime: 0 };
+    let _ = unsafe { TrackMouseEvent(&mut track) };
+}
 
 /// 클립보드의 글, 없거나 못 열면 None
 pub fn clipboard_text(owner: HWND) -> Option<String> {
@@ -276,7 +283,7 @@ pub fn refresh_hz(hwnd: HWND) -> u32 {
     }
 }
 
-fn monitor_scale(m: HMONITOR) -> f32 {
+pub fn monitor_scale(m: HMONITOR) -> f32 {
     unsafe {
         let (mut x, mut y) = (96u32, 96u32);
         if GetDpiForMonitor(m, MDT_EFFECTIVE_DPI, &mut x, &mut y).is_ok() { x as f32 / 96.0 } else { 1.0 }

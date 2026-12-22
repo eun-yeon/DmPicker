@@ -432,6 +432,16 @@ fn ready(item: &Entry, cache: &varchive::Cache) -> bool {
     item.judge != Judge::Standard || chart(item.pattern).is_some_and(|c| cache.known(c.mode))
 }
 
+/// 등록한 기록 하나, 못 보냈으면 그 이유
+pub struct Done {
+    user: Option<u64>,
+    pub entry: upload::Entry,
+    pub failed: Option<String>,
+}
+
+/// 등록 내역에 남기는 수
+const KEPT: usize = 50;
+
 #[derive(Default)]
 pub struct Jobs {
     monitor: Option<Monitor>,
@@ -443,9 +453,34 @@ pub struct Jobs {
     failed: Vec<Entry>,
     sending: Option<Sending>,
     notices: VecDeque<(Instant, String, Badge, upload::Entry)>,
+    /// 이번 실행에서 등록한 기록, 최근 것부터
+    done: VecDeque<Done>,
+    /// `done`이 바뀔 때마다 하나씩 늘어남
+    pub serial: usize,
 }
 
 impl Jobs {
+    pub fn done(&self, user: Option<u64>) -> impl Iterator<Item = &Done> {
+        self.done.iter().filter(move |d| d.user == user)
+    }
+
+    /// 다시 보낸 기록이나 더 좋은 기록이 답을 받으면 못 보냈던 줄은 지움
+    fn clear_failed(&mut self, entry: &upload::Entry) {
+        let kept = self.done.len();
+        self.done.retain(|d| {
+            d.failed.is_none() || d.user != self.account || (d.entry.chart, d.entry.judge) != (entry.chart, entry.judge)
+                || (d.entry.rate, d.entry.max_combo) > (entry.rate, entry.max_combo)
+        });
+        self.serial += usize::from(self.done.len() < kept);
+    }
+
+    fn log(&mut self, entry: &upload::Entry, failed: Option<String>) {
+        self.clear_failed(entry);
+        self.done.push_front(Done { user: self.account, entry: entry.clone(), failed });
+        self.done.truncate(KEPT);
+        self.serial += 1;
+    }
+
     pub fn load_judges(&mut self, store: &Path) {
         self.judged = std::fs::read(store.join(JUDGE_FILE)).ok()
             .and_then(|bytes| serde_json::from_slice(&bytes).ok())
@@ -515,6 +550,11 @@ impl Jobs {
                 if let Some(entry) = self.candidate(&item, cache) {
                     return Some((item, entry));
                 }
+                // 그사이 새로 받은 사본에 이미 올라가 있음
+                let Record { score, max_combo, .. } = item.record;
+                if let Some(entry) = chart(item.pattern).and_then(|c| upload::Entry::better(c, item.judge, score, max_combo, None)) {
+                    self.clear_failed(&entry);
+                }
                 continue;
             }
             // 새로 보낼 기록이 있어야 실패한 기록도 한 번씩 다시 보냄
@@ -543,6 +583,10 @@ impl Jobs {
             if reply.is_ok() || self.failed.is_empty() {
                 self.notices.push_back((at, text, badge, entry.clone()));
             }
+            self.log(entry, reply.as_ref().err().map(side::reason));
+        } else {
+            // 등록되고 답만 못 받은 기록은 다시 보내면 갱신이 아니라고 옴
+            self.clear_failed(entry);
         }
         if let Err(problem) = reply {
             self.failed.push(item);
@@ -557,6 +601,21 @@ impl Jobs {
 /// 자동 등록 토글 값, V-Archive를 연결하지 않아 못 켜면 None
 pub fn switch(a: &App) -> Option<bool> {
     a.popup.records.matches_account(a.popup.account_no).then_some(a.popup.auto_record)
+}
+
+/// 트레이 메뉴 줄: 연결이 없거나 못 보낸 기록이 있으면 그 안내, 아니면 마지막으로 등록한 때
+pub fn summary(a: &App) -> String {
+    // 더 좋은 기록이 이미 올라간 건 다시 안 보냄
+    let failed = a.auto.failed.iter().filter(|item| a.auto.candidate(item, &a.popup.records).is_some()).count();
+    match switch(a) {
+        None => "V-Archive 연결 후 사용 가능".into(),
+        Some(true) if failed > 0 => format!("못 보낸 기록 {failed}개 · 다음에 다시 등록"),
+        _ => last_upload(a.popup.music_uploaded_at, varchive::now()),
+    }
+}
+
+fn last_upload(at: u64, now: u64) -> String {
+    if at == 0 { "등록한 기록 없음".into() } else { format!("{}에 등록됨", varchive::ago(at, now)) }
 }
 
 pub fn sync(a: &mut App) {

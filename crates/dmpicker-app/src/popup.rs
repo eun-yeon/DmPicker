@@ -224,6 +224,8 @@ pub(crate) mod lay {
 pub(crate) struct Fonts {
     pub input: IDWriteTextFormat,
     placeholder: IDWriteTextFormat,
+    /// 창 제목, 곡 제목과 크기가 같고 덜 굵음
+    pub page: IDWriteTextFormat,
     pub title: IDWriteTextFormat,
     pub sub: IDWriteTextFormat,
     pub item: IDWriteTextFormat,
@@ -237,6 +239,7 @@ impl Fonts {
         Ok(Self {
             input: g.ui_format(18.0 * s, DWRITE_FONT_WEIGHT_NORMAL)?,
             placeholder: g.ui_format(17.0 * s, DWRITE_FONT_WEIGHT_NORMAL)?,
+            page: g.ui_format(15.0 * s, DWRITE_FONT_WEIGHT_MEDIUM)?,
             title: g.ui_format(15.0 * s, DWRITE_FONT_WEIGHT_SEMI_BOLD)?,
             sub: g.ui_format(12.0 * s, DWRITE_FONT_WEIGHT_NORMAL)?,
             item: g.ui_format(13.0 * s, DWRITE_FONT_WEIGHT_MEDIUM)?,
@@ -244,6 +247,11 @@ impl Fonts {
             item_regular: g.ui_format(13.0 * s, DWRITE_FONT_WEIGHT_NORMAL)?,
             small: g.ui_format(11.0 * s, DWRITE_FONT_WEIGHT_SEMI_BOLD)?,
         })
+    }
+
+    /// 입력 글이 목록 글과 같은 크기 (`Paint::draw_input`), 작은 입력 칸만 있는 창
+    pub fn with_small_input(self) -> Self {
+        Self { input: self.item_regular.clone(), placeholder: self.item_regular.clone(), ..self }
     }
 }
 
@@ -1227,6 +1235,17 @@ pub(crate) unsafe fn record(dc: &ID2D1DeviceContext, draw: impl FnOnce() -> Resu
     Ok(list)
 }
 
+/// 목록 `rows`를 `area` 위아래 끝에서 `top`, `bottom` px에 걸쳐 흐리게 잘라 그림
+pub(crate) unsafe fn draw_scrolled(dc: &ID2D1DeviceContext, rows: &ID2D1Image, area: D2D_RECT_F, (top, bottom): (f32, f32)) -> Result<()> {
+    let h = area.bottom - area.top;
+    let stops = [(0.0, 0.0), (top / h, 1.0), (1.0 - bottom / h, 1.0), (1.0, 0.0)].map(|(position, a)| D2D1_GRADIENT_STOP { position, color: white(a) });
+    let edge: ID2D1Brush = gfx::gradient(dc, &stops, gfx::pt(0.0, area.top), gfx::pt(0.0, area.bottom))?.into();
+    dc.PushLayer(&gfx::fade_layer(area, &edge), None);
+    dc.DrawImage(rows, None, None, D2D1_INTERPOLATION_MODE_LINEAR, D2D1_COMPOSITE_MODE_SOURCE_OVER);
+    dc.PopLayer();
+    Ok(())
+}
+
 /// `draw`를 기록해 표준편차 `blur` px로 흐린 그림, 0이면 기록한 그대로
 /// 창에 그리는 중엔 타깃을 못 바꿔서 그 전에 부름
 /// 흐림이 줄고 느는 동안 축소 단계가 바뀌며 튀지 않게 품질 우선
@@ -1748,6 +1767,8 @@ pub struct Popup {
     /// 성과를 마지막으로 등록한 때 (유닉스 초), 한 번도 없으면 0
     pub music_uploaded_at: u64,
     pub music_tabs: usize,
+    /// 클라이언트 창 왼쪽 메뉴를 접어 둠
+    pub menu_folded: bool,
     filter_sheet: record_filter::FilterInput,
     filter_dirty: bool,
     /// 붙여넣은 글이 조회 토큰이 아니거나 고른 파일이 계정 파일이 아니었음, 시트를 닫거나 다른 버튼을 누르거나 잠시 지나면 원래 설명으로
@@ -2081,6 +2102,7 @@ impl Popup {
             music_count: 0,
             music_uploaded_at: 0,
             music_tabs: 0,
+            menu_folded: false,
             filter_sheet: record_filter::FilterInput::default(),
             filter_dirty: false,
             link_rejected: None,
@@ -2477,7 +2499,7 @@ impl Popup {
             let _ = SetWindowPos(self.hwnd, Some(HWND_TOPMOST), x, y, w, h, SWP_NOACTIVATE);
         }
         if self.gfx.is_none() {
-            match Gfx::new(self.hwnd, w as u32, h as u32, gfx::MAX_FPS, 0) {
+            match Gfx::new(self.hwnd, w as u32, h as u32, gfx::MAX_FPS, Some((0, self.glass_ok))) {
                 Ok(g) => self.gfx = Some(g),
                 Err(e) => {
                     eprintln!("gfx init failed: {e:?}");
@@ -6208,15 +6230,7 @@ impl Popup {
         }
         self.beads.drag((x, y), self.scale);
         if !self.tracking {
-            let mut tme = TRACKMOUSEEVENT {
-                cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32,
-                dwFlags: TME_LEAVE,
-                hwndTrack: self.hwnd,
-                dwHoverTime: 0,
-            };
-            unsafe {
-                let _ = TrackMouseEvent(&mut tme);
-            }
+            sys::track_leave(self.hwnd);
             self.tracking = true;
         }
         self.hover = self.hit(x, y);
@@ -6482,7 +6496,7 @@ impl Popup {
 
     /// 결과·히스토리·뽑은 기록·키워드·검색 제외의 곡 줄과 무작위 줄이 같이 씀 (`Paint::draw_row_text`)
     fn draw_row_text(&self, y: f32, right: f32, title: &str, sub: &str, tail: Option<(&str, usize)>, brushes: (&ID2D1SolidColorBrush, &ID2D1SolidColorBrush)) -> Result<(f32, f32)> {
-        self.paint().draw_row_text(self.px(lay::MARGIN) + self.px(lay::PAD), y, right, title, sub, tail, (brushes.0, brushes.1))
+        self.paint().draw_row_text(self.px(lay::MARGIN) + self.px(lay::PAD), y, right, (title, 0.0), sub, tail, (brushes.0, brushes.1))
     }
 
     /// 위쪽이 `y`인 무작위로 고르기 줄: 재킷 자리에 셔플 아이콘, 제목과 아랫줄 `note`는 `right` 왼쪽 8까지
@@ -6506,13 +6520,7 @@ impl Popup {
     /// 시트의 라벨·빈 칸 문구·안내 문구는 줄 높이 안 가운데, 잉크가 16 정렬선에 맞음
     /// `l0`·`r0`은 패널 안쪽 16 정렬선
     fn text_line(&self, text: &str, font: &IDWriteTextFormat, top: f32, h: f32, b: &ID2D1SolidColorBrush, (l0, r0): (f32, f32)) -> Result<()> {
-        let g = self.gfx.as_ref().unwrap();
-        let l = g.layout(text, font, r0 - l0, h)?;
-        unsafe {
-            l.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER)?;
-            g.dc.DrawTextLayout(gfx::pt(l0 - BEARING, top), &l, b, D2D1_DRAW_TEXT_OPTIONS_NONE);
-        }
-        Ok(())
+        self.paint().text_line(text, font, (top, h), b, (l0, r0))
     }
 
     /// 설정 시트 (다 편 시트 자리), `l0`·`r0`은 패널 안쪽 16 정렬선
@@ -7459,15 +7467,25 @@ impl Paint<'_> {
         Ok(l)
     }
 
+    /// `top`부터 높이 `h` 가운데에 한 줄, 잉크가 `left`에 맞고 `right`를 넘으면 말줄임
+    pub fn text_line(&self, text: &str, font: &IDWriteTextFormat, (top, h): (f32, f32), b: &ID2D1SolidColorBrush, (left, right): (f32, f32)) -> Result<()> {
+        let l = self.g.layout(text, font, (right - left).max(0.0), h)?;
+        unsafe {
+            l.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER)?;
+            self.g.dc.DrawTextLayout(gfx::pt(left - BEARING, top), &l, b, D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT);
+        }
+        Ok(())
+    }
+
     /// 줄 강조 왼쪽이 `left`, 위쪽이 `y`인 줄의 제목과 아랫줄, 재킷 자리 오른쪽 10부터 `right`까지 (넘치면 말줄임)
-    /// 꼬리 끝 몇 바이트 (레이트)는 제목 색 (`draw_sub`)
+    /// 꼬리 끝 몇 바이트 (레이트)는 제목 색 (`draw_sub`), 제목은 `indent`만큼 들여 씀
     /// 오른쪽 칸이 맞추게 제목·아랫줄의 글자 기준선 y를 돌려줌
     #[allow(clippy::too_many_arguments)]
-    pub fn draw_row_text(&self, left: f32, y: f32, right: f32, title: &str, sub: &str, tail: Option<(&str, usize)>, (title_b, sub_b): (&ID2D1Brush, &ID2D1Brush)) -> Result<(f32, f32)> {
+    pub fn draw_row_text(&self, left: f32, y: f32, right: f32, (title, indent): (&str, f32), sub: &str, tail: Option<(&str, usize)>, (title_b, sub_b): (&ID2D1Brush, &ID2D1Brush)) -> Result<(f32, f32)> {
         let x = jacket_slot(self.s, left, y).rect.right + self.px(10.0);
         let (title_y, sub_y) = (y + self.px(6.67), y + self.px(26.67));
-        let tl = self.g.layout(title, &self.f.title, right - x, self.px(19.0))?;
-        unsafe { self.g.dc.DrawTextLayout(gfx::pt(x, title_y), &tl, title_b, D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT) };
+        let tl = self.g.layout(title, &self.f.title, right - x - indent, self.px(19.0))?;
+        unsafe { self.g.dc.DrawTextLayout(gfx::pt(x + indent, title_y), &tl, title_b, D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT) };
         let sl = self.draw_sub(x, sub_y, right - x, sub, tail, (sub_b, title_b))?;
         Ok((title_y + baseline(&tl), sub_y + baseline(&sl)))
     }
@@ -7524,6 +7542,8 @@ impl Paint<'_> {
         let bar_h = bar.bottom - bar.top;
         let cy = (bar.top + bar.bottom) / 2.0;
         unsafe {
+            // 선택과 캐럿 높이는 글자 크기를 따라감, 검색 바 글자 18에서 11과 10
+            let half = |v: f32| (v * f.input.GetFontSize() / 18.0).round();
             let tw = w.max(10.0);
             let q = with_preedit(edit, preedit);
             if q.is_empty() {
@@ -7565,7 +7585,7 @@ impl Paint<'_> {
             let selection = edit.selection().filter(|_| preedit.is_empty());
             if let Some((a, b)) = selection {
                 let (x0, x1) = (ox + text_x(&l, &q, a), ox + text_x(&l, &q, b));
-                dc.FillRoundedRectangle(&rrect(x0, cy - self.px(11.0), x1, cy + self.px(11.0), self.px(3.0)), &g.brush(white(FILL_STRONG))?);
+                dc.FillRoundedRectangle(&rrect(x0, cy - half(11.0), x1, cy + half(11.0), self.px(3.0)), &g.brush(white(FILL_STRONG))?);
             }
             dc.DrawTextLayout(gfx::pt(ox, bar.top), &l, &g.brush(TEXT)?, D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT);
             if edge_brush.is_some() {
@@ -7573,7 +7593,7 @@ impl Paint<'_> {
             }
             if caret && preedit.is_empty() && selection.is_none() {
                 let cx = ox + caret_x + self.px(1.0);
-                dc.FillRectangle(&rect(cx, cy - self.px(10.0), cx + (1.5 * self.s).round(), cy + self.px(10.0)), &g.brush(CARET)?);
+                dc.FillRectangle(&rect(cx, cy - half(10.0), cx + (1.5 * self.s).round(), cy + half(10.0)), &g.brush(CARET)?);
             }
             dc.PopAxisAlignedClip();
             Ok(text_scroll)
@@ -7855,7 +7875,7 @@ fn fill_button(g: &Gfx, shape: &D2D1_ROUNDED_RECT, lit: bool) -> Result<()> {
 /// 토글: 꺼지면 옅은 트랙에 흐린 노브, 켜지면 밝은 트랙에 판 색 노브 (호버·포커스면 꺼진 트랙만 조금 밝게)
 /// `(at, tint, press)`는 (자리 0 끔 .. 1 켬, 넘칠 수 있음, 켬 색 비율, 노브 세로 배율)
 /// 눌린 노브는 높이 절반을 반지름으로 둬서 타원이 아니라 캡슐
-fn draw_toggle(g: &Gfx, r: D2D_RECT_F, (at, tint, press): (f32, f32, f32), lit: bool, s: f32) -> Result<()> {
+pub(crate) fn draw_toggle(g: &Gfx, r: D2D_RECT_F, (at, tint, press): (f32, f32, f32), lit: bool, s: f32) -> Result<()> {
     unsafe {
         let h = r.bottom - r.top;
         let d = (lay::KNOB * s).round();
@@ -7873,7 +7893,7 @@ fn draw_toggle(g: &Gfx, r: D2D_RECT_F, (at, tint, press): (f32, f32, f32), lit: 
 }
 
 /// 쓸 수 없는 토글: 누를 수 없는 버튼과 같은 색, 노브는 꺼진 자리
-fn draw_toggle_off(g: &Gfx, r: D2D_RECT_F, s: f32) -> Result<()> {
+pub(crate) fn draw_toggle_off(g: &Gfx, r: D2D_RECT_F, s: f32) -> Result<()> {
     unsafe {
         let h = r.bottom - r.top;
         let d = (lay::KNOB * s).round();

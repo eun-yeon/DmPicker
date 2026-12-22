@@ -14,14 +14,14 @@ use windows::Win32::Graphics::Direct2D::*;
 use windows::Win32::Graphics::DirectWrite::*;
 use windows::Win32::UI::Input::Ime::CPS_CANCEL;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    GetKeyState, ReleaseCapture, SetCapture, SetFocus, TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT, VIRTUAL_KEY, VK_BACK, VK_CONTROL, VK_DELETE,
+    GetKeyState, ReleaseCapture, SetCapture, SetFocus, VIRTUAL_KEY, VK_BACK, VK_CONTROL, VK_DELETE,
     VK_END, VK_ESCAPE, VK_HOME, VK_LEFT, VK_MENU, VK_RETURN, VK_RIGHT, VK_SHIFT, VK_TAB,
 };
 use windows::Win32::UI::WindowsAndMessaging::*;
 use windows_numerics::Matrix3x2;
 
 use crate::anim::{open_scale, Ease, Spring, Tween, OPEN, OPEN_FADE, OPEN_KICK};
-use crate::beam::{self, Beam};
+use crate::beam::{self, Beam, Glow};
 use crate::edit::Editor;
 use crate::gfx::{
     self, alpha_step, rect, rounded, white, with_alpha, Gfx, Plate, BEARING, DISABLED, FAINT, FILL_SELECTED, FILL_STRONG, FILL_TRACK, MARGIN, SUB,
@@ -223,8 +223,92 @@ impl Search {
         popup::with_preedit(&self.edit, &self.preedit)
     }
 
-    fn keeps(&self, chart: Chart) -> bool {
+    pub fn keeps(&self, chart: Chart) -> bool {
         self.found.as_ref().is_none_or(|f| f.chart(chart.song, chart.mode, chart.diff))
+    }
+
+    /// 친 글이 목록에 건 글과 다름
+    pub fn changed(&self) -> bool {
+        self.text() != self.searched
+    }
+
+    /// 목록에 걸 글을 지금 친 글로 정함, 달라졌으면 참
+    pub fn commit(&mut self) -> bool {
+        let text = self.text();
+        let old = std::mem::replace(&mut self.searched, text);
+        old != self.searched
+    }
+
+    /// 입력이 멈춘 뒤에 찾음 (`TIMER_SEARCH`), 찾아 둔 글과 같아지면 기다리지 않음
+    /// 검색어가 비어도 기다림, 조합 중 Enter·Esc로 확정하면 IME가 글자를 뺐다가 다시 넘겨줘서
+    pub fn queue(&self, hwnd: HWND) {
+        unsafe {
+            if self.changed() {
+                SetTimer(Some(hwnd), popup::TIMER_SEARCH, popup::SEARCH_DELAY_MS, None);
+            } else {
+                let _ = KillTimer(Some(hwnd), popup::TIMER_SEARCH);
+            }
+        }
+    }
+
+    /// 정해 둔 글로 `songs` 안에서 찾음
+    pub fn run(&mut self, popup: &Popup, songs: impl Iterator<Item = SongId>) {
+        self.found = (!self.searched.trim().is_empty()).then(|| popup.find_ids(&self.searched, &songs.collect()));
+    }
+
+    /// 편집 키 (검색창 입력 칸과 같은 규칙), 처리했으면 글이 바뀌었는지와 이 키로 지우거나 붙여넣었는지
+    // 조합 중인 글자까지 편집 범위에 들어가도록 먼저 확정
+    pub fn key(&mut self, hwnd: HWND, key: VIRTUAL_KEY) -> Option<(bool, bool)> {
+        let down = |k: VIRTUAL_KEY| unsafe { GetKeyState(k.0 as i32) } < 0;
+        let (ctrl, shift) = (down(VK_CONTROL), down(VK_SHIFT));
+        let letter = Some(key.0 as u8).filter(|c| ctrl && !shift && !down(VK_MENU) && b"ACXV".contains(c));
+        // 조합 중 Backspace는 IME가 자모를 지움
+        let erasing = key == VK_DELETE || key == VK_BACK && self.preedit.is_empty();
+        if letter.is_none() && !erasing && !matches!(key, VK_LEFT | VK_RIGHT | VK_HOME | VK_END) {
+            return None;
+        }
+        let typed = self.finish(hwnd);
+        let edited = match letter {
+            Some(c) => popup::clipboard_key(hwnd, &mut self.edit, c) == Some(true),
+            None if erasing => popup::erase(&mut self.edit, key, ctrl),
+            None => {
+                popup::move_caret(&mut self.edit, key, ctrl, shift);
+                false
+            }
+        };
+        Some((typed || edited, edited))
+    }
+
+    /// WM_CHAR, 글자가 들어갔으면 참
+    pub fn char(&mut self, code: u32) -> bool {
+        let Some(ch) = popup::typed_char(&mut self.high, code) else { return false };
+        self.edit.insert(ch.encode_utf8(&mut [0; 4]));
+        true
+    }
+
+    /// 한글 조합 메시지, 글이 바뀌었는지, 할 일이 없으면 None
+    pub fn ime(&mut self, hwnd: HWND, msg: u32, lp: LPARAM) -> Option<bool> {
+        match msg {
+            // 선택이 있으면 먼저 지우고 그 자리에서 조합, 찾기는 이어 오는 조합 메시지가 함
+            WM_IME_STARTCOMPOSITION => {
+                self.edit.delete_selection();
+                Some(false)
+            }
+            WM_IME_COMPOSITION => {
+                popup::take_composition(hwnd, lp.0 as u32, &mut self.edit, &mut self.preedit);
+                Some(true)
+            }
+            WM_IME_ENDCOMPOSITION if !self.preedit.is_empty() => {
+                self.preedit.clear();
+                Some(true)
+            }
+            _ => None,
+        }
+    }
+
+    /// 조합 중인 글자를 확정, 넣었으면 참
+    pub fn finish(&mut self, hwnd: HWND) -> bool {
+        popup::finish_composition(hwnd, &mut self.edit, &mut self.preedit)
     }
 }
 
@@ -928,13 +1012,17 @@ type Names = HashMap<SongId, (String, String)>;
 
 /// 줄 하나에 그릴 것, 모델에서 빠진 줄도 접히는 동안 마지막 모습 그대로
 #[derive(Clone, PartialEq, Eq)]
-struct RowLook {
-    song: SongId,
+pub(crate) struct RowLook {
+    pub song: SongId,
     title: String,
-    sub: String,
+    pub sub: String,
     /// `sub` 끝에서 제목 색으로 그릴 바이트, 새 레이트
     lit: usize,
-    chart: String,
+    /// 제목 앞에 작게 쓸 버튼 모드, 여러 모드가 섞이는 최근 등록에만
+    pub mode: Option<Mode>,
+    /// 레이트 뒤에 이름을 쓰고 빛 띠가 지나가는 하드·맥스 기록
+    pub judge: Option<Glow>,
+    pub chart: String,
     gain: String,
     badge: Option<Badge>,
     dim: bool,
@@ -942,16 +1030,23 @@ struct RowLook {
 
 impl RowLook {
     fn new(row: &Row, names: &Names) -> Self {
+        Self::of(row, names.get(&row.chart().song).map_or_else(String::new, |n| n.0.clone()))
+    }
+
+    pub fn of(row: &Row, title: String) -> Self {
         let chart = row.chart();
+        let sub = row.rate_text();
         let lit = match row {
-            Row::Score { entry, .. } => entry.record().rate_text().len(),
+            Row::Score { .. } => sub.rsplit("→ ").next().map_or(0, str::len),
             Row::Review(_) => 0,
         };
         Self {
             song: chart.song,
-            title: names.get(&chart.song).map_or_else(String::new, |n| n.0.clone()),
-            sub: row.rate_text(),
+            title,
+            sub,
             lit,
+            mode: None,
+            judge: None,
             chart: format!("{} · {}", chart.mode.label(), chart.diff.label()),
             gain: row.gain(),
             badge: row.badge(),
@@ -960,9 +1055,9 @@ impl RowLook {
     }
 }
 
-struct Item {
+pub(crate) struct Item {
     row: Row,
-    look: RowLook,
+    pub look: RowLook,
     /// 가운데 끼는 줄만 틈을 벌림
     grow: Spring,
     fade: Tween,
@@ -976,7 +1071,10 @@ struct Item {
 
 impl Item {
     fn new(row: &Row, names: &Names, enter: bool) -> Self {
-        let look = RowLook::new(row, names);
+        Self::of(row.clone(), RowLook::new(row, names), enter)
+    }
+
+    fn of(row: Row, look: RowLook, enter: bool) -> Self {
         let mut grow = Spring::new(1.0, popup::PANEL_SPRING.0, popup::PANEL_SPRING.1);
         let mut fade = Tween::new(1.0);
         if enter {
@@ -986,7 +1084,7 @@ impl Item {
             fade.go(1.0, motion::FADE_IN.0, motion::FADE_IN.1);
         }
         let dim = Tween::new(look.dim as u8 as f32);
-        Self { row: row.clone(), look, grow, fade, dim, fold: None, next: None }
+        Self { row, look, grow, fade, dim, fold: None, next: None }
     }
 
     fn reveal(&mut self) {
@@ -1004,21 +1102,21 @@ impl Item {
     }
 
     /// 들어오며 또렷해지고 빠지며 흐려짐, 뺀 줄은 고를 수 없는 줄 글자만큼
-    fn alpha(&self) -> f32 {
+    pub fn alpha(&self) -> f32 {
         let dim = 1.0 - (1.0 - DISABLED.a) * self.dim.value();
         self.fade.value() * self.fold.map_or(1.0, |f| f.alpha) * dim
     }
 }
 
-struct Band {
-    index: usize,
-    y: f32,
-    top: f32,
-    bottom: f32,
+pub(crate) struct Band {
+    pub index: usize,
+    pub y: f32,
+    pub top: f32,
+    pub bottom: f32,
 }
 
-struct List {
-    items: Vec<Item>,
+pub(crate) struct List {
+    pub items: Vec<Item>,
     /// 줄이 모두 제 높이에 멈추면 스크롤 중에도 지나간 줄을 매 프레임 훑지 않음
     moving_rows: bool,
     reading: bool,
@@ -1027,12 +1125,12 @@ struct List {
     /// 마우스가 올라간 줄은 스크롤 중에도 같은 칸을 따라감
     hovered: Option<Chart>,
     /// 목표만 줄 높이의 배수
-    scroll: Spring,
+    pub scroll: Spring,
     wheel: i32,
 }
 
 impl List {
-    fn new() -> Self {
+    pub fn new() -> Self {
         let scroll = Spring::new(0.0, popup::SCROLL_SPRING.0, popup::SCROLL_SPRING.1);
         Self {
             items: Vec::new(),
@@ -1171,6 +1269,45 @@ impl List {
         self.scroll.target = self.scroll.target.min(end);
     }
 
+    /// 남는 줄끼리는 차례가 안 바뀌는 목록 (최근 등록), 같은 채보가 여러 줄이라 줄 내용으로 짝지음
+    /// `enter`면 새 줄과 빠지는 줄이 확인할 때처럼 움직임
+    pub fn merge(&mut self, rows: Vec<(Row, RowLook)>, enter: bool, row_h: f32) {
+        let old = std::mem::take(&mut self.items);
+        let mut rows = rows.into_iter();
+        // 내려 둔 자리 위에서 끼고 빠진 만큼 같은 스프링으로 밀어 줘서 보던 줄이 그대로 있음
+        let (top, mut bottom) = (self.scroll.target, 0.0);
+        if top > 0.0 {
+            self.scroll.tune(popup::PANEL_SPRING);
+        }
+        for mut it in old {
+            // 앞에서 이미 짝지은 줄은 안 봄, 다시 보낸 기록이 맨 위로 가면 옛 자리는 접힘
+            let at = rows.as_slice().iter().position(|(row, _)| it.fold.is_none() && *row == it.row);
+            if it.fold.is_none() {
+                bottom += row_h;
+            }
+            let Some(at) = at else {
+                if it.fold.is_none() && bottom <= top {
+                    self.scroll.target -= row_h;
+                }
+                it.fold = it.fold.or(enter.then(RowFold::new));
+                self.items.extend(it.fold.is_some().then_some(it));
+                continue;
+            };
+            for (row, look) in rows.by_ref().take(at) {
+                self.items.push(Item::of(row, look, enter));
+                if top > 0.0 {
+                    self.scroll.target += row_h;
+                }
+            }
+            if let Some((_, look)) = rows.next() {
+                it.look = look;
+            }
+            self.items.push(it);
+        }
+        self.items.extend(rows.map(|(row, look)| Item::of(row, look, enter)));
+        self.moving_rows = self.items.iter().any(Item::moving);
+    }
+
     fn follow_reading(&mut self, row_h: f32, page: usize, snap_end: bool) {
         // 읽는 중에는 접히는 줄이 없어서 전체 줄 수가 곧 높이
         let end = self.items.len().saturating_sub(page) as f32 * row_h;
@@ -1202,7 +1339,7 @@ impl List {
         self.moving_rows = self.items.iter().any(Item::moving);
     }
 
-    fn step(&mut self, dt: f32) {
+    pub fn step(&mut self, dt: f32) {
         if self.moving_rows {
             self.step_rows(dt);
         }
@@ -1218,12 +1355,12 @@ impl List {
         }
     }
 
-    fn moving(&self) -> bool {
+    pub fn moving(&self) -> bool {
         self.moving_rows || self.hl.is_some_and(|s| !s.settled()) || !self.scroll.settled()
     }
 
     /// 남는 줄 수
-    fn rows(&self) -> usize {
+    pub fn rows(&self) -> usize {
         if self.moving_rows { self.items.iter().filter(|it| it.fold.is_none()).count() } else { self.items.len() }
     }
 
@@ -1233,7 +1370,7 @@ impl List {
     }
 
     /// 멈춘 줄은 높이가 다 같아서 `first`째 줄로 바로 건너뜀, 접히거나 늘어나는 줄이 있으면 처음부터 더함
-    fn bands_from(&self, top: f32, row_h: f32, first: usize) -> impl Iterator<Item = Band> + '_ {
+    pub fn bands_from(&self, top: f32, row_h: f32, first: usize) -> impl Iterator<Item = Band> + '_ {
         let skip = if self.moving_rows { 0 } else { first };
         let mut y = top + skip as f32 * row_h;
         self.items.iter().enumerate().skip(skip).map(move |(index, it)| {
@@ -1262,17 +1399,18 @@ impl List {
         self.scroll.target = target;
     }
 
-    /// 휠 한 칸에 한 줄, 정밀 휠은 모아서
     fn wheel(&mut self, model: &Model, delta: i32, row_h: f32, page: usize) -> bool {
-        if model.busy() {
-            return false;
-        }
+        !model.busy() && self.wheel_by(delta, row_h, self.scroll_max(row_h, page))
+    }
+
+    /// 휠 한 칸에 한 줄, 정밀 휠은 모아서, `end`까지
+    pub fn wheel_by(&mut self, delta: i32, row_h: f32, end: f32) -> bool {
         let rows = popup::wheel_steps(&mut self.wheel, delta);
         if rows == 0 {
             return false;
         }
         let from = self.scroll.target;
-        let target = (from - rows as f32 * row_h).clamp(0.0, self.scroll_max(row_h, page));
+        let target = (from - rows as f32 * row_h).clamp(0.0, end);
         self.scroll_to(target, popup::SCROLL_SPRING);
         true
     }
@@ -1480,7 +1618,7 @@ impl Res {
         let fps = gfx::TOAST_MAX_FPS;
         // 빛 띠를 비출 제목은 가운데 창에만 있지만 창 종류가 바뀌어도 이어 쓰려고 늘 둠 (`Res::resize`)
         let height = ((MARGIN + lay::BAR_H + lay::GAP + lay::EXCLUDE_TOP) * scale).ceil() as u32;
-        let gfx = Gfx::new(hwnd, size.0 as u32, size.1 as u32, fps, height)?;
+        let gfx = Gfx::new(hwnd, size.0 as u32, size.1 as u32, fps, Some((height, sys::glass_supported())))?;
         let shine = gfx.scene().and_then(|sc| {
             let width = ((lay::W + 2.0 * MARGIN) * scale).ceil();
             Shine::new(sc, (width, height as f32)).inspect_err(|e| eprintln!("side shine: {e:?}")).ok()
@@ -1509,6 +1647,10 @@ impl Res {
 
     fn jacket(&self, song: SongId) -> Option<&ID2D1Bitmap1> {
         self.jackets.get(&song).and_then(Option::as_ref)
+    }
+
+    fn pictures(&self, look: &RowLook) -> Pictures<'_> {
+        (self.jacket(look.song), self.row_badges.as_ref())
     }
 }
 
@@ -2902,30 +3044,14 @@ impl Window {
 
     /// 탭을 바꿔 판이 줄어드는 동안 옛 목록도 지금 판의 가장자리에서 흐려짐
     fn draw_list(&self, p: &Paint, rows: &ID2D1Image) -> WinResult<()> {
-        let g = p.g;
-        let dc = &g.dc;
-        let area = self.list_rect();
-        unsafe {
-            let gap = p.px(lay::PAD) / (area.bottom - area.top);
-            // 첫 줄이 한 줄 높이만큼 올라가는 동안 흐림이 같이 넓어져서 갑자기 생기지 않음
-            let passed = if self.kind == Kind::Preview { (self.list.scroll.value / p.px(lay::ROW_H)).clamp(0.0, 1.0) } else { 0.0 };
-            let wide = p.px(PREVIEW_FADE) / (area.bottom - area.top) - gap;
-            let top = gap + wide * passed;
-            // 아래는 줄이 들어오는 동안만 넓어지고 멈추면 새 줄이 또렷함
-            let entering = if self.kind == Kind::Preview { self.entering.value.clamp(0.0, 1.0) } else { 0.0 };
-            let stops = [(0.0, 0.0), (top, 1.0), (1.0 - gap - wide * entering, 1.0), (1.0, 0.0)].map(|(position, a)| D2D1_GRADIENT_STOP { position, color: white(a) });
-            let edge = gfx::gradient(dc, &stops, gfx::pt(0.0, area.top), gfx::pt(0.0, area.bottom))?;
-            let mut lp = D2D1_LAYER_PARAMETERS1 {
-                contentBounds: area,
-                opacityBrush: std::mem::ManuallyDrop::new(Some(edge.into())),
-                ..gfx::layer(1.0, None)
-            };
-            dc.PushLayer(&lp, None);
-            dc.DrawImage(rows, None, None, D2D1_INTERPOLATION_MODE_LINEAR, D2D1_COMPOSITE_MODE_SOURCE_OVER);
-            dc.PopLayer();
-            drop(std::mem::ManuallyDrop::into_inner(std::mem::replace(&mut lp.opacityBrush, std::mem::ManuallyDrop::new(None))));
-        }
-        Ok(())
+        // 첫 줄이 한 줄 높이만큼 올라가는 동안 흐림이 같이 넓어져서 갑자기 생기지 않음
+        // 아래는 줄이 들어오는 동안만 넓어지고 멈추면 새 줄이 또렷함
+        let (passed, entering) = match self.kind {
+            Kind::Preview => ((self.list.scroll.value / p.px(lay::ROW_H)).clamp(0.0, 1.0), self.entering.value.clamp(0.0, 1.0)),
+            _ => (0.0, 0.0),
+        };
+        let (gap, wide) = (p.px(lay::PAD), p.px(PREVIEW_FADE) - p.px(lay::PAD));
+        unsafe { popup::draw_scrolled(&p.g.dc, rows, self.list_rect(), (gap + wide * passed, gap + wide * entering)) }
     }
 
     fn visible_rows(&self) -> impl Iterator<Item = Band> + '_ {
@@ -2957,7 +3083,7 @@ impl Window {
             }
             let p = res.paint();
             let Some(bmp) = res.gfx.cache_bitmap((width, height), || {
-                draw_row(&p, res, 0.0, 0.0, width - p.px(8.0), &it.look, 1.0)
+                draw_row(&p, res.pictures(&it.look), 0.0, 0.0, width - p.px(8.0), &it.look, (1.0, 0.0))
             })? else { break };
             res.rows.insert(b.index, (it.look.clone(), bmp));
         }
@@ -3007,7 +3133,7 @@ impl Window {
                 }
                 Ok(())
             } else {
-                draw_row(p, res, left, y, right - p.px(8.0), &it.look, a)
+                draw_row(p, res.pictures(&it.look), left, y, right - p.px(8.0), &it.look, (a, 0.0))
             };
             if clip.is_some() {
                 unsafe { dc.PopAxisAlignedClip() };
@@ -3027,7 +3153,7 @@ impl Window {
             popup::draw_jacket(g, bmp, &popup::jacket_slot(s, left, y), 1.0)?;
         }
         let (text_b, sub_b) = (g.brush(TEXT)?, g.brush(SUB)?);
-        p.draw_row_text(left, y, r.right - p.px(lay::INSET), title, composer, None, (&text_b, &sub_b))?;
+        p.draw_row_text(left, y, r.right - p.px(lay::INSET), (title, 0.0), composer, None, (&text_b, &sub_b))?;
         unsafe {
             let corner = g.layout("모드", &f.sub, p.px(LABEL_W), p.px(HEAD_ROW_H))?;
             corner.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER)?;
@@ -3133,10 +3259,7 @@ impl Window {
         match msg {
             WM_MOUSEMOVE => {
                 if !self.tracking {
-                    let mut tme = TRACKMOUSEEVENT { cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32, dwFlags: TME_LEAVE, hwndTrack: self.hwnd, dwHoverTime: 0 };
-                    unsafe {
-                        let _ = TrackMouseEvent(&mut tme);
-                    }
+                    sys::track_leave(self.hwnd);
                     self.tracking = true;
                 }
                 self.mouse = Some(point);
@@ -3233,8 +3356,7 @@ impl Window {
 
     /// 입력 칸을 누름: 조합 중인 글자는 확정하고 Shift를 누른 채면 선택을 넓힘, 떼기 전까지 끌면 선택
     fn start_drag(&mut self, at: (f32, f32)) {
-        let s = &mut self.model.search;
-        if popup::finish_composition(self.hwnd, &mut s.edit, &mut s.preedit) {
+        if self.model.search.finish(self.hwnd) {
             self.queue_search();
         }
         let shift = unsafe { GetKeyState(VK_SHIFT.0 as i32) } < 0;
@@ -3421,28 +3543,9 @@ impl Window {
         }
     }
 
-    /// 바 입력 칸 편집 키 (검색창 입력 칸과 같은 규칙), 처리했으면 참
-    // 조합 중인 글자까지 편집 범위에 들어가도록 먼저 확정
+    /// 바 입력 칸 편집 키, 처리했으면 참
     fn edit_key(&mut self, popup: &Popup, key: VIRTUAL_KEY) -> bool {
-        let down = |k: VIRTUAL_KEY| unsafe { GetKeyState(k.0 as i32) } < 0;
-        let (ctrl, shift) = (down(VK_CONTROL), down(VK_SHIFT));
-        let letter = Some(key.0 as u8).filter(|c| ctrl && !shift && !down(VK_MENU) && b"ACXV".contains(c));
-        // 조합 중 Backspace는 IME가 자모를 지움
-        let erasing = key == VK_DELETE || key == VK_BACK && self.model.search.preedit.is_empty();
-        if letter.is_none() && !erasing && !matches!(key, VK_LEFT | VK_RIGHT | VK_HOME | VK_END) {
-            return false;
-        }
-        let s = &mut self.model.search;
-        let mut typed = popup::finish_composition(self.hwnd, &mut s.edit, &mut s.preedit);
-        let cut = match letter {
-            Some(c) => popup::clipboard_key(self.hwnd, &mut s.edit, c) == Some(true),
-            None if erasing => popup::erase(&mut s.edit, key, ctrl),
-            None => {
-                popup::move_caret(&mut s.edit, key, ctrl, shift);
-                false
-            }
-        };
-        typed |= cut;
+        let Some((typed, edited)) = self.model.search.key(self.hwnd, key) else { return false };
         if typed {
             self.requery(popup);
         } else {
@@ -3450,7 +3553,7 @@ impl Window {
             self.render(popup);
         }
         // 키로 다 지웠으면 기다리지 않고 바로 다 보임
-        if cut && self.model.search.text().is_empty() {
+        if edited && self.model.search.text().is_empty() {
             self.search_now(popup);
         }
         true
@@ -3473,9 +3576,7 @@ impl Window {
         if self.settings && code == 0x20 {
             return true;
         }
-        let s = &mut self.model.search;
-        if let Some(ch) = popup::typed_char(&mut s.high, code) {
-            s.edit.insert(ch.encode_utf8(&mut [0; 4]));
+        if self.model.search.char(code) {
             self.requery(popup);
         }
         true
@@ -3483,23 +3584,10 @@ impl Window {
 
     /// 바 입력 칸의 한글 조합, 바에 칠 수 있을 때만 부름
     pub fn ime(&mut self, popup: &Popup, msg: u32, lp: LPARAM) {
-        let s = &mut self.model.search;
-        match msg {
-            WM_IME_STARTCOMPOSITION => {
-                // 선택이 있으면 먼저 지우고 그 자리에서 조합, 찾기는 이어 오는 조합 메시지가 함
-                s.edit.delete_selection();
-                self.caret_t0 = Instant::now();
-            }
-            WM_IME_COMPOSITION => {
-                popup::take_composition(self.hwnd, lp.0 as u32, &mut s.edit, &mut s.preedit);
-                self.requery(popup);
-            }
-            WM_IME_ENDCOMPOSITION if !s.preedit.is_empty() => {
-                s.preedit.clear();
-                self.requery(popup);
-                return;
-            }
-            _ => return,
+        match self.model.search.ime(self.hwnd, msg, lp) {
+            Some(true) => self.requery(popup),
+            Some(false) => self.caret_t0 = Instant::now(),
+            None => return,
         }
         if let Some(res) = &self.res {
             let (bar, s) = (self.bar_rest(), &self.model.search);
@@ -3510,8 +3598,7 @@ impl Window {
 
     /// 조합 중인 글자를 확정, Enter·Esc처럼 조합을 끝내는 키가 왔을 때
     pub fn complete_composition(&mut self, popup: &Popup) {
-        let s = &mut self.model.search;
-        if self.typing && popup::finish_composition(self.hwnd, &mut s.edit, &mut s.preedit) {
+        if self.typing && self.model.search.finish(self.hwnd) {
             self.requery(popup);
         }
     }
@@ -3529,18 +3616,9 @@ impl Window {
         self.render(popup);
     }
 
-    /// 입력이 멈춘 뒤에 찾음 (`TIMER_SEARCH`), 찾아 둔 글과 같아지면 기다리지 않음
-    /// 검색어가 비어도 기다림, 조합 중 Enter·Esc로 확정하면 IME가 글자를 뺐다가 다시 넘겨줘서
     fn queue_search(&mut self) {
         self.caret_t0 = Instant::now();
-        let same = self.model.search.text() == self.model.search.searched;
-        unsafe {
-            if same {
-                let _ = KillTimer(Some(self.hwnd), popup::TIMER_SEARCH);
-            } else {
-                SetTimer(Some(self.hwnd), popup::TIMER_SEARCH, popup::SEARCH_DELAY_MS, None);
-            }
-        }
+        self.model.search.queue(self.hwnd);
     }
 
     /// 목록을 친 글에 맞춤, 입력이 멈출 때 (`TIMER_SEARCH`)
@@ -3580,7 +3658,7 @@ fn view_slot(bar: D2D_RECT_F, w: f32, s: f32) -> D2D_RECT_F {
     D2D_RECT_F { left: bar.right - px(8.0) - px(w), top: bar.top + px(8.0), right: bar.right - px(8.0), bottom: bar.bottom - px(8.0) }
 }
 
-fn inside(r: &D2D_RECT_F, (x, y): (f32, f32)) -> bool {
+pub(crate) fn inside(r: &D2D_RECT_F, (x, y): (f32, f32)) -> bool {
     x >= r.left && x < r.right && y >= r.top && y < r.bottom
 }
 
@@ -3624,14 +3702,17 @@ fn cell_rect(r: D2D_RECT_F, s: f32, mode: usize, diff: usize) -> D2D_RECT_F {
 }
 
 /// 줄 하나: 재킷·배지, 제목과 이전·새 레이트, 오른쪽 칸에 패턴과 오른 만큼
-/// `left`는 줄 강조 왼쪽, `right`는 오른쪽 칸 오른쪽 끝
-fn draw_row(p: &Paint, res: &Res, left: f32, y: f32, right: f32, look: &RowLook, a: f32) -> WinResult<()> {
+/// `left`는 줄 강조 왼쪽, `right`는 오른쪽 칸 오른쪽 끝, 불투명도와 판정 이름을 지나가는 빛 띠 자리
+/// 줄에 쓸 재킷과 기록 배지
+type Pictures<'a> = (Option<&'a ID2D1Bitmap1>, Option<&'a Badges>);
+
+pub(crate) fn draw_row(p: &Paint, (jacket, badges): Pictures, left: f32, y: f32, right: f32, look: &RowLook, (a, band): (f32, f32)) -> WinResult<()> {
     let g = p.g;
     let slot = popup::jacket_slot(p.s, left, y);
-    if let Some(bmp) = res.jacket(look.song) {
+    if let Some(bmp) = jacket {
         popup::draw_jacket(g, bmp, &slot, a)?;
     }
-    if let (Some(b), Some(badge)) = (res.row_badges.as_ref(), look.badge) {
+    if let (Some(b), Some(badge)) = (badges, look.badge) {
         popup::draw_row_badge(g, b, badge, &slot, p.s, a);
     }
     let ink = |c: D2D1_COLOR_F| g.brush(white(alpha_step(c.a * a)));
@@ -3641,6 +3722,25 @@ fn draw_row(p: &Paint, res: &Res, left: f32, y: f32, right: f32, look: &RowLook,
     let text_r = right - end_w - p.px(8.0);
     let (sub, tail) = if look.lit > 0 { ("", Some((look.sub.as_str(), look.lit))) } else { (look.sub.as_str(), None) };
     let gain = Some(look.gain.as_str()).filter(|g| !g.is_empty());
-    let bases = p.draw_row_text(left, y, text_r, &look.title, sub, tail, (&text_b, &sub_b))?;
+    let mode = look.mode.map_or("", Mode::label);
+    let (x, gap) = (slot.rect.right + p.px(10.0), p.px(lay::CHIP_GAP));
+    let indent = if mode.is_empty() { 0.0 } else { p.measure(mode, &p.f.small) + gap };
+    let bases = p.draw_row_text(left, y, text_r, (&look.title, indent), sub, tail, (&text_b, &sub_b))?;
+    // 제목 앞 모드와 레이트 뒤 판정, 옆의 큰 글 `beside`와 대문자 가운데 높이가 같음 (대문자 키는 글자 크기의 0.727)
+    let mark = |text: &str, x: f32, (base, beside): (f32, &IDWriteTextFormat), b: &ID2D1Brush| -> WinResult<()> {
+        let l = g.layout(text, &p.f.small, text_r, p.px(16.0))?;
+        unsafe {
+            let up = (beside.GetFontSize() - p.f.small.GetFontSize()) * 0.727 / 2.0;
+            g.dc.DrawTextLayout(gfx::pt(x, base - up - popup::baseline(&l)), &l, b, D2D1_DRAW_TEXT_OPTIONS_NONE);
+        }
+        Ok(())
+    };
+    mark(mode, x, (bases.0, &p.f.title), &sub_b)?;
+    if let Some(judge) = look.judge {
+        let (name, x) = (judge.judge_tag(), x + p.measure(&look.sub, &p.f.sub) + gap);
+        let lit = live_text::band_brush(g, (x, p.measure(name, &p.f.small)), judge.judge_text(), band)?;
+        unsafe { lit.SetOpacity(a) };
+        mark(name, x, (bases.1, &p.f.sub), &lit)?;
+    }
     p.draw_row_end(right, end_w, bases, &look.chart, gain, (&text_b, &faint_b))
 }

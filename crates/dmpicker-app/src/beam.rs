@@ -67,7 +67,12 @@ impl Glow {
         }
     }
 
-    /// 판정 이름의 글자색
+    /// 레이트 옆에 붙이는 짧은 이름
+    pub fn judge_tag(self) -> &'static str {
+        self.judge_name().trim_end_matches(" JUDGEMENT")
+    }
+
+    /// 판정 이름의 글자색, 등록 알림과 최근 등록이 같음
     pub fn judge_text(self) -> D2D1_COLOR_F {
         if self == Glow::Max { D2D1_COLOR_F { r: 0.86, g: 0.55, b: 1.0, a: 0.96 } } else { D2D1_COLOR_F { r: 1.0, g: 0.42, b: 0.56, a: 0.96 } }
     }

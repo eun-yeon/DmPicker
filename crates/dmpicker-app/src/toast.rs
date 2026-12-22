@@ -594,7 +594,7 @@ impl Toast {
         }
         match &self.gfx {
             None => {
-                self.gfx = Gfx::new(self.hwnd, w as u32, h as u32, gfx::TOAST_MAX_FPS, h as u32).ok();
+                self.gfx = Gfx::new(self.hwnd, w as u32, h as u32, gfx::TOAST_MAX_FPS, Some((h as u32, self.glass_ok))).ok();
                 self.fonts = self.gfx.as_ref().and_then(|g| {
                     let f = |size: f32| g.ui_format(size * scale, DWRITE_FONT_WEIGHT_MEDIUM).ok();
                     Some([f(14.0)?, f(11.0)?])

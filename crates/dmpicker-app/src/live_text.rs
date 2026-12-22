@@ -26,7 +26,7 @@ const OPEN_SECS: f32 = 0.3;
 /// 줄이 빠지고 들어오는 곡선, 느리게 출발해 느리게 멈춤
 const SWAP_EASE: Ease = Ease(0.42, 0.0, 0.58, 1.0);
 /// 빛 띠가 글을 한 번 훑는 시간 (초)
-const LIT_SECS: f32 = 2.0;
+pub const LIT_SECS: f32 = 2.0;
 /// 구르는 거리를 끊는 단위 (px), 이보다 작은 차이는 안 보여서 느려진 뒤엔 같은 프레임을 다시 안 그림
 const ROLL_STEP: f32 = 0.125;
 /// 굴림 창 (글자 크기 배수): 줄 위 끝에서 창 위 끝과 아래 끝까지
@@ -685,6 +685,30 @@ unsafe fn draw_line(pen: &Pen, line: &Line, at: Vector2, band: Option<f32>) -> R
 fn band_stops(tone: D2D1_COLOR_F) -> impl Iterator<Item = (f32, D2D1_COLOR_F)> {
     let base = gfx::with_alpha(tone, LIT_BASE.min(tone.a) / tone.a);
     BAND_AT.into_iter().zip([base, TEXT, base])
+}
+
+/// 글 폭을 1로 본 띠 자리 (왼쪽 끝, 가운데, 오른쪽 끝)
+fn band_at(t: f32) -> [f32; 3] {
+    BAND_AT.map(|at| at * BAND - (BAND - 1.0) * (1.0 - t))
+}
+
+/// 띠가 글 위에 있음, 아니면 다시 그려도 같은 그림
+pub fn band_seen(t: f32) -> bool {
+    let [lo, _, hi] = band_at(t);
+    hi > 0.0 && lo < 1.0
+}
+
+/// 여러 줄에 같이 지나가는 빛 띠의 붓: `x`부터 폭 `w`인 `color` 글을 비춤, `t`는 `LiveText::band`와 같음
+/// 색이 있는 글이라 띠 밖도 `Shine::tone`처럼 안 흐려짐
+pub fn band_brush(g: &Gfx, (x, w): (f32, f32), color: D2D1_COLOR_F, t: f32) -> Result<ID2D1Brush> {
+    let [lo, mid, hi] = band_at(t);
+    let at = |p: f32| {
+        let up = ((p - lo) / (mid - lo)).min((hi - p) / (hi - mid)).clamp(0.0, 1.0);
+        let mix = |a: f32, b: f32| a + (b - a) * up;
+        D2D1_COLOR_F { r: mix(color.r, TEXT.r), g: mix(color.g, TEXT.g), b: mix(color.b, TEXT.b), a: mix(color.a, TEXT.a) }
+    };
+    let stops: Vec<_> = [0.0, lo, mid, hi, 1.0].into_iter().filter(|p| (0.0..=1.0).contains(p)).map(|position| D2D1_GRADIENT_STOP { position, color: at(position) }).collect();
+    gfx::gradient(&g.dc, &stops, pt(x, 0.0), pt(x + w, 0.0))?.cast()
 }
 
 /// 빛 띠를 비출 글 자리 (px)와 띠가 지나가기 시작한 때

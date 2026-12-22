@@ -121,14 +121,21 @@ struct Background {
 
 enum Stage {
     Scene(Scene),
-    /// 쥐고만 있음, 놓으면 창에서 내려감
-    Plain { _dcomp: IDCompositionDevice, _target: IDCompositionTarget, _visual: IDCompositionVisual },
+    /// 놓으면 창에서 내려감
+    Plain {
+        dcomp: IDCompositionDevice,
+        _target: IDCompositionTarget,
+        visual: IDCompositionVisual,
+        /// 지금 swapchain이 아직 창에 안 붙음, 첫 그림이 나갈 때 붙임 (`Gfx::present`)
+        loose: std::cell::Cell<bool>,
+    },
 }
 
 impl Gfx {
     /// `max_fps`: [`MAX_FPS`] (검색창) 또는 [`TOAST_MAX_FPS`] (알림·성과 패널)
-    /// `shine_height`는 빛 띠를 비출 글 모양 칸의 높이 (알림·성과 패널)
-    pub fn new(hwnd: HWND, width: u32, height: u32, max_fps: u32, shine_height: u32) -> Result<Self> {
+    /// `effects`는 합성기로 빛을 겹치는 창만: 빛 띠를 비출 글 모양 칸의 높이 (알림·성과 패널), 유리 효과 마스크 칸과 흐림 층까지 만들지
+    pub fn new(hwnd: HWND, width: u32, height: u32, max_fps: u32, effects: Option<(u32, bool)>) -> Result<Self> {
+        let (shine_height, glass) = effects.unwrap_or_default();
         unsafe {
             let mut d3d: Option<ID3D11Device> = None;
             D3D11CreateDevice(
@@ -155,7 +162,6 @@ impl Gfx {
 
             let dxgi_factory: IDXGIFactory2 = CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0))?;
             // 글 모양과 유리 효과 마스크를 같은 버퍼 아래 칸에 그림, 판과 같은 Present로 나가서 한 프레임도 안 어긋남
-            let glass = crate::sys::glass_supported();
             let cells = 1 + (shine_height > 0) as usize + glass as usize;
             let desc = DXGI_SWAP_CHAIN_DESC1 {
                 Width: width,
@@ -170,10 +176,12 @@ impl Gfx {
             };
             let swapchain = dxgi_factory.CreateSwapChainForComposition(&dxgi_device, &desc, None)?;
 
-            let scene = Scene::new(hwnd, &swapchain, &d2d_device, (width as f32, height as f32), cells, glass).inspect_err(|e| eprintln!("scene: {e:?}"));
+            let scene = effects.and_then(|_| {
+                Scene::new(hwnd, &swapchain, &d2d_device, (width as f32, height as f32), cells, glass).inspect_err(|e| eprintln!("scene: {e:?}")).ok()
+            });
             let (stage, swapchain, cells) = match scene {
-                Ok(s) => (Stage::Scene(s), swapchain, cells),
-                Err(_) => {
+                Some(s) => (Stage::Scene(s), swapchain, cells),
+                None => {
                     // 아래 칸을 비출 합성기가 없으니 창 크기로 다시 만듦
                     let swapchain = if cells > 1 {
                         drop(swapchain);
@@ -184,10 +192,8 @@ impl Gfx {
                     let dcomp: IDCompositionDevice = DCompositionCreateDevice(&dxgi_device)?;
                     let target = dcomp.CreateTargetForHwnd(hwnd, true)?;
                     let visual = dcomp.CreateVisual()?;
-                    visual.SetContent(&swapchain)?;
                     target.SetRoot(&visual)?;
-                    dcomp.Commit()?;
-                    (Stage::Plain { _dcomp: dcomp, _target: target, _visual: visual }, swapchain, 1)
+                    (Stage::Plain { dcomp, _target: target, visual, loose: true.into() }, swapchain, 1)
                 }
             };
 
@@ -355,7 +361,7 @@ impl Gfx {
 
     /// 장치와 거기서 만든 것은 그대로 두고 창 크기만 바꿈, 글 모양 칸 높이는 처음 그대로
     /// 장치부터 새로 만들면 수십 ms 걸려서 그동안 다른 창의 움직임까지 멈춤
-    /// 버퍼가 비워져서 창이 안 보일 때만 부름, 실패하면 이 장치를 버리고 새로 만들어야 함
+    /// 합성기에 올린 창은 버퍼가 비워져서 안 보일 때만 부름, 실패하면 이 장치를 버리고 새로 만들어야 함
     pub fn resize(&mut self, width: u32, height: u32) -> Result<()> {
         self.background.take();
         self.mask_keys.take();
@@ -365,7 +371,17 @@ impl Gfx {
         unsafe {
             // 버퍼를 쥔 그림이 남아 있으면 크기를 못 바꿈
             self.dc.SetTarget(None);
-            self.swapchain.ResizeBuffers(0, width, cells, DXGI_FORMAT_UNKNOWN, DXGI_SWAP_CHAIN_FLAG(0))?;
+            if let Stage::Plain { loose, .. } = &self.stage {
+                // 새 크기의 첫 그림이 나갈 때까지 창에는 옛 그림이 붙어 있음
+                let desc = DXGI_SWAP_CHAIN_DESC1 { Width: width, Height: height, ..self.swapchain.GetDesc1()? };
+                let device: IDXGIDevice = self.swapchain.GetDevice()?;
+                self.swapchain = self.swapchain.GetParent::<IDXGIFactory2>()?.CreateSwapChainForComposition(&device, &desc, None)?;
+                loose.set(true);
+                // 배율이 바뀌면 글꼴도 새로 만들어서 옛 글꼴로 잰 글은 못 씀
+                self.layouts.take();
+            } else {
+                self.swapchain.ResizeBuffers(0, width, cells, DXGI_FORMAT_UNKNOWN, DXGI_SWAP_CHAIN_FLAG(0))?;
+            }
         }
         self.size = (width as f32, height as f32);
         if let Some(scene) = self.scene() {
@@ -385,6 +401,7 @@ impl Gfx {
     }
 
     /// EndDraw가 성공한 뒤에 부름
+    /// 합성기를 안 쓰는 창은 첫 그림이 창에 붙을 때까지 기다림, 그 전에 창을 보이면 빈 창이 한두 프레임 비침
     pub fn present(&self) -> Result<()> {
         let drawn = self.mask_drawn.take();
         let hr = unsafe { self.swapchain.Present(self.sync.get(), DXGI_PRESENT(0)) };
@@ -398,7 +415,18 @@ impl Gfx {
         } else {
             *self.mask_keys.borrow_mut() = Default::default();
         }
-        hr.ok()
+        hr.ok()?;
+        if let Stage::Plain { dcomp, visual, loose, .. } = &self.stage {
+            if loose.get() {
+                unsafe {
+                    visual.SetContent(&self.swapchain)?;
+                    dcomp.Commit()?;
+                    dcomp.WaitForCommitCompletion()?;
+                }
+                loose.set(false);
+            }
+        }
+        Ok(())
     }
 
     /// straight RGBA 픽셀로 premultiplied BGRA 비트맵을 만듦
@@ -636,7 +664,16 @@ impl Plate {
     }
 }
 
-/// 그림자 위에 판 바탕과 위가 밝은 테두리 선, 그리기 (BeginDraw) 안에서 부름
+/// 판 바탕과 위가 밝은 1 px 테두리 선
+pub fn draw_plate(g: &Gfx, shape: &D2D1_ROUNDED_RECT, glass: f32, a: f32) -> Result<()> {
+    unsafe {
+        g.dc.FillRoundedRectangle(shape, &g.brush(with_alpha(TINT, plate_alpha(glass) * a))?);
+        g.dc.DrawRoundedRectangle(shape, &g.rim_gradient(shape.rect.top, shape.rect.bottom, a)?, 1.0, None);
+    }
+    Ok(())
+}
+
+/// 그림자 위에 판들 ([`draw_plate`]), 그리기 (BeginDraw) 안에서 부름
 /// 그림자는 [`Shadow::cast`]로 미리 넣어 둔 모양
 pub fn draw_plates(g: &Gfx, shadow: &Shadow, plates: &[Plate], xf: &windows_numerics::Matrix3x2, glass: f32) -> Result<()> {
     let dc = &g.dc;
@@ -651,10 +688,8 @@ pub fn draw_plates(g: &Gfx, shadow: &Shadow, plates: &[Plate], xf: &windows_nume
             if a <= 0.0 {
                 continue;
             }
-            let shape = p.shape();
             dc.SetTransform(&(p.xf * *xf));
-            dc.FillRoundedRectangle(&shape, &g.brush(with_alpha(TINT, plate_alpha(glass) * a))?);
-            dc.DrawRoundedRectangle(&shape, &g.rim_gradient(shape.rect.top, shape.rect.bottom, a)?, 1.0, None);
+            draw_plate(g, &p.shape(), glass, a)?;
         }
         dc.SetTransform(&was);
     }

@@ -1,0 +1,1095 @@
+//! 게임이 꺼져 있어도 트레이에서 열어 두는 창: 왼쪽 메뉴로 최근 등록, V-Archive 연결, 설정을 오감
+
+use std::cell::{Cell, RefCell};
+use std::collections::HashMap;
+use std::path::PathBuf;
+use std::time::{Duration, Instant};
+
+use dmpicker_engine::SongId;
+use windows::core::{w, Interface, Result, BOOL, PCWSTR};
+use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
+use windows::Win32::Graphics::Direct2D::Common::{D2D1_COLOR_F, D2D1_COMPOSITE_MODE_SOURCE_OVER, D2D_RECT_F};
+use windows::Win32::Graphics::Direct2D::{
+    ID2D1Bitmap1, ID2D1Geometry, ID2D1Image, D2D1_ANTIALIAS_MODE_ALIASED, D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT,
+    D2D1_INTERPOLATION_MODE_LINEAR,
+};
+use windows::Win32::Graphics::Dwm::{DwmExtendFrameIntoClientArea, DwmSetWindowAttribute, DWMWA_USE_IMMERSIVE_DARK_MODE};
+use windows::Win32::Graphics::Gdi::ScreenToClient;
+use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::UI::Controls::MARGINS;
+use windows::Win32::UI::Input::KeyboardAndMouse::{
+    GetKeyState, ReleaseCapture, SetCapture, VIRTUAL_KEY, VK_CONTROL, VK_DOWN, VK_ESCAPE, VK_PROCESSKEY, VK_SHIFT, VK_UP, VK_V,
+};
+use windows::Win32::UI::WindowsAndMessaging::*;
+
+use crate::anim::{Ease, Spring, Tween};
+use crate::gfx::{self, alpha_step, rect, rounded, white, Gfx, Retarget, BEARING, DISABLED, FAINT, FILL_HOVER, FILL_SELECTED, FILL_TRACK, SUB, TEXT, TINT};
+use crate::icons::Icon;
+use crate::live_text::{self, Align, LiveText, Pen, LIT_SECS, SWAP};
+use crate::popup::{self, lay, Badges, Crossfade, Fonts, Paint, Toggle, ToggleMotion};
+use crate::side::{List, RowLook, RowState, Search};
+use crate::{auto_record, link, side, sys, tray, After, App, APP_NAME};
+
+const STYLE: WINDOW_STYLE = WINDOW_STYLE(WS_CAPTION.0 | WS_SYSMENU.0 | WS_MINIMIZEBOX.0);
+const EX_STYLE: WINDOW_EX_STYLE = WINDOW_EX_STYLE(WS_EX_APPWINDOW.0 | WS_EX_NOREDIRECTIONBITMAP.0);
+
+const W: f32 = 760.0;
+/// 제목 줄 버튼과 메뉴 칸이 같은 크기, 둘레가 사방 8이고 사이는 4
+const CELL: f32 = 28.0;
+const CELL_GAP: f32 = 4.0;
+const CELL_ICON: f32 = 18.0;
+/// 직접 그리는 제목 줄, 접은 메뉴 폭과 같음
+const BAR_H: f32 = CELL + lay::PAD * 2.0;
+/// 왼쪽 메뉴, 접으면 아이콘만 남고 아이콘 자리는 그대로
+const MENU_W: f32 = 208.0;
+const RAIL_W: f32 = BAR_H;
+/// 메뉴 아이콘과 계정 글의 왼쪽
+const MENU_X: f32 = (RAIL_W - CELL_ICON) / 2.0;
+/// 최소화와 닫기, 윈도우 창 버튼처럼 제목 줄 높이를 다 쓰고 오른쪽 끝에 붙음
+const WINDOW_BTN_W: f32 = 46.0;
+/// 마우스를 올린 닫기, 윈도우 창 버튼과 같은 빨강
+const CLOSE_LIT: D2D1_COLOR_F = D2D1_COLOR_F { r: 196.0 / 255.0, g: 43.0 / 255.0, b: 28.0 / 255.0, a: 1.0 };
+/// 메뉴를 접었을 때 제목 왼쪽, 왼쪽 버튼 셋에서 8 띄움
+const TITLE_X: f32 = lay::PAD * 2.0 + CELL * 3.0 + CELL_GAP * 2.0;
+/// 메뉴 맨 아래 계정 줄, 글 두 줄
+const ACCOUNT_H: f32 = lay::FOOT_PAD * 2.0 + 36.0;
+/// 목록 위에 떠 있는 검색바, 양옆과 아래가 16
+const FIELD_H: f32 = 40.0;
+/// 검색바 뒤로 지나가는 줄을 흐리는 정도
+const FIELD_BLUR: f32 = 12.0;
+/// 줄 간격, 연결 줄과 설정 줄이 같음
+const LINE_H: f32 = 54.0;
+/// 마지막 줄은 반만 보여서 더 있는 게 보임
+const ROWS: f32 = 9.5;
+const LIST_H: f32 = lay::PAD + lay::ROW_H * ROWS;
+const H: f32 = BAR_H + LIST_H;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Page {
+    Recent,
+    Link,
+    Settings,
+}
+
+/// `Page` 차례 그대로
+const PAGES: [(Page, Icon, &str); 3] = [
+    (Page::Recent, Icon::History, "최근 등록"),
+    (Page::Link, Icon::Upload, "V-Archive"),
+    (Page::Settings, Icon::Settings, "설정"),
+];
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Switch {
+    Popup(Toggle),
+    Autostart,
+}
+
+/// 설정 화면 차례, 검색창 설정과 같고 여기에만 있는 건 맨 아래
+const SWITCHES: [Switch; 5] =
+    [Switch::Popup(Toggle::KeepQuery), Switch::Popup(Toggle::ShowDlc), Switch::Popup(Toggle::Glass), Switch::Popup(Toggle::AutoRecord), Switch::Autostart];
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Hit {
+    Fold,
+    Back,
+    Forward,
+    Search,
+    Minimize,
+    Close,
+    Page(Page),
+    Switch(usize),
+    Link(link::Button),
+}
+
+/// 화면에 보이는 것, 달라졌을 때만 다시 그림
+#[derive(Default, PartialEq)]
+struct Look {
+    nickname: String,
+    /// 설명과 값, 지금 못 쓰면 값이 None
+    switches: [(&'static str, Option<bool>); SWITCHES.len()],
+    link: link::Look,
+    /// 왼쪽 메뉴를 접음
+    folded: bool,
+}
+
+/// 바뀔 수 있는 설명, 글은 바꾸고 진행 중이면 빛 띠
+struct Live {
+    switches: [LiveText; SWITCHES.len()],
+    link: [LiveText; 2],
+}
+
+impl Live {
+    fn all(&mut self) -> impl Iterator<Item = &mut LiveText> {
+        self.switches.iter_mut().chain(&mut self.link)
+    }
+}
+
+struct Res {
+    gfx: Gfx,
+    fonts: Fonts,
+    badges: Option<Badges>,
+    jackets: HashMap<SongId, Option<ID2D1Bitmap1>>,
+    scale: f32,
+}
+
+pub(crate) struct Window {
+    pub hwnd: HWND,
+    res: Option<Res>,
+    look: Look,
+    list: List,
+    /// 줄을 만든 때의 등록 내역 차례와 회원, 그때 내역 전체 수
+    made: (usize, Option<u64>),
+    total: usize,
+    search: Search,
+    /// 검색바에 입력하는 중
+    typing: bool,
+    /// 찾는 글이 정해짐, 다음 `refresh`에서 다시 찾음
+    refind: bool,
+    caret_t0: Instant,
+    text_scroll: Cell<f32>,
+    jacket_dir: PathBuf,
+    scale: f32,
+    page: Page,
+    /// 뒤로 갈 화면과 앞으로 갈 화면, 끝이 가장 가까움
+    trail: (Vec<Page>, Vec<Page>),
+    /// 왼쪽 메뉴를 편 정도
+    menu: Spring,
+    /// 고른 메뉴 강조가 있는 칸
+    nav: Spring,
+    /// 메뉴 칸마다 글이 밝은 정도, 고르거나 마우스를 올리면 1
+    inks: [Tween; PAGES.len()],
+    swap: Crossfade,
+    live: RefCell<Live>,
+    /// 그린 프레임 번호 (`LiveText::show`)
+    frame: u64,
+    toggles: [ToggleMotion; SWITCHES.len()],
+    hover: Option<Hit>,
+    down: Option<Hit>,
+    /// 판정 이름을 지나가는 빛 띠 (초), 게임이 앞에 있으면 (`resting`) 다 지나간 자리에서 쉼
+    band: f32,
+    resting: bool,
+    /// 판정 이름이 있는 줄이 보임
+    judged: Cell<bool>,
+    shown: bool,
+    /// 앞에 있는 창, 뒤에 있으면 제목 줄을 흐리게
+    active: bool,
+    dirty: bool,
+    last: Instant,
+}
+
+impl Window {
+    pub fn new(wndproc: WNDPROC) -> Result<Self> {
+        let hwnd = sys::create_popup(w!("DmPickerClient"), WNDCLASS_STYLES::default(), APP_NAME, EX_STYLE, wndproc)?;
+        unsafe {
+            SetWindowLongPtrW(hwnd, GWL_STYLE, STYLE.0 as isize);
+            // exe 아이콘 (dmpicker.rc의 1번)
+            let icon = LoadIconW(Some(GetModuleHandleW(None)?.into()), PCWSTR(1 as _)).unwrap_or_default();
+            for size in [ICON_SMALL, ICON_BIG] {
+                SendMessageW(hwnd, WM_SETICON, Some(WPARAM(size as usize)), Some(LPARAM(icon.0 as isize)));
+            }
+            // 배율이 다른 모니터로 옮길 때 크기가 바뀌는 한 프레임은 가장자리가 비고, 밝은 테마에선 그게 하얗게 비침
+            let dark = BOOL(1);
+            let _ = DwmSetWindowAttribute(hwnd, DWMWA_USE_IMMERSIVE_DARK_MODE, (&raw const dark).cast(), size_of_val(&dark) as u32);
+            // 윈도우 제목 줄을 없애면 (WM_NCCALCSIZE) 창 그림자도 사라져서 1px만 남김
+            let _ = DwmExtendFrameIntoClientArea(hwnd, &MARGINS { cyBottomHeight: 1, ..Default::default() });
+        }
+        Ok(Self {
+            hwnd,
+            res: None,
+            look: Look::default(),
+            list: List::new(),
+            made: (0, None),
+            total: 0,
+            search: Search::default(),
+            typing: false,
+            refind: false,
+            caret_t0: Instant::now(),
+            text_scroll: Cell::new(0.0),
+            jacket_dir: PathBuf::new(),
+            scale: 1.0,
+            page: Page::Recent,
+            trail: Default::default(),
+            menu: Spring::new(1.0, popup::PANEL_SPRING.0, popup::PANEL_SPRING.1),
+            nav: popup::SEL_SPRING,
+            inks: [Tween::new(0.0); PAGES.len()],
+            swap: Crossfade::new(),
+            live: RefCell::new(Live {
+                switches: std::array::from_fn(|_| LiveText::new(SWAP)),
+                link: std::array::from_fn(|_| LiveText::new(SWAP)),
+            }),
+            frame: 0,
+            toggles: std::array::from_fn(|_| ToggleMotion::new()),
+            hover: None,
+            down: None,
+            band: 0.0,
+            resting: false,
+            judged: Cell::new(false),
+            shown: false,
+            active: true,
+            dirty: false,
+            last: Instant::now(),
+        })
+    }
+
+    /// 있는 모니터의 배율, 작업 영역보다 크면 그만큼 줄임
+    fn rescale(&mut self, area: RECT) -> (i32, i32) {
+        let fit = ((area.right - area.left) as f32 / W).min((area.bottom - area.top) as f32 / H);
+        let row = self.list.scroll.value / self.px(lay::ROW_H);
+        self.scale = sys::ui_scale(&area, false).min(fit);
+        self.list.scroll.snap(row * self.px(lay::ROW_H));
+        (self.px(W) as i32, self.px(H) as i32)
+    }
+
+    fn present(&mut self) {
+        unsafe {
+            if !self.shown {
+                let area = sys::cursor_work_area();
+                let (w, h) = self.rescale(area);
+                let (x, y) = ((area.left + area.right - w) / 2, (area.top + area.bottom - h) / 2);
+                let _ = SetWindowPos(self.hwnd, None, x, y.max(area.top), w, h, SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED);
+                self.shown = true;
+                self.active = true;
+                for (motion, (_, on)) in self.toggles.iter_mut().zip(&self.look.switches) {
+                    motion.snap(*on == Some(true));
+                }
+                self.nav.snap(self.nav.target);
+                self.menu.snap(self.menu.target);
+                for i in 0..PAGES.len() {
+                    self.inks[i].snap(self.ink(i));
+                }
+                self.paint();
+                if self.res.is_none() {
+                    self.shown = false;
+                    return; // 못 그림, 빈 창이 포커스를 가져가지 않게
+                }
+            }
+            let _ = ShowWindow(self.hwnd, if IsIconic(self.hwnd).as_bool() { SW_RESTORE } else { SW_SHOW });
+            let _ = SetForegroundWindow(self.hwnd);
+            // 메시지를 처리하던 중이면 앞으로 왔다는 알림 (WM_ACTIVATE)을 못 받음
+            self.active = GetForegroundWindow() == self.hwnd;
+            self.wake();
+        }
+    }
+
+    fn hide(&mut self) {
+        self.shown = false;
+        self.hover = None;
+        self.release();
+        self.end_search();
+        self.list.scroll.snap(0.0);
+        let _ = unsafe { ShowWindow(self.hwnd, SW_HIDE) };
+        // 다시 열 때까지 그래픽 메모리를 안 쥐고 있음, 숨기기 전에 버리면 빈 창이 하얗게 비침
+        self.drop_res();
+    }
+
+    /// 섞던 그림과 번지던 글도 옛 장치 것이라 같이 버림
+    fn drop_res(&mut self) {
+        self.judged.set(false);
+        self.swap.reset();
+        self.live.get_mut().all().for_each(LiveText::unbind);
+        self.res = None;
+    }
+
+    fn release(&mut self) {
+        if let Some(down) = self.down.take() {
+            if let Hit::Switch(i) = down {
+                self.toggles[i].release();
+            }
+            let _ = unsafe { ReleaseCapture() };
+        }
+    }
+
+    pub fn animating(&self) -> bool {
+        self.shown && (self.moving() || self.judged.get() && (!self.resting || self.band > 0.0) && !unsafe { IsIconic(self.hwnd) }.as_bool())
+    }
+
+    /// 판정 이름의 빛 띠 말고 움직이는 게 있음
+    fn moving(&self) -> bool {
+        self.dirty || self.swap.animating() || !self.nav.settled_to(1e-3) || !self.menu.settled_to(1e-3) || self.list.moving()
+            || self.toggles.iter().any(|t| !t.done())
+            || self.inks.iter().any(|t| !t.done())
+            // 최소화한 동안엔 빛 띠를 안 그림, 되돌리면 (WM_SIZE) 이어짐
+            || self.live.borrow_mut().all().any(|t| t.moving(self.frame)) && !unsafe { IsIconic(self.hwnd) }.as_bool()
+    }
+
+    /// 움직이는 동안 프레임마다 부름
+    /// 빛 띠만 지나갈 땐 두 번에 한 번, 그것도 글 위에 있을 때만 그림, 창 전체를 다시 그리는 값이 커서
+    pub fn step(&mut self) {
+        if !self.moving() {
+            let dt = self.last.elapsed();
+            if dt < Duration::from_millis(12) {
+                return;
+            }
+            let was = self.band;
+            self.pass_band(dt.as_secs_f32());
+            if !live_text::band_seen(was / LIT_SECS) && !live_text::band_seen(self.band / LIT_SECS) {
+                self.last = Instant::now();
+                return;
+            }
+            self.band = was;
+        }
+        self.paint();
+    }
+
+    fn pass_band(&mut self, dt: f32) {
+        if !self.resting || self.band > 0.0 {
+            self.band += dt;
+        }
+        if self.band >= LIT_SECS {
+            self.band = if self.resting { 0.0 } else { self.band % LIT_SECS };
+        }
+    }
+
+    /// 쉬던 움직임을 시작하기 전에 부름, 쉰 시간은 뺌
+    fn wake(&mut self) {
+        if !self.animating() {
+            self.last = Instant::now();
+        }
+        self.dirty = true;
+    }
+
+    fn update(&mut self, look: Look) {
+        if self.look == look {
+            return;
+        }
+        self.wake();
+        for (motion, (_, on)) in self.toggles.iter_mut().zip(&look.switches) {
+            motion.go(*on == Some(true));
+        }
+        self.menu.target = !look.folded as u8 as f32;
+        self.look = look;
+    }
+
+    fn go(&mut self, page: Page) {
+        if self.page != page {
+            self.trail.0.push(self.page);
+            self.trail.1.clear();
+            self.turn(page);
+        }
+    }
+
+    /// 뒤로 (`back`) 가거나 다시 앞으로 감
+    fn retrace(&mut self, back: bool) {
+        let (behind, ahead) = &mut self.trail;
+        let (from, to) = if back { (behind, ahead) } else { (ahead, behind) };
+        if let Some(page) = from.pop() {
+            to.push(self.page);
+            self.turn(page);
+        }
+    }
+
+    fn turn(&mut self, page: Page) {
+        self.wake();
+        self.end_search();
+        self.page = page;
+        self.nav.target = page as usize as f32;
+        self.swap.swap();
+    }
+
+    /// 검색바에 입력을 시작하거나 끝냄
+    fn focus(&mut self, on: bool) {
+        self.typing = on;
+        self.caret_t0 = Instant::now();
+        self.wake();
+        unsafe {
+            if on {
+                SetTimer(Some(self.hwnd), popup::TIMER_CARET, popup::CARET_BLINK_MS, None);
+            } else {
+                let _ = KillTimer(Some(self.hwnd), popup::TIMER_CARET);
+            }
+        }
+    }
+
+    /// 글이 바뀜, 목록은 검색창처럼 입력이 멈춘 뒤에 바뀜
+    fn typed(&mut self) {
+        self.focus(true);
+        self.search.queue(self.hwnd);
+    }
+
+    /// 찾던 글을 지우고 입력을 끝냄, 목록은 다음 `refresh`에서 다시 채움
+    fn end_search(&mut self) {
+        // 누른 채로 끝내면 마우스를 움직일 때 다시 입력 중이 됨
+        if self.down == Some(Hit::Search) {
+            self.release();
+        }
+        let _ = unsafe { KillTimer(Some(self.hwnd), popup::TIMER_SEARCH) };
+        self.search.finish(self.hwnd);
+        self.search.edit.clear();
+        self.refind |= self.search.commit();
+        self.text_scroll.set(0.0);
+        self.focus(false);
+    }
+
+    /// 검색바 편집 키, 처리했으면 참, 입력 중이 아니면 붙여넣기만 받음
+    fn edit_key(&mut self, key: VIRTUAL_KEY) -> bool {
+        let paste = key == VK_V && unsafe { GetKeyState(VK_CONTROL.0 as i32) } < 0;
+        if !self.typing && !paste {
+            return false;
+        }
+        let Some((typed, edited)) = self.search.key(self.hwnd, key) else { return false };
+        if typed {
+            self.typed();
+        } else {
+            self.focus(true);
+        }
+        // 키로 다 지웠으면 기다리지 않고 바로 다 보임
+        if edited && self.search.text().is_empty() {
+            unsafe { SetTimer(Some(self.hwnd), popup::TIMER_SEARCH, 0, None) };
+        }
+        true
+    }
+
+    /// 누른 자리에 가장 가까운 글자 사이로 캐럿을 옮김, `extend`면 선택을 넓힘
+    fn place_caret(&mut self, x: f32, extend: bool) {
+        let Some(res) = &self.res else { return };
+        let p = Paint { g: &res.gfx, f: &res.fonts, s: self.scale };
+        let at = p.input_index(&self.search.text(), x - self.field_text().0 + self.text_scroll.get());
+        self.search.edit.move_to(at, extend);
+        self.focus(true);
+    }
+
+    // ---------------------------------------------------------------- 자리
+
+    fn px(&self, v: f32) -> f32 {
+        (v * self.scale).round()
+    }
+
+    /// 왼쪽 메뉴 오른쪽 끝, 접고 펴는 동안 내용도 따라감
+    fn menu_w(&self) -> f32 {
+        self.px(RAIL_W + (MENU_W - RAIL_W) * self.menu.value)
+    }
+
+    fn nav_rect(&self, at: f32) -> D2D_RECT_F {
+        let (pad, h) = (self.px(lay::PAD), self.px(CELL));
+        // 제목 줄 선과의 틈도 목록 첫 줄처럼 8
+        let top = self.px(BAR_H + lay::PAD) + (at * (h + self.px(CELL_GAP))).round();
+        rect(pad, top, self.menu_w() - pad, top + h)
+    }
+
+    fn account_rect(&self) -> D2D_RECT_F {
+        rect(0.0, self.px(H - ACCOUNT_H), self.menu_w(), self.px(H))
+    }
+
+    /// 제목 줄 버튼과 아이콘 크기, 자리
+    fn bar_buttons(&self) -> [(Hit, Icon, f32, D2D_RECT_F); 5] {
+        let at = |i: f32| {
+            let x = lay::PAD + (CELL + CELL_GAP) * i;
+            rect(self.px(x), self.px(lay::PAD), self.px(x + CELL), self.px(lay::PAD + CELL))
+        };
+        let window = |i: f32| rect(self.px(W - WINDOW_BTN_W * i), 0.0, self.px(W - WINDOW_BTN_W * (i - 1.0)), self.px(BAR_H));
+        [
+            (Hit::Fold, Icon::Sidebar, CELL_ICON, at(0.0)),
+            (Hit::Back, Icon::Back, CELL_ICON, at(1.0)),
+            (Hit::Forward, Icon::Forward, CELL_ICON, at(2.0)),
+            (Hit::Minimize, Icon::Minimize, 14.0, window(2.0)),
+            (Hit::Close, Icon::Close, 16.0, window(1.0)),
+        ]
+    }
+
+    fn field(&self) -> D2D_RECT_F {
+        let bottom = self.px(H - lay::INSET);
+        rect(self.menu_w() + self.px(lay::INSET), bottom - self.px(FIELD_H), self.px(W - lay::INSET), bottom)
+    }
+
+    /// 검색바 글 자리의 왼쪽과 폭, 아이콘 가운데는 둥근 끝의 중심이고 글은 곡 제목과 같은 세로선
+    fn field_text(&self) -> (f32, f32) {
+        let r = self.field();
+        let x = r.left + self.px((FIELD_H + CELL_ICON) / 2.0 + 13.0);
+        (x, r.right - self.px(FIELD_H / 2.0) - x)
+    }
+
+    /// 찾을 기록이 있는 화면
+    fn searchable(&self) -> bool {
+        self.page == Page::Recent && self.total > 0
+    }
+
+    /// 연결 줄, 성과 등록 창의 연결 시트 그대로
+    fn sheet(&self) -> D2D_RECT_F {
+        rect(self.menu_w(), self.px(BAR_H), self.px(W), self.px(BAR_H + link::HEIGHT))
+    }
+
+    /// `i`번째 설정 줄 위쪽 (DIP)
+    fn line_top(i: usize) -> f32 {
+        BAR_H + lay::INSET + LINE_H * i as f32
+    }
+
+    fn switch_rect(&self, i: usize) -> D2D_RECT_F {
+        let (right, cy) = (self.px(W - lay::INSET), self.px(Self::line_top(i) + 2.0 + lay::BUTTON_H / 2.0));
+        rect(right - self.px(lay::TOGGLE_W), cy - self.px(lay::TOGGLE_H / 2.0), right, cy + self.px(lay::TOGGLE_H / 2.0))
+    }
+
+    /// 지금 화면에 있는 토글 줄 수
+    fn switches(&self) -> usize {
+        if self.page == Page::Settings { SWITCHES.len() } else { 0 }
+    }
+
+    fn hit(&self, at: (f32, f32)) -> Option<Hit> {
+        let inside = |r: D2D_RECT_F| side::inside(&r, at);
+        if let Some(b) = self.bar_buttons().into_iter().find(|b| inside(b.3)) {
+            return Some(b.0);
+        }
+        // 칸 사이 틈도 가까운 칸으로 침, 오갈 때 호버가 끊기지 않음
+        let half = self.px(CELL_GAP) / 2.0;
+        if let Some(i) = (0..PAGES.len()).find(|&i| {
+            let r = self.nav_rect(i as f32);
+            inside(rect(r.left, r.top - half, r.right, r.bottom + half))
+        }) {
+            return Some(Hit::Page(PAGES[i].0));
+        }
+        if !self.look.folded && inside(self.account_rect()) {
+            return Some(Hit::Page(Page::Link));
+        }
+        // 아직 옛 화면이 더 진하게 보이는 동안엔 안 보이는 새 버튼을 누르게 하지 않음
+        if !self.swap.fresh() {
+            return None;
+        }
+        if self.searchable() && inside(self.field()) {
+            return Some(Hit::Search);
+        }
+        if let Some(i) = (0..self.switches()).find(|&i| self.look.switches[i].1.is_some() && inside(self.switch_rect(i))) {
+            return Some(Hit::Switch(i));
+        }
+        if self.page != Page::Link {
+            return None;
+        }
+        self.look.link.hit(&self.sheet(), self.scale, at).map(Hit::Link)
+    }
+
+    /// 화면 좌표로 온 마우스 자리를 창 안 좌표로
+    fn local(&self, lp: LPARAM) -> (f32, f32) {
+        let (x, y) = point(lp);
+        let mut at = POINT { x: x as i32, y: y as i32 };
+        let _ = unsafe { ScreenToClient(self.hwnd, &mut at) };
+        (at.x as f32, at.y as f32)
+    }
+
+    /// 목록을 끝까지 내린 자리, 마지막 줄이 검색바 위까지 올라옴
+    fn scroll_end(&self) -> f32 {
+        let rows = self.list.rows() as f32 * self.px(lay::ROW_H);
+        (rows + self.px(lay::PAD * 2.0 + FIELD_H + lay::INSET) - self.px(LIST_H)).max(0.0)
+    }
+
+    fn scroll_by(&mut self, delta: i32) {
+        self.wake();
+        self.list.wheel_by(delta, self.px(lay::ROW_H), self.scroll_end());
+    }
+
+    // ---------------------------------------------------------------- 그리기
+
+    fn paint(&mut self) {
+        let now = Instant::now();
+        let dt = (now - self.last).as_secs_f32();
+        self.last = now;
+        self.list.step(dt);
+        self.nav.step(dt);
+        self.menu.step(dt);
+        self.pass_band(dt);
+        self.frame += 1;
+        self.live.get_mut().all().for_each(|t| t.step(dt));
+        for i in 0..PAGES.len() {
+            // 느리게 출발해서 지나가는 칸은 거의 안 밝아짐, 바로 바꾸면 위아래로 오갈 때 깜빡여 보임
+            self.inks[i].go(self.ink(i), popup::QUICK_SECS, Ease::STANDARD);
+        }
+        self.dirty = false;
+        let fresh = self.res.is_none();
+        if let Err(e) = self.draw() {
+            eprintln!("client: {e:?}");
+            // 장치부터 새로 만들어 다시 그림, 새 장치로도 안 되면 그만둠
+            self.drop_res();
+            self.dirty = !fresh;
+        }
+    }
+
+    fn draw(&mut self) -> Result<()> {
+        let s = self.scale;
+        if self.res.as_ref().is_none_or(|r| r.scale != s) {
+            let old = self.res.take();
+            self.drop_res();
+            let (w, h) = ((W * s).round() as u32, (H * s).round() as u32);
+            let (gfx, jackets) = match old {
+                Some(mut r) => {
+                    r.gfx.resize(w, h)?;
+                    (r.gfx, r.jackets)
+                }
+                None => (Gfx::new(self.hwnd, w, h, gfx::TOAST_MAX_FPS, None)?, HashMap::new()),
+            };
+            let (fonts, badges) = (Fonts::new(&gfx, s)?.with_small_input(), popup::badge_bitmaps(&gfx, lay::BADGE, s));
+            self.res = Some(Res { gfx, fonts, badges, jackets, scale: s });
+        }
+        if let Some(res) = &mut self.res {
+            for it in &self.list.items {
+                let song = it.look.song;
+                res.jackets.entry(song).or_insert_with(|| popup::load_jacket(&res.gfx, &self.jacket_dir, song));
+            }
+        }
+        let Some(res) = &self.res else { return Ok(()) };
+        self.judged.set(false);
+        let p = Paint { g: &res.gfx, f: &res.fonts, s };
+        let (g, dc) = (p.g, &p.g.dc);
+        unsafe {
+            // 번지며 바뀌는 글은 기록을 시작하기 전에 미리 그려 둠
+            for t in self.live.borrow_mut().all() {
+                t.prepare(g)?;
+            }
+            let (page, parts) = {
+                let _home = Retarget(dc, dc.GetTarget()?);
+                // 기록하는 중엔 또 기록할 수 없어서 줄부터 따로
+                let rows = if self.page == Page::Recent { Some(popup::record(dc, || self.draw_rows(&p, res))?.cast()?) } else { None };
+                let list = popup::record(dc, || self.draw_page(&p, rows.as_ref()))?;
+                self.swap.compose(g, list)?
+            };
+            self.swap.last = parts;
+            self.swap.retire();
+            let d = gfx::Drawing::begin(dc, &windows_numerics::Matrix3x2::identity());
+            dc.Clear(Some(&TINT));
+            // 메뉴는 선 대신 조금 밝은 바탕으로 나누고 제목 줄은 아래 선으로 나눔
+            let bar = self.px(BAR_H);
+            dc.FillRectangle(&rect(0.0, bar, self.menu_w(), g.size.1), &g.brush(white(FILL_TRACK / 2.0))?);
+            dc.FillRectangle(&rect(0.0, bar - self.px(1.0), g.size.0, bar), &g.brush(white(FILL_HOVER))?);
+            self.draw_menu(&p)?;
+            dc.DrawImage(&page, None, None, D2D1_INTERPOLATION_MODE_LINEAR, D2D1_COMPOSITE_MODE_SOURCE_OVER);
+            self.draw_bar(&p)?;
+            d.end()?;
+            g.present()
+        }
+    }
+
+    /// 메뉴 칸 `i`의 글이 향하는 밝기
+    fn ink(&self, i: usize) -> f32 {
+        let page = PAGES[i].0;
+        (self.page == page || self.lit(Hit::Page(page))) as u8 as f32
+    }
+
+    fn lit(&self, hit: Hit) -> bool {
+        self.hover == Some(hit) && self.down.is_none_or(|d| d == hit)
+    }
+
+    fn draw_menu(&self, p: &Paint) -> Result<()> {
+        let g = p.g;
+        let (x, right) = (p.px(MENU_X), p.px(MENU_W - lay::INSET));
+        // 접히는 동안 글은 줄바꿈이나 말줄임 없이 메뉴 끝에서 잘리며 흐려짐
+        let open = alpha_step(self.menu.value);
+        let faded = |c: D2D1_COLOR_F| D2D1_COLOR_F { a: c.a * open, ..c };
+        unsafe { g.dc.PushAxisAlignedClip(&rect(0.0, 0.0, self.menu_w(), g.size.1), D2D1_ANTIALIAS_MODE_ALIASED) };
+        let drawn = self.draw_nav(p, (x, right), faded);
+        unsafe { g.dc.PopAxisAlignedClip() };
+        drawn
+    }
+
+    fn draw_nav(&self, p: &Paint, (x, right): (f32, f32), faded: impl Fn(D2D1_COLOR_F) -> D2D1_COLOR_F) -> Result<()> {
+        let (g, f) = (p.g, p.f);
+        unsafe { g.dc.FillRoundedRectangle(&rounded(self.nav_rect(self.nav.value), p.px(lay::BUTTON_R)), &g.brush(white(FILL_SELECTED))?) };
+        for (i, (_, icon, name)) in PAGES.into_iter().enumerate() {
+            let r = self.nav_rect(i as f32);
+            // 칸 사이가 좁아 호버에도 판을 깔면 고른 칸과 한 덩어리로 보임
+            let ink = D2D1_COLOR_F { a: SUB.a + (TEXT.a - SUB.a) * alpha_step(self.inks[i].value()), ..TEXT };
+            let size = p.px(CELL_ICON);
+            g.fill_icon(icon, x + size / 2.0, (r.top + r.bottom) / 2.0, size, &g.brush(ink)?)?;
+            p.text_line(name, &f.item, (r.top, r.bottom - r.top), &g.brush(faded(ink))?, (x + size + p.px(lay::PAD), right))?;
+        }
+        // 계정 줄, 누르면 연결 화면
+        let r = self.account_rect();
+        let cy = (r.top + r.bottom) / 2.0;
+        let (name, ink) = if self.look.nickname.is_empty() { ("연결 안 됨", SUB) } else { (self.look.nickname.as_str(), TEXT) };
+        p.text_line(name, &f.item, (cy - p.px(18.0), p.px(18.0)), &g.brush(faded(ink))?, (x, right))?;
+        p.text_line("V-Archive", &f.sub, (cy, p.px(18.0)), &g.brush(faded(FAINT))?, (x, right))
+    }
+
+    /// 제목 줄 버튼, 뒤에 있는 창도 마우스를 올린 버튼은 또렷하게
+    fn draw_bar(&self, p: &Paint) -> Result<()> {
+        let g = p.g;
+        for (hit, icon, size, r) in self.bar_buttons() {
+            let usable = match hit {
+                Hit::Back => !self.trail.0.is_empty(),
+                Hit::Forward => !self.trail.1.is_empty(),
+                _ => true,
+            };
+            let lit = usable && self.lit(hit);
+            if lit {
+                let (radius, fill) = match hit {
+                    Hit::Close => (0.0, CLOSE_LIT),
+                    Hit::Minimize => (0.0, white(FILL_HOVER)),
+                    _ => (p.px(lay::BUTTON_R), white(FILL_HOVER)),
+                };
+                unsafe { g.dc.FillRoundedRectangle(&rounded(r, radius), &g.brush(fill)?) };
+            }
+            let ink = if lit { TEXT } else if usable && self.active { SUB } else { DISABLED };
+            g.fill_icon(icon, (r.left + r.right) / 2.0, (r.top + r.bottom) / 2.0, p.px(size), &g.brush(ink)?)?;
+        }
+        Ok(())
+    }
+
+    /// 검색바, 뒤로 지나가는 줄 (`rows`)이 흐리게 비침, 입력 중이거나 마우스를 올리면 조금 밝아짐
+    fn draw_field(&self, p: &Paint, rows: &ID2D1Image) -> Result<()> {
+        let (g, dc, r) = (p.g, &p.g.dc, self.field());
+        let half = (r.bottom - r.top) / 2.0;
+        let plate = gfx::Plate { rect: r, radius: half, alpha: 1.0, xf: windows_numerics::Matrix3x2::identity() }.shape();
+        let fill = if self.typing || self.lit(Hit::Search) { FILL_HOVER } else { FILL_TRACK };
+        unsafe {
+            let blur = gfx::blurred(dc, rows, FIELD_BLUR * p.s)?;
+            let shape: ID2D1Geometry = g.factory.CreateRoundedRectangleGeometry(&plate)?.cast()?;
+            dc.FillRoundedRectangle(&rounded(r, half), &g.brush(TINT)?);
+            dc.PushLayer(&gfx::layer(1.0, Some(&shape)), None);
+            dc.DrawImage(&blur.GetOutput()?, None, None, D2D1_INTERPOLATION_MODE_LINEAR, D2D1_COMPOSITE_MODE_SOURCE_OVER);
+            dc.PopLayer();
+            gfx::draw_plate(g, &plate, 1.0, 1.0)?;
+            dc.FillRoundedRectangle(&plate, &g.brush(white(fill))?);
+        }
+        g.fill_icon(Icon::Search, r.left + half, r.top + half, p.px(CELL_ICON), &g.brush(SUB)?)?;
+        let caret = self.typing && self.active && popup::caret_on(self.caret_t0, Instant::now());
+        let fit = |caret_x, end, room| popup::fit_scroll(self.text_scroll.get(), caret_x, end, room);
+        let moved = p.draw_input(r, self.field_text(), side::SEARCH_HINT, (&self.search.edit, &self.search.preedit), caret, fit)?;
+        self.text_scroll.set(moved);
+        Ok(())
+    }
+
+    /// 제목과 내용, 화면을 바꾸면 통째로 섞임, `rows`는 최근 등록 화면의 줄 (`draw_rows`)
+    fn draw_page(&self, p: &Paint, rows: Option<&ID2D1Image>) -> Result<()> {
+        let (g, f) = (p.g, p.f);
+        let x = self.menu_w() + p.px(lay::INSET);
+        let text_b = g.brush(TEXT)?;
+        let live = &mut *self.live.borrow_mut();
+        // 펼친 메뉴엔 고른 이름이 보여서 제목은 메뉴 글이 사라지는 만큼만 나타남
+        let title = D2D1_COLOR_F { a: TEXT.a * alpha_step(1.0 - self.menu.value), ..TEXT };
+        let title_x = p.px(TITLE_X + (MENU_W + lay::INSET - TITLE_X) * self.menu.value);
+        p.text_line(PAGES[self.page as usize].2, &f.page, (0.0, p.px(BAR_H)), &g.brush(title)?, (title_x, p.px(W)))?;
+        for (i, switch) in SWITCHES.into_iter().take(self.switches()).enumerate() {
+            let (note, on) = self.look.switches[i];
+            let r = self.switch_rect(i);
+            let name = match switch {
+                Switch::Popup(toggle) => toggle.text().0,
+                Switch::Autostart => tray::AUTOSTART,
+            };
+            let line = &mut live.switches[i];
+            let top = Self::line_top(i);
+            let span = (x, r.left - p.px(12.0));
+            p.text_line(name, &f.item_bold, (p.px(top - 2.0), p.px(20.0)), &text_b, span)?;
+            line.show(note, false, 0, self.frame);
+            let pen = Pen { g, font: &f.sub, size: 12.0 * p.s, scale: p.s, tones: &[FAINT], width: span.1 - span.0, align: Align::Left };
+            unsafe { line.draw(&pen, gfx::pt(x - BEARING, p.px(top + 20.0)))? };
+            if on.is_some() {
+                popup::draw_toggle(g, r, self.toggles[i].values(), self.lit(Hit::Switch(i)), p.s)?;
+            } else {
+                popup::draw_toggle_off(g, r, p.s)?;
+            }
+        }
+        if self.page == Page::Link {
+            self.look.link.draw(p, &self.sheet(), (&mut live.link, self.frame), |b| self.lit(Hit::Link(b)))?;
+        }
+        let Some(rows) = rows else { return Ok(()) };
+        let mut area = self.list_rect();
+        if !self.searchable() {
+            return unsafe { popup::draw_scrolled(&g.dc, rows, area, (p.px(lay::PAD), p.px(lay::PAD))) };
+        }
+        // 줄은 검색바 뒤에서 다 사라짐, 바 아래 틈으로 잘린 글이 안 비침
+        let bar = self.field();
+        area.bottom = bar.bottom;
+        unsafe { popup::draw_scrolled(&g.dc, rows, area, (p.px(lay::PAD), bar.bottom - bar.top))? };
+        self.draw_field(p, rows)
+    }
+
+    fn list_rect(&self) -> D2D_RECT_F {
+        rect(self.menu_w(), self.px(BAR_H), self.px(W), self.px(H))
+    }
+
+    fn draw_rows(&self, p: &Paint, res: &Res) -> Result<()> {
+        let (g, area) = (p.g, self.list_rect());
+        if self.list.rows() == 0 {
+            let l = g.layout_centered(if self.total == 0 { "등록한 기록 없음" } else { side::NO_MATCH }, &p.f.item, area.right - area.left, area.bottom - area.top)?;
+            unsafe { g.dc.DrawTextLayout(gfx::pt(area.left, area.top), &l, &g.brush(FAINT)?, D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT) };
+        }
+        let row_h = p.px(lay::ROW_H);
+        let scroll = self.list.scroll.value;
+        for b in self.list.bands_from(area.top + p.px(lay::PAD) - scroll, row_h, (scroll / row_h) as usize) {
+            if b.top >= area.bottom {
+                break;
+            }
+            let it = &self.list.items[b.index];
+            let row = &it.look;
+            let jacket = res.jackets.get(&row.song).and_then(Option::as_ref);
+            self.judged.set(self.judged.get() || row.judge.is_some());
+            // 들어오고 빠지는 줄은 벌어진 틈까지만 보임
+            let clip = rect(area.left, b.top, area.right, b.bottom);
+            let cut = b.top > b.y || b.bottom < b.y + row_h;
+            if cut {
+                unsafe { g.dc.PushAxisAlignedClip(&clip, D2D1_ANTIALIAS_MODE_ALIASED) };
+            }
+            // 재킷이 위 글과 같은 세로선에 오게 줄 강조 여백만큼 왼쪽에서 시작
+            let look = (alpha_step(it.alpha()), self.band / LIT_SECS);
+            let drawn = side::draw_row(p, (jacket, res.badges.as_ref()), area.left + p.px(lay::PAD), b.y.round(), area.right - p.px(lay::INSET), row, look);
+            if cut {
+                unsafe { g.dc.PopAxisAlignedClip() };
+            }
+            drawn?;
+        }
+        Ok(())
+    }
+}
+
+/// 등록 기록 한 줄, 오른쪽 칸은 검색 결과처럼 난이도와 레벨, 레벨을 모르면 난이도만
+fn row(done: &auto_record::Done, title: String, popup: &popup::Popup) -> (side::Row, RowLook) {
+    let state = done.failed.clone().map_or(RowState::Pending, RowState::Failed);
+    let row = side::Row::Score { entry: done.entry.clone(), state };
+    let mut look = RowLook::of(&row, title);
+    let chart = done.entry.chart;
+    let level = popup.songs().iter().find(|s| s.id == chart.song).and_then(|s| s.level(chart.mode, chart.diff));
+    look.chart = level.map_or_else(|| chart.diff.label().to_owned(), |l| format!("{} {l}", chart.diff.label()));
+    look.mode = Some(chart.mode);
+    look.judge = auto_record::glow(done.entry.judge);
+    (row, look)
+}
+
+/// 보이는 동안 앱 상태를 따라감 (주기 타이머와 창에서 무언가 바꾼 뒤)
+pub(crate) fn sync(a: &mut App) {
+    if a.client.shown {
+        refresh(a);
+    }
+}
+
+fn refresh(a: &mut App) {
+    let popup = &a.popup;
+    let switches = SWITCHES.map(|switch| match switch {
+        Switch::Popup(toggle) => match popup.toggle_unavailable(toggle) {
+            Some(why) => (why, None),
+            None => (toggle.text().1, Some(popup.toggle_value(toggle))),
+        },
+        Switch::Autostart => ("로그인하면 트레이에서 바로 시작", Some(tray::autostart_on())),
+    });
+    let look = Look {
+        nickname: if popup.records.verified_member().is_some() { popup.records.nickname.clone() } else { String::new() },
+        switches,
+        link: link::Look::new(popup),
+        folded: popup.menu_folded,
+    };
+    a.client.update(look);
+    let resting = crate::game_front();
+    if a.client.resting != resting {
+        a.client.wake();
+        a.client.resting = resting;
+    }
+    // 계정 파일과 조회 토큰의 회원이 다르면 누구 기록인지 헷갈려서 비움
+    let made = (a.auto.serial, a.popup.account_no.filter(|_| auto_record::switch(a).is_some()));
+    // 곡 데이터를 새로 받으면 폴더가 달라짐, 제목과 재킷이 바뀌었을 수 있음
+    let dir = a.popup.jacket_dir();
+    let moved = a.client.jacket_dir != dir;
+    if moved {
+        a.client.jacket_dir = dir.to_owned();
+    }
+    if moved || a.client.made != made || a.client.refind {
+        let App { client: c, auto, popup, titles, .. } = a;
+        c.wake();
+        // 다른 회원의 목록이나 찾은 결과는 처음부터 보이고 줄도 바로 바뀜
+        let same = !moved && c.made.1 == made.1 && !c.refind;
+        if !same {
+            c.list = List::new();
+        }
+        c.made = made;
+        c.total = auto.done(made.1).count();
+        // 검색바도 같이 없어져서 친 글이 안 보이는 채로 남음
+        if c.total == 0 {
+            c.end_search();
+        }
+        c.refind = false;
+        c.search.run(popup, auto.done(made.1).map(|d| d.entry.chart.song));
+        let rows = auto.done(made.1).filter(|d| c.search.keeps(d.entry.chart));
+        let rows = rows.map(|d| row(d, titles.get(&d.entry.chart.song).cloned().unwrap_or_default(), popup)).collect();
+        let row_h = c.px(lay::ROW_H);
+        c.list.merge(rows, same && c.shown && c.page == Page::Recent, row_h);
+        // 내역이 꽉 차면 새 줄만큼 옛 줄이 빠져서 끝은 그대로임
+        c.list.scroll.target = c.list.scroll.target.min(c.scroll_end());
+        if let Some(res) = &mut c.res {
+            res.jackets.retain(|id, _| !moved && c.list.items.iter().any(|it| it.look.song == *id));
+        }
+    }
+}
+
+pub(crate) fn open(a: &mut App) {
+    // 검색창이 떠 있으면 거기서 읽은 대로
+    if !a.popup.visible {
+        a.popup.check_glass();
+    }
+    // 처음 연결하던 중에 끊겼으면 다시 물어봄
+    if a.popup.records.needs_member() {
+        crate::request_records(a);
+    }
+    refresh(a);
+    a.client.present();
+}
+
+fn press(a: &mut App, hit: Hit) -> Option<After> {
+    match hit {
+        Hit::Minimize => {
+            let _ = unsafe { ShowWindow(a.client.hwnd, SW_MINIMIZE) };
+        }
+        Hit::Close => a.client.hide(),
+        Hit::Fold => {
+            a.popup.menu_folded = !a.popup.menu_folded;
+            crate::save_settings(a);
+        }
+        Hit::Back | Hit::Forward => a.client.retrace(hit == Hit::Back),
+        // 누를 때 이미 캐럿을 둠
+        Hit::Search => {}
+        Hit::Page(page) => a.client.go(page),
+        Hit::Switch(i) => match SWITCHES[i] {
+            Switch::Popup(toggle) => crate::flip(a, toggle),
+            Switch::Autostart => tray::set_autostart(!tray::autostart_on()),
+        },
+        Hit::Link(button) => return crate::press_link(a, button, a.client.hwnd),
+    }
+    None
+}
+
+/// 한글 조합 중에도 Esc와 화살표는 창에서 처리하고 자모와 Backspace는 입력기에 맡김
+fn key(w: &mut Window, key: VIRTUAL_KEY) -> VIRTUAL_KEY {
+    let Some(real) = (key == VK_PROCESSKEY).then(|| popup::ime_key(w.hwnd, false)).flatten() else { return key };
+    if w.search.finish(w.hwnd) {
+        w.typed();
+    }
+    real
+}
+
+fn point(lp: LPARAM) -> (f32, f32) {
+    (lp.0 as i16 as f32, (lp.0 >> 16) as i16 as f32)
+}
+
+pub(crate) fn message(a: &mut App, msg: u32, wp: WPARAM, lp: LPARAM) -> (Option<LRESULT>, Option<After>) {
+    let w = &mut a.client;
+    let mut pressed = None;
+    match msg {
+        WM_CLOSE => w.hide(),
+        WM_NCHITTEST => {
+            let at = w.local(lp);
+            let bar = at.1 < w.px(BAR_H) && w.hit(at).is_none();
+            return (Some(LRESULT(if bar { HTCAPTION } else { HTCLIENT } as isize)), None);
+        }
+        WM_ACTIVATE => {
+            w.active = (wp.0 & 0xFFFF) as u32 != WA_INACTIVE;
+            w.wake();
+            return (None, None);
+        }
+        WM_DPICHANGED => unsafe {
+            let r = &*(lp.0 as *const RECT);
+            let (width, height) = w.rescale(sys::monitor_work_area(sys::monitor_for_rect(r)));
+            // 창부터 키우면 새로 그리는 동안 늘어난 자리가 빔
+            if w.shown {
+                w.paint();
+            }
+            let _ = SetWindowPos(w.hwnd, None, r.left, r.top, width, height, SWP_NOZORDER | SWP_NOACTIVATE);
+            w.wake();
+        },
+        // 주사율이 다른 모니터로 옮겼을 수 있음
+        WM_EXITSIZEMOVE => {
+            if let Some(res) = &w.res {
+                res.gfx.retune(w.hwnd);
+            }
+        }
+        WM_SIZE => {
+            w.wake();
+            return (None, None);
+        }
+        WM_SETCURSOR if (lp.0 & 0xFFFF) as u32 == HTCLIENT && (w.down == Some(Hit::Search) || w.hover == Some(Hit::Search)) => unsafe {
+            SetCursor(LoadCursorW(None, IDC_IBEAM).ok());
+            return (Some(LRESULT(1)), None);
+        },
+        WM_TIMER if wp.0 == popup::TIMER_CARET => {
+            if w.active {
+                w.wake();
+            }
+        }
+        WM_TIMER if wp.0 == popup::TIMER_SEARCH => {
+            let _ = unsafe { KillTimer(Some(w.hwnd), popup::TIMER_SEARCH) };
+            w.refind |= w.search.commit();
+            sync(a);
+            return (Some(LRESULT(0)), None);
+        }
+        WM_MOUSEMOVE if w.down == Some(Hit::Search) => w.place_caret(point(lp).0, true),
+        WM_MOUSEMOVE => {
+            let hover = w.hit(point(lp));
+            if w.hover != hover {
+                w.wake();
+                w.hover = hover;
+            }
+            sys::track_leave(w.hwnd);
+        }
+        popup::WM_MOUSELEAVE => {
+            w.wake();
+            w.hover = None;
+        }
+        WM_LBUTTONDOWN => {
+            w.wake();
+            w.down = w.hit(point(lp));
+            if w.down.is_some() {
+                unsafe { SetCapture(w.hwnd) };
+            }
+            if let Some(Hit::Switch(i)) = w.down {
+                w.toggles[i].press();
+            }
+            if w.typing || w.down == Some(Hit::Search) {
+                if w.search.finish(w.hwnd) {
+                    w.typed();
+                }
+                w.focus(false);
+            }
+            if w.down == Some(Hit::Search) {
+                w.place_caret(point(lp).0, unsafe { GetKeyState(VK_SHIFT.0 as i32) } < 0);
+            }
+        }
+        WM_LBUTTONUP => {
+            w.wake();
+            pressed = w.down.filter(|&d| w.hit(point(lp)) == Some(d));
+            w.release();
+        }
+        WM_CAPTURECHANGED => {
+            w.wake();
+            w.release();
+        }
+        WM_MOUSEWHEEL => {
+            let at = w.local(lp);
+            if w.page == Page::Recent && side::inside(&w.list_rect(), at) {
+                w.scroll_by((wp.0 >> 16) as i16 as i32);
+            }
+        }
+        WM_IME_STARTCOMPOSITION | WM_IME_COMPOSITION | WM_IME_ENDCOMPOSITION => {
+            if !w.searchable() {
+                popup::cancel_rate_ime(w.hwnd, msg, lp);
+                return (Some(LRESULT(0)), None);
+            }
+            match w.search.ime(w.hwnd, msg, lp) {
+                Some(true) => w.typed(),
+                Some(false) => w.focus(true),
+                None => {}
+            }
+            if let Some(res) = &w.res {
+                let p = Paint { g: &res.gfx, f: &res.fonts, s: w.scale };
+                let (r, (x, _)) = (w.field(), w.field_text());
+                popup::place_ime(w.hwnd, x - w.text_scroll.get() + p.input_x(&w.search.text(), w.search.edit.caret()), r.top, r.bottom - r.top);
+            }
+        }
+        // 칸을 누르지 않고 바로 쳐도 찾음, 검색창처럼
+        WM_CHAR if w.searchable() => {
+            if w.search.char(wp.0 as u32) {
+                w.typed();
+            }
+        }
+        WM_KEYDOWN => match key(w, VIRTUAL_KEY(wp.0 as u16)) {
+            VK_ESCAPE if w.typing || w.search.changed() || !w.search.text().is_empty() => {
+                w.end_search();
+                sync(a);
+            }
+            VK_ESCAPE => w.hide(),
+            key if w.searchable() && w.edit_key(key) => {}
+            key @ (VK_UP | VK_DOWN) if !w.typing => {
+                let next = (w.page as usize).wrapping_add_signed(if key == VK_DOWN { 1 } else { -1 });
+                pressed = PAGES.get(next).map(|page| Hit::Page(page.0));
+            }
+            VK_V if w.page == Page::Link && unsafe { GetKeyState(VK_CONTROL.0 as i32) } < 0 => pressed = Some(Hit::Link(link::Button::Paste)),
+            _ => return (None, None),
+        },
+        _ => return (None, None),
+    }
+    let after = pressed.and_then(|hit| press(a, hit));
+    if pressed.is_some() {
+        sync(a);
+    }
+    (Some(LRESULT(0)), after)
+}

@@ -299,7 +299,7 @@ fn command(a: &mut App, cmd: Command) -> Option<After> {
             }
         }
         Command::Link(button) => {
-            let after = crate::press_link(a, button);
+            let after = crate::press_link(a, button, a.side.hwnd);
             if button != link::Button::File {
                 a.side.account_changed(&a.popup);
             }

@@ -315,7 +315,7 @@ impl Cache {
 }
 
 /// 시각만 쓰면 며칠 전 사본도 오늘 기록처럼 읽힘
-fn ago(received_at: u64, now: u64) -> String {
+pub(crate) fn ago(received_at: u64, now: u64) -> String {
     let elapsed = now.saturating_sub(received_at);
     match elapsed {
         0..60 => "방금 전".into(),
