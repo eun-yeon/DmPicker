@@ -6,12 +6,13 @@ use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 use dmpicker_engine::SongId;
+use dmpicker_search::Mode;
 use windows::core::{w, Interface, Result, BOOL, PCWSTR};
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows::Win32::Graphics::Direct2D::Common::{D2D1_COLOR_F, D2D1_COMPOSITE_MODE_SOURCE_OVER, D2D_RECT_F};
 use windows::Win32::Graphics::Direct2D::{
     ID2D1Bitmap1, ID2D1Geometry, ID2D1Image, D2D1_ANTIALIAS_MODE_ALIASED, D2D1_DRAW_TEXT_OPTIONS_NONE,
-    D2D1_INTERPOLATION_MODE_LINEAR,
+    D2D1_INTERPOLATION_MODE_LINEAR, D2D1_LAYER_PARAMETERS1,
 };
 use windows::Win32::Graphics::Dwm::{DwmExtendFrameIntoClientArea, DwmSetWindowAttribute, DWMWA_USE_IMMERSIVE_DARK_MODE};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
@@ -22,12 +23,12 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 use windows::Win32::UI::WindowsAndMessaging::*;
 
 use crate::anim::{Ease, Spring, Tween};
-use crate::gfx::{self, alpha_step, rect, rounded, white, Gfx, Retarget, BEARING, DISABLED, FAINT, FILL_HOVER, FILL_SELECTED, FILL_TRACK, SUB, TEXT, TINT};
+use crate::gfx::{self, alpha_step, rect, rounded, white, Gfx, Retarget, BEARING, DISABLED, FAINT, FILL_FRAME, FILL_HOVER, FILL_SELECTED, FILL_TRACK, SUB, TEXT, TINT};
 use crate::icons::Icon;
 use crate::live_text::{self, Align, LiveText, Pen, LIT_SECS, SWAP};
 use crate::popup::{self, lay, Badges, Crossfade, Fonts, Paint, Toggle, ToggleMotion};
 use crate::side::{List, RowLook, RowState, Search};
-use crate::{auto_record, link, side, sys, tray, After, App, APP_NAME};
+use crate::{auto_record, link, side, sys, tray, varchive, After, App, APP_NAME};
 
 const STYLE: WINDOW_STYLE = WINDOW_STYLE(WS_CAPTION.0 | WS_SYSMENU.0 | WS_MINIMIZEBOX.0);
 const EX_STYLE: WINDOW_EX_STYLE = WINDOW_EX_STYLE(WS_EX_APPWINDOW.0 | WS_EX_NOREDIRECTIONBITMAP.0);
@@ -42,7 +43,7 @@ const BAR_H: f32 = CELL + lay::PAD * 2.0;
 /// 왼쪽 메뉴, 접으면 아이콘만 남고 아이콘 자리는 그대로
 const MENU_W: f32 = 208.0;
 const RAIL_W: f32 = BAR_H;
-/// 메뉴 아이콘과 계정 글의 왼쪽
+/// 메뉴 아이콘의 왼쪽
 const MENU_X: f32 = (RAIL_W - CELL_ICON) / 2.0;
 /// 최소화와 닫기, 윈도우 창 버튼처럼 제목 줄 높이를 다 쓰고 오른쪽 끝에 붙음
 const WINDOW_BTN_W: f32 = 46.0;
@@ -50,8 +51,6 @@ const WINDOW_BTN_W: f32 = 46.0;
 const CLOSE_LIT: D2D1_COLOR_F = D2D1_COLOR_F { r: 196.0 / 255.0, g: 43.0 / 255.0, b: 28.0 / 255.0, a: 1.0 };
 /// 메뉴를 접었을 때 제목 왼쪽, 왼쪽 버튼 셋에서 8 띄움
 const TITLE_X: f32 = lay::PAD * 2.0 + CELL * 3.0 + CELL_GAP * 2.0;
-/// 메뉴 맨 아래 계정 줄, 글 두 줄
-const ACCOUNT_H: f32 = lay::FOOT_PAD * 2.0 + 36.0;
 /// 목록 위에 떠 있는 검색바, 양옆과 아래가 16
 const FIELD_H: f32 = 40.0;
 /// 검색바 뒤로 지나가는 줄을 흐리는 정도
@@ -76,6 +75,54 @@ const PAGES: [(Page, Icon, &str); 3] = [
     (Page::Settings, Icon::Settings, "설정"),
 ];
 
+/// 계정 칸 안쪽 양옆 여백, 거기서 연 메뉴의 줄 둘레 4와 줄 안쪽 8을 더한 값
+pub(crate) const ACCOUNT_INSET: f32 = 12.0;
+
+/// 계정 칸에서 여는 곳, 모두 V-Archive 닉네임으로 찾아서 연동 전엔 첫 화면을 엶
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Site {
+    Djmaxgg,
+    Varchive,
+    Hangi,
+    Lope,
+}
+
+impl Site {
+    pub const ALL: [Self; 4] = [Self::Hangi, Self::Lope, Self::Djmaxgg, Self::Varchive];
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Djmaxgg => "디맥지지",
+            Self::Varchive => "V-Archive",
+            Self::Hangi => "행이봇",
+            Self::Lope => "로페봇",
+        }
+    }
+
+    pub fn url(self, nickname: &str, mode: Mode) -> String {
+        let home = match self {
+            Self::Djmaxgg => "https://djmax.gg",
+            Self::Varchive => varchive::SITE,
+            Self::Hangi => "https://xn--7n3br4q8ll.com",
+            Self::Lope => "https://xn--2o2bk9ff9x.com",
+        };
+        if nickname.is_empty() {
+            return home.to_owned();
+        }
+        let name: String = nickname.bytes().map(|b| match b {
+            b'0'..=b'9' | b'A'..=b'Z' | b'a'..=b'z' | b'-' | b'_' | b'.' | b'~' => char::from(b).to_string(),
+            _ => format!("%{b:02X}"),
+        }).collect();
+        let button = varchive::button(mode);
+        match self {
+            Self::Djmaxgg => format!("{home}/player/{name}"),
+            Self::Varchive => format!("{home}/archive/{name}/tier/{button}"),
+            Self::Hangi => format!("{home}/search?nickname={name}&button={button}"),
+            Self::Lope => format!("{home}/?nickname={name}&btn={button}"),
+        }
+    }
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Switch {
     Popup(Toggle),
@@ -95,6 +142,8 @@ enum Hit {
     Minimize,
     Close,
     Page(Page),
+    Account,
+    MyPage,
     Switch(usize),
     Link(link::Button),
 }
@@ -141,12 +190,14 @@ pub(crate) struct Window {
     search: Search,
     /// 검색바에 입력하는 중
     typing: bool,
+    /// 계정 칸에서 연 메뉴가 떠 있음, 그동안 칸도 밝게 둠
+    picking: bool,
     /// 찾는 글이 정해짐, 다음 `refresh`에서 다시 찾음
     refind: bool,
     caret_t0: Instant,
     text_scroll: Cell<f32>,
     jacket_dir: PathBuf,
-    scale: f32,
+    pub scale: f32,
     page: Page,
     /// 뒤로 갈 화면과 앞으로 갈 화면, 끝이 가장 가까움
     trail: (Vec<Page>, Vec<Page>),
@@ -154,8 +205,8 @@ pub(crate) struct Window {
     menu: Spring,
     /// 고른 메뉴 강조가 있는 칸
     nav: Spring,
-    /// 메뉴 칸마다 글이 밝은 정도, 고르거나 마우스를 올리면 1
-    inks: [Tween; PAGES.len()],
+    /// 메뉴 칸마다 글이 밝은 정도, 고르거나 마우스를 올리면 1, 맨 뒤는 계정 칸
+    inks: [Tween; PAGES.len() + 1],
     swap: Crossfade,
     live: RefCell<Live>,
     /// 그린 프레임 번호 (`LiveText::show`)
@@ -200,6 +251,7 @@ impl Window {
             total: 0,
             search: Search::default(),
             typing: false,
+            picking: false,
             refind: false,
             caret_t0: Instant::now(),
             text_scroll: Cell::new(0.0),
@@ -209,7 +261,7 @@ impl Window {
             trail: Default::default(),
             menu: Spring::new(1.0, popup::PANEL_SPRING.0, popup::PANEL_SPRING.1),
             nav: popup::SEL_SPRING,
-            inks: [Tween::new(0.0); PAGES.len()],
+            inks: [Tween::new(0.0); PAGES.len() + 1],
             swap: Crossfade::new(),
             live: RefCell::new(Live {
                 switches: std::array::from_fn(|_| LiveText::new(SWAP)),
@@ -253,7 +305,7 @@ impl Window {
                 }
                 self.nav.snap(self.nav.target);
                 self.menu.snap(self.menu.target);
-                for i in 0..PAGES.len() {
+                for i in 0..self.inks.len() {
                     self.inks[i].snap(self.ink(i));
                 }
                 self.paint();
@@ -365,6 +417,19 @@ impl Window {
         self.look = look;
     }
 
+    /// 여기서 연 메뉴가 닫힘, `back`이면 이 창이 다시 앞으로 옴
+    pub fn menu_closed(&mut self, back: bool) {
+        self.active = back;
+        self.wake();
+    }
+
+    pub fn set_picking(&mut self, on: bool) {
+        if self.picking != on {
+            self.picking = on;
+            self.wake();
+        }
+    }
+
     fn go(&mut self, page: Page) {
         if self.page != page {
             self.trail.0.push(self.page);
@@ -472,7 +537,8 @@ impl Window {
     }
 
     fn account_rect(&self) -> D2D_RECT_F {
-        rect(0.0, self.px(H - ACCOUNT_H), self.menu_w(), self.px(H))
+        let (pad, bottom) = (self.px(lay::PAD), self.px(H - lay::PAD));
+        rect(pad, bottom - self.px(CELL), self.menu_w() - pad, bottom)
     }
 
     /// 제목 줄 버튼과 아이콘 크기, 자리
@@ -508,9 +574,16 @@ impl Window {
         self.page == Page::Recent && self.total > 0
     }
 
-    /// 연결 줄, 성과 등록 창의 연결 시트 그대로
+    /// 마이페이지 줄의 버튼, 토큰을 복사하는 곳이라 연결 줄보다 위
+    fn my_page_button(&self) -> D2D_RECT_F {
+        let (right, top) = (self.px(W - lay::INSET), self.px(Self::line_top(0) + 2.0));
+        rect(right - self.px(lay::BUTTON_W), top, right, top + self.px(lay::BUTTON_H))
+    }
+
+    /// 그 아래 연결 줄, 성과 등록 창의 연결 시트 그대로
     fn sheet(&self) -> D2D_RECT_F {
-        rect(self.menu_w(), self.px(BAR_H), self.px(W), self.px(BAR_H + link::HEIGHT))
+        let top = BAR_H + lay::LINE_H;
+        rect(self.menu_w(), self.px(top), self.px(W), self.px(top + link::HEIGHT))
     }
 
     /// `i`번째 설정 줄 위쪽 (DIP)
@@ -542,7 +615,7 @@ impl Window {
             return Some(Hit::Page(PAGES[i].0));
         }
         if !self.look.folded && inside(self.account_rect()) {
-            return Some(Hit::Page(Page::Link));
+            return Some(Hit::Account);
         }
         // 아직 옛 화면이 더 진하게 보이는 동안엔 안 보이는 새 버튼을 누르게 하지 않음
         if !self.swap.fresh() {
@@ -556,6 +629,9 @@ impl Window {
         }
         if self.page != Page::Link {
             return None;
+        }
+        if inside(self.my_page_button()) {
+            return Some(Hit::MyPage);
         }
         self.look.link.hit(&self.sheet(), self.scale, at).map(Hit::Link)
     }
@@ -582,7 +658,7 @@ impl Window {
         self.pass_band(dt);
         self.frame += 1;
         self.live.get_mut().all().for_each(|t| t.step(dt));
-        for i in 0..PAGES.len() {
+        for i in 0..self.inks.len() {
             // 느리게 출발해서 지나가는 칸은 거의 안 밝아짐, 바로 바꾸면 위아래로 오갈 때 깜빡여 보임
             self.inks[i].go(self.ink(i), popup::QUICK_SECS, Ease::STANDARD);
         }
@@ -638,9 +714,10 @@ impl Window {
             self.swap.retire();
             let d = gfx::Drawing::begin(dc, &windows_numerics::Matrix3x2::identity());
             dc.Clear(Some(&TINT));
-            // 메뉴는 선 대신 조금 밝은 바탕으로 나누고 제목 줄은 아래 선으로 나눔
-            let bar = self.px(BAR_H);
-            dc.FillRectangle(&rect(0.0, bar, self.menu_w(), g.size.1), &g.brush(white(FILL_TRACK / 2.0))?);
+            // 제목 줄과 메뉴가 한 판, 내용은 그보다 어둡게 들어감
+            let (bar, frame) = (self.px(BAR_H), g.brush(white(FILL_FRAME))?);
+            dc.FillRectangle(&rect(0.0, 0.0, g.size.0, bar), &frame);
+            dc.FillRectangle(&rect(0.0, bar, self.menu_w(), g.size.1), &frame);
             dc.FillRectangle(&rect(0.0, bar - self.px(1.0), g.size.0, bar), &g.brush(white(FILL_HOVER))?);
             self.draw_menu(&p)?;
             dc.DrawImage(&page, None, None, D2D1_INTERPOLATION_MODE_LINEAR, D2D1_COMPOSITE_MODE_SOURCE_OVER);
@@ -650,10 +727,13 @@ impl Window {
         }
     }
 
-    /// 메뉴 칸 `i`의 글이 향하는 밝기
+    /// 메뉴 칸 `i`나 그다음 계정 칸이 향하는 밝기
     fn ink(&self, i: usize) -> f32 {
-        let page = PAGES[i].0;
-        (self.page == page || self.lit(Hit::Page(page))) as u8 as f32
+        let on = match PAGES.get(i) {
+            Some(&(page, ..)) => self.page == page || self.lit(Hit::Page(page)),
+            None => self.picking || self.lit(Hit::Account),
+        };
+        on as u8 as f32
     }
 
     fn lit(&self, hit: Hit) -> bool {
@@ -683,12 +763,15 @@ impl Window {
             g.fill_icon(icon, x + size / 2.0, (r.top + r.bottom) / 2.0, size, &g.brush(ink)?)?;
             p.text_line(name, &f.item, (r.top, r.bottom - r.top), &g.brush(faded(ink))?, (x + size + p.px(lay::PAD), right))?;
         }
-        // 계정 줄, 누르면 연결 화면
+        // 계정 칸, 다른 칸과 떨어져 있어 호버에 판을 깖
         let r = self.account_rect();
-        let cy = (r.top + r.bottom) / 2.0;
-        let (name, ink) = if self.look.nickname.is_empty() { ("연결 안 됨", SUB) } else { (self.look.nickname.as_str(), TEXT) };
-        p.text_line(name, &f.item, (cy - p.px(18.0), p.px(18.0)), &g.brush(faded(ink))?, (x, right))?;
-        p.text_line("V-Archive", &f.sub, (cy, p.px(18.0)), &g.brush(faded(FAINT))?, (x, right))
+        let lit = alpha_step(self.inks[PAGES.len()].value());
+        unsafe { g.dc.FillRoundedRectangle(&rounded(r, p.px(lay::BUTTON_R)), &g.brush(faded(white(FILL_HOVER * lit)))?) };
+        let (x, right, cy) = (r.left + p.px(ACCOUNT_INSET), r.right - p.px(ACCOUNT_INSET), (r.top + r.bottom) / 2.0);
+        // 아이콘 양옆 빈칸을 뺌
+        g.fill_icon(Icon::UpDown, right - p.px(3.0), cy, p.px(14.0), &g.brush(faded(white(FAINT.a + (TEXT.a - FAINT.a) * lit)))?)?;
+        let (name, ink) = if self.look.nickname.is_empty() { ("연동 전", SUB) } else { (self.look.nickname.as_str(), TEXT) };
+        p.text_line(name, &f.item, (r.top, r.bottom - r.top), &g.brush(faded(ink))?, (x, right - p.px(14.0)))
     }
 
     /// 제목 줄 버튼, 뒤에 있는 창도 마우스를 올린 버튼은 또렷하게
@@ -724,8 +807,9 @@ impl Window {
         unsafe {
             let blur = gfx::blurred(dc, rows, FIELD_BLUR * p.s)?;
             let shape: ID2D1Geometry = g.factory.CreateRoundedRectangleGeometry(&plate)?.cast()?;
-            dc.FillRoundedRectangle(&rounded(r, half), &g.brush(TINT)?);
-            dc.PushLayer(&gfx::layer(1.0, Some(&shape)), None);
+            // 둥근 모서리 밖까지 덮음, 뒤 줄의 재킷과 레벨이 조각만 삐져나옴
+            dc.FillRectangle(&r, &g.brush(TINT)?);
+            dc.PushLayer(&D2D1_LAYER_PARAMETERS1 { contentBounds: r, ..gfx::layer(1.0, Some(&shape)) }, None);
             dc.DrawImage(&blur.GetOutput()?, None, None, D2D1_INTERPOLATION_MODE_LINEAR, D2D1_COMPOSITE_MODE_SOURCE_OVER);
             dc.PopLayer();
             gfx::draw_plate(g, &plate, 1.0, 1.0)?;
@@ -770,6 +854,12 @@ impl Window {
             }
         }
         if self.page == Page::Link {
+            let (r, top) = (self.my_page_button(), Self::line_top(0));
+            let span = (x, r.left - p.px(12.0));
+            p.text_line("마이페이지", &f.item_bold, (p.px(top - 2.0), p.px(20.0)), &text_b, span)?;
+            let l = g.layout("V-Archive 내 페이지로 이동", &f.sub, (span.1 - span.0).max(0.0), p.px(20.0))?;
+            unsafe { g.dc.DrawTextLayout(gfx::pt(x - BEARING, p.px(top + 20.0)), &l, &g.brush(FAINT)?, D2D1_DRAW_TEXT_OPTIONS_NONE) };
+            popup::draw_button(g, &f.item, r, "열기", self.lit(Hit::MyPage), p.s)?;
             self.look.link.draw(p, &self.sheet(), (&mut live.link, self.frame), |b| self.lit(Hit::Link(b)))?;
         }
         let Some(rows) = rows else { return Ok(()) };
@@ -907,6 +997,13 @@ fn press(a: &mut App, hit: Hit) -> Option<After> {
         // 누를 때 이미 캐럿을 둠
         Hit::Search => {}
         Hit::Page(page) => a.client.go(page),
+        Hit::Account => {
+            let (cell, mut r) = (a.client.account_rect(), RECT::default());
+            let _ = unsafe { GetWindowRect(a.client.hwnd, &mut r) };
+            crate::menu::open_sites(a, r.left + cell.left as i32, r.top + (cell.top - a.client.px(CELL_GAP)) as i32, MENU_W - 2.0 * lay::PAD);
+            a.client.set_picking(a.menu.sites_open());
+        }
+        Hit::MyPage => return Some(After::Open(varchive::MY_PAGE.to_owned())),
         Hit::Switch(i) => match SWITCHES[i] {
             Switch::Popup(toggle) => crate::flip(a, toggle),
             Switch::Autostart => tray::toggle_autostart(),
@@ -988,11 +1085,11 @@ pub(crate) fn message(a: &mut App, msg: u32, wp: WPARAM, lp: LPARAM) -> (Option<
             w.wake();
             w.hover = None;
         }
-        // 연결하면 붙여넣기 자리에 연결 해제가 와서 두 번 누르면 바로 풀림
-        WM_LBUTTONDBLCLK if matches!(w.hit(sys::mouse_at(lp)), Some(Hit::Link(_))) => {}
+        // 연결하면 붙여넣기 자리에 연결 해제가 와서 두 번 누르면 바로 풀림, 마이페이지는 두 번 열림
+        WM_LBUTTONDBLCLK if matches!(w.hit(sys::mouse_at(lp)), Some(Hit::Link(_) | Hit::MyPage)) => {}
         WM_LBUTTONDOWN | WM_LBUTTONDBLCLK => {
             w.wake();
-            w.down = w.hit(sys::mouse_at(lp));
+            w.down = w.hit(sys::mouse_at(lp)).filter(|&h| h != Hit::Account || !a.menu.just_left());
             if w.down.is_some() {
                 unsafe { SetCapture(w.hwnd) };
             }

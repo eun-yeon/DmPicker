@@ -1425,7 +1425,7 @@ impl Toggle {
             Self::KeepQuery => ("검색어 유지", "다시 열 때 마지막 검색어 유지"),
             Self::ShowDlc => ("DLC 표시", "작곡가 옆에 DLC 이름 표시"),
             Self::Glass => ("유리 효과", "검색창 뒤로 게임 화면을 은은하게 표시"),
-            Self::AutoRecord => ("자동 성과 등록", "친 곡의 기록을 V-Archive에 자동으로 등록"),
+            Self::AutoRecord => ("자동 성과 등록", "리절트 기록을 V-Archive에 자동으로 등록"),
         }
     }
 

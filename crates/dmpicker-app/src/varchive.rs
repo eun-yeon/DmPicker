@@ -66,7 +66,7 @@ fn records(values: &[Value]) -> Option<BTreeMap<(u32, Diff), Record>> {
     Some(records)
 }
 
-/// 응답에 같이 오는 회원, 닉네임은 회원이 바꿀 수 있어서 보여 주기만 함
+/// 응답에 같이 오는 회원, 닉네임은 회원이 바꿀 수 있어서 화면과 바로가기 주소에만 씀
 #[derive(Clone, Debug, PartialEq)]
 struct Member {
     no: u64,
@@ -87,6 +87,8 @@ fn parse_response(raw: &[u8], mode: Mode, received_at: u64) -> Option<(Member, S
 }
 
 pub(crate) const SITE: &str = "https://v-archive.net";
+/// 조회 토큰을 복사하는 곳
+pub(crate) const MY_PAGE: &str = "https://v-archive.net/mypage";
 /// 받아 둔 기록 사본
 pub(crate) const CACHE_FILE: &str = "varchive.json";
 

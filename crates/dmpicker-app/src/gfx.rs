@@ -40,6 +40,9 @@ pub const FILL_SELECTED: f32 = 0.14;
 pub const FILL_STRONG: f32 = 0.20;
 /// 판: 검색창과 알림 바탕, 이 색을 [`plate_alpha`]로 칠해 뒤의 게임이 살짝 비침
 pub const TINT: D2D1_COLOR_F = D2D1_COLOR_F { r: 0.090, g: 0.098, b: 0.114, a: 1.0 }; // #17191D
+/// 클라이언트 창의 제목 줄과 메뉴, 내용 바탕보다 이만큼 밝음
+/// 3 %는 어두운 쪽이 눌리는 모니터에서 내용과 거의 같은 색으로 보임
+pub const FILL_FRAME: f32 = 0.08;
 /// 유리 효과가 꺼졌을 때 판 진하기
 pub const PLATE_ALPHA: f32 = 0.92;
 /// 유리 효과일 때 판 진하기, 판 뒤는 흐린 게임 화면이라 더 비쳐도 글자가 읽힘

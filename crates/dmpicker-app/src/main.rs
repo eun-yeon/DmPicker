@@ -872,7 +872,7 @@ fn on_message(a: &mut App, hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> (Opt
     }
     // 파일을 고르는 중에도 메뉴는 다른 창을 누르면 닫힘
     if hwnd == a.menu.hwnd && msg != WM_ENDSESSION {
-        return (menu::message(a, msg, wp, lp), None);
+        return menu::message(a, msg, wp, lp);
     }
     if a.choosing_file && matches!(msg, WM_HOTKEY | WM_ACTIVATE | WM_APP_INACTIVE) {
         return (Some(LRESULT(0)), None);

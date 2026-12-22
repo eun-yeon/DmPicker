@@ -1,4 +1,6 @@
-//! 트레이 아이콘을 누르면 뜨는 메뉴
+//! 트레이 아이콘이나 클라이언트 창의 계정 칸을 누르면 뜨는 메뉴
+
+use std::time::{Duration, Instant};
 
 use windows::core::{w, Result};
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
@@ -6,16 +8,31 @@ use windows::Win32::Graphics::Dwm::{DwmSetWindowAttribute, DWMWA_WINDOW_CORNER_P
 use windows::Win32::UI::Input::KeyboardAndMouse::{VIRTUAL_KEY, VK_DOWN, VK_ESCAPE, VK_RETURN, VK_SPACE, VK_UP};
 use windows::Win32::UI::WindowsAndMessaging::*;
 
-use crate::gfx::{self, rect, rounded, white, Gfx, DISABLED, FAINT, FILL_HOVER, TEXT, TINT};
+use crate::gfx::{self, rect, rounded, white, Gfx, DISABLED, FAINT, FILL_FRAME, FILL_HOVER, SUB, TEXT, TINT};
 use crate::hotkey::Hotkey;
 use crate::icons::Icon;
 use crate::popup::{lay, Fonts, Paint, Toggle, WM_MOUSELEAVE};
-use crate::{auto_record, client, sys, tray, App, APP_NAME};
+use crate::{auto_record, client, sys, tray, After, App, APP_NAME};
 
-const W: f32 = 224.0;
 const ROW_H: f32 = 28.0;
-/// 줄 강조 둘레와 묶음 위아래 여백
-const EDGE: f32 = 6.0;
+
+#[derive(Clone, Copy)]
+struct Style {
+    w: f32,
+    /// 줄 강조 둘레와 묶음 위아래 여백
+    edge: f32,
+    /// 줄과 줄 사이
+    gap: f32,
+    /// 글과 아이콘의 양옆 여백
+    inset: f32,
+    /// 바탕을 흰색으로 밝히는 정도
+    fill: f32,
+}
+
+const TRAY: Style = Style { w: 224.0, edge: 6.0, gap: 0.0, inset: lay::INSET, fill: 0.0 };
+/// 폭은 계정 칸과 같고 글과 아이콘도 그 칸과 세로로 맞음, 줄 높이와 사이는 창 메뉴와 같음
+/// 창 메뉴 위에 떠서 그보다 한 단계 더 밝음
+const SITES: Style = Style { w: 0.0, edge: 4.0, gap: 4.0, inset: client::ACCOUNT_INSET, fill: 2.0 * FILL_FRAME };
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Pick {
@@ -24,6 +41,7 @@ enum Pick {
     Autostart,
     ResetHotkey,
     Quit,
+    Site(client::Site),
 }
 
 struct Item {
@@ -44,8 +62,11 @@ pub(crate) struct Window {
     groups: Vec<Vec<Item>>,
     res: Option<Res>,
     scale: f32,
+    style: Style,
     /// 마우스나 화살표가 있는 줄
     at: Option<usize>,
+    /// 다른 데를 눌러 닫힌 때
+    left: Option<Instant>,
 }
 
 impl Window {
@@ -54,7 +75,7 @@ impl Window {
         // 윈도우 10은 못 둥글려서 네모난 채로 뜸
         let corner = DWMWCP_ROUND;
         let _ = unsafe { DwmSetWindowAttribute(hwnd, DWMWA_WINDOW_CORNER_PREFERENCE, (&raw const corner).cast(), size_of_val(&corner) as u32) };
-        Ok(Self { hwnd, groups: Vec::new(), res: None, scale: 1.0, at: None })
+        Ok(Self { hwnd, groups: Vec::new(), res: None, scale: 1.0, style: TRAY, at: None, left: None })
     }
 
     fn px(&self, v: f32) -> f32 {
@@ -74,12 +95,13 @@ impl Window {
         let mut y = -self.line();
         let mut tops = Vec::new();
         for group in &self.groups {
-            y += self.line() + self.px(EDGE);
+            y += self.line() + self.px(self.style.edge);
             for _ in group {
                 tops.push(y);
-                y += self.px(ROW_H);
+                y += self.px(ROW_H) + self.px(self.style.gap);
             }
-            y += self.px(EDGE);
+            y -= self.px(self.style.gap);
+            y += self.px(self.style.edge);
         }
         tops
     }
@@ -90,25 +112,29 @@ impl Window {
     }
 
     fn size(&self) -> (f32, f32) {
-        let groups = self.groups.len() as f32 * (self.px(EDGE) * 2.0 + self.line()) - self.line();
-        (self.px(W), groups + self.items().count() as f32 * self.px(ROW_H))
+        let groups = self.groups.len() as f32 * (self.px(self.style.edge) * 2.0 + self.line()) - self.line();
+        let (rows, gaps) = (self.items().count(), self.items().count() - self.groups.len());
+        (self.px(self.style.w), groups + rows as f32 * self.px(ROW_H) + gaps as f32 * self.px(self.style.gap))
     }
 
     fn row_at(&self, lp: LPARAM) -> Option<usize> {
         let (x, y) = sys::mouse_at(lp);
-        let row = self.tops().iter().position(|&top| y >= top && y < top + self.px(ROW_H))?;
-        (x >= 0.0 && x < self.px(W) && self.picks(row).is_some()).then_some(row)
+        // 줄 사이는 반씩 나눔, 지나갈 때 강조가 꺼졌다 켜지지 않게
+        let half = self.px(self.style.gap) / 2.0;
+        let row = self.tops().iter().position(|&top| y >= top - half && y < top + self.px(ROW_H) + half)?;
+        (x >= 0.0 && x < self.px(self.style.w) && self.picks(row).is_some()).then_some(row)
     }
 
     /// 누른 자리 (화면 좌표)에 띄움, 작업 표시줄이 보통 아래라 위로 펼침
-    fn show(&mut self, x: i32, y: i32, groups: Vec<Vec<Item>>) {
+    fn show(&mut self, x: i32, y: i32, (style, scale): (Style, Option<f32>), groups: Vec<Vec<Item>>) {
         let monitor = sys::monitor_for_rect(&RECT { left: x, top: y, right: x + 1, bottom: y + 1 });
         let area = sys::monitor_work_area(monitor);
-        let scale = sys::monitor_scale(monitor);
+        let scale = scale.unwrap_or_else(|| sys::monitor_scale(monitor));
         if self.scale != scale {
             self.scale = scale;
             self.res = None;
         }
+        self.style = style;
         self.groups = groups;
         self.at = None;
         let (w, h) = self.size();
@@ -134,6 +160,16 @@ impl Window {
 
     fn hide(&mut self) {
         let _ = unsafe { ShowWindow(self.hwnd, SW_HIDE) };
+    }
+
+    /// 계정 칸에서 연 메뉴가 떠 있음
+    pub fn sites_open(&self) -> bool {
+        matches!(self.picks(0), Some(Pick::Site(_))) && unsafe { IsWindowVisible(self.hwnd) }.as_bool()
+    }
+
+    /// 이번에 누른 것 때문에 닫힘, 메뉴를 연 칸을 다시 누르면 닫히기만 해야 함
+    pub fn just_left(&self) -> bool {
+        self.left.is_some_and(|at| at.elapsed() < Duration::from_millis(100))
     }
 
     fn select(&mut self, at: Option<usize>) {
@@ -172,20 +208,21 @@ impl Window {
         }
         let Some(Res { gfx: g, fonts: f }) = &self.res else { return Ok(()) };
         let p = Paint { g, f, s: self.scale };
-        let (tops, row_h, line) = (self.tops(), p.px(ROW_H), self.line());
+        let (tops, row_h, line, edge) = (self.tops(), p.px(ROW_H), self.line(), p.px(self.style.edge));
         let d = gfx::Drawing::begin(&g.dc, &windows_numerics::Matrix3x2::identity());
-        let (left, right) = (p.px(lay::INSET), g.size.0 - p.px(lay::INSET));
+        let (left, right) = (p.px(self.style.inset), g.size.0 - p.px(self.style.inset));
         unsafe {
             g.dc.Clear(Some(&TINT));
+            g.dc.FillRectangle(&rect(0.0, 0.0, g.size.0, g.size.1), &g.brush(white(self.style.fill))?);
             let mut first = 0;
             for group in &self.groups[..self.groups.len() - 1] {
                 first += group.len();
-                let y = tops[first] - p.px(EDGE) - line;
+                let y = tops[first] - edge - line;
                 g.dc.FillRectangle(&rect(left, y, right, y + line), &g.brush(white(FILL_HOVER))?);
             }
             for (i, (item, &top)) in self.items().zip(&tops).enumerate() {
                 if self.at == Some(i) {
-                    let r = rect(p.px(EDGE), top, g.size.0 - p.px(EDGE), top + row_h);
+                    let r = rect(edge, top, g.size.0 - edge, top + row_h);
                     g.dc.FillRoundedRectangle(&rounded(r, p.px(6.0)), &g.brush(white(FILL_HOVER))?);
                 }
                 let (font, color) = match (item.pick, item.on) {
@@ -194,9 +231,14 @@ impl Window {
                     (None, Some(_)) => (&f.item, DISABLED),
                 };
                 p.text_line(&item.text, font, (top, row_h), &g.brush(color)?, (left, right))?;
-                if item.on == Some(true) {
+                let mark = match item.pick {
+                    // 아이콘 오른쪽 빈칸 2를 빼야 계정 칸의 화살표와 끝이 맞음
+                    Some(Pick::Site(_)) => Some((Icon::External, SUB, right + p.px(2.0))),
+                    _ => (item.on == Some(true)).then_some((Icon::Check, TEXT, right)),
+                };
+                if let Some((icon, ink, right)) = mark {
                     let size = p.px(16.0);
-                    g.fill_icon(Icon::Check, right - size / 2.0, top + row_h / 2.0, size, &g.brush(TEXT)?)?;
+                    g.fill_icon(icon, right - size / 2.0, top + row_h / 2.0, size, &g.brush(ink)?)?;
                 }
             }
         }
@@ -221,14 +263,30 @@ pub(crate) fn open(a: &mut App, x: i32, y: i32) {
     if a.popup.hotkey != Hotkey::DEFAULT {
         settings.push(item(&format!("단축키를 {}로 되돌리기", Hotkey::DEFAULT.label()), Pick::ResetHotkey));
     }
-    a.menu.show(x, y, vec![vec![item("클라이언트 열기", Pick::Open)], info, settings, vec![item("종료", Pick::Quit)]]);
+    a.menu.show(x, y, (TRAY, None), vec![vec![item("클라이언트 열기", Pick::Open)], info, settings, vec![item("종료", Pick::Quit)]]);
+    // 트레이 클릭은 더블클릭을 기다렸다 떠서 그 사이 연 계정 메뉴를 덮을 수 있음
+    a.client.set_picking(false);
 }
 
-pub(crate) fn message(a: &mut App, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT> {
+/// 폭이 `w`인 계정 칸에서 여는 메뉴, 왼쪽 아래가 `x`, `y`
+/// 좁은 화면에선 클라이언트 창이 모니터 배율보다 작아져서 그 창의 배율을 씀
+pub(crate) fn open_sites(a: &mut App, x: i32, y: i32, w: f32) {
+    let sites = client::Site::ALL.map(|site| Item { text: site.name().to_owned(), pick: Some(Pick::Site(site)), on: None });
+    a.menu.show(x, y, (Style { w, ..SITES }, Some(a.client.scale)), vec![sites.into()]);
+}
+
+pub(crate) fn message(a: &mut App, msg: u32, wp: WPARAM, lp: LPARAM) -> (Option<LRESULT>, Option<After>) {
     let w = &mut a.menu;
     let mut chosen = None;
+    let mut after = None;
     match msg {
-        WM_ACTIVATE if (wp.0 & 0xFFFF) as u32 == WA_INACTIVE => w.hide(),
+        WM_ACTIVATE if (wp.0 & 0xFFFF) as u32 == WA_INACTIVE => {
+            // 트레이에서 연 메뉴는 계정 칸을 처음 누른 것까지 막으면 안 됨
+            w.left = matches!(w.picks(0), Some(Pick::Site(_))).then(Instant::now);
+            w.hide();
+            // 메뉴를 띄우는 동안 온 알림은 못 받아서 창이 아직 앞에 있는 줄 앎
+            a.client.menu_closed(lp.0 == a.client.hwnd.0 as isize);
+        }
         WM_CLOSE => w.hide(),
         WM_MOUSEMOVE => {
             let at = w.row_at(lp);
@@ -242,9 +300,9 @@ pub(crate) fn message(a: &mut App, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<L
             VK_UP => w.step(false),
             VK_DOWN => w.step(true),
             VK_RETURN | VK_SPACE => chosen = w.at,
-            _ => return None,
+            _ => return (None, None),
         },
-        _ => return None,
+        _ => return (None, None),
     }
     if let Some(pick) = chosen.and_then(|i| w.picks(i)) {
         w.hide();
@@ -257,7 +315,10 @@ pub(crate) fn message(a: &mut App, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<L
             Pick::Autostart => tray::toggle_autostart(),
             Pick::ResetHotkey => crate::reset_hotkey(a),
             Pick::Quit => crate::quit(a),
+            Pick::Site(site) => after = Some(After::Open(site.url(a.popup.records.member_name(), a.popup.mode_choice))),
         }
     }
-    Some(LRESULT(0))
+    // 닫히는 길이 여럿이라 한곳에서 봄
+    a.client.set_picking(a.menu.sites_open());
+    (Some(LRESULT(0)), after)
 }
