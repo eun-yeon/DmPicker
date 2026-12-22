@@ -816,6 +816,9 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
         // 윈도우가 그리는 제목 줄과 테두리를 없앰, 앱이 창을 띄우는 도중에도 와서 앱 상태 없이 답함
         return LRESULT(0);
     }
+    if hwnd == CLIENT.with(Cell::get) && client::holds_frame(msg, wp) {
+        return unsafe { DefWindowProcW(hwnd, msg, WPARAM(1), lp) };
+    }
     if msg == WM_DESTROY {
         unsafe { PostQuitMessage(0) };
         return LRESULT(0);

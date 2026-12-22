@@ -191,8 +191,6 @@ pub(crate) struct Window {
     search: Search,
     /// 검색바에 입력하는 중
     typing: bool,
-    /// 계정 칸에서 연 메뉴가 떠 있음, 그동안 칸도 밝게 둠
-    picking: bool,
     /// 찾는 글이 정해짐, 다음 `refresh`에서 다시 찾음
     refind: bool,
     caret_t0: Instant,
@@ -255,7 +253,6 @@ impl Window {
             filter: filter::Menu::new(popup::Place { right: W - lay::INSET, top: H - lay::INSET - FIELD_H, h: FIELD_H, icon: CELL_ICON }),
             search: Search::default(),
             typing: false,
-            picking: false,
             refind: false,
             caret_t0: Instant::now(),
             text_scroll: Cell::new(0.0),
@@ -462,6 +459,7 @@ impl Window {
     /// 트레이 메뉴가 위에 뜸, 앞에서 밀려난 알림은 띄우는 동안 와서 못 받음
     pub fn covered(&mut self) {
         self.set_picking(false);
+        self.dim_frame();
         self.filter.set_open(false);
         self.wake();
     }
@@ -473,10 +471,17 @@ impl Window {
     }
 
     pub fn set_picking(&mut self, on: bool) {
-        if self.picking != on {
-            self.picking = on;
+        if PICKING.replace(on) != on {
+            if !on && !self.active {
+                self.dim_frame();
+            }
             self.wake();
         }
+    }
+
+    /// 그림자와 테두리를 뒤에 있는 창 모습으로
+    fn dim_frame(&self) {
+        unsafe { DefWindowProcW(self.hwnd, WM_NCACTIVATE, WPARAM(0), LPARAM(0)) };
     }
 
     fn go(&mut self, page: Page) {
@@ -834,7 +839,7 @@ impl Window {
     fn ink(&self, i: usize) -> f32 {
         let on = match PAGES.get(i) {
             Some(&(page, ..)) => self.page == page || self.lit(Hit::Page(page)),
-            None => self.picking || self.lit(Hit::Account),
+            None => PICKING.get() || self.lit(Hit::Account),
         };
         on as u8 as f32
     }
@@ -1221,6 +1226,8 @@ fn press(a: &mut App, hit: Hit) -> Option<After> {
         Hit::Account => {
             let (cell, mut r) = (a.client.account_rect(), RECT::default());
             let _ = unsafe { GetWindowRect(a.client.hwnd, &mut r) };
+            // 뒤로 밀리는 알림이 메뉴를 띄우는 동안 와서 먼저 켬
+            a.client.set_picking(true);
             crate::menu::open_sites(a, r.left + cell.left as i32, r.top + (cell.top - a.client.px(CELL_GAP)) as i32, MENU_W - 2.0 * lay::PAD);
             a.client.set_picking(a.menu.sites_open());
         }
@@ -1244,6 +1251,16 @@ fn key(w: &mut Window, key: VIRTUAL_KEY) -> VIRTUAL_KEY {
         w.typed();
     }
     real
+}
+
+thread_local! {
+    /// 계정 메뉴가 떠 있음, 앱을 빌린 중에도 봐야 해서 따로 둠
+    static PICKING: Cell<bool> = const { Cell::new(false) };
+}
+
+/// 여기서 연 메뉴에 밀린 것뿐이라 창을 앞에 있는 모습으로 둠, 안 그러면 여닫을 때마다 그림자가 깜빡임
+pub(crate) fn holds_frame(msg: u32, wp: WPARAM) -> bool {
+    msg == WM_NCACTIVATE && wp.0 == 0 && PICKING.get()
 }
 
 pub(crate) fn message(a: &mut App, msg: u32, wp: WPARAM, lp: LPARAM) -> (Option<LRESULT>, Option<After>) {
