@@ -207,12 +207,21 @@ impl Beam {
                 self.state.set(State::On);
                 Ok(())
             }
-            (false, State::On) => {
-                self.fade(&[(1.0, 0.0)], FADE_OUT)?;
-                self.state.set(State::Fading(Instant::now()));
-                Ok(())
-            }
+            (false, State::On) => self.fade_out(),
         }
+    }
+
+    /// 지금 밝기에서 사라짐, 한 번 보여 주던 빛 (`once`)도 남은 시간을 안 채움
+    /// 이미 사라지는 중이면 그대로 둠, 자주 불러도 끝이 안 밀림
+    pub fn fade_out(&self) -> Result<()> {
+        match self.state.get() {
+            State::Off => return Ok(()),
+            State::Fading(at) if at <= Instant::now() => return Ok(()),
+            _ => {}
+        }
+        self.fade(&[(1.0, 0.0)], FADE_OUT)?;
+        self.state.set(State::Fading(Instant::now()));
+        Ok(())
     }
 
     /// 서서히 나타나지 않고 바로 다 보이게 켬, 판 밖에서 들어오는 빛이라 나타나는 동안이 안 보임
@@ -225,11 +234,11 @@ impl Beam {
         Ok(())
     }
 
-    /// 한 번 보여 주기: 나타나서 `hold`초 뒤 사라짐
+    /// 한 번 보여 주기: 나타나서 `hold`초 뒤 사라짐, 사라지던 중이면 그 밝기에서 이어 감
     pub fn once(&self, hold: f32) -> Result<()> {
         self.start()?;
         let total = hold + FADE_OUT;
-        self.fade(&[(0.0, 0.0), (FADE_IN.min(hold) / total, 1.0), (hold / total, 1.0), (1.0, 0.0)], total)?;
+        self.fade(&[(FADE_IN.min(hold) / total, 1.0), (hold / total, 1.0), (1.0, 0.0)], total)?;
         self.state.set(State::Fading(Instant::now() + Duration::from_secs_f32(hold)));
         Ok(())
     }

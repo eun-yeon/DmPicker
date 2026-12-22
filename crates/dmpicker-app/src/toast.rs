@@ -19,7 +19,7 @@ use crate::anim::{open_scale, Ease, Spring, Tween, OPEN, OPEN_FADE, OPEN_KICK};
 use crate::beam::{self, Beam, Glow, Kind};
 use crate::gfx::{self, alpha_step, circle, rect, white, with_alpha, Gfx, BEARING, MARGIN, SUB, TEXT};
 use crate::live_text::{self, Align, LiveText, Pen, Shine, SWAP_LIT};
-use crate::popup::{badge_bitmaps, draw_badge_at, draw_jacket, glass_level, load_jacket, Badges, QUICK_EASE, QUICK_SECS};
+use crate::popup::{self, badge_bitmaps, draw_badge_at, draw_jacket, glass_level, load_jacket, Badges, Crossfade, QUICK_EASE, QUICK_SECS};
 use crate::scene::Scene;
 use crate::{sys, varchive};
 
@@ -48,11 +48,13 @@ pub(crate) struct BadgeMotion {
     pub badge: Badge,
     pub ring: Spring,            // 진행 고리 채움, `Badge::Progress`를 따라감
     pub end_at: Option<Instant>, // 끝 배지로 바뀌기 시작한 때
+    /// 앞 알림과 섞이며 나타나는 끝 배지, 고리부터 그리면 색이 바뀌는 사이에 빈 고리가 보여서 처음부터 찬 원
+    solid: bool,
 }
 
 impl BadgeMotion {
     pub fn new() -> Self {
-        Self { badge: Badge::None, ring: Spring::new(0.0, 300.0, 34.0), end_at: None }
+        Self { badge: Badge::None, ring: Spring::new(0.0, 300.0, 34.0), end_at: None, solid: false }
     }
 
     /// `snap`이면 고리를 바로 맞춤 (띄울 때, 진행이 아니던 배지에서)
@@ -106,7 +108,8 @@ impl BadgeMotion {
 
     /// 지금 순간의 [`morph`]
     fn look(&self) -> (f32, f32, f32, f32, f32, f32) {
-        self.end_at.map_or((1.0, 1.0, 0.0, 1.0, 0.0, 0.0), |t| morph(t.elapsed().as_secs_f32() * 1000.0))
+        let look = self.end_at.map_or((1.0, 1.0, 0.0, 1.0, 0.0, 0.0), |t| morph(t.elapsed().as_secs_f32() * 1000.0));
+        if self.solid && self.end_at.is_some() { (0.0, 0.0, 1.0, look.3, look.4, look.5) } else { look }
     }
 
     /// `c`를 중심으로 배지를 그림 (`ride`가 창 좌표로 바꾸는 판 좌표), 배율 `s`
@@ -233,6 +236,7 @@ pub struct Toast {
     glass_paused: bool, // 띄울 때 읽은 `sys::glass_paused`
     glass_fade: Tween,  // 유리 효과가 보이는 정도, 떠 있을 때 설정을 바꾸면 검색창 토글 색과 같이 바뀜
     drawn_glass: f32,   // 마지막으로 그린 유리 효과 정도, 다르면 다시 그림
+    drawn_swap: f32,    // 마지막으로 그린 섞인 비율 (`swap`), 다르면 다시 그림
     gfx: Option<Gfx>,
     fonts: Option<[IDWriteTextFormat; 2]>, // 윗줄·아랫줄 글자, gfx와 같이 만들고 버림
     shadow: Option<gfx::Shadow>,           // 캡슐 그림자, gfx와 같이 만들고 버림
@@ -252,6 +256,8 @@ pub struct Toast {
     /// 두 줄짜리 메시지
     two: bool,
     motion: BadgeMotion,
+    /// 재킷, 배지, 글 자리가 바뀌는 알림은 앞 알림과 겹쳐 바꿈
+    swap: Crossfade,
     /// 지금 메시지를 띄운 때와 자동으로 숨기기까지 (`since`부터 잼)
     shown_at: Instant,
     hold: Option<Duration>,
@@ -411,7 +417,7 @@ impl Lights {
         self.geo.StartAnimation(&HSTRING::from("TrimEnd"), &a)
     }
 
-    /// 새 메시지의 배지를 따라감: 진행 링, 인식 중 도는 빛, 끝 배지가 아니면 지난 결과 빛은 바로 끔
+    /// 새 메시지의 배지를 따라감: 진행 링, 인식 중 도는 빛, 끝 배지가 아니면 지난 결과 빛은 사라짐
     fn follow(&self, badge: Badge, snap: bool, ring: &Spring) -> Result<()> {
         match badge {
             Badge::Progress(_) if snap => self.snap(ring.value)?,
@@ -419,27 +425,36 @@ impl Lights {
             _ => {}
         }
         if !badge.is_end() {
-            self.ends.iter().for_each(|b| b.stop());
+            self.ends.iter().try_for_each(Beam::fade_out)?;
         }
         self.spin.set(matches!(badge, Badge::Progress(_)))
     }
 
-    /// 결과 배지 모션이 시작될 때, 도는 빛과 반대 결과 빛을 끄고 결과 빛을 한 번 보여 줌
+    /// 결과 배지 모션이 시작될 때, 도는 빛과 다른 결과 빛은 사라지고 결과 빛을 한 번 보여 줌
     fn ended(&self, tone: Glow) -> Result<()> {
         self.spin.set(false)?;
-        self.ends.iter().for_each(|b| b.stop());
-        self.ends[tone as usize].once(GLOW_SECS)
+        for (i, b) in self.ends.iter().enumerate() {
+            if i == tone as usize { b.once(GLOW_SECS)? } else { b.fade_out()? }
+        }
+        Ok(())
     }
 
-    /// 캡슐 (`at`, 창 px)과 불투명도, 배지 가운데와 배율에 맞춰 놓음
-    fn place(&self, at: D2D_RECT_F, alpha: f32, badge: (f32, f32), scale: f32, arc_live: bool) -> Result<()> {
+    /// 캡슐 (`at`, 창 px)과 불투명도, 배지 가운데와 배율에 맞춰 놓음, `arc`는 호의 불투명도, None이면 앱이 그려서 [`Lights::hide_arc`]로 숨김
+    fn place(&self, at: D2D_RECT_F, alpha: f32, badge: (f32, f32), scale: f32, arc: Option<f32>) -> Result<()> {
         for b in self.ends.iter().chain([&self.spin]) {
             b.place(at, alpha)?;
         }
-        self.arc.SetIsVisible(arc_live)?;
+        if arc.is_some() {
+            self.arc.SetIsVisible(true)?;
+        }
         self.arc.SetOffset(Vector3 { X: badge.0 - self.size / 2.0, Y: badge.1 - self.size / 2.0, Z: 0.0 })?;
         self.arc.SetScale(Vector3 { X: scale, Y: scale, Z: 1.0 })?;
-        self.props.InsertScalar(&HSTRING::from("alpha"), alpha)
+        arc.map_or(Ok(()), |a| self.props.InsertScalar(&HSTRING::from("alpha"), a))
+    }
+
+    /// 앱이 그린 고리를 화면에 올린 뒤에 부름, 먼저 숨기면 한 프레임 동안 고리가 비어 보임
+    fn hide_arc(&self) {
+        let _ = self.arc.SetIsVisible(false);
     }
 
     fn settle(&self) {
@@ -476,6 +491,7 @@ impl Toast {
             glass_paused: false,
             glass_fade: Tween::new(0.0),
             drawn_glass: 0.0,
+            drawn_swap: 1.0,
             gfx: None,
             fonts: None,
             shadow: None,
@@ -489,6 +505,7 @@ impl Toast {
             tag: LiveText::new(SWAP_LIT),
             two: false,
             motion: BadgeMotion::new(),
+            swap: Crossfade::new(),
             shown_at: Instant::now(),
             hold: None,
             after_fill: false,
@@ -536,11 +553,6 @@ impl Toast {
     }
 
     fn show_with(&mut self, text: &str, badge: Badge, secs: Option<f32>, art: Option<Art>) {
-        let restyled = art != self.art;
-        if restyled {
-            self.art = art;
-            self.pictures = None;
-        }
         self.resume();
         let opening = !self.shown || self.open.target < 1.0;
         // 쉬는 상태 (투명 효과 끔 등)는 검색창처럼 띄울 때만 읽음, 진행률이 바뀔 때마다 읽지 않음
@@ -548,13 +560,42 @@ impl Toast {
             self.glass_paused = sys::glass_paused().is_some();
         }
         self.follow_glass();
-        let bump = !opening && badge == Badge::None && text != self.text;
-        let snap = opening || !matches!(self.motion.badge, Badge::Progress(_));
+        // 다 닫힌 뒤엔 같은 결과라도 새 알림, 앞 배지가 남으면 튀어 오르는 움직임과 결과 빛이 빠짐
+        if !self.shown {
+            self.motion = BadgeMotion::new();
+        }
+        let was_progress = matches!(self.motion.badge, Badge::Progress(_));
+        let snap = opening || !was_progress;
         let (line1, line2) = text.split_once('\n').map_or((text, None), |(a, b)| (a, Some(b)));
-        // 줄 수나 배지 유무가 바뀌면 글 자리가 달라져서 제자리 바꾸기를 안 함
-        let moved = opening || restyled || line2.is_some() != self.two || (badge == Badge::None) != (self.motion.badge == Badge::None);
+        // 줄 수, 곡, 재킷 없는 알림의 배지 유무가 바뀌면 제자리 바꾸기를 안 함, 글 자리가 달라지거나 다른 곡의 숫자로 굴러감
+        let same_song = art.as_ref().map(|a| a.song) == self.art.as_ref().map(|a| a.song);
+        let same_lead = self.pictures.is_some() || (badge == Badge::None) == (self.motion.badge == Badge::None);
+        let moved = opening || !same_song || line2.is_some() != self.two || !same_lead;
         // 진행 중인 일의 윗줄엔 빛 띠가 지나감
         let lit = matches!(badge, Badge::Progress(_));
+        let bump = !opening && badge == Badge::None && text != self.text;
+        // 똑같은 실패가 또 오면 달라지는 게 없어서 X를 다시 그림
+        let again = self.shown && badge == Badge::Failed && badge == self.motion.badge && text == self.text;
+        let changed = again || badge != self.motion.badge;
+        let restyled = art != self.art;
+        // 진행 고리는 결과 배지로 이어지며 바뀌어서 안 섞음, 완료 뒤 고리를 마저 채우는 동안도 같음
+        let swap = self.shown && !was_progress && !self.motion.filling() && (changed || restyled || moved);
+        if swap {
+            // 합성기가 비추는 판정 이름은 기록한 그림에 없어서, 앱이 그린 한 장을 옛 그림으로 씀
+            if self.judge().is_some() {
+                self.tag.set_shone(false);
+                self.render();
+                self.tag.set_shone(self.lights.as_ref().is_some_and(|l| l.shine.is_some()));
+            }
+            self.swap.swap();
+        }
+        if changed {
+            self.motion.solid = swap;
+        }
+        if restyled {
+            self.art = art;
+            self.pictures = None;
+        }
         let judge = self.judge().map_or("", Glow::judge_name);
         self.tag.snap(judge, !judge.is_empty(), 0);
         if moved {
@@ -566,6 +607,9 @@ impl Toast {
         }
         self.two = line2.is_some();
         self.motion.set(badge, snap);
+        if again {
+            self.motion.end_at = Some(Instant::now());
+        }
         if !badge.is_end() {
             self.glowed = None;
         }
@@ -652,6 +696,7 @@ impl Toast {
 
     fn drop_gfx(&mut self) {
         self.pictures = None;
+        self.end_swap();
         self.lights = None;
         self.lines.iter_mut().chain([&mut self.tag]).for_each(LiveText::unbind);
         self.gfx = None;
@@ -660,6 +705,12 @@ impl Toast {
         self.still = None;
         // 자원이 없으면 `glass_mix`가 0, 옛 값이 남으면 `needs_draw`가 끝없이 참
         self.drawn_glass = 0.0;
+    }
+
+    /// 앞 알림 그림을 버리고 지금 내용만 남김
+    fn end_swap(&mut self) {
+        self.swap.reset();
+        self.drawn_swap = 1.0;
     }
 
     /// 다 사라진 빛의 움직임을 멈춤 (주기 타이머에서 부름)
@@ -678,7 +729,8 @@ impl Toast {
     fn needs_draw(&self) -> bool {
         let fading = self.opened_at.elapsed().as_secs_f32() < OPEN_FADE;
         let glass = self.glass_mix() != self.drawn_glass;
-        !self.open.settled() || fading || glass || self.motion.needs_draw(self.arc_live()) || self.any_line(LiveText::stale)
+        let swapping = self.swap.level() != self.drawn_swap;
+        !self.open.settled() || fading || glass || swapping || self.motion.needs_draw(self.arc_live()) || self.any_line(LiveText::stale)
     }
 
     /// 장치를 잃어 못 그리는 동안엔 글줄 때문에 루프를 돌리지 않음
@@ -707,7 +759,7 @@ impl Toast {
 
     /// 프레임마다 볼 게 있음, 링 스프링은 합성기가 그려도 끝 배지로 넘어갈 때를 알려고 따라감
     pub fn animating(&self) -> bool {
-        self.shown && (self.needs_draw() || !self.motion.ring.settled() || self.motion.filling() || self.any_line(LiveText::animating))
+        self.shown && (self.needs_draw() || self.swap.animating() || !self.motion.ring.settled() || self.motion.filling() || self.any_line(LiveText::animating))
     }
 
     /// 애니메이션 한 프레임 ([`Toast::animating`] 동안 UI 루프에서 부름)
@@ -721,6 +773,7 @@ impl Toast {
         self.last = now;
         if self.open.target == 0.0 && self.open.value < CLOSED {
             self.shown = false;
+            self.end_swap();
             if let Some(l) = &self.lights {
                 l.stop();
             }
@@ -834,11 +887,7 @@ impl Toast {
                         .map(|bmp| (still, bmp));
                 }
             }
-            let d = gfx::Drawing::begin(dc, &identity);
-            let plate = self.still.as_ref().filter(|_| resting).map(|(_, bmp)| bmp);
-            g.begin_content(plate);
             let content = || -> Result<()> {
-                dc.SetTransform(&ride);
                 self.lines[0].draw(&pen1, at1)?;
                 self.lines[1].draw(&pen2, at2)?;
                 if let Some(pen3) = &pen3 {
@@ -854,41 +903,59 @@ impl Toast {
                     match (badges, self.art.as_ref().and_then(|a| a.badge)) {
                         (Some(badges), Some(badge)) => {
                             let local = windows_numerics::Matrix3x2 { M11: grow, M12: 0.0, M21: 0.0, M22: grow, M31: c.0 * (1.0 - grow), M32: c.1 * (1.0 - grow) + hop * s };
-                            dc.SetTransform(&(local * ride));
+                            dc.SetTransform(&local);
                             let half = (MARK_BADGE * s).round() / 2.0;
                             draw_badge_at(g, badges, badge, (c.0 + half).round(), (c.1 + half).round(), shown);
                         }
+                        _ if self.motion.badge == Badge::None => {}
                         _ => {
                             // 재킷과 표시 사이를 판 색으로 띄움
                             let r = ((BADGE / 2.0 + 1.0) * MARK_SCALE * grow + 2.0) * s;
                             dc.FillEllipse(&circle(c.0, c.1 + hop * MARK_SCALE * s, r), &g.brush(with_alpha(gfx::TINT, shown))?);
-                            self.motion.draw(g, c, s * MARK_SCALE, &ride, arc_live)?;
+                            self.motion.draw(g, c, s * MARK_SCALE, &identity, arc_live)?;
                         }
                     }
                 } else if self.motion.badge != Badge::None {
-                    self.motion.draw(g, (left + BADGE_X * s, top + ch / 2.0), s, &ride, arc_live)?;
+                    self.motion.draw(g, (left + BADGE_X * s, top + ch / 2.0), s, &identity, arc_live)?;
                 }
-                dc.SetTransform(&identity);
                 Ok(())
             };
+            // 판을 따라가는 변환은 그릴 때 씀, 섞이는 앞 알림도 지금 판과 같이 커지고 작아짐
+            let level = self.swap.level();
+            let (page, parts) = {
+                let _home = gfx::Retarget(dc, dc.GetTarget()?);
+                let now = popup::record(dc, content)?;
+                self.swap.compose(g, now)?
+            };
+            self.swap.last = parts;
+            self.drawn_swap = level;
+            self.swap.retire();
+            let content = || {
+                dc.SetTransform(&ride);
+                dc.DrawImage(&page, None, None, D2D1_INTERPOLATION_MODE_LINEAR, D2D1_COMPOSITE_MODE_SOURCE_OVER);
+                dc.SetTransform(&identity);
+            };
+            let d = gfx::Drawing::begin(dc, &identity);
+            let plate = self.still.as_ref().filter(|_| resting).map(|(_, bmp)| bmp);
+            g.begin_content(plate);
             if plate.is_some() {
                 // 글은 캡슐 밖으로 안 나가서 자르지 않아도 같은 그림
-                content()?;
+                content();
             } else {
                 // 그림자도 판과 같은 레이어 안이라 같이 페이드
                 dc.PushLayer(&gfx::layer(alpha, None), None);
                 gfx::draw_plates(g, shadow, &plates, &identity, glass)?;
                 let clip: ID2D1Geometry = g.factory.CreateRoundedRectangleGeometry(&shape)?.cast()?;
                 dc.PushLayer(&gfx::layer(1.0, Some(&clip)), None);
-                content()?;
+                content();
                 dc.PopLayer();
                 dc.PopLayer();
             }
             g.end_content();
             // 빛 띠를 비출 글, 판과 같은 변환과 페이드
             let lit = match &pen3 {
-                Some(pen3) => self.tag.paint_shine(pen3, at3, &ride, alpha)?,
-                None => self.lines[0].paint_shine(&pen1, at1, &ride, alpha)?,
+                Some(pen3) => self.tag.paint_shine(pen3, at3, &ride, alpha * level)?,
+                None => self.lines[0].paint_shine(&pen1, at1, &ride, alpha * level)?,
             };
             if let Some(Err(e)) = self.lights.as_ref().and_then(|l| l.shine.as_ref()).map(|s| s.follow(lit, &ride)) {
                 eprintln!("toast shine: {e:?}");
@@ -920,11 +987,15 @@ impl Toast {
             let at = rect(shape.rect.left - 0.5, shape.rect.top - 0.5, shape.rect.right + 0.5, shape.rect.bottom + 0.5);
             // 배지 가운데를 캡슐과 같이 키움 (`ride`)
             let (bx, by) = (left + BADGE_X * s, top + ch / 2.0);
-            if let Err(e) = l.place(at, alpha, (cx + (bx - cx) * sx, cy + (by - cy) * sx), sx, arc_live) {
+            if let Err(e) = l.place(at, alpha, (cx + (bx - cx) * sx, cy + (by - cy) * sx), sx, arc_live.then_some(alpha * self.drawn_swap)) {
                 eprintln!("toast lights: {e:?}");
             }
         }
-        self.gfx.as_ref().unwrap().present()
+        self.gfx.as_ref().unwrap().present()?;
+        if let Some(l) = self.lights.as_ref().filter(|_| !arc_live) {
+            l.hide_arc();
+        }
+        Ok(())
     }
 
 }

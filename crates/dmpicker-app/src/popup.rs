@@ -1224,6 +1224,11 @@ impl Crossfade {
         !self.shown.done()
     }
 
+    /// 새 내용이 보이는 비율, 합성기가 따로 비추는 글을 같이 나타나게 할 때 씀
+    pub(crate) fn level(&self) -> f32 {
+        alpha_step(self.shown.value())
+    }
+
     /// 새 내용이 반 넘게 보임, 그 전엔 옛 그림이 더 진해서 새 내용을 누르게 하지 않음
     pub(crate) fn fresh(&self) -> bool {
         self.shown.value() >= 0.5
@@ -1239,7 +1244,7 @@ impl Crossfade {
     /// 옛 그림이 없으면 빈 그림에서 나타남
     /// 섞는 효과는 프레임마다 새로 만듦, 섞은 줄 목록은 시트 옛 그림 안에 참조로 남아서 고쳐 쓰면 그것까지 바뀜
     pub(crate) unsafe fn compose(&self, g: &Gfx, now: ID2D1CommandList) -> Result<(ID2D1Image, Parts)> {
-        let w = alpha_step(self.shown.value());
+        let w = self.level();
         if w >= 1.0 {
             return Ok((now.cast()?, vec![(now, 1.0)]));
         }
