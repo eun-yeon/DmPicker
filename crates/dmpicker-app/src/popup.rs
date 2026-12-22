@@ -7414,11 +7414,7 @@ impl Popup {
 
             // 7) 패널 내용 (움직이는 패널 모양으로 자름, 보기·카드·탭을 바꾸면 겹쳐 바꿈)
             if let Some((drawn, _)) = &sheet_drawn {
-                // 마스크는 PopLayer 뒤 이 블록이 끝날 때 해제
-                let mask: ID2D1Geometry = g.factory.CreateRoundedRectangleGeometry(&rounded(panel, pr))?.cast()?;
-                dc.PushLayer(&D2D1_LAYER_PARAMETERS1 { contentBounds: panel, ..gfx::layer(panel_a, Some(&mask)) }, None);
-                dc.DrawImage(drawn, None, None, D2D1_INTERPOLATION_MODE_LINEAR, D2D1_COMPOSITE_MODE_SOURCE_OVER);
-                dc.PopLayer();
+                gfx::draw_in_plate(g, drawn, panel, pr, panel_a)?;
             }
 
             if self.closing {

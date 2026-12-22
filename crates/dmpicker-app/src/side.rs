@@ -2881,18 +2881,14 @@ impl Window {
                 continue;
             }
             dc.SetTransform(&(plate.xf * win));
-            // 펼쳐지는 판은 그 모양으로 내용을 자름, 마스크는 PopLayer 뒤 이 블록이 끝날 때 해제
-            // 녹여 붙인 바는 톱니 버튼이 바 자리 밖이라 경로만으로 자름
-            let melted = blob.filter(|_| i == 0);
-            let clip: ID2D1Geometry = match melted {
-                Some(blob) => blob.clone(),
-                None => g.factory.CreateRoundedRectangleGeometry(&rounded(plate.rect, plate.radius))?.cast()?,
-            };
-            let layer = gfx::layer(a, Some(&clip));
-            let bounds = if melted.is_some() { clip.GetBounds(None)? } else { plate.rect };
-            dc.PushLayer(&D2D1_LAYER_PARAMETERS1 { contentBounds: bounds, ..layer }, None);
-            dc.DrawImage(img, None, None, D2D1_INTERPOLATION_MODE_LINEAR, D2D1_COMPOSITE_MODE_SOURCE_OVER);
-            dc.PopLayer();
+            // 녹여 붙인 바는 톱니 버튼이 바 자리 밖이라 그 모양으로 자름, 글이 끝까지 안 가서 테두리 선을 안 덮음
+            if let Some(blob) = blob.filter(|_| i == 0) {
+                dc.PushLayer(&D2D1_LAYER_PARAMETERS1 { contentBounds: blob.GetBounds(None)?, ..gfx::layer(a, Some(blob)) }, None);
+                dc.DrawImage(img, None, None, D2D1_INTERPOLATION_MODE_LINEAR, D2D1_COMPOSITE_MODE_SOURCE_OVER);
+                dc.PopLayer();
+            } else {
+                gfx::draw_in_plate(g, img, plate.rect, plate.radius, a)?;
+            }
         }
         dc.SetTransform(&identity);
         if alpha < 1.0 {

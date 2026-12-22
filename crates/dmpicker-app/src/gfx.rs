@@ -678,6 +678,19 @@ fn draw_plate(g: &Gfx, shape: &D2D1_ROUNDED_RECT, glass: f32, a: f32) -> Result<
     Ok(())
 }
 
+/// 둥근 판의 내용은 이걸로 그림, 스크롤되거나 펼쳐지며 잘린 글자가 테두리 선을 안 덮게 1 px 안쪽에서 자름
+/// 다른 모양이라 못 쓰는 곳은 글이 선에 안 닿아야 함
+pub fn draw_in_plate(g: &Gfx, content: &ID2D1Image, plate: D2D_RECT_F, radius: f32, a: f32) -> Result<()> {
+    let inner = rect(plate.left + 1.0, plate.top + 1.0, plate.right - 1.0, (plate.bottom - 1.0).max(plate.top + 1.0));
+    unsafe {
+        let mask: ID2D1Geometry = g.factory.CreateRoundedRectangleGeometry(&rounded(inner, (radius - 1.0).max(0.0)))?.cast()?;
+        g.dc.PushLayer(&D2D1_LAYER_PARAMETERS1 { contentBounds: inner, ..layer(a, Some(&mask)) }, None);
+        g.dc.DrawImage(content, None, None, D2D1_INTERPOLATION_MODE_LINEAR, D2D1_COMPOSITE_MODE_SOURCE_OVER);
+        g.dc.PopLayer();
+    }
+    Ok(())
+}
+
 /// [`draw_plate`]를 아무 모양으로
 pub fn draw_blob(g: &Gfx, shape: &ID2D1Geometry, light: (f32, f32), glass: f32) -> Result<()> {
     unsafe { g.dc.FillGeometry(shape, &g.brush(with_alpha(TINT, plate_alpha(glass)))?, None) };
