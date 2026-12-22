@@ -205,6 +205,11 @@ pub fn monitor_work_area(m: HMONITOR) -> RECT {
     mi.rcWork
 }
 
+/// 창이 `area`보다 크면 왼쪽이나 위를 맞춤
+pub fn keep_inside(area: RECT, (x, y): (i32, i32), (w, h): (i32, i32)) -> (i32, i32) {
+    (x.clamp(area.left, (area.right - w).max(area.left)), y.clamp(area.top, (area.bottom - h).max(area.top)))
+}
+
 /// `from`과 `to`를 감싼 사각형
 fn path(from: POINT, to: POINT) -> Rect {
     Rect::new(from.x.min(to.x), from.y.min(to.y), (from.x - to.x).abs() + 1, (from.y - to.y).abs() + 1)

@@ -144,7 +144,7 @@ impl Window {
         }
         let left = if x + w <= area.right { x } else { x - w };
         let top = if y - h >= area.top { y - h } else { y };
-        let (left, top) = (left.clamp(area.left, (area.right - w).max(area.left)), top.clamp(area.top, (area.bottom - h).max(area.top)));
+        let (left, top) = sys::keep_inside(area, (left, top), (w, h));
         unsafe {
             let _ = SetWindowPos(self.hwnd, Some(HWND_TOPMOST), left, top, w, h, SWP_NOACTIVATE);
             self.paint();

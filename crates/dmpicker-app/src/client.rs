@@ -222,6 +222,8 @@ pub(crate) struct Window {
     /// 판정 이름이 있는 줄이 보임
     judged: Cell<bool>,
     shown: bool,
+    /// 제목 줄을 잡고 옮기는 중
+    dragging: bool,
     /// 앞에 있는 창, 뒤에 있으면 제목 줄을 흐리게
     active: bool,
     dirty: bool,
@@ -278,6 +280,7 @@ impl Window {
             resting: false,
             judged: Cell::new(false),
             shown: false,
+            dragging: false,
             active: true,
             dirty: false,
             last: Instant::now(),
@@ -288,10 +291,41 @@ impl Window {
     /// 목록 간격이 모두 4의 배수라 0.25 단위로 줄여야 반올림 오차 없이 간격이 맞음
     fn rescale(&mut self, area: RECT) -> (i32, i32) {
         let fit = ((area.right - area.left) as f32 / W).min((area.bottom - area.top) as f32 / H);
-        let row = self.list.scroll.value / self.px(lay::ROW_H);
-        self.scale = sys::ui_scale(&area, false).min((fit * 4.0).floor() / 4.0);
-        self.list.scroll.snap(row * self.px(lay::ROW_H));
+        let scale = sys::ui_scale(&area, false).min((fit * 4.0).floor() / 4.0);
+        // 구르는 중이면 멈출 줄로, 지금 자리에서 끊으면 줄 중간에 섬
+        if self.scale != scale {
+            let row = self.list.scroll.target / self.px(lay::ROW_H);
+            self.scale = scale;
+            self.list.scroll.snap(row * self.px(lay::ROW_H));
+        }
         (self.px(W) as i32, self.px(H) as i32)
+    }
+
+    /// 그림부터 새 크기로 그리고 창을 맞춤, 창부터 키우면 새로 그리는 동안 늘어난 자리가 빔
+    fn resize(&mut self, (x, y): (i32, i32), (w, h): (i32, i32)) {
+        if self.shown {
+            self.paint();
+        }
+        let _ = unsafe { SetWindowPos(self.hwnd, None, x, y, w, h, SWP_NOZORDER | SWP_NOACTIVATE) };
+        self.wake();
+    }
+
+    /// 더 작은 모니터로 옮겼거나 해상도가 바뀜, 배율이 같으면 WM_DPICHANGED가 안 와서 창이 화면 밖으로 나감
+    fn refit(&mut self) {
+        if !self.shown || unsafe { IsIconic(self.hwnd) }.as_bool() {
+            return;
+        }
+        let mut r = RECT::default();
+        let _ = unsafe { GetWindowRect(self.hwnd, &mut r) };
+        let (area, old) = (sys::monitor_work_area(sys::monitor_for_rect(&r)), self.scale);
+        let size = self.rescale(area);
+        if self.scale != old {
+            self.resize(sys::keep_inside(area, (r.left, r.top), size), size);
+        }
+        // 주사율이 다른 모니터일 수 있음
+        if let Some(res) = &self.res {
+            res.gfx.retune(self.hwnd);
+        }
     }
 
     fn present(&mut self) {
@@ -318,6 +352,8 @@ impl Window {
                 }
             }
             let _ = ShowWindow(self.hwnd, if IsIconic(self.hwnd).as_bool() { SW_RESTORE } else { SW_SHOW });
+            // 최소화한 동안 해상도가 바뀌었을 수 있음, 여기서 온 WM_SIZE는 못 받음
+            self.refit();
             let _ = SetForegroundWindow(self.hwnd);
             // 메시지를 처리하던 중이면 앞으로 왔다는 알림 (WM_ACTIVATE)을 못 받음
             self.active = GetForegroundWindow() == self.hwnd;
@@ -1225,25 +1261,24 @@ pub(crate) fn message(a: &mut App, msg: u32, wp: WPARAM, lp: LPARAM) -> (Option<
             w.wake();
             return (None, None);
         }
-        WM_DPICHANGED => unsafe {
-            let r = &*(lp.0 as *const RECT);
-            let (width, height) = w.rescale(sys::monitor_work_area(sys::monitor_for_rect(r)));
-            // 창부터 키우면 새로 그리는 동안 늘어난 자리가 빔
-            if w.shown {
-                w.paint();
-            }
-            let _ = SetWindowPos(w.hwnd, None, r.left, r.top, width, height, SWP_NOZORDER | SWP_NOACTIVATE);
-            w.wake();
-        },
-        // 주사율이 다른 모니터로 옮겼을 수 있음
+        WM_DPICHANGED => {
+            let r = unsafe { &*(lp.0 as *const RECT) };
+            let size = w.rescale(sys::monitor_work_area(sys::monitor_for_rect(r)));
+            w.resize((r.left, r.top), size);
+        }
+        WM_DISPLAYCHANGE => w.refit(),
+        WM_ENTERSIZEMOVE => w.dragging = true,
+        // 키로 다른 모니터에 보냄, 끄는 중에 크기를 바꾸면 윈도우가 되돌림
+        WM_MOVE if !w.dragging => w.refit(),
         WM_EXITSIZEMOVE => {
-            if let Some(res) = &w.res {
-                res.gfx.retune(w.hwnd);
-            }
+            w.dragging = false;
+            w.refit();
         }
         WM_SIZE => {
-            if wp.0 as u32 == SIZE_MINIMIZED {
-                w.filter.reset();
+            match wp.0 as u32 {
+                SIZE_MINIMIZED => w.filter.reset(),
+                // 최소화한 동안 해상도가 바뀌었을 수 있음
+                _ => w.refit(),
             }
             w.wake();
             return (None, None);
