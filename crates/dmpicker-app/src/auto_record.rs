@@ -476,6 +476,31 @@ impl Jobs {
         self.serial += usize::from(self.done.len() < kept);
     }
 
+    /// 이미 올라가 있는 기록의 못 보냈던 줄을 지움
+    fn clear_uploaded(&mut self, item: &Entry) {
+        let Record { score, max_combo, .. } = item.record;
+        if let Some(entry) = chart(item.pattern).and_then(|c| upload::Entry::better(c, item.judge, score, max_combo, None)) {
+            self.clear_failed(&entry);
+        }
+    }
+
+    /// 사본이 바뀐 뒤 부름, 성과 등록 창 등 다른 길로 올라간 기록은 더 기다리지 않음
+    pub fn settle(&mut self, cache: &varchive::Cache) {
+        for item in std::mem::take(&mut self.failed) {
+            if !ready(&item, cache) || self.candidate(&item, cache).is_some() {
+                self.failed.push(item);
+            }
+        }
+        // 자동 등록을 끄면 기다리던 기록은 버려도 줄은 남아서 줄도 따로 봄
+        let (user, kept) = (cache.verified_member(), self.done.len());
+        self.done.retain(|d| {
+            let c = d.entry.chart;
+            d.failed.is_none() || user.is_none() || d.user != user || d.entry.judge != Judge::Standard
+                || cache.record(c.song, c.mode, c.diff).is_none_or(|r| (r.rate(), r.max_combo) < (d.entry.rate, d.entry.max_combo))
+        });
+        self.serial += usize::from(self.done.len() < kept);
+    }
+
     fn log(&mut self, entry: &upload::Entry, failed: Option<String>) {
         self.clear_failed(entry);
         self.done.push_front(Done { user: self.account, entry: entry.clone(), failed });
@@ -553,11 +578,7 @@ impl Jobs {
                 if let Some(entry) = self.candidate(&item, cache) {
                     return Some((item, entry));
                 }
-                // 그사이 새로 받은 사본에 이미 올라가 있음
-                let Record { score, max_combo, .. } = item.record;
-                if let Some(entry) = chart(item.pattern).and_then(|c| upload::Entry::better(c, item.judge, score, max_combo, None)) {
-                    self.clear_failed(&entry);
-                }
+                self.clear_uploaded(&item);
                 continue;
             }
             // 새로 보낼 기록이 있어야 실패한 기록도 한 번씩 다시 보냄
@@ -674,7 +695,12 @@ fn received(a: &mut App, item: Entry, entry: upload::Entry, at: Instant, reply: 
         crate::recheck_account(a);
     }
     if a.auto.account == account {
-        a.auto.finish(item, &entry, at, &reply);
+        // 답이 늦는 사이 받은 조회에 이미 있으면 등록된 것
+        if reply.is_err() && ready(&item, &a.popup.records) && a.auto.candidate(&item, &a.popup.records).is_none() {
+            a.auto.clear_uploaded(&item);
+        } else {
+            a.auto.finish(item, &entry, at, &reply);
+        }
     }
     if let Ok(Outcome::Success(updated)) = reply {
         if updated {

@@ -212,6 +212,7 @@ pub fn receive(a: &mut App) {
             }
             Event::Uploaded(cache, result) => {
                 a.popup.records.apply_upload(*cache);
+                a.auto.settle(&a.popup.records);
                 upload_done(a, result);
             }
         }

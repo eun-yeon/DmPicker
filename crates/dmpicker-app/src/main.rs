@@ -990,6 +990,7 @@ fn on_message(a: &mut App, hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> (Opt
         while let Some(reply) = a.records.take() {
             if a.popup.records_reply(reply) {
                 auto_record::sync(a);
+                a.auto.settle(&a.popup.records);
                 save_records(a);
                 music::records_arrived(a);
             }
