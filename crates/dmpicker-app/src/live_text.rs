@@ -794,6 +794,7 @@ pub struct Shine {
     visual: SpriteVisual,
     /// 글 자리 `x`, 폭 `w`, 띠가 지나간 정도 `t` (0..1)
     props: CompositionPropertySet,
+    stops: Vec<windows::UI::Composition::CompositionColorGradientStop>,
     pass: ScalarKeyFrameAnimation,
     /// 띠가 지나가기 시작한 때, 멈췄으면 None
     since: Cell<Option<Instant>>,
@@ -815,8 +816,11 @@ impl Shine {
         }
         let light = c.CreateLinearGradientBrush()?;
         light.SetMappingMode(CompositionMappingMode::Absolute)?;
+        let mut stops = Vec::new();
         for (at, color) in band_stops(TEXT) {
-            light.ColorStops()?.Append(&c.CreateColorGradientStopWithOffsetAndColor(at, beam::rgb([255.0; 3], color.a))?)?;
+            let stop = c.CreateColorGradientStopWithOffsetAndColor(at, beam::rgb([255.0; 3], color.a))?;
+            light.ColorStops()?.Append(&stop)?;
+            stops.push(stop);
         }
         for (name, end) in [("StartPoint", 0.0), ("EndPoint", BAND)] {
             let e = c.CreateExpressionAnimationWithExpression(&HSTRING::from(format!("Vector2(p.x + p.w * ({end} - {} * (1 - p.t)), 0)", BAND - 1.0)))?;
@@ -838,7 +842,7 @@ impl Shine {
         pass.SetDuration(beam::ts(LIT_SECS))?;
         pass.SetIterationBehavior(AnimationIterationBehavior::Forever)?;
         scene.over.Children()?.InsertAtBottom(&visual)?;
-        Ok(Shine { over: scene.over.clone(), visual, props, pass, since: Cell::new(None) })
+        Ok(Shine { over: scene.over.clone(), visual, props, stops, pass, since: Cell::new(None) })
     }
 
     /// 방금 그린 글 자리 (`draw_shone`)를 따라감, `xf`는 그 글을 창에 놓은 변환
@@ -851,6 +855,16 @@ impl Shine {
             self.props.StartAnimation(&HSTRING::from("t"), &self.pass)?;
             self.visual.SetIsVisible(true)?;
             self.since.set(Some(since));
+        }
+        Ok(())
+    }
+
+    /// 띠 밖의 글 색, None이면 진행 중인 글처럼 흐린 흰색
+    pub fn tone(&self, color: Option<D2D1_COLOR_F>) -> Result<()> {
+        for (stop, (_, normal)) in self.stops.iter().zip(band_stops(TEXT)) {
+            let lit = normal.a == TEXT.a;
+            let c = color.filter(|_| !lit).unwrap_or(normal);
+            stop.SetColor(beam::rgb([c.r, c.g, c.b].map(|v| v * 255.0), c.a))?;
         }
         Ok(())
     }

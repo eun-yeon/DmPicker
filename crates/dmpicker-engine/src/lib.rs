@@ -20,6 +20,7 @@
 //! 안티치트(XIGNCODE3) 때문에 게임 프로세스 핸들을 안 열고 메모리도 안 읽고 가짜 포커스 메시지도 안 보냄
 //! 쓰는 건 FindWindow, PrintWindow / GDI 캡처, GetForegroundWindow, SetForegroundWindow, SendInput, PostMessage(글자 키만)뿐
 
+pub mod best;
 pub mod features;
 pub mod geom;
 pub mod img;
@@ -28,6 +29,7 @@ pub mod padlock;
 pub mod panel;
 pub mod proof;
 pub mod read;
+pub mod result;
 pub mod room;
 pub mod sort;
 pub mod state;

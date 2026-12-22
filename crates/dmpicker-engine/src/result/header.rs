@@ -1,0 +1,83 @@
+//! 완료창 띠의 버튼 수와 난이도 판독
+
+use std::sync::OnceLock;
+
+use super::part;
+use crate::features::dot;
+use crate::img::{luma_feature, luma_shifts, Rect, Rgb, RgbView};
+use crate::panel::Difficulty;
+
+fn sheet() -> Rgb {
+    Rgb::decode(include_bytes!("../../assets/result_header.png")).expect("header")
+}
+
+pub(super) fn samples() -> &'static [[Vec<f32>; 4]; 2] {
+    // 완료창 1440p 자리 그대로 놓은 견본, 숫자가 몇 픽셀만 어긋나도 900p에서 8이 기준에 못 미침
+    static SAMPLES: OnceLock<[[Vec<f32>; 4]; 2]> = OnceLock::new();
+    SAMPLES.get_or_init(|| {
+        let sheet = sheet();
+        let row = |y, w, h| {
+            std::array::from_fn(|i| {
+                let crop = sheet.sub(Rect::new(i as i32 * 120, y, w, h));
+                luma_feature(crop, w as usize / 2, h as usize / 2)
+            })
+        };
+        [row(0, 68, 88), row(88, 120, 22)]
+    })
+}
+
+pub(super) fn pattern(frame: &Rgb) -> Option<(u8, Difficulty)> {
+    let [buttons, levels] = samples();
+    let read = |x, y, w: i32, h: i32, samples: &[Vec<f32>; 4]| {
+        let im = part(frame, x - 2, y - 2, w + 4, h + 4)?;
+        only(around(im.view(), Rect::new(0, 0, w, h), (w as usize / 2, h as usize / 2), samples), 0.82)
+    };
+    // 난이도 배지 테두리와 별을 빼고 안쪽 글자만 비교
+    let mode = read(104, 38, 68, 88, buttons)?;
+    let diff = read(945, 116, 120, 22, levels)?;
+    Some(([4, 5, 6, 8][mode], Difficulty::ALL[diff]))
+}
+
+pub(super) fn band(frame: &Rgb, x: i32) -> Option<(u8, Difficulty)> {
+    // 난이도마다 글자 둘레 4px까지의 견본 칸과 띠에서의 왼쪽 끝, 바깥 띠 색이 섞이면 SC가 기준에 못 미침
+    const TEXT: [(i32, i32, i32, i32); 4] = [(10, 102, 288, 113), (27, 68, 322, 75), (0, 120, 268, 133), (44, 34, 351, 38)];
+    static LEVELS: OnceLock<[Vec<f32>; 4]> = OnceLock::new();
+    let bright = |mut im: Rgb| {
+        for p in im.data.chunks_exact_mut(3) {
+            let v = p[0].max(p[1]).max(p[2]);
+            p.fill(v);
+        }
+        im
+    };
+    let levels = LEVELS.get_or_init(|| {
+        let sheet = sheet();
+        std::array::from_fn(|i| {
+            let (left, w, _, wide) = TEXT[i];
+            let text = bright(sheet.sub(Rect::new(i as i32 * 120 + left, 88, w, 22)).resize(wide as usize, 24));
+            luma_feature(text.view(), wide as usize / 2, 12)
+        })
+    });
+    let digits = super::white(frame, x + 12, 1114, 31, 39)?;
+    let mode = only(around(digits.view(), Rect::new(0, 0, 27, 35), (34, 44), &samples()[0]), 0.86)?;
+    let words = bright(part(frame, x - 2, 1120, 424, 28)?);
+    let diffs = std::array::from_fn(|i| {
+        let (_, _, left, w) = TEXT[i];
+        around(words.view(), Rect::new(left, 0, w, 24), (w as usize / 2, 12), std::slice::from_ref(&levels[i]))[0]
+    });
+    Some(([4, 5, 6, 8][mode], Difficulty::ALL[only(diffs, 0.70)?]))
+}
+
+/// 720p의 한 픽셀인 두 칸씩 사방으로 더 잘라 온 조각에서 자리마다 본 가장 닮은 값
+pub(super) fn around(im: RgbView<'_>, r: Rect, size: (usize, usize), samples: &[Vec<f32>]) -> [f32; 4] {
+    let mut best = [0.0f32; 4];
+    luma_shifts(im, r, &[0, 1, 2, 3, 4], &[0, 2, 4], size, |_, ink| {
+        best.iter_mut().zip(samples).for_each(|(b, sample)| *b = b.max(dot(ink, sample)));
+    });
+    best
+}
+
+pub(super) fn only(scores: [f32; 4], floor: f32) -> Option<usize> {
+    let mut hits = (0..4).filter(|&i| scores[i] >= floor);
+    let index = hits.next()?;
+    hits.next().is_none().then_some(index)
+}

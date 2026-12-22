@@ -126,25 +126,25 @@ const RECORD_SECS: u64 = 30;
 pub fn varchive(url: &str, token: &str, cancel: &AtomicBool) -> Result<Vec<u8>, Failure> {
     let url = Url::parse(url)?;
     let deadline = deadline(RECORD_SECS)?;
-    let session = Session::for_url(&url, DEFAULT_RECEIVE_TIMEOUT_MS)?;
-    let request = session.request(&url, deadline, cancel, Some((token, None)))?;
-    match request.status()? {
-        200 => request.body(RECORD_BYTES, deadline, None, cancel),
-        _ => Err(request.status_failure()?),
-    }
+    Session::for_url(&url, DEFAULT_RECEIVE_TIMEOUT_MS)?.records(&url, token, deadline, cancel)
 }
 
 // 등록은 같은 주소로 한 건씩 보내서 세션을 계속 씀
-pub(crate) struct JsonPost {
+pub(crate) struct RecordClient {
     session: Session,
     url: Url,
 }
 
-impl JsonPost {
+impl RecordClient {
     pub fn new(url: &str) -> Result<Self, Failure> {
         let url = Url::parse(url)?;
         let session = Session::for_url(&url, DEFAULT_RECEIVE_TIMEOUT_MS)?;
         Ok(Self { session, url })
+    }
+
+    /// 등록하기 직전에 읽는 짧은 조회, 등록이 늦어지지 않게 3초까지만 기다림
+    pub fn get(&self, url: &str, token: &str) -> Result<Vec<u8>, Failure> {
+        self.session.records(&Url::parse(url)?, token, deadline(3)?, &AtomicBool::new(false))
     }
 
     pub fn send(&self, token: &str, body: String) -> Result<(u16, Vec<u8>), Failure> {
@@ -349,6 +349,14 @@ impl Session {
             WinHttpSetTimeouts(handle.0, 3000, 3000, 3000, receive_timeout_ms)
                 .map_err(Failure::system)?;
             Ok(Self(handle))
+        }
+    }
+
+    fn records(&self, url: &Url, token: &str, deadline: Instant, cancel: &AtomicBool) -> Result<Vec<u8>, Failure> {
+        let request = self.request(url, deadline, cancel, Some((token, None)))?;
+        match request.status()? {
+            200 => request.body(RECORD_BYTES, deadline, None, cancel),
+            _ => Err(request.status_failure()?),
         }
     }
 

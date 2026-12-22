@@ -813,6 +813,14 @@ pub fn pt(x: f32, y: f32) -> windows_numerics::Vector2 {
     windows_numerics::Vector2 { X: x, Y: y }
 }
 
+/// `image`를 표준편차 `blur` px로 흐리는 효과
+pub fn blurred(dc: &ID2D1DeviceContext, image: &ID2D1Image, blur: f32) -> Result<ID2D1Effect> {
+    let fx = unsafe { dc.CreateEffect(&CLSID_D2D1GaussianBlur)? };
+    set_input_image(&fx, 0, image);
+    set_f32(&fx, D2D1_GAUSSIANBLUR_PROP_STANDARD_DEVIATION.0 as u32, blur)?;
+    Ok(fx)
+}
+
 pub fn set_f32(e: &ID2D1Effect, idx: u32, v: f32) -> Result<()> {
     unsafe { e.SetValue(idx, D2D1_PROPERTY_TYPE_UNKNOWN, &v.to_le_bytes()) }
 }

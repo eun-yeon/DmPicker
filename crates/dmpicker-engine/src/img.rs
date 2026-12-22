@@ -257,6 +257,11 @@ impl Op1d {
     /// 안티앨리어싱 bilinear 리샘플 (축소 비율만큼 폭이 넓어지는 삼각 필터)
     /// `sigma <= 0.05`면 블러 없음, `out_len == in_len`이면 리샘플 없음
     pub fn blur_resize(in_len: usize, out_len: usize, sigma: f32) -> Op1d {
+        Self::window(in_len, 0.0, in_len as f64 / out_len as f64, out_len, sigma)
+    }
+
+    /// [`Op1d::blur_resize`]와 같되 `start`에서 시작해 `scale`씩 `out_len`개
+    pub(crate) fn window(in_len: usize, start: f64, scale: f64, out_len: usize, sigma: f32) -> Op1d {
         assert!(in_len > 0 && out_len > 0);
         let n = in_len as i64;
         // 가우시안 탭
@@ -272,13 +277,12 @@ impl Op1d {
             (vec![1.0], 0)
         };
         // bilinear 리샘플 계수
-        let scale = in_len as f64 / out_len as f64;
         let fscale = scale.max(1.0);
         let support = fscale;
         let mut rows = Vec::with_capacity(out_len);
         let mut dense = vec![0f64; in_len];
         for j in 0..out_len {
-            let center = (j as f64 + 0.5) * scale;
+            let center = start + (j as f64 + 0.5) * scale;
             let xmin = ((center - support + 0.5).floor() as i64).max(0);
             let xmax = ((center + support + 0.5).floor() as i64).min(n);
             let mut rw: Vec<(i64, f64)> = Vec::new();
@@ -338,6 +342,24 @@ pub fn resample(v: RgbView, out_w: usize, out_h: usize, sigma: f32) -> Vec<f32> 
     apply_rgb(v, &ox, &oy)
 }
 
+/// [`RgbView::resize`]와 같되 `bands`에 든 줄만 계산, 나머지 줄은 검정
+pub(crate) fn resize_bands(v: RgbView, w: usize, h: usize, bands: &[(usize, usize)]) -> Rgb {
+    let (ox, oy) = (Op1d::shared(v.width, w, 0.0), Op1d::shared(v.height, h, 0.0));
+    let mut out = Rgb::new(w, h);
+    for &(from, to) in bands {
+        let rows = &oy.rows[from..to];
+        let top = rows.iter().map(|r| r.0).min().unwrap_or(0);
+        let end = rows.iter().map(|r| r.0 + r.1.len()).max().unwrap_or(0);
+        let across = apply_horizontal(v.sub(Rect::new(0, top as i32, v.width as i32, (end - top) as i32)), &ox);
+        let rows = rows.iter().map(|(start, weights)| (start - top, weights.clone())).collect();
+        let drawn = apply_vertical(&across, w * 3, &Op1d { in_len: end - top, rows });
+        for (d, &x) in out.data[from * w * 3..to * w * 3].iter_mut().zip(&drawn) {
+            *d = to_u8(x);
+        }
+    }
+    out
+}
+
 /// luma 썸네일, 평균 0·길이 1로 맞춰서 밝기·대비가 달라도 모양만 비교됨
 /// 견본과 내적하면 상관계수
 /// 줄여 그린 글자의 경계가 섞여도 점수가 덜 떨어지게 블러
@@ -347,6 +369,36 @@ pub(crate) fn luma_feature(v: RgbView, out_w: usize, out_h: usize) -> Vec<f32> {
     let mut f: Vec<f32> = rgb.chunks_exact(3).map(|p| (p[0] + p[1] + p[2]) / 3.0).collect();
     normalize_luma(&mut f);
     f
+}
+
+/// `r`을 `dxs`, `dys`만큼 옮긴 자리마다 [`luma_feature`]와 같은 값, 그림 밖으로 나가는 자리는 뺌
+/// 세로로만 옮긴 자리끼리는 가로 계산이 같아서 한 번만 함
+pub(crate) fn luma_shifts(v: RgbView, r: Rect, dxs: &[i32], dys: &[i32], (w, h): (usize, usize), mut each: impl FnMut(i32, &[f32])) {
+    let sigma = 0.75 * r.w as f32 / w as f32;
+    let (ox, oy) = (Op1d::shared(r.w as usize, w, sigma), Op1d::shared(r.h as usize, h, sigma));
+    let inside = |at: i32, len: i32, end: usize| at >= 0 && at + len <= end as i32;
+    let dys: Vec<i32> = dys.iter().copied().filter(|dy| inside(r.y + dy, r.h, v.height)).collect();
+    let dxs: Vec<i32> = dxs.iter().copied().filter(|dx| inside(r.x + dx, r.w, v.width)).collect();
+    let (Some(&up), Some(&down), Some(&left), Some(&right)) = (dys.first(), dys.last(), dxs.first(), dxs.last()) else { return };
+    let area = v.sub(Rect::new(r.x + left, r.y + up, r.w + right - left, r.h + down - up));
+    let luma: Vec<f32> = (0..area.height)
+        .flat_map(|y| area.row(y).chunks_exact(3).map(|p| (f32::from(p[0]) + f32::from(p[1]) + f32::from(p[2])) / 3.0))
+        .collect();
+    for dx in dxs {
+        let across: Vec<f32> = luma
+            .chunks_exact(area.width)
+            .flat_map(|row| {
+                let row = &row[(dx - left) as usize..];
+                ox.rows.iter().map(move |(start, w)| w.iter().zip(&row[*start..]).map(|(w, v)| w * v).sum::<f32>())
+            })
+            .collect();
+        for dy in &dys {
+            let top = (dy - up) as usize * w;
+            let mut f = apply_vertical(&across[top..top + r.h as usize * w], w, &oy);
+            normalize_luma(&mut f);
+            each(dx, &f);
+        }
+    }
 }
 
 pub(crate) fn normalize_luma(f: &mut [f32]) {

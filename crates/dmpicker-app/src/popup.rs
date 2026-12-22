@@ -140,6 +140,7 @@ const FOCUS_HOTKEY: usize = 4;
 const FOCUS_KEEP: usize = 5;
 const FOCUS_DLC: usize = 6;
 const FOCUS_GLASS: usize = 7;
+const FOCUS_AUTO_RECORD: usize = 8;
 
 /// 세그먼트 컨트롤 (`seg`) 자리
 const SEG_MODE: usize = 0;
@@ -169,10 +170,10 @@ pub(crate) mod lay {
     pub const ROWS: usize = 6;
     pub const LEVEL_W: f32 = 60.0; // 줄 오른쪽 끝의 레벨 칸
     pub const PLAYLIST_LEVEL_W: f32 = 72.0; // 줄마다 모드가 다를 수 있는 목록은 모드까지, 가장 긴 "8B · MX 15"가 약 66
-    pub const SETTINGS_H: f32 = 456.0; // 맨 아래 줄(410..440) 아래 16 (= 오른쪽 여백)
+    pub const SETTINGS_H: f32 = 510.0; // 맨 아래 줄(464..494) 아래 16
     /// 설정 시트 휠 한 칸, 내 곡 목록부터 아래 묶음끼리의 간격
     pub const SETTINGS_WHEEL: f32 = 54.0;
-    /// 키워드 칩·결과 줄 수 한도 기준 높이 (설정 시트만 한 줄 더 김)
+    /// 키워드 칩·결과 줄 수 한도 기준 높이
     pub const CONTENT_H: f32 = 402.0;
     /// 탭 아래 끝, 제목·요약은 다른 시트 첫 줄 띠(위 8, 높이 48)에 두고 탭은 그 아래 8부터 높이 32
     pub const EXCLUDE_TOP: f32 = PAD + ROW_H + GAP + TAB_H;
@@ -1234,9 +1235,7 @@ pub(crate) unsafe fn soften(g: &Gfx, blur: f32, draw: impl FnOnce() -> Result<()
     if blur <= 0.0 {
         return list.cast();
     }
-    let fx = g.effect(&CLSID_D2D1GaussianBlur)?;
-    gfx::set_input_image(&fx, 0, &list.cast()?);
-    gfx::set_f32(&fx, D2D1_GAUSSIANBLUR_PROP_STANDARD_DEVIATION.0 as u32, blur)?;
+    let fx = gfx::blurred(&g.dc, &list.cast()?, blur)?;
     gfx::set_u32(&fx, D2D1_GAUSSIANBLUR_PROP_OPTIMIZATION.0 as u32, D2D1_GAUSSIANBLUR_OPTIMIZATION_QUALITY.0 as u32)?;
     fx.GetOutput()
 }
@@ -1374,39 +1373,72 @@ enum Hit {
 
 /// 설정 시트의 토글, 값이 `toggles`의 자리
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-enum Toggle {
+pub(crate) enum Toggle {
     KeepQuery,
     ShowDlc,
     Glass,
+    AutoRecord,
+}
+
+impl Toggle {
+    const ALL: [Self; 4] = [Self::KeepQuery, Self::ShowDlc, Self::Glass, Self::AutoRecord];
+
+    /// 제목과 설명
+    pub(crate) fn text(self) -> (&'static str, &'static str) {
+        match self {
+            Self::KeepQuery => ("검색어 유지", "다시 열 때 마지막 검색어 유지"),
+            Self::ShowDlc => ("DLC 표시", "작곡가 옆에 DLC 이름 표시"),
+            Self::Glass => ("유리 효과", "검색창 뒤로 게임 화면을 은은하게 표시"),
+            Self::AutoRecord => ("자동 성과 등록", "친 곡의 기록을 V-Archive에 자동으로 등록"),
+        }
+    }
+
+    fn focused(focus: usize) -> Option<Self> {
+        Self::ALL.get(focus.checked_sub(FOCUS_KEEP)?).copied()
+    }
 }
 
 /// 토글 하나의 노브·색·눌림, 서로 다른 속도로 움직임
-struct ToggleMotion {
+pub(crate) struct ToggleMotion {
     knob: Tween,  // 노브 자리 0 끔 .. 1 켬 (살짝 넘침)
     tint: Tween,  // 색 0 끔 .. 1 켬
     press: Tween, // 노브 세로 배율, 누르는 동안 줄어듦
 }
 
 impl ToggleMotion {
-    fn new() -> Self {
+    pub(crate) fn new() -> Self {
         Self { knob: Tween::new(0.0), tint: Tween::new(0.0), press: Tween::new(1.0) }
     }
 
-    fn snap(&mut self, on: bool) {
+    pub(crate) fn snap(&mut self, on: bool) {
         let v = on as u8 as f32;
         self.knob.snap(v);
         self.tint.snap(v);
         self.press.snap(1.0);
     }
 
-    fn go(&mut self, on: bool) {
+    pub(crate) fn go(&mut self, on: bool) {
         let v = on as u8 as f32;
         self.knob.go(v, KNOB_SECS, KNOB_EASE);
         self.tint.go(v, QUICK_SECS, QUICK_EASE);
     }
 
-    fn done(&self) -> bool {
+    pub(crate) fn press(&mut self) {
+        self.press.go(PRESS_Y, PRESS_SECS, PRESS_EASE);
+    }
+
+    /// 노브가 원으로 돌아옴
+    pub(crate) fn release(&mut self) {
+        self.press.go(1.0, QUICK_SECS, QUICK_EASE);
+    }
+
+    pub(crate) fn done(&self) -> bool {
         [self.knob, self.tint, self.press].iter().all(|t| t.done())
+    }
+
+    /// `draw_toggle`에 넘길 지금 값
+    pub(crate) fn values(&self) -> (f32, f32, f32) {
+        (self.knob.value(), self.tint.value(), self.press.value())
     }
 }
 
@@ -1494,12 +1526,15 @@ struct SettingsLayout {
     glass_title: f32,
     glass: D2D_RECT_F, // 토글
     glass_note: f32,
+    auto_title: f32,
+    auto_record: D2D_RECT_F,
+    auto_note: f32,
 }
 
 impl SettingsLayout {
     /// 묶음마다 (위, 아래): 라벨·제목 위부터 컨트롤이나 설명 글 아래까지
     /// 시트를 자르는 자리와 포커스 스크롤이 씀
-    fn groups(&self, note_h: f32) -> [(f32, f32); 7] {
+    fn groups(&self, note_h: f32) -> [(f32, f32); 8] {
         [
             (self.labels[0], self.mode.bottom),
             (self.labels[1], self.diff.bottom),
@@ -1508,6 +1543,7 @@ impl SettingsLayout {
             (self.keep_title, self.keep.bottom.max(self.keep_note + note_h)),
             (self.dlc_title, self.dlc.bottom.max(self.dlc_note + note_h)),
             (self.glass_title, self.glass.bottom.max(self.glass_note + note_h)),
+            (self.auto_title, self.auto_record.bottom.max(self.auto_note + note_h)),
         ]
     }
 }
@@ -1623,8 +1659,8 @@ struct Live {
     card: [LiveText; 2],
     /// 검색 제외 요약, 탭마다
     exclude: [LiveText; 2],
-    /// 설정 시트 설명: 내 곡 목록, 단축키, 유리 효과
-    notes: [LiveText; 3],
+    /// 설정 시트에서 바뀔 수 있는 설명
+    notes: [LiveText; 4],
     /// 설정 시트 머리 줄 오른쪽 곡 데이터 상태
     status: LiveText,
     /// 필터 시트 기록 상태
@@ -1636,7 +1672,7 @@ struct Live {
 impl Live {
     fn new() -> Self {
         let t = || LiveText::new(SWAP);
-        Live { card: [t(), t()], exclude: [t(), t()], notes: [t(), t(), t()], status: t(), archive: t(), rate: [t(), t()], rolls: t() }
+        Live { card: [t(), t()], exclude: [t(), t()], notes: [t(), t(), t(), t()], status: t(), archive: t(), rate: [t(), t()], rolls: t() }
     }
 
     fn all(&mut self) -> impl Iterator<Item = &mut LiveText> {
@@ -1686,6 +1722,7 @@ pub struct Popup {
     pub show_dlc: bool,
     /// 판 뒤로 흐린 게임 화면을 비침 (앱이 불러오고 저장함), 못 쓰는 PC에서도 값은 그대로 둠
     pub glass: bool,
+    pub auto_record: bool,
     /// 윈도우 11이라 켤 수 있음 (`sys::glass_supported`)
     glass_ok: bool,
     /// 열 때 읽은 `sys::glass_paused`, 그동안은 설정이 켜져 있어도 판만 그림
@@ -1796,7 +1833,7 @@ pub struct Popup {
     exclude_hl: Option<Spring>, // 검색 제외 줄 강조 위쪽 (목록 맨 위에서), 줄을 옮기면 다른 목록 선택 강조처럼 미끄러짐
     list_swap: Crossfade,   // 히스토리·검색 제외 줄 목록, 탭이 바뀌면 겹쳐 바꿈 (탭은 제자리)
     star: Option<StarMotion>, // 키워드 시트 별 버튼 모션, 시트를 닫으면 버림
-    toggles: [ToggleMotion; 3], // 검색어 유지, DLC 표시, 유리 효과
+    toggles: [ToggleMotion; Toggle::ALL.len()],
     glass_fade: Tween, // 유리 효과가 보이는 정도, 설정에서 바꾸면 토글 색과 같이 바뀜
     in_zone: bool, // 커서가 버튼들을 드러내는 영역에 있음
     tracking: bool,
@@ -2026,6 +2063,7 @@ impl Popup {
             keep_query: true,
             show_dlc: false,
             glass: true,
+            auto_record: false,
             glass_ok: sys::glass_supported(),
             glass_paused: None,
             glass_failed: false,
@@ -2107,7 +2145,7 @@ impl Popup {
             exclude_hl: None,
             list_swap: Crossfade::new(),
             star: None,
-            toggles: [ToggleMotion::new(), ToggleMotion::new(), ToggleMotion::new()],
+            toggles: Toggle::ALL.map(|_| ToggleMotion::new()),
             glass_fade: Tween::new(0.0),
             in_zone: false,
             tracking: false,
@@ -2355,9 +2393,18 @@ impl Popup {
         self.glass_ok && self.glass && self.glass_paused.is_none()
     }
 
-    /// 유리 효과를 지금 못 쓰는 이유 (설정 시트 설명 글), 그동안 토글은 흐리고 안 눌림
-    /// 저장된 값은 그대로 둠
-    fn glass_unavailable(&self) -> Option<&'static str> {
+    /// 유리 효과를 쉴 때인지 다시 봄, 설정을 보여 주는 창을 열 때
+    pub(crate) fn check_glass(&mut self) {
+        self.glass_paused = sys::glass_paused();
+    }
+
+    /// 설정을 못 쓰는 동안 저장값은 그대로 두고 설명만 바꿈
+    pub(crate) fn toggle_unavailable(&self, toggle: Toggle) -> Option<&'static str> {
+        match toggle {
+            Toggle::KeepQuery | Toggle::ShowDlc => return None,
+            Toggle::AutoRecord => return (!self.records.matches_account(self.account_no)).then_some("성과 등록에서 V-Archive 연결 후 사용 가능"),
+            Toggle::Glass => {}
+        }
         if !self.glass_ok {
             return Some("Windows 11에서 사용 가능");
         }
@@ -2367,6 +2414,28 @@ impl Popup {
             Some(sys::GlassPause::Unavailable) => Some("지금은 사용할 수 없음"),
             None if self.glass_failed => Some("지금은 사용할 수 없음"),
             None => None,
+        }
+    }
+
+    pub fn sync_auto_record(&mut self) {
+        let toggle = Toggle::AutoRecord;
+        if self.toggle_unavailable(toggle).is_some() {
+            if self.kb_focus == Some(FOCUS_AUTO_RECORD) {
+                self.kb_focus = None;
+            }
+            if self.toggle_down == Some(toggle) {
+                self.release_toggle();
+            }
+        }
+        let on = self.toggle_value(toggle);
+        let motion = &mut self.toggles[toggle as usize];
+        if motion.tint.target() != on as u8 as f32 {
+            motion.snap(on);
+        }
+        if self.view == View::Settings {
+            if let Some((x, y)) = self.last_mouse.filter(|_| self.tracking) {
+                self.hover = self.hit(x as f32, y as f32);
+            }
         }
     }
 
@@ -2445,7 +2514,7 @@ impl Popup {
     /// 검색창을 띄움, `owned`는 보이는 목록에서 고를 수 있는 곡 (첫 인식 전엔 None)
     /// `stale`이면 곡 이동 중 화면이 저장된 목록과 달랐음
     pub fn show(&mut self, owned: Option<HashSet<u32>>, stale: bool) {
-        self.glass_paused = sys::glass_paused();
+        self.check_glass();
         self.restore_queries();
         if !self.prepare() {
             return;
@@ -2480,7 +2549,7 @@ impl Popup {
         self.snap_filter_motion();
         self.snap_bar_swaps();
         self.toggle_down = None;
-        for toggle in [Toggle::KeepQuery, Toggle::ShowDlc, Toggle::Glass] {
+        for toggle in Toggle::ALL {
             self.toggles[toggle as usize].snap(self.toggle_value(toggle));
         }
         self.glass_fade.snap(self.glass_now() as u8 as f32);
@@ -2837,11 +2906,14 @@ impl Popup {
             glass_title: y(408.0),
             glass: rect(r - self.px(lay::TOGGLE_W), y(425.0 - lay::TOGGLE_H / 2.0), r, y(425.0 + lay::TOGGLE_H / 2.0)),
             glass_note: y(428.0),
+            auto_title: y(462.0),
+            auto_record: rect(r - self.px(lay::TOGGLE_W), y(479.0 - lay::TOGGLE_H / 2.0), r, y(479.0 + lay::TOGGLE_H / 2.0)),
+            auto_note: y(482.0),
         }
     }
 
     /// 묶음 자리, 스크롤과 상관없이 시트 위 기준
-    fn settings_groups(&self) -> [(f32, f32); 7] {
+    fn settings_groups(&self) -> [(f32, f32); 8] {
         // 설명 글줄 높이 14, 텍스트 상자의 아래 여백 제외
         self.settings_layout_at(0.0).groups(self.px(14.0))
     }
@@ -3308,8 +3380,8 @@ impl Popup {
                 return Hit::Hotkey;
             }
             // 토글은 작아서 둘레를 조금 더, 위아래는 버튼 줄만큼
-            for (k, toggle) in [(sl.keep, Toggle::KeepQuery), (sl.dlc, Toggle::ShowDlc), (sl.glass, Toggle::Glass)] {
-                if toggle == Toggle::Glass && self.glass_unavailable().is_some() {
+            for (k, toggle) in [sl.keep, sl.dlc, sl.glass, sl.auto_record].into_iter().zip(Toggle::ALL) {
+                if self.toggle_unavailable(toggle).is_some() {
                     continue;
                 }
                 if inside(&rect(k.left - self.px(6.0), k.top - self.px(3.0), k.right, k.bottom + self.px(3.0)), x, y) {
@@ -4167,17 +4239,22 @@ impl Popup {
         Action::Choice
     }
 
-    /// 설정 포커스 이동, 처음 누른 화살표는 첫 컨트롤로, 첫 인식 전엔 검색 제외 버튼을 건너뜀
-    /// 유리 효과를 못 쓰면 그 토글엔 안 감
+    /// 첫 화살표는 첫 컨트롤로, 못 쓰는 칸은 양쪽으로 건너뜀
     fn move_settings(&mut self, d: i32) {
-        let mut next = self.kb_focus.map_or(FOCUS_MODE, |i| (i as i32 + d).clamp(FOCUS_MODE as i32, FOCUS_GLASS as i32) as usize);
-        if next == FOCUS_EXCLUDE && self.owned.is_none() {
-            next = if d > 0 { FOCUS_RESCAN } else { FOCUS_DIFF };
+        let Some(current) = self.kb_focus else {
+            self.focus_settings(FOCUS_MODE);
+            return;
+        };
+        let mut next = current as i32 + d;
+        while (FOCUS_MODE as i32..=FOCUS_AUTO_RECORD as i32).contains(&next) {
+            let focus = next as usize;
+            if (focus == FOCUS_EXCLUDE && self.owned.is_none()) || Toggle::focused(focus).and_then(|t| self.toggle_unavailable(t)).is_some() {
+                next += d;
+                continue;
+            }
+            self.focus_settings(focus);
+            break;
         }
-        if next == FOCUS_GLASS && self.glass_unavailable().is_some() {
-            next = FOCUS_DLC;
-        }
-        self.focus_settings(next);
     }
 
     /// 포커스 묶음이 보이는 칸을 벗어나면 위아래 16 여유를 두고 따라감
@@ -4319,7 +4396,7 @@ impl Popup {
     fn release_exclude(&mut self) {
         if let Some(i) = self.exclude_down.take() {
             if matches!(self.exclude_rows[i].kind, ExcludeKind::Dlc(_)) {
-                self.exclude_rows[i].motion.press.go(1.0, QUICK_SECS, QUICK_EASE);
+                self.exclude_rows[i].motion.release();
             }
             unsafe { let _ = ReleaseCapture(); }
         }
@@ -4584,7 +4661,7 @@ impl Popup {
             draw_button(g, &f.item, control, self.exclude_button_label(i), pressed, self.scale)
         } else {
             let m = &row.motion;
-            draw_toggle(g, control, (m.knob.value(), m.tint.value(), m.press.value()), self.exclude_lit() == Some(i), self.scale)
+            draw_toggle(g, control, m.values(), self.exclude_lit() == Some(i), self.scale)
         }
     }
 
@@ -5443,21 +5520,28 @@ impl Popup {
         row
     }
 
-    fn toggle_value(&self, toggle: Toggle) -> bool {
+    pub(crate) fn toggle_value(&self, toggle: Toggle) -> bool {
+        if self.toggle_unavailable(toggle).is_some() {
+            return false;
+        }
         match toggle {
             Toggle::KeepQuery => self.keep_query,
             Toggle::ShowDlc => self.show_dlc,
-            Toggle::Glass => self.glass_unavailable().is_none() && self.glass,
+            Toggle::Glass => self.glass,
+            Toggle::AutoRecord => self.auto_record,
         }
     }
 
     /// 토글 값을 바꿈, 노브와 색이 따로 움직임
-    fn set_toggle(&mut self, toggle: Toggle, on: bool) {
+    pub(crate) fn set_toggle(&mut self, toggle: Toggle, on: bool) {
+        if self.toggle_unavailable(toggle).is_some() {
+            return;
+        }
         match toggle {
             Toggle::KeepQuery => self.keep_query = on,
             Toggle::ShowDlc => self.show_dlc = on,
-            Toggle::Glass if self.glass_unavailable().is_none() => self.glass = on,
-            Toggle::Glass => return,
+            Toggle::Glass => self.glass = on,
+            Toggle::AutoRecord => self.auto_record = on,
         }
         self.toggles[toggle as usize].go(on);
         self.glass_fade.go(self.glass_now() as u8 as f32, QUICK_SECS, QUICK_EASE);
@@ -5467,7 +5551,7 @@ impl Popup {
     fn release_toggle(&mut self) {
         self.release_exclude();
         if let Some(toggle) = self.toggle_down.take() {
-            self.toggles[toggle as usize].press.go(1.0, QUICK_SECS, QUICK_EASE);
+            self.toggles[toggle as usize].release();
             unsafe {
                 let _ = ReleaseCapture();
             }
@@ -5948,11 +6032,11 @@ impl Popup {
             WM_CAPTURECHANGED => {
                 self.dragging = false;
                 if let Some(i) = self.exclude_down.take() {
-                    self.exclude_rows[i].motion.press.go(1.0, QUICK_SECS, QUICK_EASE);
+                    self.exclude_rows[i].motion.release();
                 }
                 // 다른 데로 캡처를 뺏기면 안 바꾸고 놓음
                 if let Some(toggle) = self.toggle_down.take() {
-                    self.toggles[toggle as usize].press.go(1.0, QUICK_SECS, QUICK_EASE);
+                    self.toggles[toggle as usize].release();
                 }
                 self.beads.lost_capture();
                 None
@@ -5998,6 +6082,19 @@ impl Popup {
     /// 설정 보기의 키, 포커스가 없으면 첫 컨트롤 기준
     fn settings_key(&mut self, vk: VIRTUAL_KEY) -> Action {
         let f = self.kb_focus.unwrap_or(FOCUS_MODE);
+        if let Some(toggle) = Toggle::focused(f).filter(|_| matches!(vk, VK_LEFT | VK_RIGHT | VK_RETURN)) {
+            if self.toggle_unavailable(toggle).is_some() {
+                return Action::None;
+            }
+            self.focus_settings(f);
+            let old = self.toggle_value(toggle);
+            let on = if vk == VK_RETURN { !old } else { vk == VK_RIGHT };
+            if old == on {
+                return Action::None;
+            }
+            self.set_toggle(toggle, on);
+            return Action::Choice;
+        }
         match vk {
             VK_ESCAPE => {
                 self.set_view(View::Results);
@@ -6024,19 +6121,6 @@ impl Popup {
                         self.cycle_diff(d);
                         Action::Choice
                     }
-                    // 토글은 왼쪽이 끔, 오른쪽이 켬
-                    FOCUS_KEEP if (d > 0) != self.keep_query => {
-                        self.set_toggle(Toggle::KeepQuery, d > 0);
-                        Action::Choice
-                    }
-                    FOCUS_DLC if (d > 0) != self.show_dlc => {
-                        self.set_toggle(Toggle::ShowDlc, d > 0);
-                        Action::Choice
-                    }
-                    FOCUS_GLASS if self.glass_unavailable().is_none() && (d > 0) != self.glass => {
-                        self.set_toggle(Toggle::Glass, d > 0);
-                        Action::Choice
-                    }
                     _ => Action::None,
                 }
             }
@@ -6048,18 +6132,6 @@ impl Popup {
             VK_RETURN if f == FOCUS_HOTKEY => {
                 self.start_hotkey_wait();
                 Action::None
-            }
-            VK_RETURN if f == FOCUS_KEEP => {
-                self.set_toggle(Toggle::KeepQuery, !self.keep_query);
-                Action::Choice
-            }
-            VK_RETURN if f == FOCUS_DLC => {
-                self.set_toggle(Toggle::ShowDlc, !self.show_dlc);
-                Action::Choice
-            }
-            VK_RETURN if f == FOCUS_GLASS && self.glass_unavailable().is_none() => {
-                self.set_toggle(Toggle::Glass, !self.glass);
-                Action::Choice
             }
             VK_BACK => {
                 self.edit.backspace(false);
@@ -6260,7 +6332,7 @@ impl Popup {
                 self.exclude_down = Some(i);
                 // 곡 줄은 버튼이라 토글 노브 눌림이 없음
                 if matches!(self.exclude_rows[i].kind, ExcludeKind::Dlc(_)) {
-                    self.exclude_rows[i].motion.press.go(PRESS_Y, PRESS_SECS, PRESS_EASE);
+                    self.exclude_rows[i].motion.press();
                 }
                 unsafe { SetCapture(self.hwnd); }
                 Action::None
@@ -6276,7 +6348,7 @@ impl Popup {
             Hit::Toggle(toggle) => {
                 self.kb_focus = None;
                 self.toggle_down = Some(toggle);
-                self.toggles[toggle as usize].press.go(PRESS_Y, PRESS_SECS, PRESS_EASE);
+                self.toggles[toggle as usize].press();
                 unsafe {
                     SetCapture(self.hwnd);
                 }
@@ -6506,26 +6578,30 @@ impl Popup {
                 live.notes[1].draw(&note_pen(sl.hotkey.left - self.px(12.0) - l0), gfx::pt(l0t, sl.hotkey_note))?;
             }
             // 토글 줄은 같은 모양: 제목, 토글 왼쪽 12까지 설명, 버튼 줄 가운데 토글
-            for (title, note, title_y, note_y, r, toggle, focus) in [
-                ("검색어 유지", "다시 열 때 마지막 검색어 유지", sl.keep_title, sl.keep_note, sl.keep, Toggle::KeepQuery, FOCUS_KEEP),
-                ("DLC 표시", "작곡가 옆에 DLC 이름 표시", sl.dlc_title, sl.dlc_note, sl.dlc, Toggle::ShowDlc, FOCUS_DLC),
-                ("유리 효과", self.glass_unavailable().unwrap_or("검색창 뒤로 게임 화면을 은은하게 표시"), sl.glass_title, sl.glass_note, sl.glass, Toggle::Glass, FOCUS_GLASS),
+            for (title_y, note_y, r, toggle, focus) in [
+                (sl.keep_title, sl.keep_note, sl.keep, Toggle::KeepQuery, FOCUS_KEEP),
+                (sl.dlc_title, sl.dlc_note, sl.dlc, Toggle::ShowDlc, FOCUS_DLC),
+                (sl.glass_title, sl.glass_note, sl.glass, Toggle::Glass, FOCUS_GLASS),
+                (sl.auto_title, sl.auto_note, sl.auto_record, Toggle::AutoRecord, FOCUS_AUTO_RECORD),
             ] {
+                let (title, note) = toggle.text();
                 let tl = g.layout(title, &f.item_bold, self.px(200.0), self.px(20.0))?;
                 dc.DrawTextLayout(gfx::pt(l0t, title_y), &tl, &text_b, D2D1_DRAW_TEXT_OPTIONS_NONE);
-                if toggle == Toggle::Glass {
+                let unavailable = self.toggle_unavailable(toggle);
+                if matches!(toggle, Toggle::Glass | Toggle::AutoRecord) {
                     let mut live = self.live.borrow_mut();
-                    live.notes[2].show(note, false, 0, self.frame_no);
-                    live.notes[2].draw(&note_pen(r.left - self.px(12.0) - l0), gfx::pt(l0t, note_y))?;
+                    let line = &mut live.notes[toggle as usize];
+                    line.show(unavailable.unwrap_or(note), false, 0, self.frame_no);
+                    line.draw(&note_pen(r.left - self.px(12.0) - l0), gfx::pt(l0t, note_y))?;
                 } else {
                     let nl = g.layout(note, &f.sub, r.left - self.px(12.0) - l0, self.px(18.0))?;
                     dc.DrawTextLayout(gfx::pt(l0t, note_y), &nl, &note_b, D2D1_DRAW_TEXT_OPTIONS_NONE);
                 }
                 let m = &self.toggles[toggle as usize];
-                if toggle == Toggle::Glass && self.glass_unavailable().is_some() {
+                if unavailable.is_some() {
                     draw_toggle_off(g, r, s)?;
                 } else {
-                    draw_toggle(g, r, (m.knob.value(), m.tint.value(), m.press.value()), self.hover == Hit::Toggle(toggle) || self.kb_focus == Some(focus), s)?;
+                    draw_toggle(g, r, m.values(), self.hover == Hit::Toggle(toggle) || self.kb_focus == Some(focus), s)?;
                 }
             }
         }

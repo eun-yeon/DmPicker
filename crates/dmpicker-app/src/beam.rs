@@ -48,11 +48,36 @@ const SWEEP_PATH: (f32, f32) = (-0.65, 1.65);
 /// 틈 길이 단위 z, 판 가로 + 세로에 곱함
 pub const SWEEP_REACH: f32 = 0.728;
 
+/// 결과 빛의 색
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Glow {
+    Done,
+    Failed,
+    Hard,
+    Max,
+}
+
+impl Glow {
+    /// 게임이 쓰는 판정 이름, 판정 색이 아니면 빈 글
+    pub fn judge_name(self) -> &'static str {
+        match self {
+            Glow::Hard => "HARD JUDGEMENT",
+            Glow::Max => "MAX JUDGEMENT",
+            Glow::Done | Glow::Failed => "",
+        }
+    }
+
+    /// 판정 이름의 글자색
+    pub fn judge_text(self) -> D2D1_COLOR_F {
+        if self == Glow::Max { D2D1_COLOR_F { r: 0.86, g: 0.55, b: 1.0, a: 0.96 } } else { D2D1_COLOR_F { r: 1.0, g: 0.42, b: 0.56, a: 0.96 } }
+    }
+}
+
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Kind {
     Spin,
     Line { colorful: bool },
-    Glow { failed: bool },
+    Glow(Glow),
     Sweep,
 }
 
@@ -111,10 +136,10 @@ impl Beam {
                 m.line(&over, radius, colorful)?;
                 None
             }
-            Kind::Glow { failed } => {
+            Kind::Glow(tone) => {
                 let under = c.CreateContainerVisual()?;
                 under.SetSize(Vector2 { X: w, Y: h })?;
-                m.glow(&over, &under, radius, failed)?;
+                m.glow(&over, &under, radius, tone)?;
                 Some(under)
             }
             Kind::Sweep => {
@@ -657,14 +682,6 @@ impl Make<'_> {
         r.map(|()| cl)
     }
 
-    /// 표준편차 `blur` px로 흐린 그림
-    unsafe fn blurred(&self, dc: &ID2D1DeviceContext, img: &ID2D1Image, blur: f32) -> Result<ID2D1Effect> {
-        let fx = dc.CreateEffect(&CLSID_D2D1GaussianBlur)?;
-        gfx::set_f32(&fx, D2D1_GAUSSIANBLUR_PROP_STANDARD_DEVIATION.0 as u32, blur)?;
-        gfx::set_input_image(&fx, 0, img);
-        Ok(fx)
-    }
-
     /// 판 모양 (모서리 `radius`)
     unsafe fn body(&self, dc: &ID2D1DeviceContext, radius: f32) -> Result<ID2D1Geometry> {
         dc.GetFactory()?.CreateRoundedRectangleGeometry(&rounded(rect(0.0, 0.0, self.w, self.h), radius))?.cast()
@@ -684,7 +701,7 @@ impl Make<'_> {
             dc.FillGeometry(&frame, &dc.CreateSolidColorBrush(&gfx::white(a), None)?, None);
             Ok(())
         })?;
-        let fx = self.blurred(dc, &cl.cast()?, blur)?;
+        let fx = gfx::blurred(dc, &cl.cast()?, blur)?;
         dc.PushLayer(&gfx::layer(1.0, Some(&self.body(dc, radius)?)), None);
         dc.DrawImage(&fx.GetOutput()?, None, None, D2D1_INTERPOLATION_MODE_LINEAR, D2D1_COMPOSITE_MODE_SOURCE_OVER);
         dc.PopLayer();
@@ -749,10 +766,7 @@ impl Make<'_> {
                 let props = gfx::bitmap_props(D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_BITMAP_OPTIONS_NONE);
                 let bmp = dc.CreateBitmap(D2D_SIZE_U { width: side, height: side }, Some(pixels.as_ptr() as _), side * 4, &props)?;
                 if blur > 0.0 {
-                    let fx = dc.CreateEffect(&CLSID_D2D1GaussianBlur)?;
-                    gfx::set_f32(&fx, D2D1_GAUSSIANBLUR_PROP_STANDARD_DEVIATION.0 as u32, blur)?;
-                    gfx::set_input_image(&fx, 0, &bmp.cast()?);
-                    dc.DrawImage(&fx.GetOutput()?, None, None, D2D1_INTERPOLATION_MODE_LINEAR, D2D1_COMPOSITE_MODE_SOURCE_OVER);
+                    dc.DrawImage(&gfx::blurred(dc, &bmp.cast()?, blur)?.GetOutput()?, None, None, D2D1_INTERPOLATION_MODE_LINEAR, D2D1_COMPOSITE_MODE_SOURCE_OVER);
                 } else {
                     dc.DrawBitmap(&bmp, None, 1.0, D2D1_INTERPOLATION_MODE_NEAREST_NEIGHBOR, None, None);
                 }
@@ -839,9 +853,14 @@ impl Make<'_> {
 
     /// 판 테두리 빛 (위 층)과 판 뒤로 번지는 빛 둘 (아래 층, 10 · 30 DIP 넓힌 칸을 흐림)
     /// 조각마다 크기·자리·밝기가 서로 다른 주기로 오감
-    fn glow(&self, over: &ContainerVisual, under: &ContainerVisual, radius: f32, failed: bool) -> Result<()> {
+    fn glow(&self, over: &ContainerVisual, under: &ContainerVisual, radius: f32, tone: Glow) -> Result<()> {
         let (w, h, s) = (self.w, self.h, self.s);
-        let palette = if failed { &GLOW_FAILED } else { &GLOW_DONE };
+        let palette = match tone {
+            Glow::Done => &GLOW_DONE,
+            Glow::Failed => &GLOW_FAILED,
+            Glow::Hard => &GLOW_HARD,
+            Glow::Max => &GLOW_MAX,
+        };
         let col = |ci: usize, a: f32| rgb(tint(palette[ci], 1.9, 1.2), a);
         // 판 크기에 맞춰 빛을 늘림, 수치는 350 × 140 DIP 판 기준이고 0.35~4배까지
         let (sx, sy) = ((w / s / 350.0).clamp(0.35, 4.0), (h / s / 140.0).clamp(0.35, 4.0));
@@ -964,7 +983,7 @@ impl Make<'_> {
             gfx::set_f32(&moved, D2D1_DISPLACEMENTMAP_PROP_SCALE.0 as u32, WAVE_PUSH * s * k)?;
             gfx::set_u32(&moved, D2D1_DISPLACEMENTMAP_PROP_X_CHANNEL_SELECT.0 as u32, D2D1_CHANNEL_SELECTOR_R.0 as u32)?;
             gfx::set_u32(&moved, D2D1_DISPLACEMENTMAP_PROP_Y_CHANNEL_SELECT.0 as u32, D2D1_CHANNEL_SELECTOR_G.0 as u32)?;
-            let soft = self.blurred(dc, &moved.GetOutput()?, WAVE_BLUR * s * k)?;
+            let soft = gfx::blurred(dc, &moved.GetOutput()?, WAVE_BLUR * s * k)?;
             dc.DrawImage(&soft.GetOutput()?, None, None, D2D1_INTERPOLATION_MODE_LINEAR, D2D1_COMPOSITE_MODE_SOURCE_OVER);
             Ok(())
         })?;
@@ -1023,7 +1042,7 @@ impl Make<'_> {
                 dc.PopLayer();
                 r
             })?;
-            let soft = self.blurred(dc, &cl.cast()?, blur)?;
+            let soft = gfx::blurred(dc, &cl.cast()?, blur)?;
             let band = self.listed(dc, || self.paint_edges(dc, band, D2D1_PRIMITIVE_BLEND_SOURCE_OVER))?;
             let masked = dc.CreateEffect(&CLSID_D2D1AlphaMask)?;
             gfx::set_input_effect(&masked, 0, &soft)?;
@@ -1305,6 +1324,28 @@ const GLOW_DONE: [[f32; 3]; 9] = [
     [80.0, 205.0, 145.0],
     [20.0, 130.0, 95.0],
     [45.0, 180.0, 140.0],
+];
+const GLOW_HARD: [[f32; 3]; 9] = [
+    [214.0, 40.0, 92.0],
+    [235.0, 70.0, 120.0],
+    [200.0, 35.0, 85.0],
+    [225.0, 60.0, 130.0],
+    [245.0, 85.0, 130.0],
+    [215.0, 50.0, 100.0],
+    [250.0, 100.0, 145.0],
+    [190.0, 30.0, 80.0],
+    [230.0, 65.0, 115.0],
+];
+const GLOW_MAX: [[f32; 3]; 9] = [
+    [165.0, 60.0, 215.0],
+    [190.0, 90.0, 235.0],
+    [150.0, 50.0, 200.0],
+    [140.0, 75.0, 225.0],
+    [200.0, 105.0, 240.0],
+    [170.0, 70.0, 220.0],
+    [210.0, 120.0, 245.0],
+    [140.0, 45.0, 190.0],
+    [185.0, 85.0, 230.0],
 ];
 const GLOW_FAILED: [[f32; 3]; 9] = [
     [240.0, 68.0, 82.0],

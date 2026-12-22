@@ -1,6 +1,6 @@
 //! MUSIC DATA 한 곡의 4B·5B·6B·8B 기록
 
-mod digits;
+pub(crate) mod digits;
 mod ink;
 
 pub use ink::{CellInk, Ink, StoredInk};

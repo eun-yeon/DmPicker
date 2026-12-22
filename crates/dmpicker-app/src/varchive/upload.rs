@@ -5,12 +5,13 @@ use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use dmpicker_engine::music_data::{Cell, Table};
+use dmpicker_engine::result::versus::Judge;
 use dmpicker_engine::SongId;
 use dmpicker_search::{Diff, Mode, Song};
 use serde_json::{json, Value};
 
-use super::{button, Cache, Record};
-use crate::http::{FailureKind, JsonPost};
+use super::{button, Badge, Cache, Record};
+use crate::http::{FailureKind, RecordClient};
 
 pub struct Account {
     pub user_no: u64,
@@ -44,15 +45,76 @@ pub struct Chart {
 #[derive(Clone, PartialEq)]
 pub struct Entry {
     pub chart: Chart,
+    pub judge: Judge,
     /// 0.01% 단위, 원점수 끝 두 자리는 버림
     pub rate: u16,
     pub max_combo: bool,
     pub previous: Option<Record>,
+    /// 전 기록이 있음, 값을 모르면 `previous`는 비어 있음
+    pub replaces: bool,
 }
 
 impl Entry {
+    pub(crate) fn better(chart: Chart, judge: Judge, score: u32, max_combo: bool, previous: Option<&Record>) -> Option<Self> {
+        let rate = (score / 100) as u16;
+        let max_combo = max_combo || score == 1_000_000;
+        // 레이트가 낮으면 MAX COMBO가 새로 생겨도 갱신 안 됨
+        previous.is_none_or(|r| (rate, max_combo) > (r.rate(), r.max_combo))
+            .then(|| Self { chart, judge, rate, max_combo, previous: previous.cloned(), replaces: previous.is_some() })
+    }
+
+    /// 이전 기록에서 바뀐 레이트, 첫 기록은 0에서 시작하고 전 값을 모르면 새 레이트만
+    pub(crate) fn change_text(&self) -> String {
+        let new = self.record().rate_text();
+        match &self.previous {
+            Some(old) => format!("{} → {new}", old.rate_text()),
+            None if self.replaces => new,
+            None => format!("0.00% → {new}"),
+        }
+    }
+
+    /// 알림 제목과 목록 오른쪽 글
+    pub(crate) fn news(&self) -> &'static str {
+        match &self.previous {
+            Some(old) if old.rate() == self.rate => "신규 맥콤",
+            None if !self.replaces => "신규 기록",
+            _ => "기록 갱신",
+        }
+    }
+
+    /// 재킷 배지, 전부터 있던 MAX COMBO는 새 소식이 아니라 안 붙임
+    pub(crate) fn badge(&self) -> Option<Badge> {
+        let had = self.previous.as_ref().is_some_and(|r| r.max_combo);
+        self.record().badge().filter(|&b| b == Badge::Perfect || !had)
+    }
+
     pub(crate) fn record(&self) -> Record {
         Record { score: self.rate as f64 / 100.0, max_combo: self.max_combo }
+    }
+
+    pub(crate) fn apply(&self, cache: &mut Cache) {
+        let Chart { song, mode, diff } = self.chart;
+        let Some(snapshot) = &mut cache.modes[mode.index()] else { return };
+        let old = snapshot.records.get(&(song, diff));
+        // 응답을 기다리는 동안 더 좋은 기록을 받았을 수 있음
+        let score = old.map_or(0.0, |r| r.score).max(self.record().score);
+        // 서버는 레이트가 올라도 예전 MAX COMBO를 지우지 않음
+        // 등록 직전에 받은 기록에만 있던 MAX COMBO도 사본에 남김
+        let max_combo = self.max_combo || old.into_iter().chain(&self.previous).any(|r| r.max_combo);
+        snapshot.records.insert((song, diff), Record { score, max_combo });
+    }
+}
+
+pub(crate) fn improvement(cache: &Cache, chart: Chart, score: u32, max_combo: bool) -> Option<Entry> {
+    let previous = cache.record(chart.song, chart.mode, chart.diff);
+    Entry::better(chart, Judge::Standard, score, max_combo, previous)
+}
+
+pub(crate) fn judge_code(judge: Judge) -> Option<&'static str> {
+    match judge {
+        Judge::Standard => None,
+        Judge::Hard => Some("HD"),
+        Judge::Max => Some("MX"),
     }
 }
 
@@ -67,6 +129,8 @@ pub enum Problem {
     MissingMode(Mode),
     Refresh,
     AccountMismatch,
+    /// 계정 파일을 못 읽음
+    Account(&'static str),
     MissingSong(SongId),
     Network(FailureKind),
     Response(u16),
@@ -93,13 +157,7 @@ pub(crate) fn compare_tables<'a>(scan: impl IntoIterator<Item = (&'a SongId, &'a
                     Cell::Empty => {}
                     Cell::Review { .. } => plan.review.push(chart),
                     Cell::Verified { score, max_combo } => {
-                        let rate = (score / 100) as u16;
-                        let max_combo = max_combo || score == 1_000_000;
-                        let previous = cache.record(song, mode, diff);
-                        // 레이트가 낮으면 MAX COMBO가 새로 생겨도 갱신 안 됨
-                        if previous.is_none_or(|r| (rate, max_combo) > (r.rate(), r.max_combo)) {
-                            plan.entries.push(Entry { chart, rate, max_combo, previous: previous.cloned() });
-                        }
+                        plan.entries.extend(improvement(cache, chart, score, max_combo));
                     }
                 }
             }
@@ -143,7 +201,9 @@ fn titles(songs: &[Song]) -> HashMap<SongId, (&str, Option<&str>)> {
         .collect()
 }
 
-fn request_body(entry: &Entry, (name, composer): (&str, Option<&str>)) -> String {
+fn request_body(entry: &Entry, names: &HashMap<SongId, (&str, Option<&str>)>) -> Result<String, Problem> {
+    let id = entry.chart.song;
+    let &(name, composer) = names.get(&id).ok_or(Problem::MissingSong(id))?;
     let pattern = match entry.chart.diff {
         Diff::NM => "NORMAL",
         Diff::HD => "HARD",
@@ -151,18 +211,19 @@ fn request_body(entry: &Entry, (name, composer): (&str, Option<&str>)) -> String
         Diff::SC => "SC",
     };
     let composer = composer.map(|s| format!(r#","composer":{}"#, json!(s))).unwrap_or_default();
+    let judge = judge_code(entry.judge).map(|s| format!(r#","judge":"{s}""#)).unwrap_or_default();
     // 문자열은 JSON으로 이스케이프하고 점수는 90.00처럼 끝자리 0까지 숫자로 보냄
-    format!(
-        r#"{{"name":{}{composer},"button":{},"pattern":"{pattern}","score":{}.{:02},"maxCombo":{}}}"#,
+    Ok(format!(
+        r#"{{"name":{}{composer},"button":{},"pattern":"{pattern}","score":{}.{:02},"maxCombo":{}{judge}}}"#,
         json!(name),
         button(entry.chart.mode),
         entry.rate / 100,
         entry.rate % 100,
         u8::from(entry.max_combo)
-    )
+    ))
 }
 
-enum Outcome {
+pub(crate) enum Outcome {
     Success(bool),
     Skip(u16),
 }
@@ -206,6 +267,43 @@ impl Report {
     }
 }
 
+fn client(account: &Account) -> Result<RecordClient, Problem> {
+    let url = format!("https://v-archive.net/client/open/{}/score", account.user_no);
+    RecordClient::new(&url).map_err(|e| Problem::Network(e.kind))
+}
+
+fn submit(post: &RecordClient, account: &Account, body: String) -> Result<Outcome, Problem> {
+    let (status, reply) = post.send(&account.token, body).map_err(|e| Problem::Network(e.kind))?;
+    response(status, &reply)
+}
+
+pub(crate) fn single_body(entry: &Entry, songs: &[Song]) -> Result<String, Problem> {
+    request_body(entry, &titles(songs))
+}
+
+/// 그 곡만 새로 받아 다시 견준 뒤 보냄, 다른 곳에서 올린 기록이 있으면 사본의 전 기록이 틀림
+/// 하드와 맥스는 조회 API가 안 줘서 바로 보냄
+pub(crate) fn upload_one(account: &Account, token: &str, entry: &mut Entry, body: String) -> Result<Outcome, Problem> {
+    let client = client(account)?;
+    if entry.judge == Judge::Standard {
+        let url = format!("{}?title={}", super::url(entry.chart.mode), entry.chart.song);
+        if client.get(&url, token).is_ok_and(|raw| !recheck(entry, account.user_no, &raw)) {
+            return Ok(Outcome::Success(false));
+        }
+    }
+    submit(&client, account, body)
+}
+
+/// 서버 기록이 이미 같거나 더 좋으면 false, 응답을 못 읽거나 다른 회원이면 사본과 견준 그대로 둠
+fn recheck(entry: &mut Entry, user: u64, raw: &[u8]) -> bool {
+    let Chart { song, mode, diff } = entry.chart;
+    let Some((_, latest)) = super::parse_response(raw, mode, 0).filter(|(member, _)| member.no == user) else { return true };
+    let previous = latest.records.get(&(song, diff));
+    let Some(fresh) = Entry::better(entry.chart, entry.judge, u32::from(entry.rate) * 100, entry.max_combo, previous) else { return false };
+    *entry = fresh;
+    true
+}
+
 pub fn upload(
     plan: &Plan,
     account: &Account,
@@ -220,18 +318,11 @@ pub fn upload(
         return Ok(Report::default());
     }
     let names = titles(songs);
-    let url = format!("https://v-archive.net/client/open/{}/score", account.user_no);
-    let post = JsonPost::new(&url).map_err(|e| Problem::Network(e.kind))?;
+    let post = client(account)?;
     let mut report = send(
         plan,
         cache,
-        |entry| {
-            let id = entry.chart.song;
-            let title = names.get(&id).ok_or(Problem::MissingSong(id))?;
-            let body = request_body(entry, *title);
-            let (status, reply) = post.send(&account.token, body).map_err(|e| Problem::Network(e.kind))?;
-            response(status, &reply)
-        },
+        |entry| submit(&post, account, request_body(entry, &names)?),
         progress,
         cancel,
     );
@@ -263,11 +354,7 @@ fn send(
                     // 서버에 더 좋은 값이 있을 수 있어 새로 받기 전까지 보낸 값만 반영
                     report.unchanged += 1;
                 }
-                let Chart { song, mode, diff } = entry.chart;
-                let snapshot = cache.modes[mode.index()].as_mut().unwrap();
-                // 서버는 레이트가 올라도 예전 MAX COMBO를 지우지 않음
-                let kept = snapshot.records.get(&(song, diff)).is_some_and(|r| r.max_combo);
-                snapshot.records.insert((song, diff), Record { max_combo: entry.max_combo || kept, ..entry.record() });
+                entry.apply(cache);
                 None
             }
             Ok(Outcome::Skip(code)) => Some(code),

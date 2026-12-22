@@ -92,7 +92,7 @@ impl Popup {
         true
     }
 
-    pub(super) fn refresh_record_rows(&mut self) {
+    pub(crate) fn refresh_record_rows(&mut self) {
         let rows = if self.view == View::Filter {
             &self.results
         } else {

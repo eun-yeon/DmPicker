@@ -7,6 +7,7 @@ use windows::Win32::Graphics::Direct2D::D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT
 use windows::Win32::UI::Input::KeyboardAndMouse::*;
 
 use crate::gfx::{self, BEARING, FAINT, TEXT};
+use crate::live_text::{Align, LiveText, Pen};
 use crate::popup::{self, lay, Paint, Popup};
 use crate::sys;
 
@@ -37,6 +38,8 @@ pub const HEIGHT: f32 = ROWS[1] + 2.0 + lay::BUTTON_H + lay::INSET;
 pub struct Look {
     pub notes: [String; 2],
     pub linked: [bool; 2],
+    /// 조회 토큰을 확인하는 중
+    pub busy: bool,
 }
 
 impl Look {
@@ -58,7 +61,7 @@ impl Look {
                 }
             }
         };
-        Self { notes: [token, file], linked: [popup.records.connected(), popup.account_path.is_some()] }
+        Self { notes: [token, file], linked: [popup.records.connected(), popup.account_path.is_some()], busy: rejected != Some(Button::Paste) && popup.records.checking() }
     }
 
     /// 줄 `i`의 버튼, 왼쪽부터
@@ -131,20 +134,22 @@ impl Look {
         Some(pressed.filter(|_| !repeat))
     }
 
-    pub fn draw(&self, p: &Paint, sheet: &D2D_RECT_F, lit: impl Fn(Button) -> bool) -> Result<()> {
+    /// `live`는 설명 글줄과 그리는 창의 프레임 번호, 확인하는 동안 빛 띠가 지나감
+    pub fn draw(&self, p: &Paint, sheet: &D2D_RECT_F, (live, frame): (&mut [LiveText; 2], u64), lit: impl Fn(Button) -> bool) -> Result<()> {
         let g = p.g;
         let buttons = self.buttons(sheet, p.s);
         let x = sheet.left + p.px(lay::INSET) - BEARING;
-        let text = |text: &str, font, top: f32, right: f32, color| -> Result<()> {
-            let l = g.layout(text, font, (right - x).max(0.0), p.px(20.0))?;
-            unsafe { g.dc.DrawTextLayout(gfx::pt(x, sheet.top + p.px(top)), &l, &g.brush(color)?, D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT) };
-            Ok(())
-        };
-        for (i, top) in ROWS.into_iter().enumerate() {
+        for (i, (top, note)) in ROWS.into_iter().zip(live).enumerate() {
             let first = self.row(i)[0];
             let right = buttons.iter().find(|b| b.0 == first).map_or(sheet.right, |b| b.1.left) - p.px(12.0);
-            text(LABELS[i], &p.f.item_bold, top, right, TEXT)?;
-            text(&self.notes[i], &p.f.sub, top + 20.0, right, FAINT)?;
+            let width = (right - x).max(0.0);
+            let l = g.layout(LABELS[i], &p.f.item_bold, width, p.px(20.0))?;
+            note.show(&self.notes[i], self.busy && i == 0, 0, frame);
+            let pen = Pen { g, font: &p.f.sub, size: 12.0 * p.s, scale: p.s, tones: &[FAINT], width, align: Align::Left };
+            unsafe {
+                g.dc.DrawTextLayout(gfx::pt(x, sheet.top + p.px(top)), &l, &g.brush(TEXT)?, D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT);
+                note.draw(&pen, gfx::pt(x, sheet.top + p.px(top + 20.0)))?;
+            }
         }
         for (button, r) in buttons {
             popup::draw_button(g, &p.f.item, r, self.label(button), lit(button), p.s)?;

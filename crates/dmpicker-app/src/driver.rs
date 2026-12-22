@@ -29,7 +29,7 @@ macro_rules! diagnostic {
 pub mod music_data;
 mod prover;
 
-use prover::Prover;
+pub(crate) use prover::Prover;
 
 const ALIGN_SIM: f32 = 0.85;
 const GOOD_READ: f32 = 0.6;
@@ -392,11 +392,8 @@ pub struct Screen {
 }
 
 impl Screen {
-    /// 전용 전체 화면에선 PrintWindow가 앞으로 가져온 순간 화면에 멈춰 있어서 화면에서 직접 찍음
-    /// 최소화에서 펴지는 중에 모드가 바뀌기도 해서 찍을 때마다 봄
     pub fn grab(&self) -> Result<dmpicker_engine::Rgb, Abort> {
-        let method = if full_screen() { CaptureMethod::ScreenBlt } else { CaptureMethod::PrintWindow };
-        let img = capture::capture(self.game, method).map_err(|e| Abort::Io(format!("{e:?}")))?;
+        let img = capture::capture(self.game, frame_method()).map_err(|e| Abort::Io(format!("{e:?}")))?;
         let print = fingerprint(&img);
         let (last, _) = self.seen.get();
         self.seen.set((Some(print), last == Some(print)));
@@ -1689,6 +1686,12 @@ fn wait_restored(game: Hwnd) {
 /// 창 모양으로는 화면을 다 덮는 테두리 없는 창과 구별이 안 돼서 셸 알림 상태로 봄, 한 번에 0.1 ms 안쪽
 fn full_screen() -> bool {
     unsafe { SHQueryUserNotificationState() }.is_ok_and(|s| s == QUNS_RUNNING_D3D_FULL_SCREEN)
+}
+
+/// 전용 전체 화면에선 PrintWindow가 앞으로 가져온 순간 화면에 멈춰 있어서 화면에서 직접 찍음
+/// 최소화에서 펴지는 중에 모드가 바뀌기도 해서 찍을 때마다 봄
+pub(crate) fn frame_method() -> CaptureMethod {
+    if full_screen() { CaptureMethod::ScreenBlt } else { CaptureMethod::PrintWindow }
 }
 
 /// 탭 전환 애니메이션(~350 ms)이 끝나 현재 탭 이름이 멈춘 프레임

@@ -1,0 +1,671 @@
+//! 프리스타일과 온라인 대전의 성과 자동 등록
+
+use std::collections::{BTreeMap, VecDeque};
+use std::io;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{self, Receiver};
+use std::sync::Arc;
+use std::thread;
+use std::time::{Duration, Instant};
+
+use dmpicker_engine::capture::{self, CaptureMethod::ScreenBlt};
+use dmpicker_engine::proof::Place;
+use dmpicker_engine::result::versus::{self, Judge};
+use dmpicker_engine::result::{self, Pattern, Record, Screen};
+use dmpicker_engine::{best, input, state, ListGeom, Rect, RefSet, Rgb, RgbView, SEL_ROW};
+use dmpicker_search::{Diff, Mode};
+use windows::Win32::UI::WindowsAndMessaging::WM_APP;
+
+use crate::beam::Glow;
+use crate::driver::{frame_method, Prover};
+use crate::http::FailureKind;
+use crate::toast::Art;
+use crate::upload::{self, Chart, Outcome, Problem};
+use crate::{music, side, sys, varchive, App, Badge};
+
+pub const READY: u32 = WM_APP + 12;
+
+#[derive(Debug, PartialEq, Eq)]
+struct Entry {
+    pattern: Pattern,
+    judge: Judge,
+    record: Record,
+    source: &'static str,
+}
+
+
+#[derive(Default)]
+struct Watch {
+    online: bool,
+    /// 떠 있는 완료창의 곡과 그 기록을 적었는지
+    shown: Option<Pattern>,
+    written: bool,
+    /// 적기 전에 넘긴 곡, 돌아온 선곡 화면에서 봄
+    missed: Option<Pattern>,
+    /// 선곡 화면이나 프리 매치 결과에서 직전에 읽은 기록
+    seen: Option<Record>,
+}
+
+impl Watch {
+    fn enter(&mut self, screen: Screen) {
+        let online = matches!(screen, Screen::Match | Screen::Room);
+        if screen != Screen::Other && self.online != online {
+            *self = Self { online, ..Self::default() };
+        }
+    }
+
+    fn gap(&mut self) {
+        if self.online {
+            self.seen = None;
+        }
+    }
+
+    fn result(&mut self, pattern: Pattern, record: Option<Record>) -> Option<Entry> {
+        let last = self.shown.replace(pattern);
+        if self.online {
+            // 프리 매치는 판정 합계가 없어 같은 패턴과 기록이 두 장 연속으로 맞아야 함
+            let previous = std::mem::replace(&mut self.seen, record);
+            self.missed = None;
+            if last != Some(pattern) || previous != record {
+                return None;
+            }
+        }
+        let record = record?;
+        self.written = true;
+        Some(Entry { pattern, judge: Judge::Standard, record, source: "result" })
+    }
+
+    /// 완료창에서 벗어남, 선곡 화면에서 읽을 게 남았으면 참
+    fn passed(&mut self) -> bool {
+        let shown = self.shown.take();
+        if shown.is_some() {
+            self.gap();
+        }
+        if !std::mem::take(&mut self.written) {
+            self.missed = shown.or(self.missed);
+        }
+        self.missed.is_some()
+    }
+
+    fn away(&mut self) {
+        self.passed();
+        self.seen = None;
+    }
+
+    fn list(&mut self, pattern: Pattern, best: Option<Record>) -> Option<Entry> {
+        let played = self.missed == Some(pattern);
+        // 숫자가 드러나는 동안 오른쪽이 가려져서 같은 값을 두 번 봐야 씀
+        let last = std::mem::replace(&mut self.seen, best);
+        if played && (best.is_none() || last != best) {
+            return None;
+        }
+        // 다 봤거나 친 곡에서 커서를 옮김
+        *self = Self::default();
+        best.filter(|r| played && r.rate != 0).map(|record| Entry { pattern, judge: Judge::Standard, record, source: "list" })
+    }
+}
+
+struct Reader {
+    refs: Arc<RefSet>,
+    jackets: PathBuf,
+    prover: Prover,
+}
+
+impl Reader {
+
+    fn vouch(&mut self, pattern: Pattern, place: Place, jacket: RgbView) -> Option<Pattern> {
+        // PC가 멈칫해 답이 한 번 늦으면 그 뒤로 전부 거절함, 켜 두는 동안 계속 써야 해서 새로 띄움
+        if self.prover.lost() {
+            self.prover = Prover::strict(&self.jackets);
+        }
+        self.prover.vouch(pattern.song, place, jacket).then_some(pattern)
+    }
+
+    fn selected(&mut self, frame: &Rgb) -> Option<Pattern> {
+        let (pattern, geom) = result::selected(frame, &self.refs)?;
+        self.check_row(frame, pattern, geom)
+    }
+
+    fn check_row(&mut self, frame: &Rgb, pattern: Pattern, geom: ListGeom) -> Option<Pattern> {
+        let (rect, place) = state::jacket_place(&geom, SEL_ROW)?;
+        self.vouch(pattern, place, frame.sub(rect))
+    }
+
+    fn played(&mut self, frame: &Rgb) -> Option<Pattern> {
+        let pattern = result::played(frame, &self.refs)?;
+        self.check_header(frame, pattern)
+    }
+
+    fn check_header(&mut self, frame: &Rgb, pattern: Pattern) -> Option<Pattern> {
+        let (rect, place) = result::jacket_place(frame.rect());
+        self.vouch(pattern, place, frame.sub(rect))
+    }
+
+    fn round(&mut self, im: &Rgb) -> Option<versus::Round> {
+        versus::panel(im, &self.refs.clone(), |p, place, crop| self.vouch(p, place, crop).is_some())
+    }
+
+    fn read(&mut self, watch: &mut Watch, screen: Screen, frame: &Rgb) -> Option<Entry> {
+        let found = match screen {
+            // 곡을 모르면 기록을 읽어도 못 씀
+            Screen::Result => self.played(frame).map(|p| (p, result::read_result(frame))),
+            Screen::List => self.selected(frame).map(|p| (p, best::read_best(frame))),
+            Screen::Match => result::match_result(frame, &self.refs)
+                .and_then(|(p, record)| Some((self.check_header(frame, p)?, record))),
+            Screen::Room => result::room(frame, &self.refs)
+                .and_then(|(p, geom, record)| Some((self.check_row(frame, p, geom)?, record))),
+            Screen::Other => return None,
+        };
+        let Some((pattern, record)) = found else {
+            watch.gap();
+            return None;
+        };
+        if matches!(screen, Screen::Result | Screen::Match) {
+            watch.result(pattern, record)
+        } else {
+            watch.list(pattern, record)
+        }
+    }
+}
+
+#[derive(Default)]
+struct Versus {
+    round: Option<versus::Round>,
+    at: Option<Instant>,
+    /// 라운드 판을 마지막으로 본 때, 판이 사라지면 비움
+    shown: Option<Instant>,
+    /// `round` 뒤로 판이 바뀌었을 수 있어 점수표에 못 씀, 다시 읽으면 풀림
+    unread: bool,
+    seen: Option<(i32, u32)>,
+}
+
+impl Versus {
+    fn panel(&mut self, round: Option<versus::Round>, now: Instant) {
+        // 라운드 사이는 이보다 길어서 그 안에 본 판은 같은 라운드
+        let same = |t: Option<Instant>| t.is_some_and(|t| now - t < Duration::from_secs(5));
+        self.seen = None;
+        let open = same(self.shown.replace(now));
+        let Some(mut round) = round else {
+            // 막 나타난 판이면 전 라운드를 그대로 둠, 최종 점수표가 뜰 때 지나가는 RESULT 띠도 판의 띠로 보임
+            self.unread |= open;
+            return;
+        };
+        // 다른 창이 배지만 가리면 일반으로 읽힘, 한 라운드의 판정은 안 바뀌어서 먼저 본 배지를 따름
+        if let Some(last) = self.round.filter(|last| last.pattern == round.pattern && same(self.at)) {
+            if round.judge == Judge::Standard {
+                round.judge = last.judge;
+            }
+        }
+        self.round = Some(round);
+        self.at = Some(now);
+        self.unread = false;
+    }
+
+    /// 치던 판을 못 보는 동안 레이트는 같은 채 BREAK가 생길 수 있음
+    /// 이미 BREAK가 있었으면 MAX COMBO가 아닌 건 그대로라 레이트만 맞으면 됨
+    fn away(&mut self) {
+        self.unread |= self.shown.is_some() && self.round.is_some_and(|r| r.breaks == 0);
+    }
+
+    fn board(&mut self, value: Option<(i32, u32)>) -> Option<Entry> {
+        // 줄이 차례로 나타나므로 점수가 같아도 줄이 바뀌면 다시 봄
+        if std::mem::replace(&mut self.seen, value) != value {
+            return None;
+        }
+        let (_, score) = value?;
+        let round = self.round.filter(|_| !self.unread)?;
+        if score / 100 != round.rate {
+            return None;
+        }
+        self.round = None;
+        self.seen = None;
+        let record = Record { score, rate: round.rate, max_combo: round.breaks == 0 };
+        Some(Entry { pattern: round.pattern, judge: round.judge, record, source: "versus" })
+    }
+
+    fn observe(&mut self, reader: &mut Reader, game: capture::Hwnd, area: Rect, control: &Control) -> Option<Entry> {
+        let now = Instant::now();
+        let probe = capture::capture_screen_rect(versus::probe_rect(area)).ok()?;
+        // 찍는 사이 다른 앱이 앞에 왔으면 그 앱을 찍은 것, 판이 사라진 걸로 보면 안 됨
+        if !input::is_foreground(game) {
+            return None;
+        }
+        if let Some(x) = versus::panel_x(probe.view()) {
+            let im = capture::capture_screen_rect(versus::panel_rect(area, x)).ok()?;
+            if input::is_foreground(game) {
+                self.panel(reader.round(&im), now);
+            }
+            return None;
+        }
+        self.shown = None;
+        if now.duration_since(self.at?) >= Duration::from_secs(30) {
+            *self = Self::default();
+            return None;
+        }
+        if !capture::capture_screen_rect(versus::board_probe(area)).is_ok_and(|p| versus::board_visible(p.view())) {
+            if self.round.is_none() {
+                self.at = None;
+            }
+            self.seen = None;
+            return None;
+        }
+        control.visible.store(true, Ordering::Relaxed);
+        let right = self.round?.right;
+        let value = capture::capture(game, frame_method()).ok()
+            .filter(|_| input::is_foreground(game))
+            .and_then(|im| versus::board(&im, right));
+        self.board(value)
+    }
+}
+
+#[derive(Default)]
+struct Control {
+    stop: AtomicBool,
+    visible: AtomicBool,
+}
+
+fn monitor(mut reader: Reader, control: &Control, mut emit: impl FnMut(Entry) -> io::Result<()>) -> io::Result<()> {
+    const SOON: Duration = Duration::from_secs(5);
+    let mut watch = Watch::default();
+    let mut duel = Versus::default();
+    let mut delay = Duration::ZERO;
+    // 완료창을 본 뒤 잠깐은 자주 봄
+    let (mut result_at, mut away_at) = (None::<Instant>, Instant::now());
+    loop {
+        thread::sleep(delay);
+        if control.stop.load(Ordering::Acquire) {
+            return Ok(());
+        }
+        delay = Duration::from_secs(1);
+        let Some(game) = capture::find_game_window() else {
+            control.visible.store(false, Ordering::Relaxed);
+            watch = Watch::default();
+            duel = Versus::default();
+            continue;
+        };
+        if !input::is_foreground(game) {
+            watch.gap();
+            duel.away();
+            control.visible.store(false, Ordering::Relaxed);
+            away_at = Instant::now();
+            continue;
+        }
+        let area = capture::frame_rect_screen(game);
+        let probe = capture::capture_region(game, ScreenBlt, result::probe_rect).ok();
+        let Some((area, probe)) = area.zip(probe) else {
+            watch.gap();
+            control.visible.store(false, Ordering::Relaxed);
+            continue;
+        };
+        let screen = result::detect(area, probe.view(), || capture::capture_region(game, ScreenBlt, result::power_rect).ok());
+        if screen != Screen::Other {
+            duel = Versus::default();
+        }
+        watch.enter(screen);
+        control.visible.store(screen != Screen::Other, Ordering::Relaxed);
+        match screen {
+            Screen::Other => {
+                watch.away();
+                away_at = Instant::now();
+                if let Some(entry) = duel.observe(&mut reader, game, area, control) {
+                    emit(entry)?;
+                }
+                let soon = duel.seen.is_some() || result_at.is_some_and(|t| t.elapsed() < SOON);
+                delay = Duration::from_millis(if soon { 300 } else { 500 });
+                continue;
+            }
+            Screen::Result | Screen::Match => {
+                result_at = Some(Instant::now());
+                away_at = Instant::now();
+                delay = Duration::from_millis(200);
+                if watch.written {
+                    continue;
+                }
+            }
+            Screen::List | Screen::Room => {
+                if !watch.passed() {
+                    continue;
+                }
+                if away_at.elapsed() > SOON {
+                    watch = Watch::default();
+                    continue;
+                }
+                delay = Duration::from_millis(150);
+            }
+        }
+        // 창이 모니터 밖으로 나가 있거나 알림이 덮어도 온전한 화면을 읽음
+        let Ok(frame) = capture::capture(game, frame_method()) else {
+            watch.gap();
+            continue;
+        };
+        if !input::is_foreground(game) {
+            watch.gap();
+            control.visible.store(false, Ordering::Relaxed);
+            continue;
+        }
+        if let Some(entry) = reader.read(&mut watch, screen, &frame) {
+            emit(entry)?;
+        }
+    }
+}
+
+fn channel<T: Send + 'static>(hwnd: isize) -> (impl Fn(T) + Send + 'static, Receiver<T>) {
+    let (tx, rx) = mpsc::channel();
+    let send = move |value| {
+        if tx.send(value).is_ok() {
+            sys::notify(hwnd, READY);
+        }
+    };
+    (send, rx)
+}
+
+struct Monitor {
+    refs: Arc<RefSet>,
+    control: Arc<Control>,
+    rx: Receiver<Entry>,
+}
+
+impl Monitor {
+    fn start(hwnd: isize, refs: Arc<RefSet>, jackets: PathBuf) -> Self {
+        let (send, rx) = channel(hwnd);
+        let control = Arc::new(Control::default());
+        let (shared, flag) = (refs.clone(), control.clone());
+        thread::spawn(move || {
+            let reader = Reader { refs: shared, prover: Prover::strict(&jackets), jackets };
+            let _ = monitor(reader, &flag, |entry| {
+                send(entry);
+                Ok(())
+            });
+        });
+        Self { refs, control, rx }
+    }
+}
+
+impl Drop for Monitor {
+    fn drop(&mut self) {
+        // 감시마다 수신 통로도 함께 버려 늦게 읽은 기록을 받지 않음
+        self.control.stop.store(true, Ordering::Release);
+    }
+}
+
+const JUDGE_FILE: &str = "varchive-judges.json";
+
+fn judge_key(user: u64, chart: Chart, code: &str) -> String {
+    format!("{user}/{}/{}/{}/{code}", chart.song, chart.mode.label(), chart.diff.label())
+}
+
+type Reply = Result<Outcome, Problem>;
+
+/// 보내기 직전에 전 기록을 다시 받아서 보낸 기록도 응답과 같이 옴
+struct Sending {
+    rx: Receiver<(Instant, upload::Entry, Reply)>,
+    item: Option<Entry>,
+}
+
+fn notice(entry: &upload::Entry, reply: &Reply) -> Option<(String, Badge)> {
+    match reply {
+        Ok(Outcome::Success(true)) => {
+            Some((format!("{}\n{}", entry.news(), entry.change_text()), Badge::Done))
+        }
+        Ok(Outcome::Success(false) | Outcome::Skip(_)) => None,
+        Err(problem) => Some((format!("기록 등록 실패\n{}", side::reason(problem)), Badge::Failed)),
+    }
+}
+
+pub fn glow(judge: Judge) -> Option<Glow> {
+    match judge {
+        Judge::Standard => None,
+        Judge::Hard => Some(Glow::Hard),
+        Judge::Max => Some(Glow::Max),
+    }
+}
+
+fn chart(pattern: Pattern) -> Option<Chart> {
+    let mode = Mode::ALL.into_iter().find(|&m| varchive::button(m) == pattern.button)?;
+    Some(Chart { song: pattern.song, mode, diff: Diff::ALL[pattern.diff as usize] })
+}
+
+/// 전 기록과 견줄 수 있음, 조회 API가 판정을 안 가려서 하드와 맥스는 사본 없이 보냄
+/// 다른 버튼은 못 받았어도 이 버튼 사본만 있으면 됨
+fn ready(item: &Entry, cache: &varchive::Cache) -> bool {
+    item.judge != Judge::Standard || chart(item.pattern).is_some_and(|c| cache.known(c.mode))
+}
+
+#[derive(Default)]
+pub struct Jobs {
+    monitor: Option<Monitor>,
+    account: Option<u64>,
+    // 보낸 레이트와 맥스 콤보, 서버가 갱신을 확인해 전 기록으로 표시할 수 있는지
+    judged: BTreeMap<String, (u16, bool, bool)>,
+    pending: VecDeque<Entry>,
+    batch: VecDeque<Entry>,
+    failed: Vec<Entry>,
+    sending: Option<Sending>,
+    notices: VecDeque<(Instant, String, Badge, upload::Entry)>,
+}
+
+impl Jobs {
+    pub fn load_judges(&mut self, store: &Path) {
+        self.judged = std::fs::read(store.join(JUDGE_FILE)).ok()
+            .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+            .unwrap_or_default();
+        if self.judged.values().any(|&(rate, _, _)| !(1..=10_000).contains(&rate)) {
+            self.judged.clear();
+        }
+    }
+
+    fn candidate(&self, item: &Entry, cache: &varchive::Cache) -> Option<upload::Entry> {
+        let chart = chart(item.pattern)?;
+        let Record { score, rate, max_combo } = item.record;
+        if rate == 0 || !ready(item, cache) {
+            return None;
+        }
+        let Some(code) = upload::judge_code(item.judge) else {
+            return upload::improvement(cache, chart, score, max_combo);
+        };
+        let key = judge_key(self.account?, chart, code);
+        let last = self.judged.get(&key);
+        let previous = last.map(|&(rate, max_combo, _)| varchive::Record { score: f64::from(rate) / 100.0, max_combo });
+        let mut entry = upload::Entry::better(chart, item.judge, score, max_combo, previous.as_ref())?;
+        // 갱신되지 않은 값은 재전송을 거르는 데만 씀
+        if let Some((_, _, false)) = last {
+            entry.previous = None;
+        }
+        Some(entry)
+    }
+
+    fn remember(&mut self, entry: &upload::Entry, updated: bool, store: &Path) {
+        let Some((code, user)) = upload::judge_code(entry.judge).zip(self.account) else { return };
+        let key = judge_key(user, entry.chart, code);
+        // 낮은 레이트에서 갱신되지 않은 맥스 콤보를 더 높은 레이트에 합치지 않음
+        self.judged.insert(key, (entry.rate, entry.max_combo, updated));
+        if let Err(e) = sys::save_file(&store.join(JUDGE_FILE), &serde_json::to_vec(&self.judged).unwrap()) {
+            eprintln!("판정별 기록 저장 실패 {e}");
+        }
+    }
+
+    fn connect(&mut self, account: Option<u64>) {
+        if self.account != account {
+            // 보낸 요청이 끝나야 다음 요청을 시작하되 전 계정의 응답은 무시
+            if let Some(sending) = &mut self.sending {
+                sending.item = None;
+            }
+            self.monitor = None;
+            self.pending.clear();
+            self.batch.clear();
+            self.failed.clear();
+            self.notices.clear();
+            self.account = account;
+        }
+    }
+
+    fn enqueue(&mut self, item: Entry, cache: &varchive::Cache) {
+        if item.record.rate == 0 || ready(&item, cache) && self.candidate(&item, cache).is_none() {
+            return;
+        }
+        self.pending.push_back(item);
+    }
+
+    fn next(&mut self, cache: &varchive::Cache) -> Option<(Entry, upload::Entry)> {
+        let ready = |item: &Entry| ready(item, cache);
+        loop {
+            if let Some(i) = self.batch.iter().position(ready) {
+                let item = self.batch.remove(i)?;
+                if let Some(entry) = self.candidate(&item, cache) {
+                    return Some((item, entry));
+                }
+                continue;
+            }
+            // 새로 보낼 기록이 있어야 실패한 기록도 한 번씩 다시 보냄
+            let new = self.pending.remove(self.pending.iter().position(ready)?)?;
+            let Some(entry) = self.candidate(&new, cache) else { continue };
+            if self.failed.is_empty() {
+                return Some((new, entry));
+            }
+            self.batch.extend(self.failed.drain(..));
+            self.batch.push_back(new);
+        }
+    }
+
+    fn next_notice(&mut self, now: Instant, visible: bool) -> Option<(String, Badge, upload::Entry)> {
+        while self.notices.front().is_some_and(|(at, ..)| now.duration_since(*at) > Duration::from_secs(5)) {
+            self.notices.pop_front();
+        }
+        if !visible {
+            return None;
+        }
+        self.notices.pop_front().map(|(_, text, badge, entry)| (text, badge, entry))
+    }
+
+    fn finish(&mut self, item: Entry, entry: &upload::Entry, at: Instant, reply: &Reply) {
+        if let Some((text, badge)) = notice(entry, reply) {
+            if reply.is_ok() || self.failed.is_empty() {
+                self.notices.push_back((at, text, badge, entry.clone()));
+            }
+        }
+        if let Err(problem) = reply {
+            self.failed.push(item);
+            // 연결이 끊겼으면 나머지도 하나씩 시간 제한까지 기다리게 돼서, 바로 다음 기록 때로 미룸
+            if matches!(problem, Problem::Network(FailureKind::Network | FailureKind::Timeout)) {
+                self.failed.extend(self.batch.drain(..));
+            }
+        }
+    }
+}
+
+/// 자동 등록 토글 값, V-Archive를 연결하지 않아 못 켜면 None
+pub fn switch(a: &App) -> Option<bool> {
+    a.popup.records.matches_account(a.popup.account_no).then_some(a.popup.auto_record)
+}
+
+pub fn sync(a: &mut App) {
+    a.popup.sync_auto_record();
+    let account = a.popup.account_no.filter(|_| switch(a) == Some(true));
+    a.auto.connect(account);
+    if account.is_none() {
+        return;
+    }
+    let Some(refs) = &a.refs else {
+        a.auto.monitor = None;
+        return;
+    };
+    if a.auto.monitor.as_ref().is_none_or(|m| !Arc::ptr_eq(&m.refs, refs)) {
+        a.auto.monitor = Some(Monitor::start(a.popup.hwnd.0 as isize, refs.clone(), a.popup.jacket_dir().to_owned()));
+    }
+}
+
+pub fn settings_changed(a: &mut App) {
+    let was_on = a.auto.account.is_some();
+    sync(a);
+    if !was_on && a.auto.account.is_some() {
+        crate::request_records(a);
+    }
+}
+
+fn start_next(a: &mut App) {
+    if a.auto.sending.is_some() || a.side.model.busy() {
+        return;
+    }
+    let Some(user) = a.auto.account else { return };
+    let Some(path) = &a.popup.account_path else { return };
+    let Some((item, mut entry)) = a.auto.next(&a.popup.records) else { return };
+    let (path, token) = (path.clone(), a.popup.records.token.clone());
+    let body = upload::single_body(&entry, a.popup.songs());
+    let (send, rx) = channel(a.popup.hwnd.0 as isize);
+    a.auto.sending = Some(Sending { rx, item: Some(item) });
+    thread::spawn(move || {
+        let result = upload::read_account(&path).map_err(Problem::Account).and_then(|account| {
+            if account.user_no != user {
+                return Err(Problem::AccountMismatch);
+            }
+            upload::upload_one(&account, &token, &mut entry, body?)
+        });
+        send((Instant::now(), entry, result));
+    });
+}
+
+fn received(a: &mut App, item: Entry, entry: upload::Entry, at: Instant, reply: Reply) {
+    // 파일을 잠깐 못 읽은 것까지 연결 해제로 치면 기다리던 기록이 사라지고 자동 등록도 꺼진 채 남음
+    let account = a.auto.account;
+    if matches!(reply, Err(Problem::AccountMismatch)) {
+        crate::recheck_account(a);
+    }
+    if a.auto.account == account {
+        a.auto.finish(item, &entry, at, &reply);
+    }
+    if let Ok(Outcome::Success(updated)) = reply {
+        if updated {
+            a.popup.music_uploaded_at = varchive::now();
+            crate::save_settings(a);
+        }
+        a.auto.remember(&entry, updated, &a.store);
+        if entry.judge == Judge::Standard {
+            if updated {
+                entry.apply(&mut a.popup.records);
+                crate::save_records(a);
+                a.popup.refresh_record_rows();
+                music::records_arrived(a);
+            } else {
+                // 서버가 갱신하지 않음, 보낸 MAX COMBO를 사본의 더 높은 기록에 붙이면 진짜 MAX COMBO를 안 보내게 됨
+                crate::request_records(a);
+            }
+        }
+    }
+    if a.popup.visible {
+        let _ = a.popup.render();
+    }
+}
+
+pub fn receive(a: &mut App) {
+    // 먼저 시작한 조회나 성과 등록이 사본을 교체한 뒤에 한 칸만 반영
+    if !a.popup.records.loading && !a.side.model.busy() {
+        if let Some((at, entry, reply)) = a.auto.sending.as_ref().and_then(|s| s.rx.try_recv().ok()) {
+            if let Some(item) = a.auto.sending.take().and_then(|s| s.item) {
+                received(a, item, entry, at, reply);
+            }
+        }
+    }
+    while let Some(item) = a.auto.monitor.as_ref().and_then(|m| m.rx.try_recv().ok()) {
+        a.auto.enqueue(item, &a.popup.records);
+        // 전에 못 받은 사본을 기다리는 기록도 같이 봄
+        if !a.popup.records.loading && a.auto.pending.iter().any(|i| !ready(i, &a.popup.records)) {
+            crate::request_records(a);
+        }
+    }
+    start_next(a);
+    let visible = a.auto.monitor.as_ref().is_some_and(|m| m.control.visible.load(Ordering::Relaxed))
+        && !a.side.model.busy() && a.job.as_ref().is_none_or(|(_, h)| h.is_finished());
+    if let Some((text, badge, entry)) = a.auto.next_notice(Instant::now(), visible) {
+        // 실패 알림에는 곡만
+        let sent = badge == Badge::Done;
+        let art = Art {
+            jackets: a.popup.jacket_dir().to_owned(),
+            song: entry.chart.song,
+            badge: entry.badge().filter(|_| sent),
+            judge: glow(entry.judge).filter(|_| sent),
+        };
+        a.toast.show_record(&text, badge, 5.0, art);
+    }
+}
+

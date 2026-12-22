@@ -154,7 +154,7 @@ impl Row {
 
     pub fn badge(&self) -> Option<Badge> {
         match self {
-            Self::Score { entry, .. } => entry.record().badge(),
+            Self::Score { entry, .. } => entry.badge(),
             Self::Review(_) => None,
         }
     }
@@ -163,11 +163,7 @@ impl Row {
         let Self::Score { entry, .. } = self else {
             return "숫자를 확실히 읽지 못해 제외".into();
         };
-        let new = entry.record().rate_text();
-        match &entry.previous {
-            Some(old) => format!("{} → {new}", old.rate_text()),
-            None => new,
-        }
+        entry.change_text()
     }
 
     pub fn gain(&self) -> String {
@@ -178,9 +174,8 @@ impl Row {
             _ => {}
         }
         match &entry.previous {
-            None => "첫 기록".into(),
-            Some(old) if old.rate() == entry.rate => "MAX COMBO".into(),
-            Some(old) => format!("+{:.2}", (entry.rate - old.rate()) as f64 / 100.0),
+            Some(old) if old.rate() < entry.rate => format!("+{:.2}", (entry.rate - old.rate()) as f64 / 100.0),
+            _ => entry.news().into(),
         }
     }
 }
@@ -865,6 +860,7 @@ impl Model {
 pub(crate) fn reason(problem: &Problem) -> String {
     match problem {
         Problem::AccountMismatch => "연결한 계정과 기록의 회원번호가 달라요".into(),
+        Problem::Account(why) => (*why).into(),
         Problem::MissingMode(_) | Problem::Refresh => "기록을 불러오지 못했어요".into(),
         Problem::MissingSong(_) => "곡 목록에서 곡을 찾지 못했어요".into(),
         Problem::Cancelled => "남은 기록은 다시 올릴 수 있어요".into(),
@@ -901,7 +897,7 @@ const DETAIL_PLATE: usize = 2;
 const PREVIEW_FADE: f32 = 28.0;
 const CONFIRM_ROWS: usize = 7;
 const TABS: [&str; 5] = ["전체", "4B", "5B", "6B", "8B"];
-/// 바 오른쪽 보기 전환: 전체, 첫 기록만, 오른 기록만
+/// 바 오른쪽 보기 전환: 전체, 신규 기록만, 오른 기록만
 const VIEWS: [&str; 3] = ["전체", "신규", "갱신"];
 const SELECT_ALL: &str = "전체 선택";
 const EXCLUDE_ALL: &str = "전체 해제";
@@ -920,9 +916,9 @@ const DETAIL_H: f32 = GRID_TOP + HEAD_ROW_H + HEAD_GAP + lay::CHIP_H * 4.0 + lay
 const INK_ROW: usize = 4;
 const EMPTY_TEXT: &str = "아직 기록 없음";
 /// 보기마다 줄이 없을 때 목록 자리 문구
-const VIEW_EMPTY: [&str; 3] = [EMPTY_TEXT, "첫 기록 없음", "오른 기록 없음"];
-const NO_MATCH: &str = "찾는 곡 없음";
-const SEARCH_HINT: &str = "곡 제목으로 찾기";
+const VIEW_EMPTY: [&str; 3] = [EMPTY_TEXT, "신규 기록 없음", "오른 기록 없음"];
+pub(crate) const NO_MATCH: &str = "찾는 곡 없음";
+pub(crate) const SEARCH_HINT: &str = "곡 제목으로 찾기";
 /// 보기 전환 자리의 연결 버튼, 토큰이 없을 때와 있어도 못 쓸 때, 두 글의 폭이 같음
 const CONNECT: [&str; 2] = ["토큰 연결", "연결 확인"];
 const CONNECT_W: f32 = 72.0;
@@ -1577,6 +1573,8 @@ pub(crate) struct Window {
     /// 머리 줄과 안내 카드의 제목·설명, 숫자는 굴리고 글은 바꾸고 읽거나 받는 동안 제목에 빛 띠
     head_live: std::cell::RefCell<[LiveText; 3]>,
     card_live: std::cell::RefCell<[LiveText; 2]>,
+    /// 연결 시트의 설명
+    link_live: std::cell::RefCell<[LiveText; 2]>,
     /// 그린 프레임 번호, 글줄이 바로 앞 프레임에도 보였는지 앎 (`LiveText::show`)
     frame_no: u64,
     /// 열 때 만듦, 창이 떠 있는 동안엔 곡 목록 교체를 미룸
@@ -1657,6 +1655,7 @@ impl Window {
             texts: Texts::default(),
             head_live: std::cell::RefCell::new([LiveText::new(SWAP_LIT), LiveText::new(SWAP_LIT), LiveText::new(SWAP)]),
             card_live: std::cell::RefCell::new([LiveText::new(SWAP), LiveText::new(SWAP)]),
+            link_live: std::cell::RefCell::new([LiveText::new(SWAP), LiveText::new(SWAP)]),
             frame_no: 0,
             names: Names::new(),
             jacket_dir: PathBuf::new(),
@@ -2435,7 +2434,7 @@ impl Window {
         self.step(dt);
         self.frame_no += 1;
         // 닫는 동안엔 마지막으로 기록한 그림을 다시 써서 글줄도 그 모습에 멈춤
-        for t in self.head_live.get_mut().iter_mut().chain(self.card_live.get_mut()).filter(|_| !self.closing) {
+        for t in self.head_live.get_mut().iter_mut().chain(self.card_live.get_mut()).chain(self.link_live.get_mut()).filter(|_| !self.closing) {
             t.step(dt);
         }
         if self.closing && self.closed() {
@@ -2523,12 +2522,12 @@ impl Window {
             || self.detail.moving()
             || self.button.moving()
             || self.head.needs_draw(false)
-            || self.head_live.borrow().iter().chain(self.card_live.borrow().iter()).any(|t| t.moving(self.frame_no))
+            || self.head_live.borrow().iter().chain(self.card_live.borrow().iter()).chain(self.link_live.borrow().iter()).any(|t| t.moving(self.frame_no))
     }
 
     unsafe fn paint_with(&mut self, res: &mut Res, now: Instant) -> WinResult<()> {
         // 번지며 바뀌는 글은 기록을 시작하기 전에 미리 그려 둠
-        for t in self.head_live.borrow().iter().chain(self.card_live.borrow().iter()) {
+        for t in self.head_live.borrow().iter().chain(self.card_live.borrow().iter()).chain(self.link_live.borrow().iter()) {
             t.prepare(&res.gfx)?;
         }
         let drawn = if self.closing && !self.drawn.is_empty() {
@@ -2809,7 +2808,7 @@ impl Window {
     }
 
     fn draw_link(&self, p: &Paint) -> WinResult<()> {
-        self.texts.link.draw(p, &self.link_rect(), |b| self.lit == Some(Command::Link(b)) || self.link_focus == Some(b))
+        self.texts.link.draw(p, &self.link_rect(), (&mut self.link_live.borrow_mut(), self.frame_no), |b| self.lit == Some(Command::Link(b)) || self.link_focus == Some(b))
     }
 
     /// 안내 카드: 검색창 안내 카드와 같은 글 배치와 버튼
@@ -3562,7 +3561,7 @@ impl Window {
 
 /// 게임이 앞에 있음, 다 읽은 뒤 확인 창을 띄워도 되는지
 fn game_front() -> bool {
-    dmpicker_engine::capture::find_game_window().is_some_and(dmpicker_engine::input::is_foreground)
+    crate::game_front()
 }
 
 /// 가운데 창 배율, 바·판·상세 판과 아래에 잡아 둔 게임 글자 줄이 작업 영역 `area`에 다 들어가는 데까지만

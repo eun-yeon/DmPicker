@@ -208,12 +208,17 @@ impl Cache {
         !self.token.is_empty()
     }
 
+    /// 누구 토큰인지 아직 모름
+    pub(crate) fn checking(&self) -> bool {
+        self.connected() && self.loading && (self.denied || self.user_no.is_none())
+    }
+
     /// 연결 시트의 조회 토큰 줄 설명, `account`는 계정 파일의 회원번호
     pub(crate) fn link_note(&self, account: Option<u64>) -> String {
         if !self.connected() {
             return "마이페이지에서 복사 후 등록".into();
         }
-        if self.loading && (self.denied || self.user_no.is_none()) {
+        if self.checking() {
             return "확인하는 중".into();
         }
         if self.denied {
@@ -235,7 +240,7 @@ impl Cache {
         self.connected() && !self.denied && self.user_no.is_none() && !self.loading
     }
 
-    fn verified_member(&self) -> Option<u64> {
+    pub(crate) fn verified_member(&self) -> Option<u64> {
         self.user_no.filter(|_| self.connected() && !self.denied)
     }
 

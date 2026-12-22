@@ -1,7 +1,7 @@
 use std::sync::OnceLock;
 
 use crate::features::dot;
-use crate::img::{luma_feature, normalize_luma, Rect, Rgb, RgbView};
+use crate::img::{luma_feature, luma_shifts, normalize_luma, Rect, Rgb, RgbView};
 
 // 1440p 칸 기준 숫자 한 자리 견본 폭 12px
 const W: usize = 12;
@@ -28,6 +28,39 @@ fn samples() -> &'static Samples {
         let part = |x: usize, w: usize| luma_feature(png.sub(Rect::new(x as i32, 0, w as i32, H as i32)), w, H);
         Samples { digits: std::array::from_fn(|i| part(i * W, W)), perfect: part(10 * W, PERFECT) }
     })
+}
+
+fn compare_digit(scores: &mut [f32; 10], feature: &[f32]) {
+    for (score, sample) in scores.iter_mut().zip(&samples().digits) {
+        *score = score.max(dot(feature, sample));
+    }
+}
+
+pub(crate) fn match_digit(mut scores: [f32; 10], min_score: f32, min_gap: f32) -> Option<u32> {
+    let (digit, &best) = scores.iter().enumerate().max_by(|a, b| a.1.total_cmp(b.1))?;
+    scores[digit] = 0.0;
+    let gap = best - scores.into_iter().fold(0.0, f32::max);
+    (best >= min_score && gap >= min_gap).then_some(digit as u32)
+}
+
+/// 사방 `reach` 픽셀 안에서 가장 잘 맞는 자리로 읽음
+pub(crate) fn read_near(row: RgbView<'_>, r: Rect, reach: i32, min_score: f32, min_gap: f32) -> Option<u32> {
+    find_digit(row, r, reach, min_score, min_gap).map(|(digit, _)| digit)
+}
+
+/// [`read_near`]와 같되 옆으로 얼마나 밀려 있었는지도 돌려줌
+pub(crate) fn find_digit(row: RgbView<'_>, r: Rect, reach: i32, min_score: f32, min_gap: f32) -> Option<(u32, i32)> {
+    let mut scores = [0.0f32; 10];
+    let mut best = (0.0, 0);
+    let around: Vec<_> = (-reach..=reach).collect();
+    luma_shifts(row, r, &around, &around, (W, H), |x, ink| {
+        compare_digit(&mut scores, ink);
+        let top = scores.iter().copied().fold(0.0, f32::max);
+        if top > best.0 {
+            best = (top, x);
+        }
+    });
+    match_digit(scores, min_score, min_gap).map(|digit| (digit, best.1))
 }
 
 pub(super) struct Text {
@@ -77,7 +110,6 @@ impl Text {
     }
 
     fn digit(&self, x: f32) -> Option<u32> {
-        let samples = samples();
         let mut scores = [0.0_f32; 10];
         let mut buf = [0.0; W * H];
         // 낮은 해상도에서 기준 위치보다 위아래로도 밀림
@@ -87,15 +119,10 @@ impl Text {
                     continue;
                 }
                 self.window(left as usize, y, &mut buf);
-                for (score, sample) in scores.iter_mut().zip(&samples.digits) {
-                    *score = score.max(dot(&buf, sample));
-                }
+                compare_digit(&mut scores, &buf);
             }
         }
-        let (digit, &best) = scores.iter().enumerate().max_by(|a, b| a.1.total_cmp(b.1))?;
-        scores[digit] = 0.0;
-        let gap = best - scores.into_iter().fold(0.0, f32::max);
-        (best >= MIN_SCORE && gap >= MIN_GAP).then_some(digit as u32)
+        match_digit(scores, MIN_SCORE, MIN_GAP)
     }
 
     pub(super) fn score(&self) -> Option<u32> {
@@ -145,6 +172,10 @@ pub(super) fn max_combo(cell: RgbView<'_>) -> Option<bool> {
     let x = (cell.width * 112 / 160) as i32;
     let right = (cell.width * 158 / 160) as i32;
     let badge = cell.sub(Rect::new(x, 0, right - x, cell.height as i32));
+    max_badge(badge)
+}
+
+pub(crate) fn max_badge(badge: RgbView<'_>) -> Option<bool> {
     let (mut blue, mut white) = (0, 0);
     for y in 0..badge.height {
         for p in badge.row(y).chunks_exact(3) {

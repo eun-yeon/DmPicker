@@ -5,6 +5,7 @@
 
 mod account_file;
 mod anim;
+mod auto_record;
 mod beam;
 mod blob;
 mod catalog;
@@ -75,6 +76,7 @@ struct App {
     popup: Popup,
     side: side::Window,
     music: music::Jobs,
+    auto: auto_record::Jobs,
     choosing_file: bool,
     toast: Toast,
     tray: tray::Tray,
@@ -138,10 +140,14 @@ fn data_dir() -> std::io::Result<PathBuf> {
     Ok(exe.parent().ok_or_else(|| std::io::Error::other("missing executable directory"))?.join("data"))
 }
 
+/// 게임이 앞에 있음
+fn game_front() -> bool {
+    capture::find_game_window().is_some_and(input::is_foreground)
+}
+
 fn sync_hotkey(a: &mut App) {
-    let game_front = capture::find_game_window().is_some_and(input::is_foreground);
     let busy = a.job.as_ref().is_some_and(|(_, h)| !h.is_finished());
-    let want = a.popup.visible || game_front || busy || unsafe { GetForegroundWindow() } == a.side.hwnd;
+    let want = a.popup.visible || game_front() || busy || unsafe { GetForegroundWindow() } == a.side.hwnd;
     if want && !a.hotkey_on {
         a.hotkey_on = register_hotkey(a.popup.hwnd, a.popup.hotkey);
     } else if !want && a.hotkey_on {
@@ -283,6 +289,7 @@ fn load_settings(p: &mut Popup, path: &std::path::Path) -> bool {
 /// 설정 파일 내용을 검색창에 넣음, 없거나 못 읽는 값은 그대로 (1.0.0 파일엔 keep_query·show_dlc가 없음)
 /// 필터·프리셋·조회 토큰은 없거나 못 읽으면 기본값
 fn apply_settings(p: &mut Popup, v: &serde_json::Value) {
+    p.auto_record = v["auto_record"].as_bool().unwrap_or(false);
     p.record_filter = record_filter::Options::from_json(&v["filter"]);
     p.load_presets(&v["presets"]);
     p.records.set_token(v["varchive_token"].as_str().unwrap_or_default());
@@ -324,7 +331,7 @@ fn settings_json(p: &Popup) -> serde_json::Value {
     let mut hidden_songs: Vec<_> = p.hidden_songs().iter().collect();
     hidden_songs.sort();
     serde_json::json!({ "mode": p.mode_choice.label(), "diff": p.diff_choice.label(), "hotkey": p.hotkey.label(), "keep_query": p.keep_query, "show_dlc": p.show_dlc, "glass": p.glass, "hidden_dlc": hidden_dlc, "hidden_songs": hidden_songs, "varchive_token": p.records.token,
-        "account_path": p.account_path, "music_count": p.music_count, "music_uploaded_at": p.music_uploaded_at, "music_tabs": p.music_tabs, "filter": p.record_filter.json(), "presets": p.presets_json() })
+        "auto_record": p.auto_record, "account_path": p.account_path, "music_count": p.music_count, "music_uploaded_at": p.music_uploaded_at, "music_tabs": p.music_tabs, "filter": p.record_filter.json(), "presets": p.presets_json() })
 }
 
 /// 저장하지 못하면 알림 (다시 켜면 예전 값으로 돌아감)
@@ -473,8 +480,7 @@ fn on_action(a: &mut App, act: Action) -> Option<After> {
             let _ = a.popup.render();
         }
         Action::Choice => {
-            a.toast.set_glass(a.popup.glass);
-            save_settings(a);
+            settings_chosen(a);
             let _ = a.popup.render();
         }
         Action::Hotkey(hk) => {
@@ -541,6 +547,7 @@ fn reap_jobs(a: &mut App) {
             if let Ok(startup) = handle.join() {
                 if let Some(refs) = a.updates.initial_loaded(startup) {
                     a.refs = Some(refs);
+                    auto_record::sync(a);
                 }
             }
         }
@@ -581,6 +588,7 @@ fn apply_ready(a: &mut App) {
         a.popup.fill_catalog(catalog, owned);
     }
     a.updates.applied(active, &summary);
+    auto_record::sync(a);
     // 치던 검색어가 플레이리스트 주소면 새 목록으로 다시 받음
     if fill {
         request_playlist(a);
@@ -653,6 +661,7 @@ fn stop_updates(a: &mut App) {
 
 /// 데이터 작업은 끝날 때까지 기다림, 인식·이동은 누르던 키를 떼게 최대 1초만 기다림
 fn stop_all(a: &mut App) {
+    a.auto = auto_record::Jobs::default();
     if let Some((cancel, _)) = &a.job { cancel.store(true, Ordering::Relaxed); }
     stop_updates(a);
     if let Some((_, handle)) = a.job.take() {
@@ -674,6 +683,13 @@ fn quit(a: &mut App) {
     stop_all(a);
     a.tray.remove();
     unsafe { PostQuitMessage(0) };
+}
+
+/// 토글이나 고르는 값이 바뀜, 바로 적용하고 저장
+fn settings_chosen(a: &mut App) {
+    auto_record::settings_changed(a);
+    a.toast.set_glass(a.popup.glass);
+    save_settings(a);
 }
 
 /// V-Archive 연결 버튼, 필터 시트와 성과 등록 창 어디서 눌러도 같음, 누른 창은 부른 쪽이 다시 그림
@@ -699,6 +715,7 @@ pub(crate) fn press_link(a: &mut App, button: link::Button) -> Option<After> {
 fn set_token(a: &mut App, token: &str) {
     if a.popup.records.token != token {
         a.popup.set_token(token);
+        auto_record::sync(a);
         save_settings(a);
         save_records(a);
     }
@@ -707,6 +724,7 @@ fn set_token(a: &mut App, token: &str) {
 
 fn set_account(a: &mut App, path: Option<PathBuf>) {
     set_account_path(&mut a.popup, &mut a.side.model, path);
+    auto_record::sync(a);
     save_settings(a);
 }
 
@@ -715,6 +733,7 @@ fn recheck_account(a: &mut App) -> bool {
     a.popup.link_rejected = None;
     let path = a.popup.account_path.clone();
     let changed = set_account_path(&mut a.popup, &mut a.side.model, path);
+    auto_record::sync(a);
     if changed {
         save_settings(a);
     }
@@ -820,6 +839,10 @@ fn reentered(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
 }
 
 fn on_message(a: &mut App, hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> (Option<LRESULT>, Option<After>) {
+    if msg == auto_record::READY {
+        auto_record::receive(a);
+        return (Some(LRESULT(0)), None);
+    }
     if msg == music::READY {
         music::receive(a);
         return (Some(LRESULT(0)), None);
@@ -879,6 +902,7 @@ fn on_message(a: &mut App, hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> (Opt
         a.side.settle();
         update_tick(a);
         a.toast.tick();
+        auto_record::receive(a);
         if a.popup.expire_rejected(std::time::Instant::now()) {
             if a.side.model.visible() {
                 a.side.render(&a.popup);
@@ -902,8 +926,7 @@ fn on_message(a: &mut App, hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> (Opt
         if let Some(handle) = a.peek_job.take() { let _ = handle.join(); }
         let found = a.peeked.lock().unwrap().take();
         // 확인하는 동안 다른 창으로 넘어갔으면 (Alt+Tab, 트레이 메뉴) 버림
-        let game_front = capture::find_game_window().is_some_and(input::is_foreground);
-        if let (Some((screen, owned)), true) = (found, game_front) {
+        if let (Some((screen, owned)), true) = (found, game_front()) {
             let kind = match screen {
                 driver::Peek::Music { enough } => {
                     a.open_kind = None;
@@ -933,6 +956,7 @@ fn on_message(a: &mut App, hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> (Opt
     if msg == varchive::READY {
         while let Some(reply) = a.records.take() {
             if a.popup.records_reply(reply) {
+                auto_record::sync(a);
                 save_records(a);
                 music::records_arrived(a);
             }
@@ -1015,6 +1039,7 @@ fn main() -> Result<()> {
                 side
             },
             music: music::Jobs::default(),
+            auto: auto_record::Jobs::default(),
             choosing_file: false,
             toast,
             tray,
@@ -1042,6 +1067,8 @@ fn main() -> Result<()> {
             let a = &mut *guard;
             a.settings_unreadable = !load_settings(&mut a.popup, &settings_path());
             a.popup.records = varchive::Cache::load(&a.store.join("varchive.json"), &a.popup.records.token);
+            a.auto.load_judges(&a.store);
+            music::read_member(&mut a.popup);
             a.toast.set_glass(a.popup.glass);
             a.popup.load_history(store_dir());
             a.popup.warm_up();
@@ -1050,6 +1077,7 @@ fn main() -> Result<()> {
         SetTimer(Some(hwnd), TIMER_FOREGROUND, 250, None);
         with_app(|a| {
             sync_hotkey(a);
+            auto_record::settings_changed(a);
             start_update(a);
             println!("ready: {} on the song list", a.popup.hotkey.label());
         });
