@@ -3,8 +3,8 @@
 use std::os::windows::ffi::OsStrExt;
 
 use windows::core::{w, Result, HSTRING, PCWSTR};
-use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
-use windows::Win32::System::Registry::{RegDeleteKeyValueW, RegGetValueW, RegSetKeyValueW, HKEY_CURRENT_USER, REG_SZ, RRF_RT_ANY};
+use windows::Win32::Foundation::{HWND, LPARAM, WIN32_ERROR, WPARAM};
+use windows::Win32::System::Registry::{RegDeleteKeyValueW, RegGetValueW, RegSetKeyValueW, HKEY_CURRENT_USER, REG_SZ, RRF_RT_ANY, RRF_RT_REG_SZ};
 use windows::Win32::UI::HiDpi::{GetDpiForSystem, GetSystemMetricsForDpi};
 use windows::Win32::UI::Input::KeyboardAndMouse::GetDoubleClickTime;
 use windows::Win32::UI::Shell::*;
@@ -12,8 +12,11 @@ use windows::Win32::UI::WindowsAndMessaging::*;
 
 use crate::{sys, APP_NAME};
 
+const CLASS: PCWSTR = w!("DmPickerTray");
 /// 아이콘 클릭이 오는 메시지 (main.rs의 WM_APP 메시지와 안 겹치게)
 const WM_TRAY: u32 = WM_APP + 10;
+/// 또 켠 앱이 이미 떠 있는 앱에 보내는 `WM_TRAY`의 lParam, 아이콘 알림과 안 겹침
+const SHOW: u32 = 1;
 /// 검색창 타이머 번호 (main.rs, popup.rs)와 안 겹치게
 const TIMER_CLICK: usize = 10;
 const RUN_KEY: PCWSTR = w!("Software\\Microsoft\\Windows\\CurrentVersion\\Run");
@@ -51,7 +54,7 @@ pub fn taskbar_created() -> u32 {
 
 impl Tray {
     pub fn new(wndproc: WNDPROC) -> Result<Self> {
-        let hwnd = sys::create_popup(w!("DmPickerTray"), WNDCLASS_STYLES::default(), APP_NAME, WS_EX_TOOLWINDOW, wndproc)?;
+        let hwnd = sys::create_popup(CLASS, WNDCLASS_STYLES::default(), APP_NAME, WS_EX_TOOLWINDOW, wndproc)?;
         let taskbar_created = taskbar_created();
         let tray = Self { hwnd, taskbar_created, icon: load_icon().unwrap_or_default(), waiting: None, doubled: false };
         tray.add();
@@ -121,6 +124,7 @@ impl Tray {
                 }
                 None
             }
+            SHOW => Some(Click::Open),
             WM_LBUTTONDBLCLK => {
                 self.settle();
                 self.doubled = true;
@@ -154,17 +158,53 @@ pub fn autostart_on() -> bool {
     unsafe { RegGetValueW(HKEY_CURRENT_USER, RUN_KEY, &HSTRING::from(APP_NAME), RRF_RT_ANY, None, None, None) }.is_ok()
 }
 
-/// 시작 시 실행 값을 따옴표로 감싼 지금 exe 경로로 쓰거나 지움
+pub fn show_running() {
+    unsafe {
+        let Ok(hwnd) = FindWindowW(CLASS, None) else { return };
+        let mut pid = 0;
+        GetWindowThreadProcessId(hwnd, Some(&mut pid));
+        // 방금 켠 이쪽만 앞으로 나올 수 있어서 넘겨줌
+        let _ = AllowSetForegroundWindow(pid);
+        let _ = PostMessageW(Some(hwnd), WM_TRAY, WPARAM(0), LPARAM(SHOW as isize));
+    }
+}
+
+/// 창 없이 트레이에서만 시작하는 인자
+pub const QUIET: &str = "--tray";
+
+/// 따옴표로 감싼 지금 exe 경로, `quiet`면 [`QUIET`]까지, 널로 끝남
+fn run_command(quiet: bool) -> Option<Vec<u16>> {
+    let exe = std::env::current_exe().ok()?;
+    let quote = [u16::from(b'"')];
+    let arg = if quiet { format!(" {QUIET}") } else { String::new() };
+    Some(quote.into_iter().chain(exe.as_os_str().encode_wide()).chain(quote).chain(arg.encode_utf16()).chain([0]).collect())
+}
+
+fn write_autostart(command: &[u16]) -> WIN32_ERROR {
+    unsafe { RegSetKeyValueW(HKEY_CURRENT_USER, RUN_KEY, &HSTRING::from(APP_NAME), REG_SZ.0, Some(command.as_ptr().cast()), size_of_val(command) as u32) }
+}
+
+/// 전 버전은 인자 없이 적어 둬서 그대로면 로그인할 때마다 창이 뜸
+pub fn quiet_autostart() {
+    let (mut buf, name) = ([0u16; 1024], HSTRING::from(APP_NAME));
+    let mut size = size_of_val(&buf) as u32;
+    let read = unsafe { RegGetValueW(HKEY_CURRENT_USER, RUN_KEY, &name, RRF_RT_REG_SZ, None, Some(buf.as_mut_ptr().cast()), Some(&mut size)) };
+    // 다른 자리에 둔 앱을 가리키면 안 건드림
+    if read.is_ok() && run_command(false).is_some_and(|old| buf.starts_with(&old)) {
+        if let Some(command) = run_command(true) {
+            let _ = write_autostart(&command);
+        }
+    }
+}
+
+/// 시작 시 실행 값을 쓰거나 지움
 pub fn toggle_autostart() {
     let on = !autostart_on();
-    let name = HSTRING::from(APP_NAME);
     let r = if on {
-        let Ok(exe) = std::env::current_exe() else { return };
-        let quote = [u16::from(b'"')];
-        let v: Vec<u16> = quote.iter().copied().chain(exe.as_os_str().encode_wide()).chain(quote).chain([0]).collect();
-        unsafe { RegSetKeyValueW(HKEY_CURRENT_USER, RUN_KEY, &name, REG_SZ.0, Some(v.as_ptr().cast()), (v.len() * 2) as u32) }
+        let Some(command) = run_command(true) else { return };
+        write_autostart(&command)
     } else {
-        unsafe { RegDeleteKeyValueW(HKEY_CURRENT_USER, RUN_KEY, &name) }
+        unsafe { RegDeleteKeyValueW(HKEY_CURRENT_USER, RUN_KEY, &HSTRING::from(APP_NAME)) }
     };
     if r.is_err() {
         eprintln!("autostart: {r:?}");

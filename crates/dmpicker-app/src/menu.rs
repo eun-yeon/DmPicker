@@ -157,7 +157,7 @@ impl Window {
         }
     }
 
-    fn hide(&mut self) {
+    pub fn hide(&mut self) {
         let _ = unsafe { ShowWindow(self.hwnd, SW_HIDE) };
     }
 

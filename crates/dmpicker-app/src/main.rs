@@ -1033,12 +1033,20 @@ fn on_message(a: &mut App, hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> (Opt
 
 fn main() -> Result<()> {
     capture::init_dpi_awareness();
+    let args: Vec<String> = std::env::args().collect();
+    let show = !args.iter().any(|a| a == tray::QUIET);
 
     unsafe {
         CoInitializeEx(None, COINIT_APARTMENTTHREADED).ok()?;
+        // 다른 호출이 끼면 값이 지워져서 만든 직후에 읽음
+        let exists = || windows::Win32::Foundation::GetLastError() == windows::Win32::Foundation::ERROR_ALREADY_EXISTS;
         let _mutex = CreateMutexW(None, true, w!("Local\\DmPicker"))?;
-        if windows::Win32::Foundation::GetLastError() == windows::Win32::Foundation::ERROR_ALREADY_EXISTS {
+        let running = exists();
+        if running {
             eprintln!("DmPicker is already running");
+            if show {
+                tray::show_running();
+            }
             return Ok(());
         }
 
@@ -1124,6 +1132,10 @@ fn main() -> Result<()> {
             sync_hotkey(a);
             auto_record::settings_changed(a);
             start_update(a);
+            tray::quiet_autostart();
+            if show {
+                client::open(a);
+            }
             println!("ready: {} on the song list", a.popup.hotkey.label());
         });
 

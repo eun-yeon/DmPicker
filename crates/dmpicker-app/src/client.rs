@@ -1149,6 +1149,9 @@ fn refresh(a: &mut App) {
 }
 
 pub(crate) fn open(a: &mut App) {
+    // 앱을 또 켜서 온 거면 계정 메뉴가 떠 있을 수 있음, 창만 앞으로 오면 메뉴가 닫힐 때를 놓침
+    a.menu.hide();
+    a.client.set_picking(false);
     // 검색창이 떠 있으면 거기서 읽은 대로
     if !a.popup.visible {
         a.popup.check_glass();
