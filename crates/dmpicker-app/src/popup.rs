@@ -1785,6 +1785,8 @@ pub struct Popup {
     /// 판 뒤로 흐린 게임 화면을 비침 (앱이 불러오고 저장함), 못 쓰는 PC에서도 값은 그대로 둠
     pub glass: bool,
     pub auto_record: bool,
+    /// 자동 등록할 종류 (`auto_record::Kind` 차례)
+    pub auto_kinds: [bool; 3],
     /// 윈도우 11이라 켤 수 있음 (`sys::glass_supported`)
     glass_ok: bool,
     /// 열 때 읽은 `sys::glass_paused`, 그동안은 설정이 켜져 있어도 판만 그림
@@ -2129,6 +2131,7 @@ impl Popup {
             show_dlc: false,
             glass: true,
             auto_record: false,
+            auto_kinds: [true; 3],
             glass_ok: sys::glass_supported(),
             glass_paused: None,
             glass_failed: false,

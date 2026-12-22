@@ -298,6 +298,7 @@ fn load_settings(p: &mut Popup, path: &std::path::Path) -> bool {
 /// 필터·프리셋·조회 토큰은 없거나 못 읽으면 기본값
 fn apply_settings(p: &mut Popup, v: &serde_json::Value) {
     p.auto_record = v["auto_record"].as_bool().unwrap_or(false);
+    p.auto_kinds = auto_record::Kind::ALL.map(|kind| v["auto_kinds"][kind.key()].as_bool().unwrap_or(true));
     p.record_filter = record_filter::Options::from_json(&v["filter"]);
     p.load_presets(&v["presets"]);
     p.records.set_token(v["varchive_token"].as_str().unwrap_or_default());
@@ -335,12 +336,13 @@ fn apply_settings(p: &mut Popup, v: &serde_json::Value) {
 }
 
 fn settings_json(p: &Popup) -> serde_json::Value {
+    let auto_kinds: serde_json::Map<_, _> = auto_record::Kind::ALL.iter().map(|&kind| (kind.key().into(), p.auto_kinds[kind as usize].into())).collect();
     let mut hidden_dlc: Vec<_> = p.hidden_dlc().iter().collect();
     hidden_dlc.sort();
     let mut hidden_songs: Vec<_> = p.hidden_songs().iter().collect();
     hidden_songs.sort();
     serde_json::json!({ "mode": p.mode_choice.label(), "diff": p.diff_choice.label(), "hotkey": p.hotkey.label(), "keep_query": p.keep_query, "show_dlc": p.show_dlc, "glass": p.glass, "hidden_dlc": hidden_dlc, "hidden_songs": hidden_songs, "varchive_token": p.records.token,
-        "auto_record": p.auto_record, "account_path": p.account_path, "music_count": p.music_count, "music_uploaded_at": p.music_uploaded_at, "music_tabs": p.music_tabs, "menu_folded": p.menu_folded, "filter": p.record_filter.json(), "presets": p.presets_json() })
+        "auto_record": p.auto_record, "auto_kinds": auto_kinds, "account_path": p.account_path, "music_count": p.music_count, "music_uploaded_at": p.music_uploaded_at, "music_tabs": p.music_tabs, "menu_folded": p.menu_folded, "filter": p.record_filter.json(), "presets": p.presets_json() })
 }
 
 /// 저장하지 못하면 알림 (다시 켜면 예전 값으로 돌아감)

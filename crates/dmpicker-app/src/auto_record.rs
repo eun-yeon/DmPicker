@@ -9,7 +9,7 @@ use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
 
-use dmpicker_engine::capture::{self, CaptureMethod::ScreenBlt};
+use dmpicker_engine::capture::{self, CaptureMethod};
 use dmpicker_engine::proof::Place;
 use dmpicker_engine::result::versus::{self, Judge};
 use dmpicker_engine::result::{self, Pattern, Record, Screen};
@@ -28,8 +28,31 @@ pub const READY: u32 = WM_APP + 12;
 pub(crate) const NO_UPLOADS: &str = "등록한 기록 없음";
 pub(crate) const NEEDS_LINK: &str = "V-Archive 연결 후 사용 가능";
 
+/// 자동 등록을 따로 켜고 끄는 종류
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Kind {
+    Freestyle,
+    OpenMatch,
+    /// 래더도 화면이 같음
+    Versus,
+}
+
+impl Kind {
+    pub const ALL: [Self; 3] = [Self::Freestyle, Self::OpenMatch, Self::Versus];
+
+    /// 설정 파일에 적는 이름
+    pub fn key(self) -> &'static str {
+        match self {
+            Self::Freestyle => "freestyle",
+            Self::OpenMatch => "open_match",
+            Self::Versus => "versus",
+        }
+    }
+}
+
 #[derive(Debug, PartialEq, Eq)]
 struct Entry {
+    kind: Kind,
     pattern: Pattern,
     judge: Judge,
     record: Record,
@@ -60,6 +83,10 @@ impl Watch {
         }
     }
 
+    fn kind(&self) -> Kind {
+        if self.online { Kind::OpenMatch } else { Kind::Freestyle }
+    }
+
     fn gap(&mut self) {
         if self.online {
             self.seen = None;
@@ -78,7 +105,7 @@ impl Watch {
         }
         let record = record?;
         self.written = true;
-        Some(Entry { pattern, judge: Judge::Standard, record, source: "result", at: 0 })
+        Some(Entry { kind: self.kind(), pattern, judge: Judge::Standard, record, source: "result", at: 0 })
     }
 
     /// 완료창에서 벗어남, 선곡 화면에서 읽을 게 남았으면 참
@@ -106,8 +133,8 @@ impl Watch {
             return None;
         }
         // 다 봤거나 친 곡에서 커서를 옮김
-        *self = Self::default();
-        best.filter(|r| played && r.rate != 0).map(|record| Entry { pattern, judge: Judge::Standard, record, source: "list", at: 0 })
+        let kind = std::mem::take(self).kind();
+        best.filter(|r| played && r.rate != 0).map(|record| Entry { kind, pattern, judge: Judge::Standard, record, source: "list", at: 0 })
     }
 }
 
@@ -174,6 +201,47 @@ impl Reader {
     }
 }
 
+/// 지금 보는 게임 화면
+struct View {
+    game: capture::Hwnd,
+    area: Rect,
+    /// 앞 창이 아닐 때 창에서 찍은 화면, 앞 창이면 None
+    frame: Option<Rgb>,
+}
+
+impl View {
+    /// 앞 창이 아니면 다른 창이 덮고 있을 수 있어 창을 통째로 찍고, 최소화했으면 못 봄
+    /// 통째로 찍으면 게임이 한 프레임 늦어서 플레이 중일 수 있는 앞 창에선 화면의 조각만 찍음
+    fn open(game: capture::Hwnd) -> Option<Self> {
+        if input::is_foreground(game) {
+            return Some(Self { game, area: capture::frame_rect_screen(game)?, frame: None });
+        }
+        let frame = capture::capture(game, CaptureMethod::PrintWindow).ok()?;
+        Some(Self { game, area: frame.rect(), frame: Some(frame) })
+    }
+
+    fn part(&self, cut: impl FnOnce(Rect) -> Rect) -> Option<Rgb> {
+        let rect = cut(self.area);
+        match &self.frame {
+            Some(frame) => Some(frame.crop(rect)),
+            // 찍는 사이 다른 앱이 앞에 왔으면 그 앱을 찍은 것
+            None => capture::capture_screen_rect(rect).ok().filter(|_| input::is_foreground(self.game)),
+        }
+    }
+
+    /// 창이 모니터 밖으로 나가 있거나 알림이 덮어도 온전한 화면
+    fn whole(self) -> Option<Rgb> {
+        self.frame.or_else(|| {
+            let method = frame_method();
+            let frame = capture::capture(self.game, method).ok()?;
+            (method == CaptureMethod::PrintWindow || input::is_foreground(self.game)).then_some(frame)
+        })
+    }
+}
+
+/// 점수표를 안 기다리고 끝난 판에서 바로 읽은 기록
+const ROUND: &str = "round";
+
 #[derive(Default)]
 struct Versus {
     round: Option<versus::Round>,
@@ -182,7 +250,31 @@ struct Versus {
     shown: Option<Instant>,
     /// `round` 뒤로 판이 바뀌었을 수 있어 점수표에 못 씀, 다시 읽으면 풀림
     unread: bool,
-    seen: Option<(i32, u32)>,
+    /// 점수표가 떠 있음
+    open: bool,
+    seen: Option<(u32, u32)>,
+    /// 판의 왼쪽 자리, 판이 이어지는 동안만 있음
+    live: Option<i32>,
+    /// 읽지 않고 찍어만 둔 마지막 판, 판이 사라질 때 읽음
+    shot: Option<(Rgb, Instant)>,
+    /// 판이 어두워지기 시작한 때
+    dim: Option<Instant>,
+    /// 어두워지는 판에서 최종 값을 읽은 때
+    ended: Option<Instant>,
+}
+
+fn versus_entry(round: versus::Round, score: u32, source: &'static str) -> Entry {
+    let record = Record { score, rate: round.rate, max_combo: round.breaks == 0 };
+    Entry { kind: Kind::Versus, pattern: round.pattern, judge: round.judge, record, source, at: 0 }
+}
+
+/// 끝까지 쳤을 때만 뜨는 화면, 중간에 나가면 바로 방으로 감
+fn finished(view: &View) -> bool {
+    view.part(versus::result_rect).is_some_and(|p| versus::result_visible(view.area, p.view())) || board_up(view)
+}
+
+fn board_up(view: &View) -> bool {
+    view.part(versus::board_probe).is_some_and(|p| versus::board_visible(p.view()))
 }
 
 impl Versus {
@@ -201,46 +293,123 @@ impl Versus {
             if round.judge == Judge::Standard {
                 round.judge = last.judge;
             }
+            round.number = round.number.or(last.number);
         }
         self.round = Some(round);
         self.at = Some(now);
         self.unread = false;
+        self.ended = None;
     }
 
-    /// 치던 판을 못 보는 동안 레이트는 같은 채 BREAK가 생길 수 있음
-    /// 이미 BREAK가 있었으면 MAX COMBO가 아닌 건 그대로라 레이트만 맞으면 됨
+    fn look(&mut self, reader: &mut Reader, im: &Rgb, x: i32, now: Instant) {
+        let round = reader.round(im);
+        self.panel(round, now);
+        self.live = round.map(|_| x);
+    }
+
+    /// 찍어 둔 마지막 판을 읽음
+    fn settle(&mut self, reader: &mut Reader) {
+        if let Some((im, at)) = self.shot.take() {
+            self.panel(reader.round(&im), at);
+        }
+    }
+
+    /// 마지막 노트가 끝나기 직전에 들어오면 앞 장은 옛 값이라 이어진 두 장이 같아야 최종 값
+    fn fade(&mut self, round: versus::Round, now: Instant) {
+        let value = |r: versus::Round| (r.pattern, r.rate, r.breaks);
+        let last = self.round.map(value);
+        self.panel(Some(round), now);
+        self.ended = (last == Some(value(round))).then_some(now);
+    }
+
+    /// 판이 떠 있는 동안은 다른 화면일 수 없어 판만 찍음, 사라졌으면 None
+    fn follow(&mut self, reader: &mut Reader, view: &View, now: Instant) -> Option<Duration> {
+        let x = self.live?;
+        let im = view.part(|area| versus::panel_rect(area, x));
+        match im.and_then(|im| versus::glow(&im, x).map(|glow| (im, glow))) {
+            // PC가 멈칫해 까만 화면을 건너뛰면 RESULT의 붉은 띠가 다시 밝아지거나 계속 흐린 판으로 보임
+            Some(_) if self.dim.is_some() && finished(view) => self.shown = None,
+            Some((im, glow)) if glow > 0.93 => {
+                self.dim = None;
+                // 배지나 라운드 글자가 가려진 장이 있어도 앞에서 읽은 게 5초는 이어져서 그 안에 한 번씩 읽음
+                if self.at.is_some_and(|at| now - at < Duration::from_secs(3)) {
+                    self.shown = Some(now);
+                    self.ended = None;
+                    self.shot = Some((im, now));
+                } else {
+                    self.shot = None;
+                    self.look(reader, &im, x, now);
+                }
+                return Some(Duration::from_millis(200));
+            }
+            Some((mut im, glow)) => {
+                self.settle(reader);
+                if now - *self.dim.get_or_insert(now) < Duration::from_secs(1) {
+                    versus::brighten(&mut im, glow);
+                    if let Some(round) = reader.round(&im) {
+                        self.fade(round, now);
+                    }
+                    return Some(Duration::from_millis(100));
+                }
+                // 끝난 판은 0.5초면 사라짐, 더 오래 흐리면 오버레이나 ESC 창 뒤라 값이 더 바뀔 수 있음
+                self.away();
+            }
+            None => self.settle(reader),
+        }
+        (self.live, self.dim) = (None, None);
+        None
+    }
+
+    fn finish(&mut self) -> Option<Entry> {
+        let round = self.round?;
+        *self = Self { at: self.at, ..Self::default() };
+        // 점수는 안 봤지만 올릴 땐 레이트만 씀
+        Some(versus_entry(round, round.rate * 100, ROUND))
+    }
+
+    /// 치던 판을 제대로 못 보는 동안 레이트는 같은 채 BREAK가 생길 수 있음
+    /// 이미 BREAK가 있었으면 MAX COMBO가 아닌 건 그대로라 점수표와 레이트만 맞으면 됨
     fn away(&mut self) {
-        self.unread |= self.shown.is_some() && self.round.is_some_and(|r| r.breaks == 0);
+        if self.shown.is_some() {
+            self.unread |= self.round.is_some_and(|r| r.breaks == 0);
+            self.ended = None;
+        }
     }
 
-    fn board(&mut self, value: Option<(i32, u32)>) -> Option<Entry> {
+    fn board(&mut self, value: Option<(u32, u32)>) -> Option<Entry> {
         // 줄이 차례로 나타나므로 점수가 같아도 줄이 바뀌면 다시 봄
         if std::mem::replace(&mut self.seen, value) != value {
             return None;
         }
-        let (_, score) = value?;
-        let round = self.round.filter(|_| !self.unread)?;
+        let (number, score) = value?;
+        // 동점이면 점수표에 새 줄 없이 다시 쳐서 전 라운드 점수가 마지막에 그대로 남음
+        let round = self.round.filter(|r| !self.unread && r.number == Some(number))?;
         if score / 100 != round.rate {
             return None;
         }
         self.round = None;
         self.seen = None;
-        let record = Record { score, rate: round.rate, max_combo: round.breaks == 0 };
-        Some(Entry { pattern: round.pattern, judge: round.judge, record, source: "versus", at: 0 })
+        Some(versus_entry(round, score, "versus"))
     }
 
-    fn observe(&mut self, reader: &mut Reader, game: capture::Hwnd, area: Rect, control: &Control) -> Option<Entry> {
-        let now = Instant::now();
-        let probe = capture::capture_screen_rect(versus::probe_rect(area)).ok()?;
-        // 찍는 사이 다른 앱이 앞에 왔으면 그 앱을 찍은 것, 판이 사라진 걸로 보면 안 됨
-        if !input::is_foreground(game) {
-            return None;
+    /// 끝난 판을 등록할 화면이나 점수표 숫자를 기다리는 중, 확인 키를 연타하면 금방 지나감
+    /// 최종 값을 못 읽었을 땐 판이 사라졌다고 바로 자주 보면 지나가는 RESULT 띠가 판으로 두 번 잡혀서 마지막 라운드를 버림
+    fn waiting(&self) -> bool {
+        self.ended.is_some() || self.open && self.round.is_some() && !self.unread
+    }
+
+    fn observe(&mut self, reader: &mut Reader, view: View, control: &Control, now: Instant) -> Option<Entry> {
+        self.open = false;
+        // RESULT 띠는 판의 띠로도 보여서 먼저 봄
+        self.ended = self.ended.filter(|&at| now - at < Duration::from_secs(6));
+        if self.ended.is_some() && finished(&view) {
+            control.visible.store(true, Ordering::Relaxed);
+            return self.finish();
         }
+        let probe = view.part(versus::probe_rect)?;
         if let Some(x) = versus::panel_x(probe.view()) {
-            let im = capture::capture_screen_rect(versus::panel_rect(area, x)).ok()?;
-            if input::is_foreground(game) {
-                self.panel(reader.round(&im), now);
-            }
+            let im = view.part(|area| versus::panel_rect(area, x))?;
+            self.look(reader, &im, x, now);
             return None;
         }
         self.shown = None;
@@ -248,18 +417,18 @@ impl Versus {
             *self = Self::default();
             return None;
         }
-        if !capture::capture_screen_rect(versus::board_probe(area)).is_ok_and(|p| versus::board_visible(p.view())) {
-            if self.round.is_none() {
-                self.at = None;
-            }
+        let Some(round) = self.round else {
+            // 등록한 뒤 다음 판이 뜨기 전이라 알림이 플레이를 안 가림
+            control.visible.store(true, Ordering::Relaxed);
+            return None;
+        };
+        if !board_up(&view) {
             self.seen = None;
             return None;
         }
+        self.open = true;
         control.visible.store(true, Ordering::Relaxed);
-        let right = self.round?.right;
-        let value = capture::capture(game, frame_method()).ok()
-            .filter(|_| input::is_foreground(game))
-            .and_then(|im| versus::board(&im, right));
+        let value = view.whole().and_then(|im| versus::board(&im, round.right));
         self.board(value)
     }
 }
@@ -289,21 +458,20 @@ fn monitor(mut reader: Reader, control: &Control, mut emit: impl FnMut(Entry) ->
             duel = Versus::default();
             continue;
         };
-        if !input::is_foreground(game) {
+        let view = View::open(game);
+        if let Some(soon) = view.as_ref().and_then(|v| duel.follow(&mut reader, v, Instant::now())) {
+            delay = soon;
+            continue;
+        }
+        let Some((view, probe)) = view.and_then(|v| v.part(result::probe_rect).map(|p| (v, p))) else {
             watch.gap();
+            duel.settle(&mut reader);
             duel.away();
             control.visible.store(false, Ordering::Relaxed);
             away_at = Instant::now();
             continue;
-        }
-        let area = capture::frame_rect_screen(game);
-        let probe = capture::capture_region(game, ScreenBlt, result::probe_rect).ok();
-        let Some((area, probe)) = area.zip(probe) else {
-            watch.gap();
-            control.visible.store(false, Ordering::Relaxed);
-            continue;
         };
-        let screen = result::detect(area, probe.view(), || capture::capture_region(game, ScreenBlt, result::power_rect).ok());
+        let screen = result::detect(view.area, probe.view(), || view.part(result::power_rect));
         if screen != Screen::Other {
             duel = Versus::default();
         }
@@ -313,20 +481,20 @@ fn monitor(mut reader: Reader, control: &Control, mut emit: impl FnMut(Entry) ->
             Screen::Other => {
                 watch.away();
                 away_at = Instant::now();
-                if let Some(entry) = duel.observe(&mut reader, game, area, control) {
+                if let Some(entry) = duel.observe(&mut reader, view, control, Instant::now()) {
                     emit(entry)?;
                 }
-                let soon = duel.seen.is_some() || result_at.is_some_and(|t| t.elapsed() < SOON);
-                delay = Duration::from_millis(if soon { 300 } else { 500 });
+                let soon = result_at.is_some_and(|t| t.elapsed() < SOON);
+                delay = Duration::from_millis(if duel.waiting() { 150 } else if soon { 300 } else { 500 });
                 continue;
             }
             Screen::Result | Screen::Match => {
                 result_at = Some(Instant::now());
                 away_at = Instant::now();
-                delay = Duration::from_millis(200);
                 if watch.written {
                     continue;
                 }
+                delay = Duration::from_millis(200);
             }
             Screen::List | Screen::Room => {
                 if !watch.passed() {
@@ -339,16 +507,10 @@ fn monitor(mut reader: Reader, control: &Control, mut emit: impl FnMut(Entry) ->
                 delay = Duration::from_millis(150);
             }
         }
-        // 창이 모니터 밖으로 나가 있거나 알림이 덮어도 온전한 화면을 읽음
-        let Ok(frame) = capture::capture(game, frame_method()) else {
+        let Some(frame) = view.whole() else {
             watch.gap();
             continue;
         };
-        if !input::is_foreground(game) {
-            watch.gap();
-            control.visible.store(false, Ordering::Relaxed);
-            continue;
-        }
         if let Some(entry) = reader.read(&mut watch, screen, &frame) {
             emit(entry)?;
         }
@@ -404,7 +566,7 @@ type Reply = Result<Outcome, Problem>;
 
 /// 보내기 직전에 전 기록을 다시 받아서 보낸 기록도 응답과 같이 옴
 struct Sending {
-    rx: Receiver<(Instant, upload::Entry, Reply)>,
+    rx: Receiver<(upload::Entry, Reply)>,
     item: Option<Entry>,
 }
 
@@ -587,6 +749,15 @@ impl Jobs {
         }
     }
 
+    /// 끈 종류는 기다리던 기록도 버림
+    /// 보내는 중인 건 등록되면 사본에도 넣어야 해서 답까지 받음
+    fn keep(&mut self, kinds: [bool; 3]) {
+        let on = |item: &Entry| kinds[item.kind as usize];
+        self.pending.retain(on);
+        self.batch.retain(on);
+        self.failed.retain(on);
+    }
+
     fn enqueue(&mut self, item: Entry, cache: &varchive::Cache) {
         if item.record.rate == 0 || ready(&item, cache) && self.candidate(&item, cache).is_none() {
             return;
@@ -686,6 +857,7 @@ pub fn sync(a: &mut App) {
 pub fn settings_changed(a: &mut App) {
     let was_on = a.auto.account.is_some();
     sync(a);
+    a.auto.keep(a.popup.auto_kinds);
     if !was_on && a.auto.account.is_some() {
         crate::request_records(a);
     }
@@ -699,7 +871,7 @@ fn start_next(a: &mut App) {
     let Some(path) = &a.popup.account_path else { return };
     let Some((item, mut entry)) = a.auto.next(&a.popup.records) else { return };
     let (path, token, log) = (path.clone(), a.popup.records.token.clone(), music::logger(a));
-    let origin = history::Origin { source: item.source, played: Some(item.at), score: Some(item.record.score) };
+    let origin = history::Origin { source: item.source, played: Some(item.at), score: (item.source != ROUND).then_some(item.record.score) };
     let body = upload::single_body(&entry, a.popup.songs());
     let (send, rx) = channel(a.popup.hwnd.0 as isize);
     a.auto.sending = Some(Sending { rx, item: Some(item) });
@@ -713,11 +885,11 @@ fn start_next(a: &mut App) {
         if matches!(result, Ok(Outcome::Success(true))) {
             log(user, &entry, &origin);
         }
-        send((Instant::now(), entry, result));
+        send((entry, result));
     });
 }
 
-fn received(a: &mut App, item: Entry, entry: upload::Entry, at: Instant, reply: Reply) {
+fn received(a: &mut App, item: Entry, entry: upload::Entry, reply: Reply) {
     // 파일을 잠깐 못 읽은 것까지 연결 해제로 치면 기다리던 기록이 사라지고 자동 등록도 꺼진 채 남음
     let account = a.auto.account;
     if matches!(reply, Err(Problem::AccountMismatch)) {
@@ -728,7 +900,9 @@ fn received(a: &mut App, item: Entry, entry: upload::Entry, at: Instant, reply: 
         if reply.is_err() && ready(&item, &a.popup.records) && a.auto.candidate(&item, &a.popup.records).is_none() {
             a.auto.clear_uploaded(&item);
         } else {
-            a.auto.finish(item, &entry, at, &reply);
+            a.auto.finish(item, &entry, Instant::now(), &reply);
+            // 보내는 사이에 끈 종류면 실패해도 다시 안 보냄
+            a.auto.keep(a.popup.auto_kinds);
         }
     }
     if let Ok(Outcome::Success(updated)) = reply {
@@ -757,13 +931,16 @@ fn received(a: &mut App, item: Entry, entry: upload::Entry, at: Instant, reply: 
 pub fn receive(a: &mut App) {
     // 먼저 시작한 조회나 성과 등록이 사본을 교체한 뒤에 한 칸만 반영
     if !a.popup.records.loading && !a.side.model.busy() {
-        if let Some((at, entry, reply)) = a.auto.sending.as_ref().and_then(|s| s.rx.try_recv().ok()) {
+        if let Some((entry, reply)) = a.auto.sending.as_ref().and_then(|s| s.rx.try_recv().ok()) {
             if let Some(item) = a.auto.sending.take().and_then(|s| s.item) {
-                received(a, item, entry, at, reply);
+                received(a, item, entry, reply);
             }
         }
     }
     while let Some(item) = a.auto.monitor.as_ref().and_then(|m| m.rx.try_recv().ok()) {
+        if !a.popup.auto_kinds[item.kind as usize] {
+            continue;
+        }
         a.auto.enqueue(item, &a.popup.records);
         // 전에 못 받은 사본을 기다리는 기록도 같이 봄
         if !a.popup.records.loading && a.auto.pending.iter().any(|i| !ready(i, &a.popup.records)) {
@@ -771,9 +948,18 @@ pub fn receive(a: &mut App) {
         }
     }
     start_next(a);
-    let visible = a.auto.monitor.as_ref().is_some_and(|m| m.control.visible.load(Ordering::Relaxed))
-        && !a.side.model.busy() && a.job.as_ref().is_none_or(|(_, h)| h.is_finished());
-    if let Some((text, badge, entry)) = a.auto.next_notice(Instant::now(), visible) {
+    if a.auto.notices.is_empty() {
+        return;
+    }
+    let now = Instant::now();
+    if a.side.model.busy() || a.job.as_ref().is_some_and(|(_, h)| !h.is_finished()) {
+        // 다른 일이 끝나길 기다리는 동안 5초가 지나면 못 보고 사라짐
+        a.auto.notices.iter_mut().for_each(|(at, ..)| *at = now);
+        return;
+    }
+    // 게임이 앞에 없으면 플레이를 가릴 일이 없어 게임 화면이 바뀌길 안 기다림
+    let visible = !crate::game_front() || a.auto.monitor.as_ref().is_some_and(|m| m.control.visible.load(Ordering::Relaxed));
+    if let Some((text, badge, entry)) = a.auto.next_notice(now, visible) {
         // 실패 알림에는 곡만
         let sent = badge == Badge::Done;
         let art = Art {

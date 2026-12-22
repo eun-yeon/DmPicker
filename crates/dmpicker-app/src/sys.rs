@@ -181,10 +181,14 @@ pub fn set_clipboard_text(owner: HWND, text: &str) -> bool {
     }
 }
 
-/// 게임 창의 클라이언트 영역, 화면 (물리 픽셀) 좌표, 게임이 없으면 None
+/// 게임 창의 클라이언트 영역, 화면 (물리 픽셀) 좌표, 게임이 없거나 최소화했으면 None
 pub fn game_rect() -> Option<RECT> {
     let h = find_game()?;
     unsafe {
+        // 최소화한 창은 화면 밖 좌표라 거기 맞춰 띄우면 안 보임
+        if IsIconic(h).as_bool() {
+            return None;
+        }
         let mut rc = RECT::default();
         GetClientRect(h, &mut rc).ok()?;
         let mut p = POINT { x: 0, y: 0 };
