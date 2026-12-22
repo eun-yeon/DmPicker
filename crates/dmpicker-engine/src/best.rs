@@ -47,7 +47,8 @@ pub(crate) fn room_record(frame: &Rgb) -> Option<Record> {
     // 위쪽 네 줄에 Record 글자가 걸려 한 자리 점수가 길게 보임
     text.data[..text.width * 4 * 3].fill(0);
     let score = score(&text.crop(Rect::new(0, 0, 144, 36)), &text.crop(Rect::new(160, 0, 144, 36)))?;
-    Some(Record { score, rate: score / 100, max_combo: score == 1_000_000 })
+    let max_combo = score == 1_000_000 || max_badge(part(frame, 514, 783, 77, 84)?.view())?;
+    Some(Record { score, rate: score / 100, max_combo })
 }
 
 pub fn read_best(frame: &Rgb) -> Option<Record> {
