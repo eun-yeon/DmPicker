@@ -48,6 +48,14 @@ impl Kind {
             Self::Versus => "versus",
         }
     }
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Freestyle => "프리스타일",
+            Self::OpenMatch => "프리매치",
+            Self::Versus => "버서스 · 래더",
+        }
+    }
 }
 
 #[derive(Debug, PartialEq, Eq)]

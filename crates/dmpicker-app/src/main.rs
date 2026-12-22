@@ -22,6 +22,7 @@ mod hotkey;
 mod http;
 mod icons;
 mod keywords;
+mod kind_menu;
 mod link;
 mod live_text;
 mod menu;
@@ -699,6 +700,12 @@ fn quit(a: &mut App) {
 /// 검색창 설정 시트에 있는 토글을 다른 곳에서 누름 (트레이 메뉴와 클라이언트 창)
 pub(crate) fn flip(a: &mut App, toggle: popup::Toggle) {
     a.popup.set_toggle(toggle, !a.popup.toggle_value(toggle));
+    settings_chosen(a);
+}
+
+/// 자동으로 등록할 종류 하나를 켜고 끔, `auto_record::Kind` 차례
+pub(crate) fn flip_kind(a: &mut App, i: usize) {
+    a.popup.auto_kinds[i] = !a.popup.auto_kinds[i];
     settings_chosen(a);
 }
 

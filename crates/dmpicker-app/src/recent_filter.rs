@@ -45,17 +45,18 @@ pub enum Part {
 
 /// 줄 높이와 둘레는 계정 메뉴와 같음
 const ROW: f32 = 28.0;
-const EDGE: f32 = 4.0;
+pub const EDGE: f32 = 4.0;
 const INSET: f32 = 12.0;
 pub const RADIUS: f32 = EDGE + lay::BUTTON_R;
-const MENU: (f32, f32) = (192.0, WHEN_Y + ROW + EDGE);
+pub const MENU_W: f32 = 192.0;
+const MENU: (f32, f32) = (MENU_W, WHEN_Y + ROW + EDGE);
 /// 판정 줄들의 아래 끝
 const ROWS_H: f32 = STEP * JUDGES.len() as f32;
 /// 날짜 줄, 구분선 위아래로 띄움
 const WHEN_Y: f32 = ROWS_H + EDGE * 2.0 + 1.0;
 /// 검색바와 메뉴, 메뉴와 달력 사이
-const GAP: f32 = 8.0;
-const STEP: f32 = ROW + EDGE;
+pub const GAP: f32 = 8.0;
+pub const STEP: f32 = ROW + EDGE;
 /// 달력 제목 줄 높이, 칸만큼 높으면 제목이 요일 쪽으로 내려와 보임
 const HEAD: f32 = 24.0;
 const WEEK_Y: f32 = INSET + HEAD + lay::PAD;
@@ -198,9 +199,7 @@ impl Menu {
 
     /// 판 왼쪽 위에서 본 줄 자리, `i`가 판정 수와 같으면 날짜 줄
     fn row(i: usize, s: f32) -> D2D_RECT_F {
-        let px = |v: f32| (v * s).round();
-        let top = if i < JUDGES.len() { EDGE + STEP * i as f32 } else { WHEN_Y };
-        rect(px(EDGE), px(top), px(MENU.0 - EDGE), px(top) + px(ROW))
+        row_rect(if i < JUDGES.len() { EDGE + STEP * i as f32 } else { WHEN_Y }, s)
     }
 
     /// 앞뒤 달 버튼, 아래 금요일과 토요일 열의 칸과 같은 폭
@@ -400,13 +399,19 @@ impl Menu {
     }
 }
 
-fn highlight(p: &Paint, r: D2D_RECT_F, a: f32) -> Result<()> {
+/// 판 왼쪽 위에서 본, 위쪽이 `top`인 메뉴 줄
+pub fn row_rect(top: f32, s: f32) -> D2D_RECT_F {
+    let px = |v: f32| (v * s).round();
+    rect(px(EDGE), px(top), px(MENU_W - EDGE), px(top) + px(ROW))
+}
+
+pub fn highlight(p: &Paint, r: D2D_RECT_F, a: f32) -> Result<()> {
     unsafe { p.g.dc.FillRoundedRectangle(&rounded(r, p.px(lay::BUTTON_R)), &p.g.brush(white(a))?) };
     Ok(())
 }
 
 /// 검색창의 안내 카드처럼 제자리에서 페이드만
-fn fade(t: &mut Tween, on: bool) {
+pub fn fade(t: &mut Tween, on: bool) {
     t.go(on as u8 as f32, if on { popup::SHEET_IN_SECS } else { popup::SHEET_OUT_SECS }, Ease::DECEL);
 }
 
