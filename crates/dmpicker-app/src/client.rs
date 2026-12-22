@@ -23,7 +23,7 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 use windows::Win32::UI::WindowsAndMessaging::*;
 
 use crate::anim::{Ease, Spring, Tween};
-use crate::gfx::{self, alpha_step, rect, rounded, white, Gfx, Retarget, BEARING, DISABLED, FAINT, FILL_FRAME, FILL_HOVER, FILL_OVER, FILL_SELECTED, FILL_TRACK, SUB, TEXT, TINT};
+use crate::gfx::{self, alpha_step, rect, rounded, white, Gfx, Retarget, BEARING, DISABLED, FAINT, FILL_FRAME, FILL_HOVER, FILL_SELECTED, FILL_TRACK, SUB, TEXT, TINT};
 use crate::icons::Icon;
 use crate::kind_menu;
 use crate::live_text::{self, Align, LiveText, Pen, LIT_SECS, SWAP};
@@ -39,7 +39,6 @@ const W: f32 = 760.0;
 /// 제목 줄 버튼과 메뉴 칸이 같은 크기, 둘레가 사방 8이고 사이는 4
 const CELL: f32 = 28.0;
 const CELL_GAP: f32 = 4.0;
-const INFO_ICON: f32 = 14.0;
 const CELL_ICON: f32 = 18.0;
 /// 직접 그리는 제목 줄, 접은 메뉴 폭과 같음
 const BAR_H: f32 = CELL + lay::PAD * 2.0;
@@ -142,9 +141,8 @@ impl Switch {
 
     fn tip(self) -> Option<&'static str> {
         match self {
-            Self::Popup(Toggle::ShowDlc) => Some("간결한 화면을 위해 끄는 것을 권장"),
-            Self::Popup(Toggle::AutoRecord) => Some("PC 사양에 따라 일부 기록이 등록되지 않을 수 있음"),
-            _ => None,
+            Self::Popup(toggle) => toggle.tip(),
+            Self::Autostart => None,
         }
     }
 }
@@ -708,9 +706,7 @@ impl Window {
         SWITCHES[i].tip()?;
         let res = self.res.as_ref()?;
         let p = Paint { g: &res.gfx, f: &res.fonts, s: self.scale };
-        let left = self.menu_w() + p.px(lay::INSET) + p.measure(SWITCHES[i].name(), &p.f.item_bold).round() + p.px(lay::CHIP_GAP);
-        let top = p.px(Self::line_top(i) - 2.0) + ((p.px(20.0) - p.px(INFO_ICON)) / 2.0).round();
-        Some(rect(left, top, left + p.px(INFO_ICON), top + p.px(INFO_ICON)))
+        Some(p.info_rect(SWITCHES[i].name(), self.menu_w() + p.px(lay::INSET), (p.px(Self::line_top(i) - 2.0), p.px(20.0))))
     }
 
     /// 지금 화면에 있는 토글 줄 수
@@ -751,9 +747,7 @@ impl Window {
                 return Some(Hit::Kinds(part));
             }
         }
-        // 아이콘이 작아서 둘레까지 침
-        let around = |r: D2D_RECT_F| rect(r.left - self.px(5.0), r.top - self.px(5.0), r.right + self.px(5.0), r.bottom + self.px(5.0));
-        if let Some(i) = (0..self.switches()).find(|&i| self.info_rect(i).is_some_and(|r| inside(around(r)))) {
+        if let Some(i) = (0..self.switches()).find(|&i| self.info_rect(i).is_some_and(|r| inside(popup::info_zone(r, self.scale)))) {
             return Some(Hit::Info(i));
         }
         if let Some(i) = (0..self.switches()).find(|&i| self.look.switches[i].1.is_some() && inside(popup::toggle_zone(self.switch_rect(i), self.scale))) {
@@ -884,9 +878,8 @@ impl Window {
                     Some(blob) => Some(self.layers(&p, res, blob)?),
                     None => None,
                 };
-                let mut panels = self.record_tips(&p)?;
-                panels.extend(record_panel(&p, self.kinds.panel(self.switch_rect(AUTO), s), filter::RADIUS, &|| self.kinds.draw(&p, self.over_kinds()))?);
-                let list = popup::record(dc, || self.draw_page(&p, rows.as_ref(), &panels))?;
+                let kinds = record_panel(&p, self.kinds.panel(self.switch_rect(AUTO), s), filter::RADIUS, &|| self.kinds.draw(&p, self.over_kinds()))?;
+                let list = popup::record(dc, || self.draw_page(&p, rows.as_ref(), kinds.as_ref()))?;
                 self.swap.compose(g, list)?
             };
             self.swap.last = parts;
@@ -1006,23 +999,6 @@ impl Window {
         }
     }
 
-    unsafe fn record_tips(&self, p: &Paint) -> Result<Vec<Panel>> {
-        let mut panels = Vec::new();
-        for (i, switch) in SWITCHES.into_iter().take(self.switches()).enumerate() {
-            let alpha = alpha_step(self.tips[i].value());
-            if alpha == 0.0 {
-                continue;
-            }
-            let (Some(tip), Some(icon)) = (switch.tip(), self.info_rect(i)) else { continue };
-            let (pad, h, bottom) = (p.px(lay::PAD), p.px(CELL), icon.top - p.px(lay::CHIP_GAP));
-            let w = p.measure(tip, &p.f.sub).ceil() + pad * 2.0;
-            // 글이 아이콘 왼쪽에 맞음
-            let r = rect(icon.left - pad, bottom - h, icon.left - pad + w, bottom);
-            panels.extend(record_panel(p, Some((r, alpha)), lay::BUTTON_R, &|| p.text_line(tip, &p.f.sub, (0.0, h), &p.g.brush(TEXT)?, (pad, w)))?);
-        }
-        Ok(panels)
-    }
-
     fn over_kinds(&self) -> Option<kind_menu::Part> {
         match self.hover {
             Some(hit @ Hit::Kinds(part)) if self.lit(hit) => Some(part),
@@ -1061,7 +1037,7 @@ impl Window {
     }
 
     /// 제목과 내용, 화면을 바꾸면 통째로 섞임, `recent`는 최근 등록 화면에서 먼저 기록한 그림
-    fn draw_page(&self, p: &Paint, recent: Option<&Layers>, panels: &[Panel]) -> Result<()> {
+    fn draw_page(&self, p: &Paint, recent: Option<&Layers>, kinds: Option<&Panel>) -> Result<()> {
         let (g, f) = (p.g, p.f);
         let x = self.menu_w() + p.px(lay::INSET);
         let text_b = g.brush(TEXT)?;
@@ -1083,8 +1059,7 @@ impl Window {
             let span = (x, r.left - p.px(12.0));
             p.text_line(switch.name(), &f.item_bold, (p.px(top - 2.0), p.px(20.0)), &text_b, span)?;
             if let Some(r) = self.info_rect(i) {
-                let ink = if self.hover == Some(Hit::Info(i)) { TEXT } else { FAINT };
-                g.fill_icon(Icon::Info, (r.left + r.right) / 2.0, (r.top + r.bottom) / 2.0, r.right - r.left, &g.brush(ink)?)?;
+                p.draw_info(r, self.hover == Some(Hit::Info(i)))?;
             }
             line.show(note, false, 0, self.frame);
             let pen = Pen { g, font: &f.sub, scale: p.s, tones: &[FAINT], width: span.1 - span.0, align: Align::Left };
@@ -1098,7 +1073,12 @@ impl Window {
                 self.kinds.draw_button(p, r, self.look.kinds, self.lit(Hit::Kinds(kind_menu::Part::Button)), self.toggles[i].values().1)?;
             }
         }
-        for panel in panels {
+        for (i, switch) in SWITCHES.into_iter().take(self.switches()).enumerate() {
+            if let (Some(tip), Some(r)) = (switch.tip(), self.info_rect(i)) {
+                p.draw_tip(tip, r, false, self.tips[i].value())?;
+            }
+        }
+        if let Some(panel) = kinds {
             show_panel(p, panel);
         }
         if self.page == Page::Link {
@@ -1187,13 +1167,10 @@ fn show_panel(p: &Paint, (image, alpha): &Panel) {
     }
 }
 
-/// 메뉴, 달력, 안내의 판, `draw`는 판 왼쪽 위가 (0, 0)
+/// 메뉴와 달력의 판, `draw`는 판 왼쪽 위가 (0, 0)
 unsafe fn draw_panel(p: &Paint, r: D2D_RECT_F, radius: f32, draw: &dyn Fn() -> Result<()>) -> Result<()> {
-    let (g, dc) = (p.g, &p.g.dc);
-    let shape: ID2D1Geometry = g.factory.CreateRoundedRectangleGeometry(&rounded(r, p.px(radius)))?.cast()?;
-    dc.FillGeometry(&shape, &g.brush(TINT)?, None);
-    dc.FillGeometry(&shape, &g.brush(white(FILL_OVER))?, None);
-    gfx::draw_rim(g, &shape, (r.top, r.bottom))?;
+    let dc = &p.g.dc;
+    p.draw_over(r, radius)?;
     dc.SetTransform(&windows_numerics::Matrix3x2 { M31: r.left, M32: r.top, ..windows_numerics::Matrix3x2::identity() });
     let drawn = draw();
     dc.SetTransform(&windows_numerics::Matrix3x2::identity());

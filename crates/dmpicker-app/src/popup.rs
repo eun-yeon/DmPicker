@@ -23,7 +23,7 @@ use crate::catalog::{chart_text, Catalog, DlcPack, Song};
 use crate::edit::{clean_paste, Editor};
 use crate::gfx::{
     self, alpha_step, circle, color, ellipse, rect, rounded, rrect, white, with_alpha, Drawing, Gfx, Retarget, BEARING, CARET, DISABLED,
-    FAINT, FAVORITE, FILL_HOVER, FILL_SELECTED, FILL_STRONG, FILL_TRACK, SUB, TEXT, TINT,
+    FAINT, FAVORITE, FILL_HOVER, FILL_OVER, FILL_SELECTED, FILL_STRONG, FILL_TRACK, SUB, TEXT, TINT,
 };
 use crate::hotkey::Hotkey;
 use crate::live_text::{self, Align, LiveText, Pen, SWAP};
@@ -62,6 +62,8 @@ pub(crate) const SEL_SPRING: Spring = Spring::new(0.0, 900.0, 60.0);
 /// 닫기: 흐려지는 동안 검색창 전체가 바 가운데 쪽으로 이만큼 줄어듦
 pub(crate) const CLOSE_SCALE: f32 = 0.95;
 pub(crate) const CLOSE_SECS: f32 = 0.16;
+const INFO_ICON: f32 = 14.0;
+const TIP_H: f32 = 28.0;
 /// 단축키를 못 받은 이유를 보여 주는 시간
 const HOTKEY_NOTE_SECS: f32 = 2.0;
 /// 세그먼트 손잡이 양 끝 스프링 (`SegThumb`), 가는 쪽 앞 끝은 0.3초·튐 0.2, 뒤 끝은 0.42초·튐 0.3
@@ -1409,6 +1411,7 @@ enum Hit {
     DoneExclude,
     Hotkey,
     Toggle(Toggle),
+    Info(Toggle),
     CardButton,
     Row(usize),
     /// 히스토리 맨 위 탭의 한 칸
@@ -1450,6 +1453,14 @@ impl Toggle {
             Self::ShowDlc => ("DLC 표시", "작곡가 옆에 DLC 이름 표시"),
             Self::Glass => ("유리 효과", "검색창 뒤로 게임 화면을 은은하게 표시"),
             Self::AutoRecord => ("자동 성과 등록", "리절트 기록을 V-Archive에 자동으로 등록"),
+        }
+    }
+
+    pub(crate) fn tip(self) -> Option<&'static str> {
+        match self {
+            Self::ShowDlc => Some("간결한 화면을 위해 끄는 것을 권장"),
+            Self::AutoRecord => Some("PC 사양에 따라 일부 기록이 등록되지 않을 수 있음"),
+            Self::KeepQuery | Self::Glass => None,
         }
     }
 
@@ -1900,6 +1911,8 @@ pub struct Popup {
     list_swap: Crossfade,   // 히스토리·검색 제외 줄 목록, 탭이 바뀌면 겹쳐 바꿈 (탭은 제자리)
     star: Option<StarMotion>, // 키워드 시트 별 버튼 모션, 시트를 닫으면 버림
     toggles: [ToggleMotion; Toggle::ALL.len()],
+    tips: [Tween; Toggle::ALL.len()],
+    tips_below: [bool; Toggle::ALL.len()], // 낮은 시트를 스크롤하면 아이콘 위에 자리가 없음
     glass_fade: Tween, // 유리 효과가 보이는 정도, 설정에서 바꾸면 토글 색과 같이 바뀜
     in_zone: bool, // 커서가 버튼들을 드러내는 영역에 있음
     tracking: bool,
@@ -2215,6 +2228,8 @@ impl Popup {
             list_swap: Crossfade::new(),
             star: None,
             toggles: Toggle::ALL.map(|_| ToggleMotion::new()),
+            tips: [Tween::new(0.0); Toggle::ALL.len()],
+            tips_below: [false; Toggle::ALL.len()],
             glass_fade: Tween::new(0.0),
             in_zone: false,
             tracking: false,
@@ -2390,6 +2405,7 @@ impl Popup {
                 || self.list_swap.animating()
                 || self.star.as_ref().is_some_and(|m| !m.done(m.elapsed()))
                 || self.toggles.iter().any(|t| !t.done())
+                || self.tips.iter().any(|t| !t.done())
                 || !self.glass_fade.done()
                 || !self.exclude_scroll_s.settled()
                 || !self.settings_scroll_s.settled()
@@ -2981,6 +2997,14 @@ impl Popup {
         }
     }
 
+    fn info_rect(&self, toggle: Toggle, sl: &SettingsLayout) -> Option<D2D_RECT_F> {
+        toggle.tip()?;
+        let p = self.try_paint()?;
+        let top = [sl.keep_title, sl.dlc_title, sl.glass_title, sl.auto_title][toggle as usize];
+        let line = unsafe { live_text::line_height(p.g, &p.f.item_bold) }.ok()?;
+        Some(p.info_rect(toggle.text().0, self.px(lay::MARGIN) + self.px(lay::INSET), (top, line)))
+    }
+
     /// 묶음 자리, 스크롤과 상관없이 시트 위 기준
     fn settings_groups(&self) -> [(f32, f32); 8] {
         // 설명 글줄 높이 14, 텍스트 상자의 아래 여백 제외
@@ -3437,6 +3461,9 @@ impl Popup {
             }
             if inside(&sl.hotkey, x, y) {
                 return Hit::Hotkey;
+            }
+            if let Some(toggle) = Toggle::ALL.into_iter().find(|&t| self.info_rect(t, &sl).is_some_and(|r| inside(&info_zone(r, self.scale), x, y))) {
+                return Hit::Info(toggle);
             }
             for (k, toggle) in [sl.keep, sl.dlc, sl.glass, sl.auto_record].into_iter().zip(Toggle::ALL) {
                 if self.toggle_unavailable(toggle).is_some() {
@@ -3962,6 +3989,8 @@ impl Popup {
             let scrolled = self.settings_scroll_s.value != 0.0;
             self.settings_scroll_s.snap(0.0);
             self.settings_scrolling = false;
+            // 사라지던 안내가 맨 위로 돌아간 줄에서 번쩍이지 않게
+            self.tips.iter_mut().for_each(|t| t.snap(0.0));
             // 내려 둔 채 나갔으면 커서 아래 컨트롤이 바뀌어서 호버를 다시 봄
             if scrolled {
                 if let Some((x, y)) = self.last_mouse.filter(|_| self.tracking) {
@@ -6632,6 +6661,7 @@ impl Popup {
                 live.notes[1].show(note, false, tone, self.frame_no);
                 live.notes[1].draw(&note_pen(sl.hotkey.left - self.px(12.0) - l0), gfx::pt(l0t, sl.hotkey_note))?;
             }
+            let infos = Toggle::ALL.map(|t| self.info_rect(t, &sl));
             // 토글 줄은 같은 모양: 제목, 토글 왼쪽 12까지 설명, 버튼 줄 가운데 토글
             for (title_y, note_y, r, toggle, focus) in [
                 (sl.keep_title, sl.keep_note, sl.keep, Toggle::KeepQuery, FOCUS_KEEP),
@@ -6641,6 +6671,9 @@ impl Popup {
             ] {
                 let tl = g.layout(toggle.text().0, &f.item_bold, self.px(200.0), self.px(20.0))?;
                 dc.DrawTextLayout(gfx::pt(l0t, title_y), &tl, &text_b, D2D1_DRAW_TEXT_OPTIONS_NONE);
+                if let Some(r) = infos[toggle as usize] {
+                    self.paint().draw_info(r, self.hover == Hit::Info(toggle))?;
+                }
                 let (note, on) = self.toggle_status(toggle);
                 if matches!(toggle, Toggle::Glass | Toggle::AutoRecord) {
                     let mut live = self.live.borrow_mut();
@@ -6656,6 +6689,11 @@ impl Popup {
                     draw_toggle_off(g, r, s)?;
                 } else {
                     draw_toggle(g, r, m.values(), self.hover == Hit::Toggle(toggle) || self.kb_focus == Some(focus), s)?;
+                }
+            }
+            for (i, toggle) in Toggle::ALL.into_iter().enumerate() {
+                if let (Some(tip), Some(r)) = (toggle.tip(), infos[i]) {
+                    self.paint().draw_tip(tip, r, self.tips_below[i], self.tips[i].value())?;
                 }
             }
         }
@@ -6907,6 +6945,16 @@ impl Popup {
         self.exclude_scroll_s.run(dt);
         self.step_settings_scroll(dt);
         self.refresh_scroll_hover();
+        for (i, toggle) in Toggle::ALL.into_iter().enumerate() {
+            let on = self.hover == Hit::Info(toggle);
+            // 뜰 때 스크롤이 멈출 자리로 정함, 움직이는 동안 반대쪽으로 안 튐
+            if on && self.tips[i].target() == 0.0 {
+                let room = self.px(lay::CHIP_GAP) + self.px(TIP_H);
+                let sl = self.settings_layout_at(self.panel_top() - self.settings_scroll_s.target);
+                self.tips_below[i] = self.info_rect(toggle, &sl).is_some_and(|r| r.top - room < self.panel_top());
+            }
+            crate::recent_filter::fade(&mut self.tips[i], on);
+        }
         self.step_exclude_highlight(dt);
         self.retarget_segments();
         self.seg.iter_mut().for_each(|s| s.step(dt));
@@ -7517,6 +7565,45 @@ impl Paint<'_> {
         Ok(())
     }
 
+    pub fn info_rect(&self, title: &str, left: f32, (top, h): (f32, f32)) -> D2D_RECT_F {
+        let size = self.px(INFO_ICON);
+        let left = left + self.measure(title, &self.f.item_bold).round() + self.px(lay::CHIP_GAP);
+        let top = top + ((h - size) / 2.0).round();
+        rect(left, top, left + size, top + size)
+    }
+
+    pub fn draw_info(&self, r: D2D_RECT_F, lit: bool) -> Result<()> {
+        let ink = self.g.brush(if lit { TEXT } else { FAINT })?;
+        self.g.fill_icon(Icon::Info, (r.left + r.right) / 2.0, (r.top + r.bottom) / 2.0, r.right - r.left, &ink)
+    }
+
+    pub fn draw_tip(&self, tip: &str, icon: D2D_RECT_F, below: bool, shown: f32) -> Result<()> {
+        let alpha = alpha_step(shown);
+        if alpha == 0.0 {
+            return Ok(());
+        }
+        let (pad, h, gap) = (self.px(lay::PAD), self.px(TIP_H), self.px(lay::CHIP_GAP));
+        let top = if below { icon.bottom + gap } else { icon.top - gap - h };
+        let r = rect(icon.left - pad, top, icon.left + self.measure(tip, &self.f.sub).ceil() + pad, top + h);
+        unsafe {
+            self.g.dc.PushLayer(&gfx::layer(alpha, None), None);
+            self.draw_over(r, lay::BUTTON_R)?;
+            self.text_line(tip, &self.f.sub, (top, h), &self.g.brush(TEXT)?, (icon.left, r.right))?;
+            self.g.dc.PopLayer();
+        }
+        Ok(())
+    }
+
+    pub fn draw_over(&self, r: D2D_RECT_F, radius: f32) -> Result<()> {
+        let (g, dc) = (self.g, &self.g.dc);
+        unsafe {
+            let shape: ID2D1Geometry = g.factory.CreateRoundedRectangleGeometry(&rounded(r, self.px(radius)))?.cast()?;
+            dc.FillGeometry(&shape, &g.brush(TINT)?, None);
+            dc.FillGeometry(&shape, &g.brush(white(FILL_OVER))?, None);
+            gfx::draw_rim(g, &shape, (r.top, r.bottom))
+        }
+    }
+
     pub fn text_right(&self, text: &str, font: &IDWriteTextFormat, (top, h): (f32, f32), b: &ID2D1SolidColorBrush, right: f32) -> Result<()> {
         let l = self.g.layout(text, font, right, h)?;
         unsafe {
@@ -7873,6 +7960,12 @@ pub(crate) fn glass_level(gfx: Option<&Gfx>, fade: &Tween) -> f32 {
 /// 판 색 (Flood), premultiplied라 진하기를 미리 곱함
 fn set_plate(flood: &ID2D1Effect, glass: f32) -> Result<()> {
     gfx::set_floats(flood, D2D1_FLOOD_PROP_COLOR.0 as u32, &[TINT.r, TINT.g, TINT.b, 1.0].map(|c| c * gfx::plate_alpha(glass)))
+}
+
+/// 안내 아이콘이 작아서 둘레까지 침
+pub(crate) fn info_zone(r: D2D_RECT_F, s: f32) -> D2D_RECT_F {
+    let around = (5.0 * s).round();
+    rect(r.left - around, r.top - around, r.right + around, r.bottom + around)
 }
 
 /// 토글을 누르는 범위, 작아서 둘레를 조금 더, 위아래는 버튼 줄만큼
