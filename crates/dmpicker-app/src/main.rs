@@ -95,7 +95,6 @@ struct App {
     status: Arc<Mutex<Option<Status>>>,
     job: Option<(Arc<AtomicBool>, std::thread::JoinHandle<()>)>, // 실행 중인 작업과 취소 플래그
     retired_jobs: Vec<std::thread::JoinHandle<()>>,
-    peek_job: Option<std::thread::JoinHandle<()>>,
     initial_refs: Option<std::thread::JoinHandle<update::Startup>>,
     updates: update::Updater,
     /// 곡 이동 중 화면이 저장된 목록과 달랐음
@@ -236,7 +235,7 @@ fn request_open(a: &mut App) {
     a.peeking = true;
     let (slot, hwnd) = (a.peeked.clone(), a.popup.hwnd.0 as isize);
     let (store, titles) = (a.store.clone(), a.titles.clone());
-    a.peek_job = Some(std::thread::spawn(move || {
+    std::thread::spawn(move || {
         let _done = Done(hwnd);
         let t0 = std::time::Instant::now();
         let kind = driver::peek();
@@ -248,7 +247,7 @@ fn request_open(a: &mut App) {
             };
             (screen, owned)
         });
-    }));
+    });
 }
 
 /// drop될 때 검색창 창에 `WM_APP_OPEN`을 보냄, 확인 스레드가 도중에 끝나도 `peeking`이 풀리게
@@ -543,25 +542,12 @@ fn jobs_busy(a: &App) -> bool {
 }
 
 fn reap_jobs(a: &mut App) {
-    if a.job.as_ref().is_some_and(|(_, h)| h.is_finished()) {
-        if let Some((_, handle)) = a.job.take() { let _ = handle.join(); }
-    }
-    let mut pending = Vec::new();
-    for handle in a.retired_jobs.drain(..) {
-        if handle.is_finished() { let _ = handle.join(); } else { pending.push(handle); }
-    }
-    a.retired_jobs = pending;
-    if a.peek_job.as_ref().is_some_and(|h| h.is_finished()) {
-        if let Some(handle) = a.peek_job.take() { let _ = handle.join(); }
-    }
-    if a.initial_refs.as_ref().is_some_and(|h| h.is_finished()) {
-        if let Some(handle) = a.initial_refs.take() {
-            if let Ok(startup) = handle.join() {
-                if let Some(refs) = a.updates.initial_loaded(startup) {
-                    a.refs = Some(refs);
-                    auto_record::sync(a);
-                }
-            }
+    a.job.take_if(|(_, h)| h.is_finished());
+    a.retired_jobs.retain(|h| !h.is_finished());
+    if let Some(Ok(startup)) = a.initial_refs.take_if(|h| h.is_finished()).map(|h| h.join()) {
+        if let Some(refs) = a.updates.initial_loaded(startup) {
+            a.refs = Some(refs);
+            auto_record::sync(a);
         }
     }
 }
@@ -681,12 +667,6 @@ fn stop_all(a: &mut App) {
         while !handle.is_finished() && t0.elapsed() < std::time::Duration::from_secs(1) {
             std::thread::sleep(std::time::Duration::from_millis(10));
         }
-        if handle.is_finished() {
-            let _ = handle.join();
-        }
-    }
-    for handle in a.retired_jobs.drain(..) {
-        if handle.is_finished() { let _ = handle.join(); }
     }
 }
 
@@ -971,7 +951,6 @@ fn on_message(a: &mut App, hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> (Opt
     }
     if msg == WM_APP_OPEN {
         a.peeking = false;
-        if let Some(handle) = a.peek_job.take() { let _ = handle.join(); }
         let found = a.peeked.lock().unwrap().take();
         // 확인하는 동안 다른 창으로 넘어갔으면 (Alt+Tab, 트레이 메뉴) 버림
         if let (Some((screen, owned)), true) = (found, game_front()) {
@@ -1118,7 +1097,6 @@ fn main() -> Result<()> {
             status: Arc::new(Mutex::new(None)),
             job: None,
             retired_jobs: Vec::new(),
-            peek_job: None,
             initial_refs,
             updates,
             stale: Arc::new(AtomicBool::new(false)),
