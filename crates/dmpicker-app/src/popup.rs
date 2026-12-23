@@ -148,8 +148,6 @@ const FOCUS_EXCLUDE: usize = 2;
 const FOCUS_RESCAN: usize = 3;
 const FOCUS_HOTKEY: usize = 4;
 const FOCUS_KEEP: usize = 5;
-const FOCUS_DLC: usize = 6;
-const FOCUS_GLASS: usize = 7;
 const FOCUS_AUTO_RECORD: usize = 8;
 
 /// 세그먼트 컨트롤 (`seg`) 자리
@@ -1612,33 +1610,30 @@ struct SettingsLayout {
     hotkey_title: f32,
     hotkey: D2D_RECT_F, // 글 너비에 맞춘 버튼
     hotkey_note: f32,
-    keep_title: f32,
-    keep: D2D_RECT_F, // 토글
-    keep_note: f32,
-    dlc_title: f32,
-    dlc: D2D_RECT_F, // 토글
-    dlc_note: f32,
-    glass_title: f32,
-    glass: D2D_RECT_F, // 토글
-    glass_note: f32,
-    auto_title: f32,
-    auto_record: D2D_RECT_F,
-    auto_note: f32,
+    toggles: [ToggleRow; 4], // `Toggle::ALL` 순서
+}
+
+#[derive(Clone, Copy)]
+struct ToggleRow {
+    title: f32,
+    toggle: D2D_RECT_F,
+    note: f32,
 }
 
 impl SettingsLayout {
     /// 묶음마다 (위, 아래): 라벨·제목 위부터 컨트롤이나 설명 글 아래까지
     /// 시트를 자르는 자리와 포커스 스크롤이 씀
     fn groups(&self, note_h: f32) -> [(f32, f32); 8] {
+        let [keep, dlc, glass, auto] = self.toggles.map(|t| (t.title, t.toggle.bottom.max(t.note + note_h)));
         [
             (self.labels[0], self.mode.bottom),
             (self.labels[1], self.diff.bottom),
             (self.list_title, self.rescan.bottom.max(self.list_note + note_h)),
             (self.hotkey_title, self.hotkey.bottom.max(self.hotkey_note + note_h)),
-            (self.keep_title, self.keep.bottom.max(self.keep_note + note_h)),
-            (self.dlc_title, self.dlc.bottom.max(self.dlc_note + note_h)),
-            (self.glass_title, self.glass.bottom.max(self.glass_note + note_h)),
-            (self.auto_title, self.auto_record.bottom.max(self.auto_note + note_h)),
+            keep,
+            dlc,
+            glass,
+            auto,
         ]
     }
 }
@@ -2040,7 +2035,6 @@ fn s_to_u16(s: &str) -> usize {
     s.encode_utf16().count()
 }
 
-/// UTF-16 위치 `u`의 바이트 위치 (DirectWrite 위치를 글 위치로)
 /// 레이아웃 `l`로 그린 글 `q`에서 x (첫 글자 왼쪽이 0)에 가장 가까운 글자 경계, 바이트 위치
 fn hit_index(l: &IDWriteTextLayout, q: &str, x: f32) -> usize {
     let (mut trailing, mut inside) = (BOOL(0), BOOL(0));
@@ -2052,14 +2046,7 @@ fn hit_index(l: &IDWriteTextLayout, q: &str, x: f32) -> usize {
     byte_at_u16(q, u as usize)
 }
 
-/// 바 `bar` 오른쪽 끝 글 칸 (검색창 채보, 성과 등록 창 보기 전환): 버튼 높이로 바 가운데, 바 끝에서 8 안쪽
-pub(crate) fn cond_rect(bar: D2D_RECT_F, s: f32) -> D2D_RECT_F {
-    let px = |v: f32| (v * s).round();
-    let cy = (bar.top + bar.bottom) / 2.0;
-    let w = px(lay::COND_W);
-    rect(bar.right - px(8.0) - w, cy - px(15.0), bar.right - px(8.0), cy + px(15.0))
-}
-
+/// UTF-16 위치 `u`의 바이트 위치 (DirectWrite 위치를 글 위치로)
 fn byte_at_u16(s: &str, u: usize) -> usize {
     let mut n = 0;
     for (i, c) in s.char_indices() {
@@ -2541,9 +2528,7 @@ impl Popup {
             motion.snap(on);
         }
         if self.view == View::Settings {
-            if let Some((x, y)) = self.last_mouse.filter(|_| self.tracking) {
-                self.hover = self.hit(x as f32, y as f32);
-            }
+            self.rehover();
         }
     }
 
@@ -2717,7 +2702,7 @@ impl Popup {
         self.end_hotkey_wait();
         self.end_drag();
         self.release_toggle();
-        self.release_bead();
+        self.beads.release();
         self.notify_composition(CPS_CANCEL); // 조합 중이던 글자는 숨겨질 때까지 그려 둠
         unsafe {
             let _ = KillTimer(Some(self.hwnd), TIMER_CARET);
@@ -2829,23 +2814,6 @@ impl Popup {
         rect(cx - w * sx / 2.0, cy - h * sy / 2.0, cx + w * sx / 2.0, cy + h * sy / 2.0)
     }
 
-    fn bar_reveal(&self) -> f32 {
-        self.beads.bar_reveal()
-    }
-
-    fn bead_shape(&self, k: usize, full: bool) -> (f32, f32, f32, f32) {
-        self.beads.shape(k, full, self.scale)
-    }
-
-    fn step_beads(&mut self, dt: f32) {
-        self.beads.step(dt, self.view, self.scale);
-    }
-
-    fn blob_geometry(&mut self) -> Result<ID2D1PathGeometry1> {
-        let bar = self.bar_rect();
-        self.beads.geometry(self.gfx.as_ref().unwrap(), bar, self.scale)
-    }
-
     /// 버튼 `k`의 최종 (고정) 위치, 톱니가 오른쪽 끝이고 그 왼쪽으로 히스토리, 필터
     fn bead_circle(&self, k: usize) -> (f32, f32, f32) {
         self.beads.circle(k, self.scale)
@@ -2944,7 +2912,10 @@ impl Popup {
     }
 
     fn cond_rect(&self) -> D2D_RECT_F {
-        cond_rect(self.bar_rect(), self.scale)
+        let bar = self.bar_rect();
+        let cy = (bar.top + bar.bottom) / 2.0;
+        let right = bar.right - self.px(8.0);
+        rect(right - self.px(lay::COND_W), cy - self.px(15.0), right, cy + self.px(15.0))
     }
 
     /// 바에 채보 "4B · HD"가 보임, 키워드·프리셋 이름 입력 중·뽑은 기록과 결과 화면의 플레이리스트 주소엔 안 보임
@@ -3000,28 +2971,19 @@ impl Popup {
             hotkey_title: y(246.0),
             hotkey: rect(r - head_button_width(self.measure(&self.hotkey_text(), |f| &f.item), self.scale).max(self.px(lay::BUTTON_W)), y(248.0), r, y(278.0)),
             hotkey_note: y(266.0),
-            // 같은 두 줄 묶음, 토글은 버튼 줄(302..332) 가운데
-            keep_title: y(300.0),
-            keep: rect(r - self.px(lay::TOGGLE_W), y(317.0 - lay::TOGGLE_H / 2.0), r, y(317.0 + lay::TOGGLE_H / 2.0)),
-            keep_note: y(320.0),
-            // DLC 표시도 같은 묶음 (검색어 유지에서 24), 토글은 버튼 줄(356..386) 가운데
-            dlc_title: y(354.0),
-            dlc: rect(r - self.px(lay::TOGGLE_W), y(371.0 - lay::TOGGLE_H / 2.0), r, y(371.0 + lay::TOGGLE_H / 2.0)),
-            dlc_note: y(374.0),
-            // 유리 효과도 같은 묶음 (DLC 표시에서 24), 토글은 버튼 줄(410..440) 가운데
-            glass_title: y(408.0),
-            glass: rect(r - self.px(lay::TOGGLE_W), y(425.0 - lay::TOGGLE_H / 2.0), r, y(425.0 + lay::TOGGLE_H / 2.0)),
-            glass_note: y(428.0),
-            auto_title: y(462.0),
-            auto_record: rect(r - self.px(lay::TOGGLE_W), y(479.0 - lay::TOGGLE_H / 2.0), r, y(479.0 + lay::TOGGLE_H / 2.0)),
-            auto_note: y(482.0),
+            // 같은 두 줄 묶음이 54마다 (묶음 사이 24), 토글은 제목에서 2 아래 30 높이 버튼 줄 가운데
+            toggles: [300.0, 354.0, 408.0, 462.0].map(|v| ToggleRow {
+                title: y(v),
+                toggle: rect(r - self.px(lay::TOGGLE_W), y(v + 17.0 - lay::TOGGLE_H / 2.0), r, y(v + 17.0 + lay::TOGGLE_H / 2.0)),
+                note: y(v + 20.0),
+            }),
         }
     }
 
     fn info_rect(&self, toggle: Toggle, sl: &SettingsLayout) -> Option<D2D_RECT_F> {
         toggle.tip()?;
         let p = self.try_paint()?;
-        let top = [sl.keep_title, sl.dlc_title, sl.glass_title, sl.auto_title][toggle as usize];
+        let top = sl.toggles[toggle as usize].title;
         let line = unsafe { live_text::line_height(p.g, &p.f.item_bold) }.ok()?;
         Some(p.info_rect(toggle.text().0, self.px(lay::MARGIN) + self.px(lay::INSET), (top, line)))
     }
@@ -3186,7 +3148,7 @@ impl Popup {
     /// 필터로 다 걸러진 결과 판: 문구 (줄 상자 높이)와 필터 초기화 버튼을 사이 12로 묶어 120 띠 세로 가운데
     /// (문구 위쪽, 버튼), 그리기와 판정이 같이 씀
     fn filter_empty_layout(&self) -> (f32, D2D_RECT_F) {
-        let line = self.text_height(filter::FILTER_EMPTY_TEXT, |f| &f.item);
+        let line = self.try_paint().and_then(|p| unsafe { live_text::line_height(p.g, &p.f.item) }.ok()).unwrap_or(0.0);
         let total = line + self.px(12.0) + self.px(30.0);
         let text_top = self.panel_top() + ((self.px(lay::EXCLUDE_EMPTY_H) - total) / 2.0).round();
         let w = head_button_width(self.measure(filter::FILTER_RESET_LABEL, |f| &f.item), self.scale);
@@ -3259,16 +3221,6 @@ impl Popup {
     /// `font`로 쓴 `text`의 너비, 끝 공백 포함 (글꼴이 아직 없으면 0)
     fn measure(&self, text: &str, font: impl Fn(&Fonts) -> &IDWriteTextFormat) -> f32 {
         self.try_paint().map_or(0.0, |p| p.measure(text, font(p.f)))
-    }
-
-    /// `font`로 쓴 `text` 한 줄의 줄 상자 높이 (글꼴이 아직 없으면 0)
-    fn text_height(&self, text: &str, font: impl Fn(&Fonts) -> &IDWriteTextFormat) -> f32 {
-        let (Some(g), Some(f)) = (&self.gfx, &self.fonts) else { return 0.0 };
-        let mut m = DWRITE_TEXT_METRICS::default();
-        match g.layout(text, font(f), 4000.0, self.px(lay::BAR_H)) {
-            Ok(l) if unsafe { l.GetMetrics(&mut m) }.is_ok() => m.height,
-            _ => 0.0,
-        }
     }
 
     fn card_button(&self) -> D2D_RECT_F {
@@ -3413,7 +3365,7 @@ impl Popup {
             return Hit::Inside;
         }
         if self.view == View::Exclude {
-            if inside(&self.exclude_done(), x, y) {
+            if inside(&self.done_button(), x, y) {
                 return Hit::DoneExclude;
             }
             let r = self.exclude_tabs_rect();
@@ -3486,11 +3438,11 @@ impl Popup {
             if let Some(toggle) = Toggle::ALL.into_iter().find(|&t| self.info_rect(t, &sl).is_some_and(|r| inside(&info_zone(r, self.scale), x, y))) {
                 return Hit::Info(toggle);
             }
-            for (k, toggle) in [sl.keep, sl.dlc, sl.glass, sl.auto_record].into_iter().zip(Toggle::ALL) {
+            for (row, toggle) in sl.toggles.iter().zip(Toggle::ALL) {
                 if self.toggle_unavailable(toggle).is_some() {
                     continue;
                 }
-                if inside(&toggle_zone(k, self.scale), x, y) {
+                if inside(&toggle_zone(row.toggle, self.scale), x, y) {
                     return Hit::Toggle(toggle);
                 }
             }
@@ -3859,9 +3811,7 @@ impl Popup {
         self.set_keyword_note(saved.err());
         self.retarget_panel();
         // 칩이 당겨지거나 새로 생겨 커서 아래 칩이 바뀔 수 있음
-        if let Some((x, y)) = self.last_mouse.filter(|_| self.tracking) {
-            self.hover = self.hit(x as f32, y as f32);
-        }
+        self.rehover();
         saved.is_ok()
     }
 
@@ -3992,9 +3942,7 @@ impl Popup {
             self.tips.iter_mut().for_each(|t| t.snap(0.0));
             // 내려 둔 채 나갔으면 커서 아래 컨트롤이 바뀌어서 호버를 다시 봄
             if scrolled {
-                if let Some((x, y)) = self.last_mouse.filter(|_| self.tracking) {
-                    self.hover = self.hit(x as f32, y as f32);
-                }
+                self.rehover();
             }
             // 히스토리를 다녀와도 포커스가 남음, 맨 위 칸에서 안 보이면 풂 (안 보이는 토글이 키로 바뀌지 않게)
             if self.kb_focus.is_some_and(|f| self.settings_group(f).1 > self.settings_height()) {
@@ -4475,7 +4423,14 @@ impl Popup {
             View::Settings => self.settings_scrolling,
             _ => false,
         };
-        if let Some((x, y)) = self.last_mouse.filter(|_| follow && self.tracking) {
+        if follow {
+            self.rehover();
+        }
+    }
+
+    /// 커서는 그대로인데 아래 내용이 바뀜
+    fn rehover(&mut self) {
+        if let Some((x, y)) = self.last_mouse.filter(|_| self.tracking) {
             self.hover = self.hit(x as f32, y as f32);
         }
     }
@@ -4487,11 +4442,6 @@ impl Popup {
             }
             unsafe { let _ = ReleaseCapture(); }
         }
-    }
-
-    /// 완료 버튼, 다른 시트와 같은 자리 (첫 줄 띠 가운데)
-    fn exclude_done(&self) -> D2D_RECT_F {
-        self.done_button()
     }
 
     /// 탭 (세그먼트): 히스토리 탭처럼 양 끝이 줄 강조와 같음, 첫 줄 띠 아래 8에 높이 32, 바로 아래부터 줄 목록
@@ -4620,7 +4570,7 @@ impl Popup {
     /// 16 정렬선의 글자는 설정 시트처럼 잉크를 맞춤, 설정과 겹쳐 바꿀 때 같은 "검색" 글자가 안 번짐
     fn draw_exclude_head(&self) -> Result<()> {
         let (g, f) = (self.gfx.as_ref().unwrap(), self.fonts.as_ref().unwrap());
-        let done = self.exclude_done();
+        let done = self.done_button();
         let left = self.px(lay::MARGIN + lay::INSET);
         let title = g.layout(EXCLUDE_TITLE, &f.title, done.left - left, self.px(19.0))?;
         unsafe {
@@ -4640,7 +4590,7 @@ impl Popup {
             let mut live = self.live.borrow_mut();
             let line = &mut live.exclude[(self.exclude_tab == ExcludeTab::Songs) as usize];
             line.show(&self.exclude_summary(), false, 0, self.frame_no);
-            let pen = Pen { g, font: &f.sub, scale: self.scale, tones: &[FAINT], width: self.exclude_done().left - left - self.px(12.0), align: Align::Left };
+            let pen = Pen { g, font: &f.sub, scale: self.scale, tones: &[FAINT], width: self.done_button().left - left - self.px(12.0), align: Align::Left };
             unsafe { line.draw(&pen, gfx::pt(left - BEARING, self.panel_top() + self.px(lay::PAD + lay::SUB_Y)))? };
         }
         let clip = self.exclude_clip();
@@ -4711,7 +4661,6 @@ impl Popup {
     /// 켜진 줄은 결과 줄과 같은 색, 꺼 둔 줄은 글이 다 흐리고 곡 재킷은 반투명, 그 사이는 토글 색을 따라 섞음
     fn draw_exclude_row(&self, i: usize, jacket: Option<&ID2D1Bitmap1>) -> Result<()> {
         let (g, f) = (self.gfx.as_ref().unwrap(), self.fonts.as_ref().unwrap());
-        let dc = &g.dc;
         let row = &self.exclude_rows[i];
         let r = self.exclude_row_rect(i);
         let on = alpha_step(row.motion.tint.value());
@@ -4725,14 +4674,9 @@ impl Popup {
                 let count_w = self.measure(&count, |f| &f.sub).ceil();
                 let name_w = self.measure(&pack.name, |f| &f.item_bold).ceil()
                     .min((control.left - self.px(24.0) - count_w - left).max(0.0));
-                let name = g.layout(&pack.name, &f.item_bold, name_w, r.bottom - r.top)?;
-                let count = g.layout(&count, &f.sub, count_w, r.bottom - r.top)?;
-                unsafe {
-                    name.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER)?;
-                    count.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER)?;
-                    dc.DrawTextLayout(gfx::pt(left - BEARING, r.top), &name, &title_b, D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT);
-                    dc.DrawTextLayout(gfx::pt(left - BEARING + name_w + self.px(8.0), r.top), &count, &faint, D2D1_DRAW_TEXT_OPTIONS_NONE);
-                }
+                let count_x = left + name_w + self.px(8.0);
+                self.text_line(&pack.name, &f.item_bold, r.top, r.bottom - r.top, &title_b, (left, left + name_w))?;
+                self.text_line(&count, &f.sub, r.top, r.bottom - r.top, &faint, (count_x, count_x + count_w))?;
             }
             ExcludeKind::Song(s) => {
                 let song = &self.catalog.songs[*s];
@@ -5515,11 +5459,6 @@ impl Popup {
         self.retarget_selection(false);
     }
 
-    /// 정밀 휠·터치패드 값을 모아 칸 수로, 방향이 바뀌면 모은 값을 버림
-    fn wheel_steps(&mut self, delta: i32) -> i32 {
-        wheel_steps(&mut self.wheel_acc, delta)
-    }
-
     /// 휠: 목록을 `d`줄 스크롤, 강조는 자기 자리를 지키거나 커서 아래 줄로 감
     /// 그래서 선택은 늘 강조가 보여주는 줄, 사라지는 시트는 그대로 둠
     fn scroll_by(&mut self, d: i32, cursor: (f32, f32)) {
@@ -5642,10 +5581,6 @@ impl Popup {
 
     fn press_bead(&mut self, k: usize, at: (f32, f32)) {
         self.beads.press(k, at, self.view, self.hwnd);
-    }
-
-    fn release_bead(&mut self) {
-        self.beads.release();
     }
 
     /// 세그먼트마다 고른 칸: 모드, 난이도, 히스토리 탭, 검색 제외 탭, 정렬, 기록 상태
@@ -5851,7 +5786,7 @@ impl Popup {
     fn update_reveal(&mut self, now: Instant) {
         let open = matches!(self.bead_view(), View::Settings | View::History | View::Filter);
         // 들어갈 땐 지금 민 거리에서 바와 같이 돌아옴 (`return_scroll`)
-        let r = self.bar_reveal();
+        let r = self.beads.bar_reveal();
         let Some(want) = self.beads.update(now, open.then_some(true), self.closing) else { return };
         self.text_return = (!want && r > 0.0).then_some((self.text_scroll, r));
     }
@@ -6044,7 +5979,7 @@ impl Popup {
                 if matches!(self.view, View::Results | View::History | View::Rolls | View::Exclude)
                     || (self.view == View::Settings && self.settings_scroll_max() > 0.0)
                 {
-                    let rows = self.wheel_steps(d);
+                    let rows = wheel_steps(&mut self.wheel_acc, d);
                     if rows != 0 {
                         let (x, y) = sys::mouse_in(self.hwnd, lp);
                         if self.view == View::Settings {
@@ -6101,7 +6036,7 @@ impl Popup {
                 Some((0, if over { self.toggle_exclude(i) } else { Action::None }))
             }
             WM_LBUTTONUP if self.beads.down.is_some() => {
-                self.release_bead();
+                self.beads.release();
                 Some((0, Action::None))
             }
             WM_LBUTTONUP if self.toggle_down.is_some() => {
@@ -6648,12 +6583,7 @@ impl Popup {
             }
             let infos = Toggle::ALL.map(|t| self.info_rect(t, &sl));
             // 토글 줄은 같은 모양: 제목, 토글 왼쪽 12까지 설명, 버튼 줄 가운데 토글
-            for (title_y, note_y, r, toggle, focus) in [
-                (sl.keep_title, sl.keep_note, sl.keep, Toggle::KeepQuery, FOCUS_KEEP),
-                (sl.dlc_title, sl.dlc_note, sl.dlc, Toggle::ShowDlc, FOCUS_DLC),
-                (sl.glass_title, sl.glass_note, sl.glass, Toggle::Glass, FOCUS_GLASS),
-                (sl.auto_title, sl.auto_note, sl.auto_record, Toggle::AutoRecord, FOCUS_AUTO_RECORD),
-            ] {
+            for (ToggleRow { title: title_y, toggle: r, note: note_y }, toggle) in sl.toggles.into_iter().zip(Toggle::ALL) {
                 let tl = g.layout(toggle.text().0, &f.item_bold, self.px(200.0), self.px(20.0))?;
                 dc.DrawTextLayout(gfx::pt(l0t, title_y), &tl, &text_b, D2D1_DRAW_TEXT_OPTIONS_NONE);
                 if let Some(r) = infos[toggle as usize] {
@@ -6673,7 +6603,7 @@ impl Popup {
                 if on.is_none() {
                     draw_toggle_off(g, r, s)?;
                 } else {
-                    draw_toggle(g, r, m.values(), self.hover == Hit::Toggle(toggle) || self.kb_focus == Some(focus), s)?;
+                    draw_toggle(g, r, m.values(), self.hover == Hit::Toggle(toggle) || self.kb_focus == Some(FOCUS_KEEP + toggle as usize), s)?;
                 }
             }
             for (i, toggle) in Toggle::ALL.into_iter().enumerate() {
@@ -6902,7 +6832,7 @@ impl Popup {
         let typing = self.view != View::Filter;
         let caret = self.caret_visible(now) && typing && !self.closing;
         let fit = |caret_x, end, room| match self.text_return {
-            Some((s0, r0)) => return_scroll(s0, r0, self.bar_reveal(), caret_x, room),
+            Some((s0, r0)) => return_scroll(s0, r0, self.beads.bar_reveal(), caret_x, room),
             None => fit_scroll(self.text_scroll, caret_x, end, room),
         };
         self.paint().draw_input(bar, (tx, self.text_right() - tx), self.input_hint(), (&self.edit, &self.preedit), caret, fit)
@@ -6949,7 +6879,7 @@ impl Popup {
         self.retarget_panel();
         self.open_s.step(dt);
         self.beads.step_reveal(dt);
-        self.step_beads(dt);
+        self.beads.step(dt, self.view, self.scale);
         self.panel_h.step(dt);
         self.rest_on_pixels();
         if self.shown.target() <= 0.0 && self.shown.done() {
@@ -6992,7 +6922,6 @@ impl Popup {
         };
         let exclude_shown: Vec<_> = exclude_ids.into_iter().map(|(i, id)| (i, id.and_then(|id| self.jacket(id)))).collect();
         let badges = if listed { self.badge_bitmaps() } else { None };
-        let blob = self.blob_geometry()?;
 
         let glass = self.glass_mix();
         let g = self.gfx.as_ref().unwrap();
@@ -7000,6 +6929,7 @@ impl Popup {
         let fx = self.fx.as_ref().unwrap();
         let s = self.scale;
         let bar = self.bar_rect();
+        let blob = self.beads.geometry(g, bar, s)?;
         let sg = self.sheet_geom();
         let (panel, panel_a) = (sg.rect, sg.alpha);
         // 펼쳐지기 시작할 때처럼 1 px도 안 되는 판은 판·그림자·테두리 다 안 그림
@@ -7202,9 +7132,7 @@ impl Popup {
                 if let Some(foot) = &foot {
                     let mut y = ct + (row0 + pitch * n_page as f32) + self.px(lay::FOOT_PAD);
                     if let Some(meta) = &foot.meta {
-                        let ml = g.layout(meta, &f.sub, r0 - l0, self.px(16.0))?;
-                        ml.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER)?;
-                        dc.DrawTextLayout(gfx::pt(l0t, y), &ml, &floor_b, D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT);
+                        self.text_line(meta, &f.sub, y, self.px(16.0), &floor_b, (l0, r0))?;
                         y += self.px(20.0);
                     }
                     if let Some(nl) = self.foot_layout(&foot.note) {
@@ -7304,33 +7232,12 @@ impl Popup {
             // 바 왼쪽 아이콘과 채보 칸이 바뀌는 동안엔 번지게 그릴 그림을 미리 기록, 다 바뀌면 5)에서 바로 그림
             let cy = (bar.top + bar.bottom) / 2.0;
             let lead_x = bar.left + self.px(lay::LEAD_X);
-            let lead_drawn = if self.lead_swap.moving() {
-                let blur = ICON_SWAP_BLUR * s;
-                let draw = |(icon, k, a, b): (Icon, f32, f32, f32)| {
-                    soften(g, blur * b, || g.fill_icon(icon, lead_x, cy, icon_box * k, &g.brush(with_alpha(SUB, alpha_step(a)))?))
-                };
-                self.lead_swap.parts().map(draw).collect::<Result<Vec<_>>>()?
-            } else {
-                Vec::new()
-            };
+            let lead_drawn = self.lead_swap.record(g, (lead_x, cy), icon_box, SUB, s)?;
             // 필터 버튼 아이콘도 같은 식, 다 바뀌면 6)에서 바로 그림
             // 버튼은 그 보기가 열려 있으면 눌린 채 (`bead_view`), 아니면 호버할 때 밝아짐
-            let ia = self.beads.icon_alpha.value();
             let pressed = self.bead_view();
-            let bead_lit = |hit: Hit, view: View| self.hover == hit || pressed == view;
-            let filter_drawn = if self.filter_swap.moving() {
-                let (bx, by, _, _) = self.bead_shape(BEAD_FILTER, true);
-                let a0 = ia * self.beads.shown(BEAD_FILTER);
-                let ink = if bead_lit(Hit::Filter, View::Filter) { TEXT } else { SUB };
-                let size = icon_box * self.beads.press[BEAD_FILTER].value;
-                let blur = ICON_SWAP_BLUR * s;
-                let draw = |(icon, k, a, b): (Icon, f32, f32, f32)| {
-                    soften(g, blur * b, || g.fill_icon(icon, bx, by, size * k, &g.brush(with_alpha(ink, a0 * alpha_step(a)))?))
-                };
-                self.filter_swap.parts().map(draw).collect::<Result<Vec<_>>>()?
-            } else {
-                Vec::new()
-            };
+            let filter_lit = self.hover == Hit::Filter || pressed == View::Filter;
+            let filter_drawn = self.beads.record_swap(g, BEAD_FILTER, &self.filter_swap, filter_lit, s)?;
             let cond_v = self.cond_shown.value();
             let cond_drawn = if cond_v > 0.0 && self.cond_shown.moving() {
                 let cr = self.cond_rect();

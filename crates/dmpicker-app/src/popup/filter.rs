@@ -354,7 +354,7 @@ impl Popup {
         } else {
             false
         };
-        let steps = self.wheel_steps(delta);
+        let steps = wheel_steps(&mut self.wheel_acc, delta);
         let changed = steps != 0 && self.filter_sheet.step_rate(bound, steps, &mut self.record_filter);
         self.filter_changed(committed || changed)
     }
