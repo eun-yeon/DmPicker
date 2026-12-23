@@ -2277,12 +2277,11 @@ impl Popup {
 
     /// 닫힌 동안 새 목록으로 교체, 인덱스로 남긴 선택은 곡 id로 다시 찾음
     /// 고를 수 있는 곡 (`owned`)은 비우고 다음 열기 (`show`)에서 새로 받음
-    pub fn replace_catalog(&mut self, mut next: Catalog, changed_jackets: &HashSet<u32>) -> std::result::Result<(), Box<Catalog>> {
+    pub fn replace_catalog(&mut self, next: Catalog, changed_jackets: &HashSet<u32>) -> std::result::Result<(), Box<Catalog>> {
         if self.visible {
             return Err(Box::new(next));
         }
         self.restore_queries();
-        let rolls = self.rolls_before_swap();
         let remap = |row| match row {
             Row::Song(i) => self.catalog.songs.get(i).and_then(|s| next.pick(s.id, None)).map(Row::Song),
             Row::Chart(i, mode, diff) => {
@@ -2294,15 +2293,11 @@ impl Popup {
         };
         let kept_row = self.kept_row.and_then(|(row, scroll)| remap(row).map(|row| (row, scroll)));
         let restore = self.playlist.as_ref().and_then(|p| p.restore).and_then(|(row, scroll)| remap(row).map(|row| (row, scroll)));
-        next.inherit(&mut self.catalog);
-        self.catalog = next;
-        self.owned = None;
-        self.retain_recent();
+        self.swap_catalog(next, None);
         self.kept_row = kept_row;
         if let Some(p) = &mut self.playlist {
             p.restore = restore;
         }
-        self.rolls_after_swap(&rolls);
         self.view = View::Results;
         self.sheet = Sheet::Results;
         self.sel_of = Sheet::Results;
@@ -2332,15 +2327,10 @@ impl Popup {
 
     /// 받아 둔 곡 데이터가 없던 첫 받기, 열려 있어도 바로 새 목록으로 바꾸고 치던 검색어로 다시 찾음
     /// 빈 목록이라 옮길 선택·재킷이 없음, `owned`는 새 제목으로 다시 계산한 이번 열기의 고를 수 있는 곡
-    pub fn fill_catalog(&mut self, mut next: Catalog, owned: Option<HashSet<u32>>) {
+    pub fn fill_catalog(&mut self, next: Catalog, owned: Option<HashSet<u32>>) {
         self.restore_roll_query();
-        let rolls = self.rolls_before_swap();
-        next.inherit(&mut self.catalog);
-        self.catalog = next;
-        self.owned = owned;
-        self.retain_recent();
+        self.swap_catalog(next, owned);
         self.kept_row = None;
-        self.rolls_after_swap(&rolls);
         self.jackets.clear();
         // 히스토리·검색 제외 시트 뒤에 숨은 원래 검색도 돌아갈 때 새 목록으로 다시 찾음
         if let Some(saved) = &mut self.list_edit {
@@ -2356,8 +2346,14 @@ impl Popup {
         self.retarget_panel();
     }
 
+    /// 곡 목록을 바꿈, 뽑은 기록은 곡 번호가 바뀌어도 새 목록에서 곡 id로 다시 찾음
     /// 새 목록에 없는 곡은 최근 기록에서 뺌, 플레이리스트는 그대로
-    fn retain_recent(&mut self) {
+    fn swap_catalog(&mut self, mut next: Catalog, owned: Option<HashSet<u32>>) {
+        let rolls = self.rolls_pending.take().unwrap_or_else(|| self.rolls.json(|row| self.roll_key(row)));
+        next.inherit(&mut self.catalog);
+        self.catalog = next;
+        self.owned = owned;
+        self.rolls = Rolls::from_json(&rolls, |item| self.roll_row(item));
         let ids: HashSet<_> = self.catalog.songs.iter().map(|song| song.id).collect();
         self.library.recent.retain(|entry| match entry {
             Recent::Song(id) => ids.contains(id),
@@ -2709,8 +2705,7 @@ impl Popup {
             return;
         }
         if self.view == View::Filter {
-            let changed = self.commit_rate();
-            self.filter_changed(changed);
+            self.finish_filter_input();
         }
         // 검색이 아직 새 글을 따라잡지 못했으면 지난 결과의 선택은 안 남김
         self.kept_row = if self.keep_query && self.view == View::Results && self.listing() && self.query() == self.searched {
@@ -3696,20 +3691,30 @@ impl Popup {
         row
     }
 
-    /// 원래 보기로 돌아가 무작위 줄을 고름
-    /// 시트를 열면 기다리던 검색이 꺼져서 친 글을 아직 안 찾았으면 지금 찾음
-    fn close_rolls(&mut self) {
-        if self.roll_edit.is_none() {
+    /// 키워드·뽑은 기록·프리셋 시트를 닫고 원래 보기에서 열 때 고른 줄을 고름, 시트가 아니면 그대로
+    fn close_row_sheet(&mut self) {
+        let sheet = self.view;
+        if !matches!(sheet, View::Keywords | View::Rolls | View::Preset) {
             return;
         }
-        // 찾던 글의 조합 중인 글자는 원래 검색어에 안 붙게 버림
+        // 시트에 쓰던 글의 조합 중인 글자는 원래 입력에 안 붙게 버림
         self.preedit.clear();
         self.notify_composition(CPS_CANCEL);
-        let Some((row, scroll)) = self.restore_roll_query() else { return };
-        // 시트가 열린 동안 플레이리스트 응답으로 히스토리가 바뀔 수 있음
+        let restored = match sheet {
+            View::Keywords => self.restore_keyword_query(),
+            View::Rolls => self.restore_roll_query(),
+            _ => self.restore_preset_query(),
+        };
+        let Some((row, scroll)) = restored else { return };
+        // 시트가 열린 동안 키워드·즐겨찾기나 플레이리스트 응답으로 히스토리가 바뀔 수 있음
         if self.view == View::History {
             self.fill_history();
         } else {
+            // 바뀐 키워드로 다시 찾음, 플레이리스트 결과는 키워드와 상관없어서 다시 받지 않음
+            if sheet == View::Keywords && playlist::id(&self.query()).is_none() {
+                self.searched.clear();
+            }
+            // 시트를 열면 기다리던 검색이 꺼져서 친 글을 아직 안 찾았으면 지금 찾음
             self.search_now();
         }
         self.retarget_panel();
@@ -3887,30 +3892,6 @@ impl Popup {
         Some((k.row, k.scroll))
     }
 
-    /// 원래 보기로 돌아가 바뀐 키워드로 다시 검색, 고치던 줄을 고름
-    fn close_keywords(&mut self) {
-        if self.keyword_edit.is_none() {
-            return;
-        }
-        // 쓰던 키워드의 조합 중인 글자는 검색어로 안 넘어가게 버림
-        self.preedit.clear();
-        self.notify_composition(CPS_CANCEL);
-        let Some((row, scroll)) = self.restore_keyword_query() else { return };
-        // 시트에서 키워드나 즐겨찾기를 바꿨을 수 있음
-        if self.view == View::History {
-            self.fill_history();
-        } else {
-            // 플레이리스트 결과는 키워드와 상관없어서 다시 받지 않음
-            if playlist::id(&self.query()).is_none() {
-                self.searched.clear();
-            }
-            self.search_now();
-        }
-        self.retarget_panel();
-        self.restore_row(row, scroll);
-        self.hover = Hit::None;
-    }
-
     /// 키워드·뽑은 기록·프리셋 시트를 여는 키와 키워드·뽑은 기록 시트 안의 키, 처리했으면 true
     /// 시트에서 입력 편집 키는 아래 공통 처리로 넘김, 프리셋 시트 안의 키는 `preset_key`
     fn keyword_key(&mut self, vk: VIRTUAL_KEY, ctrl: bool, alt: bool, shift: bool, repeat: bool) -> bool {
@@ -3918,7 +3899,7 @@ impl Popup {
         let open_key = !ctrl && !alt && ((!shift && matches!(vk, VK_F2 | VK_APPS)) || (shift && vk == VK_F10));
         if self.view == View::Rolls {
             if vk == VK_ESCAPE || (open_key && vk == VK_F2) {
-                self.close_rolls();
+                self.close_row_sheet();
                 return true;
             }
             // 줄 이동·고르기도 공통 처리로 넘기고, 모드·난이도 단축키 (Alt)와 다른 여는 키만 막음
@@ -3943,12 +3924,12 @@ impl Popup {
                 self.toggle_sheet_favorite();
             }
         } else if vk == VK_ESCAPE || (open_key && vk == VK_F2) {
-            self.close_keywords();
+            self.close_row_sheet();
         } else if vk == VK_RETURN {
             self.complete_composition();
             let q = self.query();
             if q.trim().is_empty() {
-                self.close_keywords();
+                self.close_row_sheet();
             } else {
                 self.try_add_keyword(&q);
             }
@@ -3978,15 +3959,7 @@ impl Popup {
         if self.view == View::Exclude && v != View::Exclude {
             self.release_exclude();
         }
-        if self.view == View::Rolls {
-            self.close_rolls();
-        }
-        if self.view == View::Keywords {
-            self.close_keywords();
-        }
-        if self.view == View::Preset {
-            self.close_preset_sheet();
-        }
+        self.close_row_sheet();
         if self.view == v {
             return;
         }
@@ -4036,8 +4009,8 @@ impl Popup {
         if v == View::Results {
             self.kb_focus = None;
             // 키로 나간 경우: 커서가 떠날 때처럼 버튼들이 들어감
-            if !self.in_zone && self.beads.leave_since.is_none() {
-                self.beads.leave_since = Some(Instant::now());
+            if !self.in_zone {
+                self.beads.left();
             }
         }
         self.retarget_panel();
@@ -4924,7 +4897,7 @@ impl Popup {
             self.seen = self.query();
             self.ended = None;
             let before = self.history.clone();
-            self.fill_presets();
+            self.fill_history();
             // 공백만 쳤거나 찾아도 같은 줄이면 접히던 띠도 이어감
             // 줄이 바뀌면 버려야 줄을 따라가던 판 빠르기를 판 스프링이 이어받음
             if self.history != before {
@@ -5066,15 +5039,6 @@ impl Popup {
         }
     }
 
-    /// 곡 목록을 바꾸기 전 뽑은 기록, 곡 번호가 바뀌어도 새 목록에서 곡 id로 다시 찾음 (`rolls_after_swap`)
-    fn rolls_before_swap(&mut self) -> serde_json::Value {
-        self.rolls_pending.take().unwrap_or_else(|| self.rolls.json(|row| self.roll_key(row)))
-    }
-
-    fn rolls_after_swap(&mut self, saved: &serde_json::Value) {
-        self.rolls = Rolls::from_json(saved, |item| self.roll_row(item));
-    }
-
     /// 뽑은 기록을 파일에 씀, 뽑거나 지울 때마다
     fn save_rolls(&self) {
         let Some(path) = &self.rolls_path else { return };
@@ -5185,23 +5149,28 @@ impl Popup {
         }
     }
 
-    /// 히스토리의 플레이리스트 줄: 주소를 친 것처럼 결과로 열고 마지막으로 고른 패턴을 고름
-    fn open_playlist_history(&mut self, i: usize) {
-        let Some(Recent::Playlist { id, last }) = self.history_entries.get(i).cloned() else { return };
+    /// 보관한 원래 입력은 버리고 `query`를 친 것처럼 결과로 엶
+    fn open_results(&mut self, query: &str) {
         self.complete_composition();
-        // 보관한 원래 입력은 버리고 이 플레이리스트 주소로 바꿈
         self.list_edit = None;
         self.clear_input();
-        self.edit.insert(&playlist::url(&id));
+        self.edit.insert(query);
         self.seen = self.query();
         self.view = View::Results;
         self.kb_focus = None;
+        self.preset_fold = None;
         // 커서가 버튼 영역 밖이면 떠날 때처럼 버튼들이 들어감 (`set_view`와 같음)
-        if !self.in_zone && self.beads.leave_since.is_none() {
-            self.beads.leave_since = Some(Instant::now());
+        if !self.in_zone {
+            self.beads.left();
         }
         self.searched.clear();
         self.search_now();
+    }
+
+    /// 히스토리의 플레이리스트 줄: 주소를 친 것처럼 결과로 열고 마지막으로 고른 패턴을 고름
+    fn open_playlist_history(&mut self, i: usize) {
+        let Some(Recent::Playlist { id, last }) = self.history_entries.get(i).cloned() else { return };
+        self.open_results(&playlist::url(&id));
         if let Some(row) = self.pattern_row(last) {
             self.restore_row(row, 0);
         }
@@ -5273,9 +5242,6 @@ impl Popup {
 
     /// 결과 `i`번째 줄의 플레이리스트 항목, 무작위 줄은 None
     fn playlist_entry(&self, i: usize) -> Option<&Entry> {
-        if self.view != View::Results {
-            return None;
-        }
         let data = self.playlist_data()?;
         match *self.results.get(i)? {
             Row::Unavailable(entry) => data.entries.get(entry),
@@ -5396,6 +5362,7 @@ impl Popup {
     /// 히스토리 줄: 고른 탭에서 지금 목록에 있는 곡과 플레이리스트, 즐겨찾기는 곡이 있으면 맨 위에 무작위 줄
     /// 히스토리 보기에선 그중 입력한 글에 맞는 줄만
     fn fill_history(&mut self) {
+        self.history_query = if self.view == View::History { self.query() } else { String::new() };
         let owned = self.owned.as_ref();
         self.history = match self.history_tab {
             HistoryTab::Recent => {
@@ -5415,13 +5382,9 @@ impl Popup {
                 let random = (!songs.is_empty()).then_some(Row::Random);
                 random.into_iter().chain(songs).collect()
             }
-            HistoryTab::Presets => {
-                self.fill_presets();
-                return;
-            }
+            HistoryTab::Presets => self.preset_rows(),
         };
-        self.history_query = if self.view == View::History { self.query() } else { String::new() };
-        if !self.history_query.trim().is_empty() {
+        if self.history_tab != HistoryTab::Presets && !self.history_query.trim().is_empty() {
             self.history = self.find_in_history(&self.history_query);
         }
         if self.view == View::History {
@@ -6472,16 +6435,12 @@ impl Popup {
                 self.set_history_tab(tab);
                 Action::None
             }
-            Hit::Done => {
-                self.close_keywords();
+            Hit::Done | Hit::DoneRolls => {
+                self.close_row_sheet();
                 Action::None
             }
             Hit::ClearRolls => {
                 self.clear_rolls();
-                Action::None
-            }
-            Hit::DoneRolls => {
-                self.close_rolls();
                 Action::None
             }
             Hit::RemoveKeyword(i) => {

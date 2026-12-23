@@ -37,37 +37,27 @@ impl Popup {
         Preset::capture(&self.catalog, &query, self.record_filter, self.mode_choice, self.diff_choice)
     }
 
-    pub(super) fn fill_presets(&mut self) {
+    pub(super) fn preset_rows(&mut self) -> Vec<Row> {
         self.history_entries.clear();
-        self.history_query = if self.view == View::History {
-            self.query()
-        } else {
-            String::new()
-        };
         // 최근·즐겨찾기 탭처럼 공백만 친 건 안 찾음, 기호만 친 글은 찾아서 맞는 게 없음
         let finding = !self.history_query.trim().is_empty();
         let query = dmpicker_search::normalize(&self.history_query);
         self.preset_current = self.current_preset();
-        self.history.clear();
+        let mut rows = Vec::new();
         // 조건 검색이 아니거나 이미 저장한 검색이면 저장 줄을 안 둠, 저장한 검색은 목록 제자리에 보임
         if !finding && self.preset_current.as_ref().is_some_and(|p| !self.presets.contains(p)) {
-            self.history.push(Row::PresetSave);
+            rows.push(Row::PresetSave);
         }
         for (index, preset) in self.presets.iter().enumerate() {
             let named = preset.name.as_deref().is_some_and(|name| name_matches(name, &query));
             if !finding || named || name_matches(&preset.query, &query) || name_matches(&preset.summary(), &query) {
-                self.history.push(Row::Preset(index));
+                rows.push(Row::Preset(index));
             }
         }
         if !finding && self.presets.is_empty() {
-            self.history.push(Row::PresetEmpty);
+            rows.push(Row::PresetEmpty);
         }
-        if self.view == View::History {
-            self.searched.clone_from(&self.history_query);
-        }
-        if self.sel_of == Sheet::History {
-            self.reset_rows();
-        }
+        rows
     }
 
     pub(super) fn preset_empty_text(&self) -> Option<&'static str> {
@@ -96,7 +86,7 @@ impl Popup {
         };
         self.presets.insert(0, preset);
         let before = self.history.clone();
-        self.fill_presets();
+        self.fill_history();
         // 강조는 그 자리 새 프리셋 줄에 바로, 섞는 동안 강조까지 미끄러지면 옛 층 강조와 두 개로 보임
         self.selected = 0;
         self.scroll = 0;
@@ -135,21 +125,6 @@ impl Popup {
         Some((Row::Preset(p.index), p.scroll))
     }
 
-    /// 프리셋 탭으로 돌아가 그 프리셋 줄을 고름, 바에 쓰던 이름은 여기서 저장 안 함
-    pub(super) fn close_preset_sheet(&mut self) {
-        if self.preset_edit.is_none() {
-            return;
-        }
-        // 쓰던 이름의 조합 중인 글자는 찾는 글로 안 넘어가게 버림
-        self.preedit.clear();
-        self.notify_composition(CPS_CANCEL);
-        let Some((row, scroll)) = self.restore_preset_query() else { return };
-        self.fill_history();
-        self.retarget_panel();
-        self.restore_row(row, scroll);
-        self.hover = Hit::None;
-    }
-
     /// 바에 쓰는 이름, 조합 중인 글자까지 앞뒤 공백 없이 보고 비면 이름 없음
     fn typed_preset_name(&self) -> Option<String> {
         Some(self.query().trim().to_owned()).filter(|n| !n.is_empty())
@@ -164,7 +139,7 @@ impl Popup {
         if changed {
             self.presets[index].name = name;
         }
-        self.close_preset_sheet();
+        self.close_row_sheet();
         if changed { Action::Choice } else { Action::None }
     }
 
@@ -173,14 +148,14 @@ impl Popup {
     /// 지운 줄이 새 목록에 다시 보였다 접히고 강조·스크롤까지 미끄러지면 섞는 동안 움직임이 겹침
     pub(super) fn delete_sheet_preset(&mut self) -> Action {
         let Some(index) = self.preset_edit.as_ref().map(|p| p.index) else { return Action::None };
-        self.close_preset_sheet();
+        self.close_row_sheet();
         let Some(row) = self.history.iter().position(|r| *r == Row::Preset(index)) else { return Action::None };
         let had_save = self.history.first() == Some(&Row::PresetSave);
         let scroll = self.scroll;
         // 이름만 다른 같은 검색이 있었어도 같이 지움
         let preset = self.presets[index].clone();
         self.presets.retain(|p| *p != preset);
-        self.fill_presets();
+        self.fill_history();
         // 맨 위 지금 검색 프리셋을 지우면 그 자리에 저장 줄이, 아래쪽 것을 지우면 맨 위에 생겨 한 줄씩 밀림
         let row = row + usize::from(row > 0 && !had_save && self.history.first() == Some(&Row::PresetSave));
         self.selected = (row..self.history.len()).find(|&i| self.history[i].selectable())
@@ -202,7 +177,7 @@ impl Popup {
             return None;
         }
         if vk == VK_ESCAPE || (!ctrl && !alt && !shift && vk == VK_F2) {
-            self.close_preset_sheet();
+            self.close_row_sheet();
         } else if vk == VK_RETURN {
             return Some(self.save_preset_name());
         } else if !alt && !matches!(vk, VK_UP | VK_DOWN | VK_PRIOR | VK_NEXT | VK_APPS | VK_F10 | VK_F2) {
@@ -216,29 +191,15 @@ impl Popup {
             return Action::None;
         };
         self.complete_composition();
-        self.list_edit = None;
-        self.clear_input();
-        self.edit.insert(&preset.query);
-        self.seen = self.query();
         self.record_filter = preset.filter;
         if let Some(mode) = preset.mode {
             self.mode_choice = mode;
-            self.find_rev += 1;
-            self.find_rev += 1;
             self.find_rev += 1;
         }
         if let Some(diff) = preset.diff {
             self.diff_choice = diff;
         }
-        self.view = View::Results;
-        self.kb_focus = None;
-        self.preset_fold = None;
-        if !self.in_zone && self.beads.leave_since.is_none() {
-            self.beads.leave_since = Some(Instant::now());
-        }
-        // 같은 검색어라도 기록 조건·정렬·채보 설정이 달라질 수 있음
-        self.searched.clear();
-        self.search_now();
+        self.open_results(&preset.query);
         Action::Choice
     }
 }
