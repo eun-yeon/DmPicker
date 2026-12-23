@@ -7438,14 +7438,12 @@ impl Popup {
             g.end_content();
 
             // 8) 유리 효과 마스크: 판과 같은 모양·불투명도, 모양 마스크는 닫을 때 줄어드는 변환까지 들어간 창 좌표
-            if glass > 0.0 {
-                g.paint_mask(&key, || {
-                    dc.PushLayer(&gfx::layer(open_t, None), None);
-                    dc.DrawImage(&mask_image, None, None, D2D1_INTERPOLATION_MODE_LINEAR, D2D1_COMPOSITE_MODE_SOURCE_OVER);
-                    dc.PopLayer();
-                    Ok(())
-                })?;
-            }
+            g.paint_mask(&key, || {
+                dc.PushLayer(&gfx::layer(open_t, None), None);
+                dc.DrawImage(&mask_image, None, None, D2D1_INTERPOLATION_MODE_LINEAR, D2D1_COMPOSITE_MODE_SOURCE_OVER);
+                dc.PopLayer();
+                Ok(())
+            })?;
             d.end()?;
         }
         if let Some(Err(e)) = g.scene().map(|sc| sc.set_glass(glass)) {

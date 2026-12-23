@@ -263,7 +263,8 @@ pub(crate) struct Window {
 
 impl Window {
     pub fn new(wndproc: WNDPROC) -> Result<Self> {
-        let hwnd = sys::create_popup(w!("DmPickerClient"), CS_DBLCLKS, APP_NAME, EX_STYLE, wndproc)?;
+        // 이름에 Chrome이 없으면 방송 프로그램에서 검게 나옴 (`mirror`)
+        let hwnd = sys::create_popup(w!("DmPickerClientChromeless"), CS_DBLCLKS, APP_NAME, EX_STYLE, wndproc)?;
         unsafe {
             SetWindowLongPtrW(hwnd, GWL_STYLE, STYLE.0 as isize);
             // exe 아이콘 (dmpicker.rc의 1번)

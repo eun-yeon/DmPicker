@@ -954,14 +954,12 @@ impl Toast {
                 eprintln!("toast shine: {e:?}");
             }
             // 유리 효과 마스크: 판과 같은 캡슐, 같은 페이드
-            if glass > 0.0 {
-                g.paint_mask(&[l, t, r, b, alpha], || {
-                    dc.PushLayer(&gfx::layer(alpha, None), None);
-                    dc.FillRoundedRectangle(&shape, &g.brush(white(1.0))?);
-                    dc.PopLayer();
-                    Ok(())
-                })?;
-            }
+            g.paint_mask(&[l, t, r, b, alpha], || {
+                dc.PushLayer(&gfx::layer(alpha, None), None);
+                dc.FillRoundedRectangle(&shape, &g.brush(white(1.0))?);
+                dc.PopLayer();
+                Ok(())
+            })?;
             d.end()?;
         }
         self.drawn_glass = glass;

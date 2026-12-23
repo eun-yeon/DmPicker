@@ -33,7 +33,7 @@ thread_local! {
 }
 
 /// UI 스레드의 합성기, 처음 부를 때 만듦 (합성기 일은 이 스레드의 메시지 루프가 돌림)
-fn compositor() -> Option<Compositor> {
+pub fn compositor() -> Result<Compositor> {
     COMPOSITOR.with(|c| {
         c.get_or_init(|| {
             let make = || -> Result<(DispatcherQueueController, Compositor)> { Ok((dispatcher_queue()?, Compositor::new()?)) };
@@ -41,6 +41,7 @@ fn compositor() -> Option<Compositor> {
         })
         .as_ref()
         .map(|(_, c)| c.clone())
+        .ok_or_else(|| E_FAIL.into())
     })
 }
 
@@ -67,6 +68,8 @@ pub struct Scene {
     pub compositor: Compositor,
     target: DesktopWindowTarget,
     root: ContainerVisual,
+    /// 흐림 층을 뺀 나머지, 방송용 창이 이대로 비춤 (`mirror`)
+    front: ContainerVisual,
     content: SpriteVisual,
     /// 그린 화면, 위에서부터 창 내용·글 모양 (있을 때)·유리 효과 마스크
     surface: ICompositionSurface,
@@ -126,7 +129,7 @@ impl Scene {
     /// 중간에 실패하면 창은 그대로라 DirectComposition으로 올릴 수 있음
     /// 칸은 `cells`개, `glass`면 맨 아래 칸이 유리 효과 마스크
     pub fn new(hwnd: HWND, swapchain: &IDXGISwapChain1, device: &ID2D1Device, (w, h): (f32, f32), cells: usize, glass: bool) -> Result<Self> {
-        let compositor = compositor().ok_or_else(|| windows::core::Error::from(E_FAIL))?;
+        let compositor = compositor()?;
         let size = Vector2 { X: w, Y: h };
         unsafe {
             let root = compositor.CreateContainerVisual()?;
@@ -138,26 +141,31 @@ impl Scene {
             content.SetBrush(&cell(&compositor, &surface, 0, cells)?)?;
             let under = compositor.CreateContainerVisual()?;
             let over = compositor.CreateContainerVisual()?;
-            for v in [&under, &over] {
+            let front = compositor.CreateContainerVisual()?;
+            for v in [&front, &under, &over] {
                 v.SetSize(size)?;
             }
+            let inner = front.Children()?;
+            inner.InsertAtTop(&under)?;
+            inner.InsertAtTop(&content)?;
+            inner.InsertAtTop(&over)?;
             let layers = root.Children()?;
-            layers.InsertAtTop(&under)?;
-            layers.InsertAtTop(&content)?;
-            layers.InsertAtTop(&over)?;
+            layers.InsertAtTop(&front)?;
             let graphics = interop.CreateGraphicsDevice(device)?;
             // 흐림 층을 못 만들어도 빛과 그린 화면은 그대로 올림
             let glass = if glass {
                 cell(&compositor, &surface, cells - 1, cells)
-                    .and_then(|mask| Glass::new(&compositor, &layers, &mask, hwnd, w, h))
+                    .and_then(|mask| Ok((Glass::new(&compositor, &layers, &mask, hwnd, w, h)?, mask)))
                     .inspect_err(|e| eprintln!("glass: {e:?}"))
                     .ok()
             } else {
                 None
             };
+            let (glass, mask) = glass.unzip();
             let target = compositor.cast::<ICompositorDesktopInterop>()?.CreateDesktopWindowTarget(hwnd, true)?;
             target.SetRoot(&root)?;
-            Ok(Self { compositor, target, root, content, surface, cells, under, over, graphics, glass })
+            crate::mirror::add(hwnd, &front, mask.as_ref());
+            Ok(Self { compositor, target, root, front, content, surface, cells, under, over, graphics, glass })
         }
     }
 
@@ -171,7 +179,7 @@ impl Scene {
     /// 창 크기 (px)를 바꿈, 칸 자리는 위·가운데·아래 맞춤이라 (`cell`) 그린 화면 크기를 따라감
     pub fn resize(&self, (w, h): (f32, f32)) -> Result<()> {
         let size = Vector2 { X: w, Y: h };
-        for v in [&self.root, &self.under, &self.over] {
+        for v in [&self.root, &self.front, &self.under, &self.over] {
             v.SetSize(size)?;
         }
         self.content.SetSize(size)?;
@@ -202,6 +210,7 @@ impl Scene {
 impl Drop for Scene {
     /// 창에서 바로 떼어 냄, 같은 창에 새로 붙일 수 있게 (장치를 다시 만들 때)
     fn drop(&mut self) {
+        crate::mirror::remove(&self.front);
         let _ = self.target.Close();
     }
 }

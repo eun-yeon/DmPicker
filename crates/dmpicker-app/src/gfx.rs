@@ -319,6 +319,7 @@ impl Gfx {
 
     /// 그리는 중에 마스크 자리를 `paint`로 다시 그림, `paint`는 창 좌표 px로 판 모양을 흰색으로 칠함
     /// 지금 버퍼에 같은 `key`로 그려 둔 적이 있으면 그대로 둠 (버퍼 내용은 다음 차례까지 남음)
+    /// 유리 효과를 꺼도 그림, 방송용 창은 이 모양대로 판을 채움 (`mirror`)
     pub fn paint_mask(&self, key: &[f32], paint: impl FnOnce() -> Result<()>) -> Result<()> {
         if !self.has_glass() {
             return Ok(());

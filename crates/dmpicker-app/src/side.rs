@@ -2897,14 +2897,12 @@ impl Window {
         if let Some(Err(e)) = res.shine.as_ref().map(|s| s.follow(lit, &xf)) {
             eprintln!("side shine: {e:?}");
         }
-        if glass > 0.0 {
-            g.paint_mask(&key, || {
-                dc.PushLayer(&gfx::layer(alpha, None), None);
-                dc.DrawImage(&mask, None, None, D2D1_INTERPOLATION_MODE_LINEAR, D2D1_COMPOSITE_MODE_SOURCE_OVER);
-                dc.PopLayer();
-                Ok(())
-            })?;
-        }
+        g.paint_mask(&key, || {
+            dc.PushLayer(&gfx::layer(alpha, None), None);
+            dc.DrawImage(&mask, None, None, D2D1_INTERPOLATION_MODE_LINEAR, D2D1_COMPOSITE_MODE_SOURCE_OVER);
+            dc.PopLayer();
+            Ok(())
+        })?;
         d.end()?;
         if let Some(Err(e)) = g.scene().map(|sc| sc.set_glass(glass)) {
             eprintln!("side glass: {e:?}");

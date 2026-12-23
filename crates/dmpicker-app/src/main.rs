@@ -26,6 +26,7 @@ mod kind_menu;
 mod link;
 mod live_text;
 mod menu;
+mod mirror;
 mod music;
 mod pace;
 mod playlist;
@@ -811,6 +812,9 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
         unsafe { PostQuitMessage(0) };
         return LRESULT(0);
     }
+    if msg == WM_WINDOWPOSCHANGED {
+        mirror::follow(hwnd);
+    }
     let Some(cell) = APP.with(Cell::get) else { return unsafe { DefWindowProcW(hwnd, msg, wp, lp) } };
     let Ok(mut guard) = cell.try_borrow_mut() else { return reentered(hwnd, msg, wp, lp) };
     let (ret, after) = on_message(&mut guard, hwnd, msg, wp, lp);
@@ -925,6 +929,7 @@ fn on_message(a: &mut App, hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> (Opt
         a.popup.settle();
         a.toast.settle();
         a.side.settle();
+        mirror::settle();
         update_tick(a);
         a.toast.tick();
         auto_record::receive(a);
@@ -1116,6 +1121,7 @@ fn main() -> Result<()> {
             a.auto.load_history(&a.store);
             music::read_member(&mut a.popup);
             a.toast.set_glass(a.popup.glass);
+            mirror::open();
             a.popup.load_history(store_dir());
             a.popup.warm_up();
         }
