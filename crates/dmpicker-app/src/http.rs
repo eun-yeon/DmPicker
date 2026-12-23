@@ -111,7 +111,7 @@ pub fn playlist(url: &str) -> Result<Vec<u8>, Failure> {
     download_inner(
         url,
         1_048_576,
-        // 이름 풀이·연결·보내기 3초씩, 헤더 10초, 본문 8초를 다 더한 것보다 조금 넉넉한 전체 상한
+        // 이름 풀이·연결·보내기·헤더 3초씩, 본문 8초를 다 더한 것보다 넉넉한 전체 상한
         30,
         Some(Duration::from_secs(8)),
         PLAYLIST_RECEIVE_TIMEOUT_MS,
@@ -398,8 +398,6 @@ impl Session {
                 WINHTTP_OPTION_AUTOLOGON_POLICY,
                 WINHTTP_AUTOLOGON_SECURITY_LEVEL_HIGH,
             )?;
-            // 헤더를 조금씩 보내도 전체 응답 헤더 대기는 10초로 제한
-            option(&handle, WINHTTP_OPTION_RECEIVE_RESPONSE_TIMEOUT, 10_000)?;
             let (tx, rx) = mpsc::channel();
             let (headers, payload) = match auth {
                 Some((token, body)) => {
