@@ -6,7 +6,7 @@ use std::time::{Duration, Instant};
 
 use dmpicker_engine::music_data::{Cell, Table};
 use dmpicker_engine::SongId;
-use dmpicker_search::{Diff, Mode};
+use dmpicker_search::{Diff, Mode, Song};
 use windows::core::{w, Interface, Result as WinResult};
 use windows::Win32::Foundation::{HWND, LPARAM, RECT, WPARAM};
 use windows::Win32::Graphics::Direct2D::Common::*;
@@ -1018,8 +1018,16 @@ pub(crate) const SEARCH_HINT: &str = "곡 제목으로 찾기";
 const CONNECT: [&str; 2] = ["토큰 연결", "연결 확인"];
 const CONNECT_W: f32 = 72.0;
 
-/// 곡 id마다 (제목, 작곡가)
-type Names = HashMap<SongId, (String, String)>;
+/// 줄과 상세 판에 쓸 곡 정보, 곡 데이터에 있는 만큼
+#[derive(Clone, Default)]
+struct SongInfo {
+    title: String,
+    composer: String,
+    levels: [[Option<u8>; 4]; 4],
+    floors: [[Option<f32>; 4]; 4],
+}
+
+type Names = HashMap<SongId, SongInfo>;
 
 /// 줄 하나에 그릴 것, 모델에서 빠진 줄도 접히는 동안 마지막 모습 그대로
 #[derive(Clone, PartialEq, Eq)]
@@ -1029,11 +1037,13 @@ pub(crate) struct RowLook {
     pub sub: String,
     /// `sub` 끝에서 제목 색으로 그릴 바이트, 새 레이트
     lit: usize,
-    /// 제목 앞에 작게 쓸 버튼 모드, 여러 모드가 섞이는 최근 등록에만
-    pub mode: Option<Mode>,
+    /// 제목 앞에 작게 쓸 버튼 모드
+    mode: Mode,
     /// 레이트 뒤에 이름을 쓰고 빛 띠가 지나가는 하드·맥스 기록
     pub judge: Option<Glow>,
-    pub chart: String,
+    /// 난이도 앞에 작게 쓸 서열표 층수, 없는 채보는 빈 글
+    floor: String,
+    chart: String,
     gain: String,
     badge: Option<Badge>,
     dim: bool,
@@ -1041,10 +1051,15 @@ pub(crate) struct RowLook {
 
 impl RowLook {
     fn new(row: &Row, names: &Names) -> Self {
-        Self::of(row, names.get(&row.chart().song).map_or_else(String::new, |n| n.0.clone()))
+        let Chart { song, mode, diff } = row.chart();
+        let (title, level, floor) = names.get(&song).map_or_else(Default::default, |s| {
+            let (m, d) = (mode.index(), diff.index());
+            (s.title.clone(), s.levels[m][d], s.floors[m][d])
+        });
+        Self::of(row, title, level, floor)
     }
 
-    pub fn of(row: &Row, title: String) -> Self {
+    pub fn of(row: &Row, title: String, level: Option<u8>, floor: Option<f32>) -> Self {
         let chart = row.chart();
         let sub = row.rate_text();
         let lit = match row {
@@ -1056,9 +1071,10 @@ impl RowLook {
             title,
             sub,
             lit,
-            mode: None,
+            mode: chart.mode,
             judge: None,
-            chart: crate::catalog::chart_text(Some(chart.mode), chart.diff, None),
+            floor: floor.map_or_else(String::new, |f| format!("{f:.1}층 · ")),
+            chart: crate::catalog::chart_text(None, chart.diff, level),
             gain: row.gain(),
             badge: row.badge(),
             dim: matches!(row, Row::Review(_) | Row::Score { state: RowState::Excluded, .. }),
@@ -1502,7 +1518,7 @@ impl Detail {
                     self.alpha.go(1.0, secs, ease);
                     self.scale.go(1.0, secs, ease);
                 }
-                let (title, composer) = names.get(&chart.song).cloned().unwrap_or_default();
+                let SongInfo { title, composer, .. } = names.get(&chart.song).cloned().unwrap_or_default();
                 self.shown = Some((chart, *table, title, composer));
             }
             None if self.alpha.target() > 0.0 => {
@@ -2136,7 +2152,8 @@ impl Window {
         // 확인 창은 상세 판 오른쪽 칸까지 고칠 수 있게 작업 영역에 맞춰 줄임, 검색창 배율 규칙은 그대로
         let area = sys::monitor_work_area(sys::monitor_for_rect(&anchor));
         let scale = if kind == Kind::Panel { panel_scale(scale, area) } else { scale };
-        self.names = popup.songs().iter().map(|s| (s.id, (s.name.clone(), s.composer.clone()))).collect();
+        let info = |s: &Song| SongInfo { title: s.name.clone(), composer: s.composer.clone(), levels: s.levels, floors: s.floors };
+        self.names = popup.songs().iter().map(|s| (s.id, info(s))).collect();
         // 다시 열면 보던 자리 그대로, 탭·찾던 글·보기가 처음으로 돌아가서 걸러 보던 목록이었으면 자리가 안 맞음
         let same = self.searched.is_empty() && self.tabs.target() == self.model.tab as f32 && self.viewed == self.model.view;
         let kept = kind == Kind::Panel && self.kind == kind && same;
@@ -3726,7 +3743,7 @@ fn cell_rect(r: D2D_RECT_F, s: f32, mode: usize, diff: usize) -> D2D_RECT_F {
 /// 줄에 쓸 재킷과 기록 배지
 type Pictures<'a> = (Option<&'a ID2D1Bitmap1>, Option<&'a Badges>);
 
-/// 줄 하나: 재킷·배지, 제목과 이전·새 레이트, 오른쪽 칸에 패턴과 오른 만큼
+/// 줄 하나: 재킷·배지, 모드·제목과 이전·새 레이트, 오른쪽 칸에 층수·난이도와 오른 만큼
 /// `left`는 줄 강조 왼쪽, `right`는 오른쪽 칸 오른쪽 끝, 불투명도와 판정 이름을 지나가는 빛 띠 자리
 pub(crate) fn draw_row(p: &Paint, (jacket, badges): Pictures, left: f32, y: f32, right: f32, look: &RowLook, (a, band): (f32, f32)) -> WinResult<()> {
     let g = p.g;
@@ -3742,16 +3759,16 @@ pub(crate) fn draw_row(p: &Paint, (jacket, badges): Pictures, left: f32, y: f32,
     let (text_b, sub_b, faint_b) = (ink(TEXT)?, ink(SUB)?, ink(FAINT)?);
     // 재킷은 소수점까지 따라오고, 글은 줄마다 따로 정수 픽셀에 맞춰져서 한 줄 안에서 어긋나지 않게 미리 맞춤
     let y = y.round();
-    // 못 올린 이유가 오른쪽 칸보다 길면 그만큼 글 자리를 줄임
-    let end_w = p.px(lay::PLAYLIST_LEVEL_W).max(p.measure(&look.gain, &p.f.sub).ceil());
+    let (floor_w, chart_w) = (p.measure(&look.floor, &p.f.small), p.measure(&look.chart, &p.f.item_bold));
+    // 층수나 못 올린 이유가 오른쪽 칸보다 길면 그만큼 글 자리를 줄임
+    let end_w = p.px(lay::PLAYLIST_LEVEL_W).max((floor_w + chart_w).max(p.measure(&look.gain, &p.f.sub)).ceil());
     let text_r = right - end_w - p.px(8.0);
     let (sub, tail) = if look.lit > 0 { ("", Some((look.sub.as_str(), look.lit))) } else { (look.sub.as_str(), None) };
     let gain = Some(look.gain.as_str()).filter(|g| !g.is_empty());
-    let mode = look.mode.map_or("", Mode::label);
+    let mode = look.mode.label();
     let (x, gap) = (slot.rect.right + p.px(lay::JACKET_GAP), p.px(lay::CHIP_GAP));
-    let indent = if mode.is_empty() { 0.0 } else { p.measure(mode, &p.f.small) + gap };
-    let bases = p.draw_row_text(left, y, text_r, (&look.title, indent), sub, tail, (&text_b, &sub_b))?;
-    // 제목 앞 모드와 레이트 뒤 판정, 옆의 큰 글 `beside`와 대문자 가운데 높이가 같음 (대문자 키는 글자 크기의 0.727)
+    let bases = p.draw_row_text(left, y, text_r, (&look.title, p.measure(mode, &p.f.small) + gap), sub, tail, (&text_b, &sub_b))?;
+    // 모드와 층수와 판정, 옆의 큰 글 `beside`와 대문자 가운데 높이가 같음 (대문자 키는 글자 크기의 0.727)
     let mark = |text: &str, x: f32, (base, beside): (f32, &IDWriteTextFormat), b: &ID2D1Brush| -> WinResult<()> {
         let l = g.layout(text, &p.f.small, text_r, p.px(16.0))?;
         unsafe {
@@ -3761,6 +3778,8 @@ pub(crate) fn draw_row(p: &Paint, (jacket, badges): Pictures, left: f32, y: f32,
         Ok(())
     };
     mark(mode, x, (bases.0, &p.f.title), &sub_b)?;
+    // 난이도는 기준선이 정수 픽셀에 붙음, 붙은 자리에서 빼야 반올림이 겹쳐 1픽셀 내려앉지 않음
+    mark(&look.floor, right - chart_w - floor_w, (bases.0.round(), &p.f.item_bold), &faint_b)?;
     if let Some(judge) = look.judge {
         let (name, x) = (judge.judge_tag(), x + p.measure(&look.sub, &p.f.sub) + gap);
         let lit = live_text::band_brush(g, (x, p.measure(name, &p.f.small)), judge.judge_text(), band)?;

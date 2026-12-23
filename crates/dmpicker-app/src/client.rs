@@ -1253,7 +1253,7 @@ fn visible(list: &List, area: D2D_RECT_F, s: f32) -> impl Iterator<Item = side::
     list.shown(area.top + (lay::PAD * s).round(), (lay::ROW_H * s).round(), (area.top, area.bottom))
 }
 
-/// 등록 기록 한 줄, 오른쪽 칸은 검색 결과처럼 난이도와 레벨, 레벨을 모르면 난이도만
+/// 등록 기록 한 줄
 fn row(done: &auto_record::Done, songs: &HashMap<SongId, &Song>) -> (side::Row, RowLook) {
     let state = done.failed.clone().map_or(RowState::Pending, RowState::Failed);
     let row = side::Row::Score { entry: done.entry.clone(), state };
@@ -1261,10 +1261,9 @@ fn row(done: &auto_record::Done, songs: &HashMap<SongId, &Song>) -> (side::Row, 
     let song = songs.get(&chart.song);
     // 새 곡이 나온 뒤에 친 기록을 옛 곡 데이터로 열 수 있음, 데이터를 받으면 폴더가 바뀌어 다시 만듦
     let title = song.map_or_else(|| popup::unknown_song(chart.song), |s| s.name.clone());
-    let mut look = RowLook::of(&row, title);
-    let level = song.and_then(|s| s.level(chart.mode, chart.diff));
-    look.chart = crate::catalog::chart_text(None, chart.diff, level);
-    look.mode = Some(chart.mode);
+    let of_chart = song.map(|s| (s.level(chart.mode, chart.diff), s.floor(chart.mode, chart.diff)));
+    let (level, floor) = of_chart.unwrap_or_default();
+    let mut look = RowLook::of(&row, title, level, floor);
     look.judge = auto_record::glow(done.entry.judge);
     (row, look)
 }
