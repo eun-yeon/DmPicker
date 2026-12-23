@@ -31,7 +31,7 @@ use crate::popup::{self, lay, Badges, Crossfade, Fonts, Paint, Popup, Toggle, To
 use crate::recent_filter::{self as filter, Filter, Part};
 use crate::scroll::Span;
 use crate::side::{List, RowLook, RowState, Search};
-use crate::{auto_record, day, link, side, sys, tray, varchive, After, App, APP_NAME};
+use crate::{auto_record, day, link, shots, side, sys, tray, varchive, After, App, APP_NAME};
 
 const STYLE: WINDOW_STYLE = WINDOW_STYLE(WS_CAPTION.0 | WS_SYSMENU.0 | WS_MINIMIZEBOX.0);
 const EX_STYLE: WINDOW_EX_STYLE = WINDOW_EX_STYLE(WS_EX_APPWINDOW.0 | WS_EX_NOREDIRECTIONBITMAP.0);
@@ -139,7 +139,7 @@ impl Switch {
     fn name(self) -> &'static str {
         match self {
             Self::Popup(toggle) => toggle.text().0,
-            Self::Screenshots => "성과 자동 스크린샷",
+            Self::Screenshots => "자동 성과 스크린샷",
             Self::Broadcast => "방송 모드",
             Self::Autostart => tray::AUTOSTART,
             Self::CloseToTray => "시스템 트레이 최소화",
@@ -162,6 +162,10 @@ const SWITCHES: [Switch; 8] = [
 ];
 /// 종류를 고르는 버튼이 붙은 줄
 const AUTO: usize = Toggle::AutoRecord as usize;
+/// 폴더 열기 버튼이 붙은 줄
+const SHOTS: usize = AUTO + 1;
+const _: () = assert!(matches!(SWITCHES[SHOTS], Switch::Screenshots));
+const FOLDER: &str = "폴더 열기";
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Hit {
@@ -179,6 +183,7 @@ enum Hit {
     Switch(usize),
     Info(usize),
     Kinds(kind_menu::Part),
+    Folder,
     Link(link::Button),
 }
 
@@ -733,6 +738,13 @@ impl Window {
         Some(p.info_rect(SWITCHES[i].name(), self.menu_w() + p.px(lay::INSET), (p.px(Self::line_top(i) - 2.0), p.px(20.0))))
     }
 
+    /// 바로 위 줄의 종류 버튼과 같은 모양
+    fn folder_button(&self) -> Option<D2D_RECT_F> {
+        let res = self.res.as_ref()?;
+        let p = Paint { g: &res.gfx, f: &res.fonts, s: self.scale };
+        Some(kind_menu::beside(self.switch_rect(SHOTS), p.measure(FOLDER, &p.f.item).ceil() + p.px(lay::PAD) * 2.0, self.scale))
+    }
+
     /// 지금 화면에 있는 토글 줄 수
     fn switches(&self) -> usize {
         if self.page == Page::Settings { SWITCHES.len() } else { 0 }
@@ -773,6 +785,9 @@ impl Window {
             if let Some(part) = self.kinds.hit(at, self.switch_rect(AUTO), self.scale) {
                 return Some(Hit::Kinds(part));
             }
+        }
+        if self.page == Page::Settings && self.folder_button().is_some_and(inside) {
+            return Some(Hit::Folder);
         }
         if let Some(i) = (0..self.switches()).find(|&i| self.info_rect(i).is_some_and(|r| inside(popup::info_zone(r, self.scale)))) {
             return Some(Hit::Info(i));
@@ -1122,6 +1137,14 @@ impl Window {
                 let lit = self.look.switches[AUTO].1 == Some(true) && self.lit(Hit::Kinds(kind_menu::Part::Button));
                 self.kinds.draw_button(p, r, self.look.kinds, lit, self.toggles[i].values().1)?;
             }
+            // 찍어 둔 사진은 토글을 꺼도 남아서 늘 누를 수 있음
+            if let Some(r) = (i == SHOTS).then(|| self.folder_button()).flatten() {
+                let lit = self.lit(Hit::Folder);
+                if lit {
+                    filter::highlight(p, r, FILL_HOVER)?;
+                }
+                popup::draw_centered(g, &f.item, r, FOLDER, if lit { TEXT } else { SUB })?;
+            }
         }
         for (i, switch) in SWITCHES.into_iter().take(self.switches()).enumerate() {
             if let (Some(tip), Some(r)) = (switch.tip(), self.info_rect(i)) {
@@ -1399,6 +1422,10 @@ fn press(a: &mut App, hit: Hit) -> Option<After> {
         },
         Hit::Kinds(kind_menu::Part::Button) => a.client.kinds.set_open(!a.client.kinds.open),
         Hit::Kinds(kind_menu::Part::Kind(i)) => crate::flip_kind(a, i),
+        Hit::Folder => match shots::open_dir() {
+            Ok(dir) => return Some(After::Open(dir.to_string_lossy().into_owned())),
+            Err(e) => eprintln!("스크린샷 폴더를 만들지 못함 {e}"),
+        },
         Hit::Link(button) => return crate::press_link(a, button, a.client.hwnd),
     }
     None
@@ -1505,8 +1532,8 @@ pub(crate) fn message(a: &mut App, msg: u32, wp: WPARAM, lp: LPARAM) -> (Option<
             (w.hover, w.cursor) = (None, None);
             w.filter.left();
         }
-        // 연결하면 붙여넣기 자리에 연결 해제가 와서 두 번 누르면 바로 풀림, 마이페이지는 두 번 열림
-        WM_LBUTTONDBLCLK if matches!(w.hit(sys::mouse_at(lp)), Some(Hit::Link(_) | Hit::MyPage)) => {}
+        // 연결하면 붙여넣기 자리에 연결 해제가 와서 두 번 누르면 바로 풀림, 마이페이지와 폴더는 두 번 열림
+        WM_LBUTTONDBLCLK if matches!(w.hit(sys::mouse_at(lp)), Some(Hit::Link(_) | Hit::MyPage | Hit::Folder)) => {}
         WM_LBUTTONDOWN | WM_LBUTTONDBLCLK => {
             w.wake();
             w.down = w.hit(sys::mouse_at(lp)).filter(|&h| h != Hit::Account || !a.menu.just_left());

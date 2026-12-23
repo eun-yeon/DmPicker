@@ -65,7 +65,7 @@ pub fn save(shot: Shot, entry: &Entry, title: &str, day: i32, failed: Arc<Atomic
     let (dir, name) = (folder(entry.judge, day), name(title, entry));
     start(move || {
         let Some(png) = shot.png() else { return };
-        let saved = pictures().ok_or_else(|| io::Error::other("사진 폴더를 찾지 못함")).and_then(|root| write(&root.join(dir), &name, &png));
+        let saved = pictures().and_then(|root| write(&root.join(dir), &name, &png));
         if let Err(e) = saved {
             eprintln!("스크린샷 저장 실패 {e}");
             failed.store(true, Ordering::Relaxed);
@@ -73,9 +73,20 @@ pub fn save(shot: Shot, entry: &Entry, title: &str, day: i32, failed: Arc<Atomic
     });
 }
 
+/// 한 장도 안 찍었으면 아직 없어서 만들어 둠
+pub fn open_dir() -> io::Result<PathBuf> {
+    let dir = pictures()?.join(home());
+    std::fs::create_dir_all(&dir)?;
+    Ok(dir)
+}
+
+fn home() -> PathBuf {
+    Path::new(APP_NAME).join("Screenshots")
+}
+
 fn folder(judge: Judge, day: i32) -> PathBuf {
     let (y, m, d) = day::date(day);
-    let dir = Path::new(APP_NAME).join("스크린샷").join(format!("{y}-{m:02}-{d:02}"));
+    let dir = home().join(format!("{y}-{m:02}-{d:02}"));
     match judge {
         Judge::Standard => dir,
         Judge::Hard => dir.join("HARD JUDGEMENT"),
@@ -106,11 +117,11 @@ fn write(dir: &Path, name: &str, png: &[u8]) -> io::Result<()> {
 }
 
 /// 사용자가 다른 드라이브로 옮긴 사진 폴더도 따라가고, 지웠으면 다시 만듦
-fn pictures() -> Option<PathBuf> {
+fn pictures() -> io::Result<PathBuf> {
     unsafe {
-        let raw = SHGetKnownFolderPath(&FOLDERID_Pictures, KF_FLAG_CREATE, None).ok()?;
+        let raw = SHGetKnownFolderPath(&FOLDERID_Pictures, KF_FLAG_CREATE, None)?;
         let path = OsString::from_wide(raw.as_wide());
         CoTaskMemFree(Some(raw.0.cast()));
-        Some(path.into())
+        Ok(path.into())
     }
 }

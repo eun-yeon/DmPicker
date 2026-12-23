@@ -27,6 +27,12 @@ pub enum Part {
     Kind(usize),
 }
 
+/// 토글 왼쪽에 붙는 버튼 자리
+pub fn beside(toggle: D2D_RECT_F, width: f32, s: f32) -> D2D_RECT_F {
+    let (right, cy, half) = (toggle.left - (TOGGLE_GAP * s).round(), (toggle.top + toggle.bottom) / 2.0, (lay::BUTTON_H / 2.0 * s).round());
+    rect(right - width, cy - half, right, cy + half)
+}
+
 pub struct Menu {
     pub open: bool,
     fade: Tween,
@@ -82,8 +88,7 @@ impl Menu {
 
     /// `toggle`은 같은 줄의 토글 자리
     fn button(&self, toggle: D2D_RECT_F, s: f32) -> D2D_RECT_F {
-        let (right, cy, half) = (toggle.left - (TOGGLE_GAP * s).round(), (toggle.top + toggle.bottom) / 2.0, (lay::BUTTON_H / 2.0 * s).round());
-        rect(right - self.width.get(), cy - half, right, cy + half)
+        beside(toggle, self.width.get(), s)
     }
 
     fn menu(&self, toggle: D2D_RECT_F, s: f32) -> D2D_RECT_F {
