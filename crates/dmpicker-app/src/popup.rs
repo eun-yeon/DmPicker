@@ -2552,7 +2552,7 @@ impl Popup {
     /// 못 만들면 false
     fn prepare(&mut self) -> bool {
         let (anchor, scale) = crate::toast::anchor();
-        if (scale - self.scale).abs() > 0.01 || self.gfx.is_none() {
+        if (scale - self.scale).abs() > 0.01 || self.gfx.as_ref().is_none_or(Gfx::lost) {
             self.scale = scale;
             self.drop_gfx();
         }

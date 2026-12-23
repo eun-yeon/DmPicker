@@ -2180,7 +2180,7 @@ impl Window {
             let _ = SetWindowPos(self.hwnd, Some(HWND_TOPMOST), x, y, w, h, SWP_NOACTIVATE);
         }
         if self.res.as_mut().is_some_and(|r| {
-            r.scale != scale || r.size != self.size && r.resize(self.size).inspect_err(|e| eprintln!("side resize: {e:?}")).is_err()
+            r.scale != scale || r.gfx.lost() || r.size != self.size && r.resize(self.size).inspect_err(|e| eprintln!("side resize: {e:?}")).is_err()
         }) {
             self.res = None;
         }

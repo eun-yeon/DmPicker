@@ -358,6 +358,11 @@ impl Gfx {
         }
     }
 
+    /// 드라이버가 바뀌거나 다시 시작돼 못 쓰게 된 장치, 숨은 창은 그리다 실패할 일이 없어서 띄우기 전에 봄
+    pub fn lost(&self) -> bool {
+        unsafe { self.swapchain.GetDevice::<ID3D11Device>().and_then(|d| d.GetDeviceRemovedReason()) }.is_err()
+    }
+
     /// 창이 있는 모니터의 주사율을 다시 읽음 (창을 띄울 때 호출)
     pub fn retune(&self, hwnd: HWND) {
         // Present는 1..=4만 받음 (주사율이 상한의 4배를 넘으면 상한보다 조금 빨라짐)

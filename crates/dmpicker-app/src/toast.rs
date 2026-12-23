@@ -619,7 +619,7 @@ impl Toast {
         self.after_fill = false;
         let (anchor, scale) = anchor();
         // 조금 다르면 그대로 둠, 창과 swapchain이 늘 같은 배율로 만들어짐
-        if (scale - self.scale).abs() > 0.01 {
+        if (scale - self.scale).abs() > 0.01 || self.gfx.as_ref().is_some_and(Gfx::lost) {
             self.scale = scale;
             self.drop_gfx();
         }
