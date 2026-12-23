@@ -5,7 +5,7 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -445,6 +445,8 @@ impl Versus {
 struct Control {
     stop: AtomicBool,
     visible: AtomicBool,
+    /// 새로 옮긴 재킷 폴더
+    moved: Mutex<Option<PathBuf>>,
 }
 
 fn monitor(mut reader: Reader, control: &Control, mut emit: impl FnMut(Entry) -> io::Result<()>) -> io::Result<()> {
@@ -458,6 +460,9 @@ fn monitor(mut reader: Reader, control: &Control, mut emit: impl FnMut(Entry) ->
         thread::sleep(delay);
         if control.stop.load(Ordering::Acquire) {
             return Ok(());
+        }
+        if let Some(jackets) = control.moved.lock().unwrap().take() {
+            reader = Reader { refs: reader.refs, prover: Prover::strict(&jackets), jackets };
         }
         delay = Duration::from_secs(1);
         let Some(game) = capture::find_game_window() else {
@@ -537,6 +542,7 @@ fn channel<T: Send + 'static>(hwnd: isize) -> (impl Fn(T) + Send + 'static, Rece
 
 struct Monitor {
     refs: Arc<RefSet>,
+    jackets: PathBuf,
     control: Arc<Control>,
     rx: Receiver<Entry>,
 }
@@ -545,15 +551,24 @@ impl Monitor {
     fn start(hwnd: isize, refs: Arc<RefSet>, jackets: PathBuf) -> Self {
         let (send, rx) = channel(hwnd);
         let control = Arc::new(Control::default());
-        let (shared, flag) = (refs.clone(), control.clone());
+        let (shared, dir, flag) = (refs.clone(), jackets.clone(), control.clone());
         thread::spawn(move || {
-            let reader = Reader { refs: shared, prover: Prover::strict(&jackets), jackets };
+            let reader = Reader { refs: shared, prover: Prover::strict(&dir), jackets: dir };
             let _ = monitor(reader, &flag, |entry| {
                 send(Entry { at: varchive::now(), ..entry });
                 Ok(())
             });
         });
-        Self { refs, control, rx }
+        Self { refs, jackets, control, rx }
+    }
+
+    /// 재킷이 그대로인 갱신은 `refs`를 이어 쓰지만 폴더는 세대마다 바뀌고 옛 폴더는 지워짐
+    /// 감시를 새로 시작하면 보던 판을 놓쳐서 폴더만 알려 줌
+    fn follow(&mut self, jackets: &Path) {
+        if self.jackets != jackets {
+            self.jackets = jackets.to_owned();
+            *self.control.moved.lock().unwrap() = Some(jackets.to_owned());
+        }
     }
 }
 
@@ -857,8 +872,10 @@ pub fn sync(a: &mut App) {
         a.auto.monitor = None;
         return;
     };
-    if a.auto.monitor.as_ref().is_none_or(|m| !Arc::ptr_eq(&m.refs, refs)) {
-        a.auto.monitor = Some(Monitor::start(a.popup.hwnd.0 as isize, refs.clone(), a.popup.jacket_dir().to_owned()));
+    let jackets = a.popup.jacket_dir();
+    match &mut a.auto.monitor {
+        Some(m) if Arc::ptr_eq(&m.refs, refs) => m.follow(jackets),
+        monitor => *monitor = Some(Monitor::start(a.popup.hwnd.0 as isize, refs.clone(), jackets.to_owned())),
     }
 }
 

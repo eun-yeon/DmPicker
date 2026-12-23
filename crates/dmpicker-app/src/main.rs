@@ -1147,6 +1147,9 @@ fn main() -> Result<()> {
             tray::quiet_autostart();
             if show {
                 client::open(a);
+            } else if a.popup.auto_record && a.popup.records.needs_member() {
+                // 창 없이 켜지면 [`client::open`]처럼 다시 물어볼 때가 없어서 자동 등록이 시작되지 않음
+                request_records(a);
             }
             println!("ready: {} on the song list", a.popup.hotkey.label());
         });
