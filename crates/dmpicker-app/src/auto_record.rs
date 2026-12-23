@@ -403,7 +403,7 @@ impl Versus {
     /// 끝난 판을 등록할 화면이나 점수표 숫자를 기다리는 중, 확인 키를 연타하면 금방 지나감
     /// 최종 값을 못 읽었을 땐 판이 사라졌다고 바로 자주 보면 지나가는 RESULT 띠가 판으로 두 번 잡혀서 마지막 라운드를 버림
     fn waiting(&self) -> bool {
-        self.ended.is_some() || self.open && self.round.is_some() && !self.unread
+        self.ended.is_some() || self.open && self.round.is_some()
     }
 
     fn observe(&mut self, reader: &mut Reader, view: View, control: &Control, now: Instant) -> Option<Entry> {
@@ -434,8 +434,12 @@ impl Versus {
             self.seen = None;
             return None;
         }
-        self.open = true;
         control.visible.store(true, Ordering::Relaxed);
+        // 판이 바뀌었을 수 있거나 라운드 번호를 모르면 점수를 읽어도 못 씀
+        if self.unread || round.number.is_none() {
+            return None;
+        }
+        self.open = true;
         let value = view.whole().and_then(|im| versus::board(&im, round.right));
         self.board(value)
     }
