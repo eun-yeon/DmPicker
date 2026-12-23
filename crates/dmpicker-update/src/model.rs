@@ -267,14 +267,19 @@ pub enum Mode {
 impl Mode {
     pub const ALL: [Self; 4] = [Self::B4, Self::B5, Self::B6, Self::B8];
 
+    /// `ALL`에서의 자리 (0..4)
+    pub fn index(self) -> usize {
+        self as usize
+    }
+
     pub fn parse(value: &str) -> Result<Self> {
-        match value {
-            "4B" => Ok(Self::B4),
-            "5B" => Ok(Self::B5),
-            "6B" => Ok(Self::B6),
-            "8B" => Ok(Self::B8),
-            _ => Err(Error::invalid("invalid button mode")),
-        }
+        Self::ALL.into_iter().find(|m| m.label() == value).ok_or_else(|| Error::invalid("invalid button mode"))
+    }
+
+    /// 설정·저장 파일의 "4B" / "4b" / "4"
+    pub fn from_label(s: &str) -> Option<Self> {
+        let number = s.trim().trim_end_matches(['B', 'b']);
+        Self::ALL.into_iter().find(|m| m.label().trim_end_matches('B') == number)
     }
 
     pub fn label(self) -> &'static str {
@@ -298,14 +303,18 @@ pub enum Difficulty {
 impl Difficulty {
     pub const ALL: [Self; 4] = [Self::NM, Self::HD, Self::MX, Self::SC];
 
+    /// `ALL`에서의 자리 (0..4)
+    pub fn index(self) -> usize {
+        self as usize
+    }
+
     pub fn parse(value: &str) -> Result<Self> {
-        match value {
-            "NM" => Ok(Self::NM),
-            "HD" => Ok(Self::HD),
-            "MX" => Ok(Self::MX),
-            "SC" => Ok(Self::SC),
-            _ => Err(Error::invalid("invalid difficulty")),
-        }
+        Self::ALL.into_iter().find(|d| d.label() == value).ok_or_else(|| Error::invalid("invalid difficulty"))
+    }
+
+    /// 설정·저장 파일의 글, 대소문자 무시
+    pub fn from_label(s: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|d| d.label().eq_ignore_ascii_case(s.trim()))
     }
 
     pub fn label(self) -> &'static str {

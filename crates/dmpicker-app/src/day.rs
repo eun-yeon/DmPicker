@@ -1,25 +1,6 @@
 //! 이 PC 시간대의 날짜, 1970년 1월 1일부터 센 날 수로 다룸
 
-/// (년, 월, 일)
-pub type Date = (i32, u32, u32);
-
-/// 3월을 한 해의 처음으로 보면 윤일이 맨 끝에 와서 달마다 따로 안 따짐
-pub fn number((y, m, d): Date) -> i32 {
-    let y = if m <= 2 { y - 1 } else { y };
-    let (era, m) = (y.div_euclid(400), (m as i32 + 9) % 12);
-    let (year, day) = (y.rem_euclid(400), (153 * m + 2) / 5 + d as i32 - 1);
-    era * 146_097 + year * 365 + year / 4 - year / 100 + day - 719_468
-}
-
-pub fn date(n: i32) -> Date {
-    let n = n + 719_468;
-    let (era, day) = (n.div_euclid(146_097), n.rem_euclid(146_097));
-    let year = (day - day / 1460 + day / 36_524 - day / 146_096) / 365;
-    let day = day - (365 * year + year / 4 - year / 100);
-    let m = (5 * day + 2) / 153;
-    let month = if m < 10 { m + 3 } else { m - 9 };
-    (year + era * 400 + (month <= 2) as i32, month as u32, (day - (153 * m + 2) / 5 + 1) as u32)
-}
+pub use dmpicker_update::time::{date, number};
 
 /// 0이 일요일
 pub fn weekday(n: i32) -> usize {

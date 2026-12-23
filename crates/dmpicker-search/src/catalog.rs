@@ -1,84 +1,6 @@
 //! 받은 곡 데이터(core·dynamic)로 만든 검색용 곡 목록
 
-/// 버튼 모드
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
-pub enum Mode {
-    B4,
-    B5,
-    B6,
-    B8,
-}
-
-impl Mode {
-    pub const ALL: [Mode; 4] = [Mode::B4, Mode::B5, Mode::B6, Mode::B8];
-
-    /// `Song::levels` 인덱스 (0..4)
-    #[inline]
-    pub fn index(self) -> usize {
-        self as usize
-    }
-
-    /// djmax.gg·게임 내 라벨: "4B", "5B", "6B", "8B"
-    pub fn label(self) -> &'static str {
-        match self {
-            Mode::B4 => "4B",
-            Mode::B5 => "5B",
-            Mode::B6 => "6B",
-            Mode::B8 => "8B",
-        }
-    }
-
-    /// "4B" / "4b" / "4" 파싱
-    pub fn from_label(s: &str) -> Option<Mode> {
-        match s.trim().trim_end_matches(['B', 'b']) {
-            "4" => Some(Mode::B4),
-            "5" => Some(Mode::B5),
-            "6" => Some(Mode::B6),
-            "8" => Some(Mode::B8),
-            _ => None,
-        }
-    }
-}
-
-/// 난이도 칸
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
-pub enum Diff {
-    NM,
-    HD,
-    MX,
-    SC,
-}
-
-impl Diff {
-    pub const ALL: [Diff; 4] = [Diff::NM, Diff::HD, Diff::MX, Diff::SC];
-
-    /// `Song::levels[mode]` 인덱스 (0..4)
-    #[inline]
-    pub fn index(self) -> usize {
-        self as usize
-    }
-
-    /// 라벨 "NM", "HD", "MX", "SC"
-    pub fn label(self) -> &'static str {
-        match self {
-            Diff::NM => "NM",
-            Diff::HD => "HD",
-            Diff::MX => "MX",
-            Diff::SC => "SC",
-        }
-    }
-
-    /// "NM"/"HD"/"MX"/"SC" 파싱 (대소문자 무시)
-    pub fn from_label(s: &str) -> Option<Diff> {
-        match s.trim().to_ascii_uppercase().as_str() {
-            "NM" => Some(Diff::NM),
-            "HD" => Some(Diff::HD),
-            "MX" => Some(Diff::MX),
-            "SC" => Some(Diff::SC),
-            _ => None,
-        }
-    }
-}
+pub use dmpicker_update::{Difficulty as Diff, Mode};
 
 /// 패턴 하나의 특성 (이름, 0..=3)
 pub type PatternTags = Vec<(String, u8)>;
@@ -154,7 +76,6 @@ impl Catalog {
         core: &dmpicker_update::Core,
         dynamic: &dmpicker_update::Dynamic,
     ) -> Result<Self, String> {
-        use dmpicker_update::{Difficulty, Mode as FeedMode, PatternKey};
         if core.songs.len() != dynamic.patterns.len()
             || core
                 .songs
@@ -180,12 +101,12 @@ impl Catalog {
                 let mut levels = [[None; 4]; 4];
                 let mut floors = [[None; 4]; 4];
                 for ((levels, floors), mode) in
-                    levels.iter_mut().zip(&mut floors).zip(FeedMode::ALL)
+                    levels.iter_mut().zip(&mut floors).zip(Mode::ALL)
                 {
                     for ((level, floor), difficulty) in
-                        levels.iter_mut().zip(floors).zip(Difficulty::ALL)
+                        levels.iter_mut().zip(floors).zip(Diff::ALL)
                     {
-                        if let Some(pattern) = dynamic.pattern(PatternKey {
+                        if let Some(pattern) = dynamic.pattern(dmpicker_update::PatternKey {
                             id: s.id,
                             mode,
                             difficulty,
@@ -202,11 +123,8 @@ impl Catalog {
                     if info.tags.is_empty() {
                         continue;
                     }
-                    let m = FeedMode::ALL.iter().position(|&m| m == info.mode);
-                    let d = Difficulty::ALL.iter().position(|&d| d == info.difficulty);
-                    if let (Some(m), Some(d)) = (m, d) {
-                        pattern_tags[m][d] = Some(info.tags.iter().map(|(name, &v)| (name.clone(), v)).collect());
-                    }
+                    pattern_tags[info.mode.index()][info.difficulty.index()] =
+                        Some(info.tags.iter().map(|(name, &v)| (name.clone(), v)).collect());
                 }
                 Ok(Song {
                     id: s.id,
