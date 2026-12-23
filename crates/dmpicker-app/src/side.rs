@@ -3193,8 +3193,10 @@ impl Window {
                         }
                         continue;
                     }
-                    let up = chart.mode == mode && chart.diff == diff;
-                    g.dc.FillRoundedRectangle(&rounded(c, p.px(lay::BUTTON_R)), &g.brush(white(if up { FILL_SELECTED } else { FILL_TRACK }))?);
+                    let at = Chart { mode, diff, ..*chart };
+                    let lit = matches!(self.lit, Some(Command::Edit(c) | Command::ToggleMax(c)) if c == at && self.model.can_edit_chart(c));
+                    let fill = if lit { FILL_STRONG } else if at == *chart { FILL_SELECTED } else { FILL_TRACK };
+                    g.dc.FillRoundedRectangle(&rounded(c, p.px(lay::BUTTON_R)), &g.brush(white(fill))?);
                     let cell = table[mode.index()][diff.index()];
                     let (text, ink) = match cell {
                         Cell::Verified { score, .. } => (cell_rate_text(score), TEXT),
@@ -3277,7 +3279,7 @@ impl Window {
                     return None;
                 }
                 self.beads.drag(at, self.scale);
-                self.set_lit(self.button_at(at));
+                self.set_lit(self.button_at(at).or_else(|| self.cell_at(at)));
                 // 판 위에 있으면 버튼 영역 밖이어도 그대로, 검색창과 같음
                 // 보기 전환은 숨은 톱니 자리와 겹쳐서 그 위에선 안 나옴, 나오면 누르려던 글 버튼이 비켜남
                 // 카드의 닉네임은 누르는 글이 아니라 그 위에서도 나옴
@@ -3394,9 +3396,11 @@ impl Window {
         self.dirty = true;
     }
 
-    /// 바 입력 칸 커서 모양 (I 빔): 끄는 중이거나 입력 칸 위
+    /// 입력 칸 커서 모양 (I 빔): 끄는 중이거나 바 입력 칸 위, 고칠 수 있는 상세 판 칸 위
     pub fn wants_ibeam(&self) -> bool {
-        self.shown && !self.closing && (self.dragging || self.mouse.is_some_and(|m| self.on_text(self.panel_point(m))))
+        let cell = |at| matches!(self.cell_at(at), Some(Command::Edit(c)) if self.model.can_edit_chart(c));
+        let on = |at| self.on_text(at) || cell(at);
+        self.shown && !self.closing && (self.dragging || self.mouse.is_some_and(|m| on(self.panel_point(m))))
     }
 
     /// 설정 시트를 열고 닫음, 반 넘게 보이던 판은 겹쳐 바꾸고 높이는 판 스프링으로 따라감 (`sync`)
@@ -3679,6 +3683,7 @@ fn moved(win: &Matrix3x2, r: D2D_RECT_F) -> D2D_RECT_F {
 fn head_badge(model: &Model) -> toast::Badge {
     match &model.phase {
         Phase::Uploading { done, total } => toast::Badge::progress(*done, *total),
+        Phase::Confirm if model.awaiting() => toast::Badge::Progress(0.0),
         Phase::Confirm if model.records == Records::Failed || model.stopped.is_some() => toast::Badge::Failed,
         _ => toast::Badge::Done,
     }
