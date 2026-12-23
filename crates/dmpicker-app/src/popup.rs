@@ -5851,6 +5851,7 @@ impl Popup {
     /// 줄 대신 안내 글이 보이는지와 거기 필터 초기화 버튼이 붙는지
     fn blank(&self) -> (bool, bool) {
         let empty = match self.sheet {
+            Sheet::Settings => false, // 결과는 시트 뒤라 안 보임
             Sheet::Exclude => self.exclude_rows.is_empty(),
             Sheet::History if self.history_tab == HistoryTab::Presets => self.preset_empty_text().is_some(),
             sheet => self.rows_of(sheet).is_empty(),
@@ -6055,7 +6056,7 @@ impl Popup {
                     self.space_held = true;
                     return Some((0, act));
                 }
-                let act = if self.view == View::Settings { self.settings_key(vk) } else { self.list_key(vk, ctrl, shift) };
+                let act = if self.view == View::Settings && vk != VK_BACK { self.settings_key(vk) } else { self.list_key(vk, ctrl, shift) };
                 Some((0, act))
             }
             WM_MOUSEMOVE => {
@@ -6255,16 +6256,11 @@ impl Popup {
                 self.start_hotkey_wait();
                 Action::None
             }
-            VK_BACK => {
-                self.edit.backspace(false);
-                self.requery(Edit::Typed);
-                Action::None
-            }
             _ => Action::None,
         }
     }
 
-    /// 설정 밖 보기의 키: 줄 이동·고르기, 입력 칸 캐럿 이동과 지우기
+    /// 설정 밖 보기의 키와 설정의 Backspace: 줄 이동·고르기, 입력 칸 캐럿 이동과 지우기
     fn list_key(&mut self, vk: VIRTUAL_KEY, ctrl: bool, shift: bool) -> Action {
         if matches!(vk, VK_RETURN | VK_UP | VK_DOWN | VK_PRIOR | VK_NEXT) {
             self.search_now(); // 입력한 글에 맞는 결과로 동작함
