@@ -1894,6 +1894,7 @@ pub struct Popup {
     scroll: usize, // 처음 보이는 결과
     wheel_acc: i32, // 아직 줄로 안 바꾼 휠 값 (정밀 휠, 터치패드)
     view: View,
+    pressed_in: View, // 마지막으로 누를 때의 보기
     sheet: Sheet,
     kb_focus: Option<usize>, // 설정 키보드 포커스 (`FOCUS_*`)
     settings_room: f32, // 패널 위에서 기준 영역 아래 16까지 px, 설정 시트가 더 길면 줄여서 스크롤
@@ -2214,6 +2215,7 @@ impl Popup {
             scroll: 0,
             wheel_acc: 0,
             view: View::Results,
+            pressed_in: View::Results,
             sheet: Sheet::Results,
             kb_focus: None,
             settings_room: f32::INFINITY,
@@ -6111,10 +6113,14 @@ impl Popup {
                 let (x, y) = sys::mouse_at(lp);
                 // 첫 누름으로 목록이 바뀌면 (프리셋 적용, 필터 초기화) 두 번째 누름이 새 줄을 골라 곡 이동까지 감
                 // 조회 토큰을 연결하면 붙여넣기 자리에 연결 해제와 새로고침이 옴
+                // 카드의 릴리즈 페이지는 두 번 열림
+                // 보기가 바뀌면 검색 제외 버튼 자리엔 DLC 줄이, 완료 버튼 자리엔 히스토리 탭이 오고 판이 줄면 창 밖이 되기도 함
+                // 바의 버튼은 빠르게 열고 닫게 둠
                 // 다른 자리는 보통 누름이라 토글·입력 칸·버튼은 그대로
                 use record_filter::Control::{Refresh, Reset, Token};
-                let acts = matches!(self.hit(x, y), Hit::Row(_) | Hit::FilterControl(Reset | Token | Refresh));
-                if msg == WM_LBUTTONDBLCLK && acts {
+                let moved = std::mem::replace(&mut self.pressed_in, self.view) != self.view && y >= self.panel_top();
+                let acts = matches!(self.hit(x, y), Hit::Row(_) | Hit::CardButton | Hit::FilterControl(Reset | Token | Refresh));
+                if msg == WM_LBUTTONDBLCLK && (moved || acts) {
                     return Some((0, Action::None));
                 }
                 Some((0, self.on_click(x, y)))
