@@ -27,7 +27,7 @@ use crate::gfx::{self, alpha_step, rect, rounded, white, Gfx, Retarget, BEARING,
 use crate::icons::Icon;
 use crate::kind_menu;
 use crate::live_text::{self, Align, LiveText, Pen, LIT_SECS, SWAP};
-use crate::popup::{self, lay, Badges, Crossfade, Fonts, Paint, Toggle, ToggleMotion};
+use crate::popup::{self, lay, Badges, Crossfade, Fonts, Paint, Popup, Toggle, ToggleMotion};
 use crate::recent_filter::{self as filter, Filter, Part};
 use crate::side::{List, RowLook, RowState, Search};
 use crate::{auto_record, day, link, side, sys, tray, varchive, After, App, APP_NAME};
@@ -129,6 +129,7 @@ impl Site {
 enum Switch {
     Popup(Toggle),
     Autostart,
+    CloseToTray,
 }
 
 impl Switch {
@@ -136,20 +137,23 @@ impl Switch {
         match self {
             Self::Popup(toggle) => toggle.text().0,
             Self::Autostart => tray::AUTOSTART,
+            Self::CloseToTray => "시스템 트레이 최소화",
         }
     }
 
     fn tip(self) -> Option<&'static str> {
         match self {
             Self::Popup(toggle) => toggle.tip(),
-            Self::Autostart => None,
+            Self::Autostart | Self::CloseToTray => None,
         }
     }
 }
 
 /// 설정 화면 차례, 검색창 설정과 같고 여기에만 있는 건 맨 아래
-const SWITCHES: [Switch; 5] =
-    [Switch::Popup(Toggle::KeepQuery), Switch::Popup(Toggle::ShowDlc), Switch::Popup(Toggle::Glass), Switch::Popup(Toggle::AutoRecord), Switch::Autostart];
+const SWITCHES: [Switch; 6] = [
+    Switch::Popup(Toggle::KeepQuery), Switch::Popup(Toggle::ShowDlc), Switch::Popup(Toggle::Glass), Switch::Popup(Toggle::AutoRecord),
+    Switch::Autostart, Switch::CloseToTray,
+];
 /// 종류를 고르는 버튼이 붙은 줄
 const AUTO: usize = Toggle::AutoRecord as usize;
 
@@ -1208,6 +1212,7 @@ fn refresh(a: &mut App) {
     let switches = SWITCHES.map(|switch| match switch {
         Switch::Popup(toggle) => popup.toggle_status(toggle),
         Switch::Autostart => ("로그인하면 트레이에서 바로 시작", Some(tray::autostart_on())),
+        Switch::CloseToTray => ("창을 닫아도 트레이에서 계속 실행", Some(popup.close_to_tray)),
     });
     let look = Look {
         nickname: popup.records.member_name().to_owned(),
@@ -1293,16 +1298,29 @@ pub(crate) fn open(a: &mut App) {
     a.client.present();
 }
 
+/// 닫기 버튼, Alt + F4, 작업 표시줄에서 닫기가 모두 옴, Esc는 앱을 안 끔
+fn close(a: &mut App) {
+    // 돌던 작업을 멈추길 기다리는 동안 창이 굳은 채 남지 않게 먼저 숨김
+    a.client.hide();
+    if !a.popup.close_to_tray {
+        crate::quit(a);
+    }
+}
+
+/// 이 창에서만 바꾸는 값을 뒤집고 저장
+fn flip(a: &mut App, value: fn(&mut Popup) -> &mut bool) {
+    let value = value(&mut a.popup);
+    *value = !*value;
+    crate::save_settings(a);
+}
+
 fn press(a: &mut App, hit: Hit) -> Option<After> {
     match hit {
         Hit::Minimize => {
             let _ = unsafe { ShowWindow(a.client.hwnd, SW_MINIMIZE) };
         }
-        Hit::Close => a.client.hide(),
-        Hit::Fold => {
-            a.popup.menu_folded = !a.popup.menu_folded;
-            crate::save_settings(a);
-        }
+        Hit::Close => close(a),
+        Hit::Fold => flip(a, |p| &mut p.menu_folded),
         Hit::Back | Hit::Forward => a.client.retrace(hit == Hit::Back),
         // 누를 때 이미 캐럿을 둠
         Hit::Search => {}
@@ -1323,6 +1341,7 @@ fn press(a: &mut App, hit: Hit) -> Option<After> {
         Hit::Switch(i) => match SWITCHES[i] {
             Switch::Popup(toggle) => crate::flip(a, toggle),
             Switch::Autostart => tray::toggle_autostart(),
+            Switch::CloseToTray => flip(a, |p| &mut p.close_to_tray),
         },
         Hit::Kinds(kind_menu::Part::Button) => a.client.kinds.set_open(!a.client.kinds.open),
         Hit::Kinds(kind_menu::Part::Kind(i)) => crate::flip_kind(a, i),
@@ -1354,7 +1373,7 @@ pub(crate) fn message(a: &mut App, msg: u32, wp: WPARAM, lp: LPARAM) -> (Option<
     let w = &mut a.client;
     let mut pressed = None;
     match msg {
-        WM_CLOSE => w.hide(),
+        WM_CLOSE => close(a),
         // Alt나 F10만 누르면 안 보이는 창 메뉴로 들어가서 다음 키까지 화면이 멈춤, Alt + Space는 그대로 둠
         WM_SYSCOMMAND if wp.0 & 0xFFF0 == SC_KEYMENU as usize && lp.0 == 0 => return (Some(LRESULT(0)), None),
         WM_NCHITTEST => {

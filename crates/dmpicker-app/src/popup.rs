@@ -1844,6 +1844,8 @@ pub struct Popup {
     pub music_tabs: usize,
     /// 클라이언트 창 왼쪽 메뉴를 접어 둠
     pub menu_folded: bool,
+    /// 클라이언트 창을 닫아도 앱은 안 꺼짐
+    pub close_to_tray: bool,
     filter_sheet: record_filter::FilterInput,
     filter_dirty: bool,
     /// 붙여넣은 글이 조회 토큰이 아니거나 고른 파일이 계정 파일이 아니었음, 시트를 닫거나 다른 버튼을 누르거나 잠시 지나면 원래 설명으로
@@ -2175,6 +2177,7 @@ impl Popup {
             music_uploaded_at: 0,
             music_tabs: 0,
             menu_folded: false,
+            close_to_tray: true,
             filter_sheet: record_filter::FilterInput::default(),
             filter_dirty: false,
             link_rejected: None,
