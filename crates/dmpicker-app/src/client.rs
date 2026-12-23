@@ -1103,7 +1103,9 @@ impl Window {
     fn draw_rows(&self, p: &Paint, res: &Res) -> Result<()> {
         let (g, area) = (p.g, self.list_rect());
         if self.list.items.is_empty() {
-            let empty = if self.filter.filter.active() || !self.search.text().is_empty() {
+            let empty = if let (why, None) = self.look.switches[AUTO] {
+                why
+            } else if self.filter.filter.active() || !self.search.text().is_empty() {
                 popup::NO_MATCH
             } else if self.filter.marks.is_empty() {
                 auto_record::NO_UPLOADS

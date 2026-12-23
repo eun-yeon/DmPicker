@@ -1151,6 +1151,11 @@ fn main() -> Result<()> {
                 // 창 없이 켜지면 [`client::open`]처럼 다시 물어볼 때가 없어서 자동 등록이 시작되지 않음
                 request_records(a);
             }
+            // 파일을 옮기거나 지우면 V-Archive 메뉴를 열어 보기 전엔 멈춘 걸 모름
+            // 토큰 연결을 직접 끊어도 자동 등록 값은 켜진 채라 그때는 안 띄움
+            if a.popup.auto_record && a.popup.records.connected() && a.popup.account_path.is_some() && a.popup.account_no.is_none() {
+                a.toast.show("자동 등록 중단\nV-Archive 메뉴에서 계정 파일을 다시 연결해 주세요", Badge::Failed, Some(5.0));
+            }
             println!("ready: {} on the song list", a.popup.hotkey.label());
         });
 

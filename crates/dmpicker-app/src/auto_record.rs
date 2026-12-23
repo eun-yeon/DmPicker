@@ -602,7 +602,8 @@ fn notice(entry: &upload::Entry, reply: &Reply) -> Option<(String, Badge)> {
         Ok(Outcome::Success(true)) => {
             Some((format!("{}\n{}", entry.news(), entry.change_text()), Badge::Done))
         }
-        Ok(Outcome::Success(false) | Outcome::Skip(_)) => None,
+        Ok(Outcome::Success(false)) => None,
+        Ok(Outcome::Skip(code)) => Some((format!("기록 등록 실패\n{}", side::refusal(*code)), Badge::Failed)),
         Err(problem) => Some((format!("기록 등록 실패\n{}", side::reason(problem)), Badge::Failed)),
     }
 }
@@ -832,6 +833,10 @@ impl Jobs {
         } else {
             // 등록되고 답만 못 받은 기록은 다시 보내면 갱신이 아니라고 옴
             self.clear_failed(self.account, entry);
+        }
+        // 다시 보내도 같은 답이라 재전송은 안 하고 이유만 남김
+        if let Ok(Outcome::Skip(code)) = reply {
+            self.log(self.account, varchive::now(), entry, Some(side::refusal(*code).into()));
         }
         // 갱신된 기록은 `music::logger`가 따로 알림, 그사이 자동 등록을 끄거나 계정을 바꿔도 안 빠짐
         if let Err(problem) = reply {

@@ -922,10 +922,7 @@ impl Model {
         self.uploaded += usize::from(progress.skipped.is_none());
         let result = match progress.skipped {
             None => RowState::Registered,
-            Some(201) => RowState::Failed("V-Archive에 아직 없는 곡".into()),
-            Some(202) => RowState::Failed("같은 제목의 곡 구분 불가".into()),
-            Some(211) => RowState::Failed("없는 패턴".into()),
-            Some(_) => RowState::Failed("등록 실패".into()),
+            Some(code) => RowState::Failed(refusal(code).into()),
         };
         self.set_result(progress.chart, result);
     }
@@ -956,6 +953,16 @@ impl Model {
                 self.phase = Phase::Done { uploaded, skipped };
             }
         }
+    }
+}
+
+/// 서버가 안 받은 이유, 다시 보내도 같은 답이 옴
+pub(crate) fn refusal(code: u16) -> &'static str {
+    match code {
+        201 => "V-Archive에 아직 없는 곡",
+        202 => "같은 제목의 곡 구분 불가",
+        211 => "없는 패턴",
+        _ => "등록 실패",
     }
 }
 
