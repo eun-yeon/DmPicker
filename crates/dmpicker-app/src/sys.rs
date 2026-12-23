@@ -349,9 +349,6 @@ const CAPTURE_TOOLS: &[&str] = &[
 /// `hwnd`가 알려진 캡처 도구 창이면 true
 /// 안티치트 때문에 게임 프로세스는 절대 안 열고, 프로세스 id로 먼저 걸러냄
 pub fn is_capture_tool(hwnd: HWND) -> bool {
-    use windows::core::PWSTR;
-    use windows::Win32::Foundation::CloseHandle;
-    use windows::Win32::System::Threading::{OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION};
     unsafe {
         let mut pid = 0u32;
         GetWindowThreadProcessId(hwnd, Some(&mut pid));
@@ -365,17 +362,23 @@ pub fn is_capture_tool(hwnd: HWND) -> bool {
                 return false;
             }
         }
-        let Ok(h) = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) else { return false };
+        exe_path(pid).is_some_and(|path| CAPTURE_TOOLS.contains(&path.rsplit('\\').next().unwrap_or("")))
+    }
+}
+
+/// 프로세스의 실행 파일 경로 (소문자), 게임 프로세스에는 안 씀
+pub fn exe_path(pid: u32) -> Option<String> {
+    use windows::core::PWSTR;
+    use windows::Win32::Foundation::CloseHandle;
+    use windows::Win32::System::Threading::{OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION};
+    unsafe {
+        let h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid).ok()?;
         let mut buf = [0u16; 520];
         let mut len = buf.len() as u32;
-        let ok = QueryFullProcessImageNameW(h, PROCESS_NAME_WIN32, PWSTR(buf.as_mut_ptr()), &mut len).is_ok();
+        let read = QueryFullProcessImageNameW(h, PROCESS_NAME_WIN32, PWSTR(buf.as_mut_ptr()), &mut len);
         let _ = CloseHandle(h);
-        if !ok {
-            return false;
-        }
-        let path = String::from_utf16_lossy(&buf[..len as usize]).to_lowercase();
-        let exe = path.rsplit('\\').next().unwrap_or("");
-        CAPTURE_TOOLS.contains(&exe)
+        read.ok()?;
+        Some(String::from_utf16_lossy(&buf[..len as usize]).to_lowercase())
     }
 }
 

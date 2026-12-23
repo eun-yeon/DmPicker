@@ -1052,12 +1052,16 @@ fn main() -> Result<()> {
         CoInitializeEx(None, COINIT_APARTMENTTHREADED).ok()?;
         // 다른 호출이 끼면 값이 지워져서 만든 직후에 읽음
         let exists = || windows::Win32::Foundation::GetLastError() == windows::Win32::Foundation::ERROR_ALREADY_EXISTS;
-        let _mutex = CreateMutexW(None, true, w!("Local\\DmPicker"))?;
-        let running = exists();
+        let mutex = CreateMutexW(None, true, w!("Local\\DmPicker"));
+        // 관리자 권한으로 켠 앱이 쥐고 있으면 액세스 거부로 실패함
+        let running = mutex.is_err() || exists();
         if running {
             eprintln!("DmPicker is already running");
-            if show {
-                tray::show_running();
+            if show && !tray::show_running() {
+                // 쥐고 있으면 안내를 띄워 둔 채 옛 앱을 끄고 다시 켜도 막힘
+                let _ = mutex.map(|m| windows::Win32::Foundation::CloseHandle(m));
+                let text = w!("이전 버전이 켜져 있어요\n종료한 뒤 다시 실행해 주세요");
+                MessageBoxW(None, text, &HSTRING::from(APP_NAME), MB_OK | MB_ICONINFORMATION);
             }
             return Ok(());
         }
@@ -1144,7 +1148,7 @@ fn main() -> Result<()> {
             sync_hotkey(a);
             auto_record::settings_changed(a);
             start_update(a);
-            tray::quiet_autostart();
+            tray::renew_autostart();
             if show {
                 client::open(a);
             } else if a.popup.auto_record && a.popup.records.needs_member() {

@@ -119,42 +119,45 @@ pub fn autostart_on() -> bool {
     unsafe { RegGetValueW(HKEY_CURRENT_USER, RUN_KEY, &HSTRING::from(APP_NAME), RRF_RT_ANY, None, None, None) }.is_ok()
 }
 
-pub fn show_running() {
+/// 이미 켜져 있는 앱의 창을 띄움, 다른 폴더의 앱이면 거짓
+pub fn show_running() -> bool {
     unsafe {
-        let Ok(hwnd) = FindWindowW(CLASS, None) else { return };
+        let Ok(hwnd) = FindWindowW(CLASS, None) else { return true };
         let mut pid = 0;
         GetWindowThreadProcessId(hwnd, Some(&mut pid));
+        // 1.3.0까지는 창을 띄우라는 신호를 모르고, 그 뒤로는 옛 창이 떠서 새 버전이 켜진 줄 앎
+        if sys::exe_path(pid).is_some_and(|path| Some(path) != sys::exe_path(std::process::id())) {
+            return false;
+        }
         // 방금 켠 이쪽만 앞으로 나올 수 있어서 넘겨줌
         let _ = AllowSetForegroundWindow(pid);
         let _ = PostMessageW(Some(hwnd), WM_TRAY, WPARAM(0), LPARAM(SHOW as isize));
     }
+    true
 }
 
 /// 창 없이 트레이에서만 시작하는 인자
 pub const QUIET: &str = "--tray";
 
-/// 따옴표로 감싼 지금 exe 경로, `quiet`면 [`QUIET`]까지, 널로 끝남
-fn run_command(quiet: bool) -> Option<Vec<u16>> {
+/// 따옴표로 감싼 지금 exe 경로와 [`QUIET`], 널로 끝남
+fn run_command() -> Option<Vec<u16>> {
     let exe = std::env::current_exe().ok()?;
     let quote = [u16::from(b'"')];
-    let arg = if quiet { format!(" {QUIET}") } else { String::new() };
-    Some(quote.into_iter().chain(exe.as_os_str().encode_wide()).chain(quote).chain(arg.encode_utf16()).chain([0]).collect())
+    Some(quote.into_iter().chain(exe.as_os_str().encode_wide()).chain(quote).chain(format!(" {QUIET}\0").encode_utf16()).collect())
 }
 
 fn write_autostart(command: &[u16]) -> WIN32_ERROR {
     unsafe { RegSetKeyValueW(HKEY_CURRENT_USER, RUN_KEY, &HSTRING::from(APP_NAME), REG_SZ.0, Some(command.as_ptr().cast()), size_of_val(command) as u32) }
 }
 
-/// 전 버전은 인자 없이 적어 둬서 그대로면 로그인할 때마다 창이 뜸
-pub fn quiet_autostart() {
+/// 시작 시 실행이 켜져 있으면 지금 앱으로 맞춤, 새 버전을 다른 폴더에 풀면 로그인할 때 옛 버전이 켜짐
+/// 전 버전은 인자 없이 적어 둬서 그대로면 로그인할 때마다 창도 뜸
+pub fn renew_autostart() {
     let (mut buf, name) = ([0u16; 1024], HSTRING::from(APP_NAME));
     let mut size = size_of_val(&buf) as u32;
     let read = unsafe { RegGetValueW(HKEY_CURRENT_USER, RUN_KEY, &name, RRF_RT_REG_SZ, None, Some(buf.as_mut_ptr().cast()), Some(&mut size)) };
-    // 다른 자리에 둔 앱을 가리키면 안 건드림
-    if read.is_ok() && run_command(false).is_some_and(|old| buf.starts_with(&old)) {
-        if let Some(command) = run_command(true) {
-            let _ = write_autostart(&command);
-        }
+    if let Some(command) = run_command().filter(|c| read.is_ok() && !buf.starts_with(c)) {
+        let _ = write_autostart(&command);
     }
 }
 
@@ -162,7 +165,7 @@ pub fn quiet_autostart() {
 pub fn toggle_autostart() {
     let on = !autostart_on();
     let r = if on {
-        let Some(command) = run_command(true) else { return };
+        let Some(command) = run_command() else { return };
         write_autostart(&command)
     } else {
         unsafe { RegDeleteKeyValueW(HKEY_CURRENT_USER, RUN_KEY, &HSTRING::from(APP_NAME)) }
