@@ -180,8 +180,6 @@ pub struct NavConfig {
     /// 지점마다 곁눈질([`GameIo::glance`])이 예상 위치 둘레면 멈추지 않고 이어 보냄
     /// 못 읽거나 어긋나면 거기서 묶음을 끊고 멈춘 화면으로 확인
     pub max_burst: usize,
-    /// 글자/PgUp/PgDn 바로 뒤에서 묶음을 끊음 (설명 안 되는 결과가 나온 뒤엔 항상 켜짐)
-    pub verify_after_jump: bool,
     /// 이동 한 번에 허용하는 묶음+확인 횟수
     pub max_rounds: u32,
     /// 이동 한 번의 최대 시간 (ms, [`GameIo::now_ms`] 기준)
@@ -191,21 +189,17 @@ pub struct NavConfig {
     /// 포기 전까지 봐주는 연속 `NotOnList` 횟수 (목록 밖에선 키를 절대 안 보냄)
     pub max_not_on_list: u32,
     pub weights: CostWeights,
-    /// 같은 설명 안 되는 결과를 두 번 보면 점프 이동을 고쳐서 학습
-    pub learn_edges: bool,
 }
 
 impl Default for NavConfig {
     fn default() -> Self {
         NavConfig {
             max_burst: 8,
-            verify_after_jump: false,
             max_rounds: 40,
             timeout_ms: 30_000,
             max_unknown: 3,
             max_not_on_list: 2,
             weights: CostWeights::default(),
-            learn_edges: true,
         }
     }
 }
@@ -261,8 +255,6 @@ impl fmt::Display for NavError {
     }
 }
 
-impl std::error::Error for NavError {}
-
 /// 곁눈질로 이어 갈 때 예상 위치와의 차이 한도 (줄)
 /// 움직이는 화면은 커서보다 1줄쯤 늦게 따라옴
 /// 그래서 방향키 하나 빠진 건 못 가리지만 방향키는 오차를 안 키워서 끝 확인에서 고침
@@ -306,9 +298,6 @@ impl Navigator {
             tuner: TimingTuner::default(),
             suspects: Vec::new(),
         }
-    }
-    pub fn planner(&self) -> &Planner {
-        &self.planner
     }
 
     fn observe<I: GameIo>(&self, io: &mut I, t0: u64, last: Option<usize>) -> Result<usize, NavError> {
@@ -376,7 +365,8 @@ impl Navigator {
         let mut out = Outcome::default();
         let mut pos = self.observe(io, t0, None)?;
         let mut field: DistField = self.planner.distances_to(target);
-        let mut careful = self.cfg.verify_after_jump;
+        // 설명 안 되는 결과가 나온 뒤엔 글자/PgUp/PgDn 바로 뒤에서 묶음을 끊음
+        let mut careful = false;
         // 커서가 그대로였던 연속 횟수
         let mut still = 0;
         loop {
@@ -430,7 +420,8 @@ impl Navigator {
                     _ => {
                         out.unexplained += 1;
                         careful = true;
-                        if self.cfg.learn_edges && burst.len() == 1 && burst[0].is_jump() {
+                        // 같은 설명 안 되는 결과를 두 번 보면 점프 이동을 고쳐서 학습
+                        if burst.len() == 1 && burst[0].is_jump() {
                             let s = (pos, burst[0], obs);
                             if self.suspects.contains(&s) {
                                 self.suspects.retain(|x| x != &s);

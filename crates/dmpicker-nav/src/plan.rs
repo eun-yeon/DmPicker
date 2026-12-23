@@ -24,10 +24,6 @@ impl Default for CostWeights {
 }
 
 impl CostWeights {
-    /// 모든 키 비용 1 (누른 횟수만 셈)
-    pub fn presses() -> Self {
-        CostWeights { arrow: 1, letter: 1, page: 1 }
-    }
     pub fn weight(&self, key: Key) -> Option<u32> {
         match key {
             Key::Up | Key::Down => Some(self.arrow),
@@ -169,11 +165,6 @@ impl Planner {
         }
         DistField { target, dist }
     }
-
-    /// `from`에서 `to`까지 최소 비용 키 순서
-    pub fn plan(&self, from: usize, to: usize) -> Vec<Key> {
-        self.distances_to(to).plan(self, from)
-    }
 }
 
 /// 목표 하나까지 남은 비용, 어느 시작 위치에서든 다시 씀
@@ -211,10 +202,4 @@ impl DistField {
         }
         out
     }
-}
-
-/// 기본 가중치로 최소 비용 계획 (일회용 [`Planner`]를 만듦)
-/// 여러 번 물을 거면 `Planner`를 재사용해야 함
-pub fn plan(model: &ListModel, from: usize, to: usize) -> Vec<Key> {
-    Planner::new(model, CostWeights::default()).plan(from, to)
 }

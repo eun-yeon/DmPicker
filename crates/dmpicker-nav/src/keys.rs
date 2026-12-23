@@ -50,10 +50,6 @@ impl Key {
     pub fn is_jump(self) -> bool {
         matches!(self, Key::Letter(_) | Key::PgUp | Key::PgDn)
     }
-    /// 곡 목록에 작용하는 키 (난이도·모드 키 말고)
-    pub fn is_list_key(self) -> bool {
-        matches!(self, Key::Up | Key::Down | Key::PgUp | Key::PgDn | Key::Letter(_))
-    }
 }
 
 /// `model`의 커서 위치 `pos`에 키 한 번을 적용 (순수 함수)

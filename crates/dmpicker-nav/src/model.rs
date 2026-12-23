@@ -1,8 +1,5 @@
 //! 목록 모델: 항목, 제목 그룹, 같은 그룹이 이어지는 구간
 
-use std::collections::HashMap;
-use std::fmt;
-
 /// 목록 항목의 제목 그룹, 게임의 순환 그룹 순서를 따름
 /// `A..Z`, RANDOM, Kanji, Hangul, Symbol, Digit 순으로 돌고 다시 A
 ///
@@ -89,21 +86,6 @@ impl Group {
             _ => fold_latin(c).map_or(Group::Symbol, Group::Letter),
         }
     }
-
-    /// 짧은 라벨 (`"A"`, `"RANDOM"`, `"KANJI"` 등)
-    pub fn label(self) -> &'static str {
-        const L: [&str; Group::COUNT] = [
-            "A", "B", "C", "D", "E", "F", "G", "H", "I", "J", "K", "L", "M", "N", "O", "P", "Q", "R", "S",
-            "T", "U", "V", "W", "X", "Y", "Z", "RANDOM", "KANJI", "HANGUL", "SYMBOL", "DIGIT",
-        ];
-        L[self.rank()]
-    }
-}
-
-impl fmt::Display for Group {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(self.label())
-    }
 }
 
 /// 기본 글자와 같이 정렬되는 악센트 라틴 글자, 기본 글자를 대문자로 돌려줌
@@ -159,16 +141,6 @@ pub struct Entry {
 }
 
 impl Entry {
-    pub fn song(id: u32, title: impl Into<String>) -> Self {
-        Entry { song: Some(id), title: title.into(), locked: false }
-    }
-    pub fn random() -> Self {
-        Entry { song: None, title: "RANDOM".into(), locked: false }
-    }
-    /// id·제목을 모르는 LOCKED 자리 표시용 항목
-    pub fn locked_unknown() -> Self {
-        Entry { song: None, title: String::new(), locked: true }
-    }
     pub fn is_random(&self) -> bool {
         self.song.is_none() && !self.locked
     }
@@ -211,29 +183,14 @@ pub enum ModelError {
     MultipleRandom(Vec<usize>),
 }
 
-impl fmt::Display for ModelError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            ModelError::Empty => write!(f, "empty list"),
-            ModelError::TooLarge(n) => write!(f, "list too large ({n} entries, max 65535)"),
-            ModelError::MultipleRandom(v) => write!(f, "more than one RANDOM entry at {v:?}"),
-        }
-    }
-}
-
-impl std::error::Error for ModelError {}
-
 /// 학습한 순환 곡 목록과 그룹 구조
 #[derive(Clone, Debug)]
 pub struct ListModel {
-    entries: Vec<Entry>,
-    assigned: Vec<Group>,
     run_of: Vec<u8>,
     /// 순환 그룹 순서대로 놓인 구간, 있는 그룹 중 가장 앞 그룹부터
     runs: Vec<GroupRun>,
     letter_run: [Option<u8>; 26],
     anomalies: Vec<Anomaly>,
-    random_pos: Option<usize>,
     reset_pos: usize,
 }
 
@@ -279,21 +236,19 @@ impl ListModel {
             .find(|&i| assigned[i].rank() < assigned[(i + n - 1) % n].rank())
             .unwrap_or(0);
         let mut runs: Vec<GroupRun> = Vec::new();
+        let mut run_of = vec![0u8; n];
         for k in 0..n {
             let i = (start + k) % n;
             match runs.last_mut() {
                 Some(r) if r.group == assigned[i] => r.len += 1,
                 _ => runs.push(GroupRun { group: assigned[i], start: i, len: 1 }),
             }
+            run_of[i] = (runs.len() - 1) as u8;
         }
         debug_assert!(runs.windows(2).all(|w| w[0].group < w[1].group));
 
-        let mut run_of = vec![0u8; n];
         let mut letter_run = [None; 26];
         for (ri, r) in runs.iter().enumerate() {
-            for k in 0..r.len {
-                run_of[(r.start + k) % n] = ri as u8;
-            }
             if let Group::Letter(c) = r.group {
                 letter_run[(c as u8 - b'A') as usize] = Some(ri as u8);
             }
@@ -323,29 +278,19 @@ impl ListModel {
         };
 
         Ok(ListModel {
-            entries,
-            assigned,
             run_of,
             runs,
             letter_run,
             anomalies,
-            random_pos,
             reset_pos,
         })
     }
 
     pub fn len(&self) -> usize {
-        self.entries.len()
+        self.run_of.len()
     }
     pub fn is_empty(&self) -> bool {
-        self.entries.is_empty()
-    }
-    pub fn entry(&self, pos: usize) -> &Entry {
-        &self.entries[pos]
-    }
-    /// `pos` 항목의 최종 (구간) 그룹
-    pub fn group_of(&self, pos: usize) -> Group {
-        self.assigned[pos]
+        self.run_of.is_empty()
     }
     /// 순환 그룹 순서대로 놓인 구간
     pub fn runs(&self) -> &[GroupRun] {
@@ -354,15 +299,6 @@ impl ListModel {
     /// `pos`가 든 구간의 [`ListModel::runs`] 인덱스
     pub fn run_index(&self, pos: usize) -> usize {
         self.run_of[pos] as usize
-    }
-    /// 그룹의 구간, 없으면 None
-    pub fn run_for(&self, group: Group) -> Option<&GroupRun> {
-        match group {
-            Group::Letter(c) if c.is_ascii_uppercase() => {
-                self.letter_run[(c as u8 - b'A') as usize].map(|r| &self.runs[r as usize])
-            }
-            g => self.runs.iter().find(|r| r.group == g),
-        }
     }
     pub(crate) fn letter_run_index(&self, c: char) -> Option<usize> {
         let c = c.to_ascii_uppercase();
@@ -375,29 +311,10 @@ impl ListModel {
     pub fn anomalies(&self) -> &[Anomaly] {
         &self.anomalies
     }
-    pub fn random_pos(&self) -> Option<usize> {
-        self.random_pos
-    }
     /// LShift+RShift 뒤 (탭 전환 뒤도) 커서 위치
     /// 프리스타일은 RANDOM 다음 항목, 온라인은 첫 Kanji 항목
     pub fn reset_pos(&self) -> usize {
         self.reset_pos
-    }
-    /// 두 번 이상 나오는 곡 id와 그 위치, id순 (목록 학습 때 인식 오류)
-    pub fn duplicate_songs(&self) -> Vec<(u32, Vec<usize>)> {
-        let mut by_id: HashMap<u32, Vec<usize>> = HashMap::new();
-        for (i, e) in self.entries.iter().enumerate() {
-            if let Some(id) = e.song {
-                by_id.entry(id).or_default().push(i);
-            }
-        }
-        let mut d: Vec<(u32, Vec<usize>)> = by_id.into_iter().filter(|(_, v)| v.len() > 1).collect();
-        d.sort();
-        d
-    }
-    /// 커서 위치에 키 한 번을 적용 ([`crate::step`])
-    pub fn step(&self, pos: usize, key: crate::Key) -> usize {
-        crate::step(self, pos, key)
     }
 }
 

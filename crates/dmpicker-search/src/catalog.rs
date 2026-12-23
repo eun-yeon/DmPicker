@@ -230,17 +230,4 @@ impl Catalog {
             .collect::<Result<Vec<_>, String>>()?;
         Ok(Self { songs })
     }
-
-    /// 이 id인 곡의 `songs` 안 위치
-    pub fn index_of(&self, id: u32) -> Option<usize> {
-        // djmax.gg 데이터는 id가 0..n으로 빈틈없어서 그 칸부터 확인
-        match self.songs.get(id as usize) {
-            Some(s) if s.id == id => Some(id as usize),
-            _ => self.songs.iter().position(|s| s.id == id),
-        }
-    }
-
-    pub fn by_id(&self, id: u32) -> Option<&Song> {
-        self.index_of(id).map(|i| &self.songs[i])
-    }
 }
