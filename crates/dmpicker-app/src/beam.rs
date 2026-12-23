@@ -281,18 +281,13 @@ impl Beam {
         Ok(())
     }
 
-    /// 나타남 정도 (0..1)를 `keys` (진행, 값)대로, 구간마다 ease 곡선 (0.25, 0.1, 0.25, 1)
-    /// 0에 키가 없으면 지금 값에서 시작
+    /// 나타남 정도 (0..1)를 지금 값에서 `keys` (진행, 값)대로, 구간마다 ease 곡선 (0.25, 0.1, 0.25, 1)
     fn fade(&self, keys: &[(f32, f32)], secs: f32) -> Result<()> {
         let c = &self.compositor;
         let a = c.CreateScalarKeyFrameAnimation()?;
         let ease = c.CreateCubicBezierEasingFunction(Vector2 { X: 0.25, Y: 0.1 }, Vector2 { X: 0.25, Y: 1.0 })?;
         for &(at, v) in keys {
-            if at == 0.0 {
-                a.InsertKeyFrame(at, v)?;
-            } else {
-                a.InsertKeyFrameWithEasingFunction(at, v, &ease)?;
-            }
+            a.InsertKeyFrameWithEasingFunction(at, v, &ease)?;
         }
         a.SetDuration(ts(secs))?;
         self.props.StartAnimation(&HSTRING::from("fade"), &a)

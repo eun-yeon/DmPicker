@@ -12,7 +12,7 @@ use windows::Win32::UI::WindowsAndMessaging::*;
 
 use windows::core::HSTRING;
 use windows::Foundation::{IReference, PropertyValue};
-use windows::UI::Composition::{CompositionEllipseGeometry, CompositionPropertySet, CompositionStrokeCap, Compositor, ContainerVisual, ShapeVisual};
+use windows::UI::Composition::{CompositionEllipseGeometry, CompositionPropertySet, CompositionStrokeCap, ShapeVisual};
 use windows_numerics::{Vector2, Vector3};
 
 use crate::anim::{open_scale, Ease, Spring, Tween, OPEN, OPEN_FADE, OPEN_KICK};
@@ -336,8 +336,6 @@ const GLOW_SECS: f32 = 2.3;
 /// 합성기에 올린 알림의 빛: 차오르는 진행 링의 호, 인식 중 테두리를 도는 빛, 결과 빛 (완료·실패)
 /// 호는 진행률이 바뀔 때마다 링 스프링과 같은 스프링으로 합성기가 그림, 그동안 앱은 안 그림
 struct Lights {
-    compositor: Compositor,
-    over: ContainerVisual,
     arc: ShapeVisual,
     geo: CompositionEllipseGeometry,
     props: CompositionPropertySet,
@@ -347,12 +345,6 @@ struct Lights {
     ends: [Beam; 4],
     /// 진행 중인 윗줄을 지나가는 빛 띠, 못 만들면 앱이 그림
     shine: Option<Shine>,
-}
-
-impl Drop for Lights {
-    fn drop(&mut self) {
-        let _ = self.over.Children().and_then(|c| c.Remove(&self.arc));
-    }
 }
 
 impl Lights {
@@ -386,8 +378,6 @@ impl Lights {
         let (w, h) = (W * s, H * s);
         let end = |glow| Beam::new(scene, Kind::Glow(glow), w, h, h / 2.0, s);
         Ok(Self {
-            compositor: c.clone(),
-            over: scene.over.clone(),
             arc,
             geo,
             props,
@@ -406,7 +396,7 @@ impl Lights {
 
     /// 링 스프링의 지금 값·속도에서 목표까지를 합성기 스프링으로 이어 감
     fn aim(&self, ring: &Spring) -> Result<()> {
-        let a = self.compositor.CreateSpringScalarAnimation()?;
+        let a = self.geo.Compositor()?.CreateSpringScalarAnimation()?;
         // 합성기는 강성과 감쇠 대신 감쇠비와 감쇠 없을 때 주기를 받음
         let root = ring.stiffness.sqrt();
         a.SetDampingRatio(ring.damping / (2.0 * root))?;

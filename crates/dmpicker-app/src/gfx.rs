@@ -18,20 +18,20 @@ use crate::scene::Scene;
 
 // 색: 어두운 판 위에 불투명도만 다른 흰색
 // 글자·아이콘·채움이 판처럼 배경색을 띠고, 배경이 얼마나 밝든 진하기 순서가 유지됨
-const fn ink(a: f32) -> D2D1_COLOR_F {
+pub const fn white(a: f32) -> D2D1_COLOR_F {
     D2D1_COLOR_F { r: 1.0, g: 1.0, b: 1.0, a }
 }
 /// 기본 글자: 입력한 글, 제목, 곡 이름, 레벨
-pub const TEXT: D2D1_COLOR_F = ink(0.96);
+pub const TEXT: D2D1_COLOR_F = white(0.96);
 /// 보조: 라벨, 아랫줄, 평소 아이콘
-pub const SUB: D2D1_COLOR_F = ink(0.70);
+pub const SUB: D2D1_COLOR_F = white(0.70);
 /// 3순위: 안내 문구, 메모, 없는 레벨
 /// 11-12 px 글자가 읽히는 가장 흐린 값 (판 뒤가 가장 밝아도 4.5:1 이상)
-pub const FAINT: D2D1_COLOR_F = ink(0.55);
+pub const FAINT: D2D1_COLOR_F = white(0.55);
 /// 4순위: 고를 수 없는 줄의 글자, 재킷도 이만큼 흐리게
-pub const DISABLED: D2D1_COLOR_F = ink(0.32);
+pub const DISABLED: D2D1_COLOR_F = white(0.32);
 /// 커서: 순백, 옆 글자보다 한 단계 밝게 (1.5 px 선은 더 흐려 보임)
-pub const CARET: D2D1_COLOR_F = ink(1.0);
+pub const CARET: D2D1_COLOR_F = white(1.0);
 /// 채움 불투명도, 흐린 순으로 TRACK 세그먼트 컨트롤 트랙, HOVER 호버,
 /// SELECTED 고른 줄·평소 버튼, STRONG 호버한 버튼·세그먼트 손잡이
 pub const FILL_TRACK: f32 = 0.06;
@@ -855,10 +855,6 @@ pub fn fade_layer(bounds: D2D_RECT_F, brush: &ID2D1Brush) -> D2D1_LAYER_PARAMETE
 
 pub fn color(r: f32, g: f32, b: f32, a: f32) -> D2D1_COLOR_F {
     D2D1_COLOR_F { r, g, b, a }
-}
-
-pub fn white(a: f32) -> D2D1_COLOR_F {
-    color(1.0, 1.0, 1.0, a)
 }
 
 pub fn with_alpha(mut c: D2D1_COLOR_F, a: f32) -> D2D1_COLOR_F {

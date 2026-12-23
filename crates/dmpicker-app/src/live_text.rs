@@ -313,7 +313,6 @@ fn key(text: &str, lit: bool, tone: u8) -> String {
 pub struct LiveText {
     lines: Vec<Line>,
     swap: Swap,
-    text: String,
     /// 내용을 받은 프레임과 마지막으로 그린 프레임 번호 (`show`), 바로 앞 프레임에 안 그렸으면 움직이지 않고 바로 바뀜
     frame: u64,
     drawn: Cell<u64>,
@@ -331,7 +330,7 @@ pub struct LiveText {
 
 impl LiveText {
     pub fn new(swap: Swap) -> Self {
-        LiveText { lines: Vec::new(), swap, text: String::new(), frame: 0, drawn: Cell::new(0), pen: RefCell::new(None), soft: RefCell::new(Vec::new()), lit_at: Instant::now(), shone: false, face: Cell::new(0) }
+        LiveText { lines: Vec::new(), swap, frame: 0, drawn: Cell::new(0), pen: RefCell::new(None), soft: RefCell::new(Vec::new()), lit_at: Instant::now(), shone: false, face: Cell::new(0) }
     }
 
     /// 그리는 자리가 `frame`번째 프레임의 내용을 넘김, 바로 앞 프레임에도 그렸으면 움직이고 아니면 바로 바꿈
@@ -354,7 +353,7 @@ impl LiveText {
     }
 
     fn same(&self, text: &str, lit: bool, tone: u8) -> bool {
-        self.text == text && self.lines.last().is_some_and(|l| l.lit == lit && l.tone == tone)
+        self.lines.last().is_some_and(|l| l.text == text && l.lit == lit && l.tone == tone)
     }
 
     /// 띠가 없던 글에 새로 생길 때만 처음부터 지나감
@@ -386,7 +385,6 @@ impl LiveText {
         self.light(lit);
         self.lines.clear();
         self.lines.push(Line::new(text, lit, tone));
-        self.text = text.to_owned();
     }
 
     /// 내용을 바꿈, 숫자만 다르면 그 자리만 굴리고 글이나 꾸밈이 다르면 줄을 바꿈
@@ -413,7 +411,7 @@ impl LiveText {
             // 빠질 줄이 없으면 기다리지 않음
             line.phase = if self.lines.is_empty() { Phase::Enter(0.0) } else { Phase::Wait(wait) };
             self.lines.push(line);
-        } else if self.text != text {
+        } else {
             last.text = text.to_owned();
             let right = self.pen.borrow().as_ref().is_some_and(|p| matches!(p.align, Align::Right));
             let mut runs = text.split(|c: char| !c.is_ascii_digit()).filter(|r| !r.is_empty());
@@ -424,7 +422,6 @@ impl LiveText {
                 number.set(&now, right);
             }
         }
-        self.text = text.to_owned();
     }
 
     /// `dt`초만큼 나아감

@@ -258,16 +258,10 @@ pub fn geometry(factory: &ID2D1Factory1, icon: Icon) -> Result<ID2D1PathGeometry
         let path = factory.CreatePathGeometry()?;
         let sink = path.Open()?;
         sink.SetFillMode(D2D1_FILL_MODE_WINDING);
-        let mut open = false;
         for seg in segs {
             match seg {
-                Seg::Move(p) => {
-                    if open {
-                        sink.EndFigure(D2D1_FIGURE_END_OPEN);
-                    }
-                    sink.BeginFigure(v(p), D2D1_FIGURE_BEGIN_FILLED);
-                    open = true;
-                }
+                // 넣어 둔 경로는 도형마다 Z로 닫혀 있음
+                Seg::Move(p) => sink.BeginFigure(v(p), D2D1_FIGURE_BEGIN_FILLED),
                 Seg::Line(p) => sink.AddLine(v(p)),
                 Seg::Cubic(a, b, p) => sink.AddBezier(&D2D1_BEZIER_SEGMENT { point1: v(a), point2: v(b), point3: v(p) }),
                 Seg::Quad(a, p) => sink.AddQuadraticBezier(&D2D1_QUADRATIC_BEZIER_SEGMENT { point1: v(a), point2: v(p) }),
@@ -278,14 +272,8 @@ pub fn geometry(factory: &ID2D1Factory1, icon: Icon) -> Result<ID2D1PathGeometry
                     sweepDirection: if clockwise { D2D1_SWEEP_DIRECTION_CLOCKWISE } else { D2D1_SWEEP_DIRECTION_COUNTER_CLOCKWISE },
                     arcSize: if large { D2D1_ARC_SIZE_LARGE } else { D2D1_ARC_SIZE_SMALL },
                 }),
-                Seg::Close => {
-                    sink.EndFigure(D2D1_FIGURE_END_CLOSED);
-                    open = false;
-                }
+                Seg::Close => sink.EndFigure(D2D1_FIGURE_END_CLOSED),
             }
-        }
-        if open {
-            sink.EndFigure(D2D1_FIGURE_END_OPEN);
         }
         sink.Close()?;
         Ok(path)

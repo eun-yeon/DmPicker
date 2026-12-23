@@ -214,11 +214,6 @@ impl CellEdit {
     }
 }
 
-/// `q`로 `songs` 안에서 찾음, 빈 글이면 거르지 않아서 None
-fn find_in(popup: &Popup, q: &str, songs: impl Iterator<Item = SongId>) -> Option<Found> {
-    (!q.trim().is_empty()).then(|| popup.find_ids(q, &songs.collect()))
-}
-
 /// 가운데 창 바의 곡 찾기: 친 글과 조합 중인 글자, 목록에 건 글과 찾은 곡
 #[derive(Default)]
 pub struct Search {
@@ -264,9 +259,9 @@ impl Search {
         }
     }
 
-    /// 정해 둔 글로 `songs` 안에서 찾음
+    /// 정해 둔 글로 `songs` 안에서 찾음, 빈 글이면 거르지 않아서 None
     pub fn run(&mut self, popup: &Popup, songs: impl Iterator<Item = SongId>) {
-        self.found = find_in(popup, &self.searched, songs);
+        self.found = (!self.searched.trim().is_empty()).then(|| popup.find_ids(&self.searched, &songs.collect()));
     }
 
     /// 편집 키 (검색창 입력 칸과 같은 규칙), 처리했으면 글이 바뀌었는지와 이 키로 지우거나 붙여넣었는지
@@ -462,15 +457,6 @@ impl Model {
     pub(crate) fn cycle_view(&mut self) {
         if self.browsing() {
             self.view = (self.view + 1) % VIEWS.len();
-            self.hover = None;
-        }
-    }
-
-    /// 바에 친 글 `q`로 찾은 곡을 목록에 걺, 글이 비었으면 `found`도 None
-    pub(crate) fn find(&mut self, q: String, found: Option<Found>) {
-        if self.browsing() && self.search.searched != q {
-            self.search.searched = q;
-            self.search.found = found;
             self.hover = None;
         }
     }
@@ -2208,9 +2194,6 @@ impl Window {
         }
         if kind != Kind::Preview {
             // 검색창의 안내 카드·시트처럼 바 아래 판은 창과 같이 한 번에 뜸
-            if kind == Kind::Card {
-                self.card_h.snap(self.px(lay::CARD_H));
-            }
             self.card_shown.snap(0.0);
             self.card_shown.go(1.0, popup::SHEET_IN_SECS, Ease::DECEL);
         }
@@ -2753,50 +2736,31 @@ impl Window {
             let img = popup::record(dc, || if self.kind == Kind::Card { self.draw_bar(&p, bar) } else { self.draw_search(&p, bar, now) })?.cast()?;
             out.push((Plate { rect: bar, radius: (bar.bottom - bar.top) / 2.0, xf: identity, alpha: 1.0 }, img));
         }
-        match self.kind {
-            Kind::Card => {
-                let card = self.side_rect();
-                // 읽기를 시작하는 카드에만, 안내만 하는 카드와 설정 시트에는 없음 (꺼질 땐 옅어짐)
-                self.card_lit = !self.settings && matches!(self.model.phase, Phase::Card(Card::Start | Card::Resume));
-                // 펼쳐지기 시작할 땐 1 px도 안 되는 판은 안 그림
-                if card.bottom - card.top >= 1.0 {
-                    let img = popup::record(dc, || if self.settings { self.draw_link(&p) } else { self.draw_card(&p) })?;
-                    let (img, parts) = self.sheet_swap.compose(&res.gfx, img)?;
-                    self.sheet_swap.last = parts;
-                    let r = radius.min((card.bottom - card.top) / 2.0);
-                    out.push((Plate { rect: card, radius: r, xf: identity, alpha: self.card_shown.value() }, img));
+        // 읽기를 시작하는 카드에만, 안내만 하는 카드와 설정 시트에는 없음 (꺼질 땐 옅어짐)
+        self.card_lit = !self.settings && matches!(self.model.phase, Phase::Card(Card::Start | Card::Resume));
+        let img = if self.settings {
+            popup::record(dc, || self.draw_link(&p))?
+        } else if self.kind == Kind::Card {
+            popup::record(dc, || self.draw_card(&p))?
+        } else {
+            let rows = popup::record(dc, || self.draw_rows(&p, res, visible))?;
+            let (rows, parts) = self.contents.compose(&res.gfx, rows)?;
+            self.contents.last = parts;
+            popup::record(dc, || {
+                if self.kind == Kind::Panel {
+                    self.draw_head(&p)?;
                 }
-            }
-            Kind::Preview | Kind::Panel => {
-                let panel = self.side_rect();
-                let img = if self.settings {
-                    popup::record(dc, || self.draw_link(&p))?
-                } else {
-                    let rows = popup::record(dc, || self.draw_rows(&p, res, visible))?;
-                    let (rows, parts) = self.contents.compose(&res.gfx, rows)?;
-                    self.contents.last = parts;
-                    popup::record(dc, || {
-                        if self.kind == Kind::Panel {
-                            self.draw_head(&p)?;
-                        }
-                        self.draw_list(&p, &rows)
-                    })?
-                };
-                let img = if self.kind == Kind::Panel {
-                    let (img, parts) = self.sheet_swap.compose(&res.gfx, img)?;
-                    self.sheet_swap.last = parts;
-                    img
-                } else {
-                    img.cast()?
-                };
-                let alpha = if self.kind == Kind::Panel { self.card_shown.value() } else { 1.0 };
-                out.push((Plate { rect: panel, radius, xf: identity, alpha }, img));
-                if self.detail.alpha.value() > 0.0 && self.detail.shown.is_some() {
-                    let r = self.detail_rect(self.detail.top);
-                    let img = popup::record(dc, || self.draw_detail(&p, res, r, now))?.cast()?;
-                    out.push((self.detail.plate(r, radius), img));
-                }
-            }
+                self.draw_list(&p, &rows)
+            })?
+        };
+        let (img, parts) = self.sheet_swap.compose(&res.gfx, img)?;
+        self.sheet_swap.last = parts;
+        let alpha = if self.kind == Kind::Preview { 1.0 } else { self.card_shown.value() };
+        out.push((Plate { rect: self.side_rect(), radius, xf: identity, alpha }, img));
+        if self.detail.alpha.value() > 0.0 && self.detail.shown.is_some() {
+            let r = self.detail_rect(self.detail.top);
+            let img = popup::record(dc, || self.draw_detail(&p, res, r, now))?.cast()?;
+            out.push((self.detail.plate(r, radius), img));
         }
         Ok(out)
     }
@@ -3118,8 +3082,7 @@ impl Window {
         let top = self.rows_top() - self.list.scroll.value;
         let area = self.list_rect();
         if self.kind == Kind::Panel && self.list.items.is_empty() {
-            let l = g.layout_centered(self.texts.empty, &p.f.item, area.right - area.left, area.bottom - area.top)?;
-            unsafe { dc.DrawTextLayout(gfx::pt(area.left, area.top), &l, &g.brush(SUB)?, D2D1_DRAW_TEXT_OPTIONS_NONE); }
+            popup::draw_centered(g, &p.f.item, area, self.texts.empty, SUB)?;
         }
         let (left, right) = (side.left + p.px(lay::PAD), side.right - p.px(lay::PAD));
         let band_r = p.px(lay::PANEL_R - lay::PAD);
@@ -3167,21 +3130,17 @@ impl Window {
         let (text_b, sub_b) = (g.brush(TEXT)?, g.brush(SUB)?);
         p.draw_row_text(left, y, r.right - p.px(lay::INSET), (title, 0.0), composer, None, (&text_b, &sub_b))?;
         unsafe {
-            let corner = g.layout("모드", &f.sub, p.px(LABEL_W), p.px(HEAD_ROW_H))?;
-            corner.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER)?;
-            g.dc.DrawTextLayout(gfx::pt(r.left + p.px(lay::INSET) - BEARING, r.top + p.px(GRID_TOP)), &corner, &sub_b, D2D1_DRAW_TEXT_OPTIONS_NONE);
+            let (x, top) = (r.left + p.px(lay::INSET), r.top + p.px(GRID_TOP));
+            p.text_line("모드", &f.sub, (top, p.px(HEAD_ROW_H)), &sub_b, (x, x + p.px(LABEL_W)))?;
             for mode in Mode::ALL {
                 let c = cell_rect(r, s, mode.index(), 0);
-                let l = g.layout_centered(mode.label(), &f.sub, c.right - c.left, p.px(HEAD_ROW_H))?;
-                g.dc.DrawTextLayout(gfx::pt(c.left, r.top + p.px(GRID_TOP)), &l, &sub_b, D2D1_DRAW_TEXT_OPTIONS_NONE);
+                popup::draw_centered(g, &f.sub, rect(c.left, top, c.right, top + p.px(HEAD_ROW_H)), mode.label(), SUB)?;
             }
             let inset = p.px((lay::CHIP_H - CELL_BADGE) / 2.0);
             let editing = self.model.editing.as_ref().filter(|e| e.chart.song == chart.song);
             for diff in Diff::ALL {
                 let row = cell_rect(r, s, 0, diff.index());
-                let l = g.layout(diff.label(), &f.sub, p.px(LABEL_W), row.bottom - row.top)?;
-                l.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER)?;
-                g.dc.DrawTextLayout(gfx::pt(r.left + p.px(lay::INSET) - BEARING, row.top), &l, &sub_b, D2D1_DRAW_TEXT_OPTIONS_NONE);
+                p.text_line(diff.label(), &f.sub, (row.top, row.bottom - row.top), &sub_b, (x, x + p.px(LABEL_W)))?;
                 for mode in Mode::ALL {
                     let c = cell_rect(r, s, mode.index(), diff.index());
                     if let Some(edit) = editing.filter(|e| e.chart.mode == mode && e.chart.diff == diff) {
@@ -3202,8 +3161,7 @@ impl Window {
                         Cell::Verified { score, .. } => (cell_rate_text(score), TEXT),
                         _ => ("–".to_owned(), DISABLED),
                     };
-                    let l = g.layout_centered(&text, &f.item, c.right - c.left, c.bottom - c.top)?;
-                    g.dc.DrawTextLayout(gfx::pt(c.left, c.top), &l, &g.brush(ink)?, D2D1_DRAW_TEXT_OPTIONS_NONE);
+                    popup::draw_centered(g, &f.item, c, &text, ink)?;
                     if let (Some(b), Some(badge)) = (&res.cell_badges, cell_badge(cell)) {
                         popup::draw_badge_at(g, b, badge, c.right - inset, c.bottom - inset, 1.0);
                     }
@@ -3228,9 +3186,8 @@ impl Window {
         let (pad, gap) = (p.px((lay::CHIP_H - CELL_BADGE) / 2.0), p.px(lay::GAP));
         let h = row.bottom - row.top - p.px(3.0) * 2.0;
         unsafe {
-            let l = g.layout("게임", &p.f.sub, p.px(LABEL_W), row.bottom - row.top)?;
-            l.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER)?;
-            g.dc.DrawTextLayout(gfx::pt(r.left + p.px(lay::INSET) - BEARING, row.top), &l, &g.brush(white(alpha_step(SUB.a * a)))?, D2D1_DRAW_TEXT_OPTIONS_NONE);
+            let x = r.left + p.px(lay::INSET);
+            p.text_line("게임", &p.f.sub, (row.top, row.bottom - row.top), &g.brush(white(alpha_step(SUB.a * a)))?, (x, x + p.px(LABEL_W)))?;
             g.dc.FillRoundedRectangle(&rounded(row, p.px(lay::BUTTON_R)), &g.brush(white(FILL_TRACK * a))?);
             let sizes: Vec<(&ID2D1Bitmap1, f32)> = parts.iter().flatten().map(|b| {
                 let px = b.GetPixelSize();
@@ -3639,13 +3596,12 @@ impl Window {
         unsafe {
             let _ = KillTimer(Some(self.hwnd), popup::TIMER_SEARCH);
         }
-        if !self.model.search.changed() {
+        if !self.model.browsing() || !self.model.search.commit() {
             return;
         }
-        let q = self.model.search.text();
         // 읽은 곡 안에서만, 고친 값으로 줄이 새로 생겨도 그 곡이면 걸림
-        let found = find_in(popup, &q, self.model.scan.songs.keys().copied());
-        self.model.find(q, found);
+        self.model.search.run(popup, self.model.scan.songs.keys().copied());
+        self.model.hover = None;
         self.render(popup);
     }
 }

@@ -879,7 +879,7 @@ impl Window {
                     Some(blob) => Some(self.layers(&p, res, blob)?),
                     None => None,
                 };
-                let kinds = record_panel(&p, self.kinds.panel(self.switch_rect(AUTO), s), filter::RADIUS, &|| self.kinds.draw(&p, self.over_kinds()))?;
+                let kinds = record_panel(&p, self.kinds.panel(self.switch_rect(AUTO), s), || self.kinds.draw(&p, self.over_kinds()))?;
                 let list = popup::record(dc, || self.draw_page(&p, rows.as_ref(), kinds.as_ref()))?;
                 self.swap.compose(g, list)?
             };
@@ -988,8 +988,8 @@ impl Window {
         let (dc, over) = (&p.g.dc, self.over());
         let rows = popup::record(dc, || self.draw_rows(p, res))?.cast()?;
         let bar = self.full_field();
-        let menu = record_panel(p, self.filter.menu(bar, p.s), filter::RADIUS, &|| self.filter.draw_menu(p, over))?;
-        let dates = record_panel(p, self.filter.calendar(bar, p.s), filter::RADIUS, &|| self.filter.draw_dates(p, over))?;
+        let menu = record_panel(p, self.filter.menu(bar, p.s), || self.filter.draw_menu(p, over))?;
+        let dates = record_panel(p, self.filter.calendar(bar, p.s), || self.filter.draw_dates(p, over))?;
         let icon = self.filter.beads.record_swap(p.g, 0, &self.filter.icon, over == Some(Part::Button) || self.filter.open, p.s)?;
         Ok(Layers { rows, blob, icon, menu, dates })
     }
@@ -1113,8 +1113,7 @@ impl Window {
             } else {
                 "오늘 등록한 기록 없음"
             };
-            let l = g.layout_centered(empty, &p.f.item, area.right - area.left, area.bottom - area.top)?;
-            unsafe { g.dc.DrawTextLayout(gfx::pt(area.left, area.top), &l, &g.brush(SUB)?, D2D1_DRAW_TEXT_OPTIONS_NONE) };
+            popup::draw_centered(g, &p.f.item, area, empty, SUB)?;
         }
         let row_h = p.px(lay::ROW_H);
         for b in visible(&self.list, area, p.s) {
@@ -1157,10 +1156,15 @@ struct Layers {
 /// 그림과 불투명도
 type Panel = (ID2D1Image, f32);
 
-/// 바탕까지 한 그림으로 만들어 통째로 흐려짐
-unsafe fn record_panel(p: &Paint, shown: Option<(D2D_RECT_F, f32)>, radius: f32, draw: &dyn Fn() -> Result<()>) -> Result<Option<Panel>> {
+/// 메뉴와 달력의 판, 바탕까지 한 그림으로 만들어 통째로 흐려짐, `draw`는 판 왼쪽 위가 (0, 0)
+unsafe fn record_panel(p: &Paint, shown: Option<(D2D_RECT_F, f32)>, draw: impl FnOnce() -> Result<()>) -> Result<Option<Panel>> {
     let Some((r, alpha)) = shown else { return Ok(None) };
-    Ok(Some((popup::record(&p.g.dc, || draw_panel(p, r, radius, draw))?.cast()?, alpha)))
+    let image = popup::record(&p.g.dc, || {
+        p.draw_over(r, filter::RADIUS)?;
+        p.g.dc.SetTransform(&windows_numerics::Matrix3x2::translation(r.left, r.top));
+        draw()
+    })?;
+    Ok(Some((image.cast()?, alpha)))
 }
 
 fn show_panel(p: &Paint, (image, alpha): &Panel) {
@@ -1170,16 +1174,6 @@ fn show_panel(p: &Paint, (image, alpha): &Panel) {
         dc.DrawImage(image, None, None, D2D1_INTERPOLATION_MODE_LINEAR, D2D1_COMPOSITE_MODE_SOURCE_OVER);
         dc.PopLayer();
     }
-}
-
-/// 메뉴와 달력의 판, `draw`는 판 왼쪽 위가 (0, 0)
-unsafe fn draw_panel(p: &Paint, r: D2D_RECT_F, radius: f32, draw: &dyn Fn() -> Result<()>) -> Result<()> {
-    let dc = &p.g.dc;
-    p.draw_over(r, radius)?;
-    dc.SetTransform(&windows_numerics::Matrix3x2 { M31: r.left, M32: r.top, ..windows_numerics::Matrix3x2::identity() });
-    let drawn = draw();
-    dc.SetTransform(&windows_numerics::Matrix3x2::identity());
-    drawn
 }
 
 fn visible(list: &List, area: D2D_RECT_F, s: f32) -> impl Iterator<Item = side::Band> + '_ {
