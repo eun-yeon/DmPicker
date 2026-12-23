@@ -3764,7 +3764,7 @@ impl Popup {
         let norm = dmpicker_search::normalize(word);
         let why = if norm.is_empty() {
             Some("글자나 숫자 필요")
-        } else if self.catalog.parse_filter(word).is_some() || self.catalog.has_tag_syntax(word) {
+        } else if self.catalog.parse_filter(word).is_some() || self.catalog.has_syntax(word) {
             Some("sc15나 bpm150 같은 조건 검색어는 키워드로 쓸 수 없음")
         } else if song.user_keys.iter().any(|k| dmpicker_search::normalize(k) == norm) {
             Some("이미 있는 키워드")
@@ -5244,7 +5244,7 @@ impl Popup {
     }
 
     /// 검색어로 찾은 줄: 조건 검색이면 무작위 줄과 맞는 줄 전부, 아니면 잘 맞는 곡
-    /// 레벨·서열표·패턴 특성 조건이 있으면 맞는 패턴마다, BPM 조건만이면 곡 (설정의 모드·난이도로 이동)
+    /// 레벨·서열표·패턴 특성 조건이 있으면 맞는 패턴마다, BPM·작곡가 조건만이면 곡 (설정의 모드·난이도로 이동)
     /// 히스토리에선 그 탭의 곡만 `owned`로 넘김
     fn find_in(&self, q: &str, owned: Option<&HashSet<u32>>) -> Vec<Row> {
         self.find_with(q, |q| self.catalog.search(q, LIMIT, owned), |f| self.catalog.filter(f, self.mode_choice, owned))
@@ -5258,8 +5258,8 @@ impl Popup {
         by_filter: impl FnOnce(&dmpicker_search::Filter) -> Vec<(usize, Option<(Mode, Diff)>)>,
     ) -> Vec<Row> {
         let Some(f) = self.catalog.parse_filter(q) else {
-            // 특성 조건을 치다 만 글은 엉뚱한 곡 이름 결과 대신 빈 목록
-            if self.catalog.has_tag_syntax(q) {
+            // 특성·작곡가 조건을 치다 만 글은 엉뚱한 곡 이름 결과 대신 빈 목록
+            if self.catalog.has_syntax(q) {
                 return Vec::new();
             }
             return by_name(q).into_iter().map(Row::Song).collect();
@@ -5344,7 +5344,7 @@ impl Popup {
     fn find_in_history(&self, q: &str) -> Vec<Row> {
         let ids: HashSet<u32> = self.history.iter().filter_map(|r| r.song()).map(|i| self.catalog.songs[i].id).collect();
         let mut rows = self.find_in(q, Some(&ids));
-        if self.catalog.parse_filter(q).is_none() && !self.catalog.has_tag_syntax(q) {
+        if self.catalog.parse_filter(q).is_none() && !self.catalog.has_syntax(q) {
             let q = dmpicker_search::normalize(q);
             // 사본이 없는 플레이리스트는 줄에 보이는 id로
             let named = |i: usize| {

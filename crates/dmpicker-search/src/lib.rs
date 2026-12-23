@@ -57,10 +57,11 @@
 //!
 //! ## 조건 검색
 //! 검색어 전체가 레벨 조건 ("sc15", "4b mx14-15", "ㄴㅊ14~15", "sc14~"), 서열표 조건 ("15.1~", "4b 14.1~15.3"),
-//! BPM 조건 ("bpm150", "bpm:150~180", "bpm200~"), 패턴 특성 조건 ("트릴:2~", "가변:~1") 또는 그 조합이면 ("sc14 bpm150~180 트릴:1~")
+//! BPM 조건 ("bpm150", "bpm:150~180", "bpm200~"), 패턴 특성 조건 ("트릴:2~", "가변:~1"), 작곡가 조건 ("작곡가:TAK")
+//! 또는 그 조합이면 ("sc14 bpm150~180 트릴:1~")
 //! [`Filter`]로 맞는 곡이나 패턴을 제목순으로 모음
 //! 난이도가 없거나 ("15", "4b15") 꼴이 안 맞으면 위의 텍스트 검색
-//! 알려진 특성 이름 뒤에 ':'가 있으면 꼴이 틀려도 텍스트 검색 대신 결과 없음 ([`TagNames::has_tag_syntax`])
+//! 알려진 특성 이름이나 `작곡가` 뒤에 ':'가 있으면 꼴이 틀려도 텍스트 검색 대신 결과 없음 ([`Names::has_syntax`])
 
 mod catalog;
 mod filter;
@@ -70,7 +71,7 @@ mod normalize;
 mod search;
 
 pub use catalog::{Catalog, Diff, Mode, PatternTags, Song};
-pub use filter::{BpmRange, Filter, FloorRange, TagNames, TagRange};
+pub use filter::{BpmRange, Filter, FloorRange, Names, TagNames, TagRange};
 pub use level::LevelQuery;
 pub use normalize::normalize;
 pub use search::{Hit, Searcher};

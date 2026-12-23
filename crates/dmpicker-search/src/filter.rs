@@ -1,5 +1,5 @@
-//! 조건 검색: 검색어 전체가 레벨·서열표·BPM·패턴 특성 조건이면 맞는 곡이나 패턴을 모두 모음
-//! ("sc15", "bpm:150~180", "4b sc14-15 bpm200~", "트릴:2~ 연타:1~")
+//! 조건 검색: 검색어 전체가 레벨·서열표·BPM·패턴 특성·작곡가 조건이면 맞는 곡이나 패턴을 모두 모음
+//! ("sc15", "bpm:150~180", "4b sc14-15 bpm200~", "트릴:2~ 연타:1~", "작곡가:TAK sc14~")
 //!
 //! * 레벨 조건은 [`LevelQuery`]
 //! * 모드는 레벨·서열표 조건과 같이 씀, 없으면 설정 모드
@@ -18,15 +18,20 @@
 //! * 소수 BPM은 반올림해서 비교 (123.8은 124)
 //! * 레벨·BPM 조건은 하나씩, 어느 쪽을 먼저 써도 됨 ("sc14 bpm150", "bpm150 4b sc14")
 //! * 패턴 특성 조건은 아무 데나 몇 개든 ("트릴:2~ sc14 연타:1~")
+//! * 작곡가 조건은 `작곡가:이름`, 이름은 뒤에 붙은 다른 조건 앞까지고 띄어 써도 됨 ("작곡가:Forte Escape sc14")
+//! * 이름이나 별칭이 똑같은 작곡가의 곡만, 똑같은 이름이 없으면 이름이나 그 안의 단어가 그렇게 시작하는 작곡가의 곡
+//! * 작곡가 조건을 여러 번 쓰면 다 같이 참여한 곡
 //! * 같이 쓰면 전부 맞는 같은 패턴, 레벨 조건이 없으면 아무 난이도
 //! * 대소문자 무시, 공백은 서열표 조건 앞뒤와 서열 값 안을 빼면 무시, 한글 모드로 친 것도 받음 ("ㅠㅔㅡ150")
 //! * 결과는 게임 목록의 제목순 (영문, 한자·가나, 한글, 기호, 숫자), 같은 곡은 NM부터, 같은 난이도는 4B·5B·6B·8B순
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use crate::catalog::{Diff, Mode, Song};
 use crate::hangul;
 use crate::level::{LevelQuery, MODE_KEYS};
+use crate::normalize::normalize_into;
+use crate::search::Query;
 
 /// 공백을 빼고 영문 소문자·숫자·'-'·'~'·':'·'.'로, 한글은 그 자모를 치는 2벌식 자판의 영문 키로
 /// 다른 글자가 있으면 None
@@ -136,6 +141,11 @@ fn squeeze(s: &str) -> String {
     s.chars().filter(|c| !c.is_whitespace()).map(|c| c.to_ascii_lowercase()).collect()
 }
 
+/// 조건 이름 바로 앞 글자까지의 글, 맨 앞이거나 앞말과 안 이어질 때만 조건 이름으로 봄 (풀사이드의 사이드는 안 잡음)
+fn at_boundary(before: &str) -> bool {
+    before.chars().next_back().is_none_or(|c| c.is_whitespace() || c.is_ascii_digit() || matches!(c, '~' | '-'))
+}
+
 /// 검색어에 쓸 수 있는 패턴 특성 이름, 공백을 빼고 소문자로 바꾼 이름과 그 이름으로 찾는 특성들
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct TagNames(BTreeMap<String, Vec<String>>);
@@ -174,13 +184,81 @@ impl TagNames {
     }
 
     /// `s` 끝에 붙은 이름 중 가장 긴 것의 (키 길이, 특성들), 겹계단이 계단으로 안 읽히게
-    /// 이름 앞이 맨 앞이나 숫자·'~'·'-'일 때만, 풀사이드의 사이드는 안 잡음
     fn suffix(&self, s: &str) -> Option<(usize, &[String])> {
-        self.0.iter().filter(|(k, _)| {
-            s.strip_suffix(k.as_str()).is_some_and(|before| {
-                before.chars().next_back().is_none_or(|c| c.is_ascii_digit() || matches!(c, '~' | '-'))
-            })
-        }).max_by_key(|(k, _)| k.len()).map(|(k, n)| (k.len(), n.as_slice()))
+        self.0.iter().filter(|(k, _)| s.strip_suffix(k.as_str()).is_some_and(at_boundary))
+            .max_by_key(|(k, _)| k.len()).map(|(k, n)| (k.len(), n.as_slice()))
+    }
+}
+
+/// 작곡가 조건 이름, 뒤는 영문 모드로 친 것
+const COMPOSER: [&str; 2] = ["작곡가", "wkrrhrrk"];
+
+/// `작곡가:`마다 이름이 시작하는 자리와 ':' 다음 자리
+fn composer_marks(raw: &str) -> Vec<(usize, usize)> {
+    let raw = raw.to_ascii_lowercase();
+    raw.match_indices(':').filter_map(|(at, _)| {
+        let typed = raw[..at].trim_end();
+        let before = COMPOSER.iter().find_map(|name| typed.strip_suffix(name))?;
+        at_boundary(before).then_some((before.len(), at + 1))
+    }).collect()
+}
+
+/// 작곡가 이름으로 찾는 곡 id
+/// 키는 이름 전체 (true)나 이름 안 단어부터 끝까지 (false)의 타자 자모, 조합 중인 한글도 앞부분으로 맞음
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+struct ComposerNames(BTreeMap<(String, bool), BTreeSet<u32>>);
+
+impl ComposerNames {
+    fn from_songs(songs: &[Song]) -> ComposerNames {
+        let mut map: BTreeMap<_, BTreeSet<u32>> = BTreeMap::new();
+        let mut name = Vec::new();
+        for song in songs {
+            // 협업 표기는 데이터의 별칭에 이미 사람별로 나뉘어 있음
+            for raw in song.composer_keys.iter().chain([&song.composer]) {
+                name.clear();
+                normalize_into(raw, &mut name);
+                for (at, _) in name.iter().enumerate().filter(|(_, c)| c.word_start) {
+                    let mut key = String::new();
+                    name[at..].iter().for_each(|n| hangul::push_keystrokes(n.c, &mut |k| key.push(k)));
+                    map.entry((key, at == 0)).or_default().insert(song.id);
+                }
+            }
+        }
+        ComposerNames(map)
+    }
+
+    /// 이름이 `name`인 작곡가의 곡, 없으면 `name`으로 시작하는 작곡가의 곡
+    /// 그것도 없으면 한/영 모드를 잘못 두고 친 걸로 보고 다시 찾음
+    fn find(&self, name: &str) -> Option<BTreeSet<u32>> {
+        let query = Query::parse(name);
+        let typed = [Some(query.keys), query.latin_from_jamo, query.jamo_from_latin];
+        typed.into_iter().flatten().filter(|keys| !keys.is_empty()).find_map(|keys| {
+            let from = (String::from_iter(keys), false);
+            if let Some(songs) = self.0.get(&(from.0.clone(), true)) {
+                return Some(songs.clone());
+            }
+            let songs: BTreeSet<u32> =
+                self.0.range(&from..).take_while(|((key, _), _)| key.starts_with(&from.0)).flat_map(|(_, songs)| songs).copied().collect();
+            (!songs.is_empty()).then_some(songs)
+        })
+    }
+}
+
+/// 조건 검색에 쓸 수 있는, 곡 데이터에 있는 이름들
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Names {
+    pub tags: TagNames,
+    composers: ComposerNames,
+}
+
+impl Names {
+    pub fn from_songs(songs: &[Song]) -> Names {
+        Names { tags: TagNames::from_songs(songs), composers: ComposerNames::from_songs(songs) }
+    }
+
+    /// 특성이나 작곡가 조건을 쓴 검색어, 값이 비었거나 틀려도 일반 검색으로 안 넘기려고 값은 안 봄
+    pub fn has_syntax(&self, raw: &str) -> bool {
+        self.tags.has_tag_syntax(raw) || !composer_marks(raw).is_empty()
     }
 }
 
@@ -224,8 +302,8 @@ impl TagRange {
     }
 }
 
-/// 조건 검색어, 넷 중 하나는 꼭 있음
-#[derive(Clone, Debug, PartialEq, Eq)]
+/// 조건 검색어, 모드 말고 하나는 꼭 있음
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Filter {
     /// 비어 있으면 설정 모드
     pub modes: Vec<Mode>,
@@ -233,12 +311,14 @@ pub struct Filter {
     pub floor: Option<FloorRange>,
     pub bpm: Option<BpmRange>,
     pub tags: Vec<TagRange>,
+    /// 작곡가 조건마다 맞는 곡 id
+    pub composers: Vec<BTreeSet<u32>>,
 }
 
 impl Filter {
     /// 검색어 전체가 조건으로만 이뤄졌으면 Some
-    /// 패턴 특성 이름은 `names`에 있는 것만 받음
-    pub fn parse(raw: &str, names: &TagNames) -> Option<Filter> {
+    /// 패턴 특성과 작곡가 이름은 `names`에 있는 것만 받음
+    pub fn parse(raw: &str, names: &Names) -> Option<Filter> {
         let mut modes = Vec::new();
         let mut words = Vec::new();
         for word in raw.split_whitespace() {
@@ -249,12 +329,45 @@ impl Filter {
                 words.push(word);
             }
         }
-        let mut filter = Self::parse_body(&words.join(" "), names)?;
+        let mut filter = Self::parse_composers(&words.join(" "), names)?;
         filter.modes.extend(modes);
         filter.modes.sort_unstable();
         filter.modes.dedup();
         if !filter.modes.is_empty() && filter.level.is_none() && filter.floor.is_none() {
             return None;
+        }
+        Some(filter)
+    }
+
+    /// 다른 조각의 조건을 합침, 레벨·서열표·BPM은 하나씩만이고 레벨과 서열표는 같이 못 씀
+    fn and(mut self, other: Filter) -> Option<Filter> {
+        let pattern = |f: &Filter| f.level.is_some() || f.floor.is_some();
+        if (pattern(&self) && pattern(&other)) || (self.bpm.is_some() && other.bpm.is_some()) {
+            return None;
+        }
+        self.modes.extend(other.modes);
+        self.level = self.level.or(other.level);
+        self.floor = self.floor.or(other.floor);
+        self.bpm = self.bpm.or(other.bpm);
+        self.tags.extend(other.tags);
+        Some(self)
+    }
+
+    /// 작곡가 이름엔 공백이나 점도 들어서 다른 조건보다 먼저 뗌
+    fn parse_composers(raw: &str, names: &Names) -> Option<Filter> {
+        let marks = composer_marks(raw);
+        let Some(&(first, _)) = marks.first() else { return Self::parse_body(raw, &names.tags) };
+        let conditions = |raw: &str| if raw.is_empty() { Some(Filter::default()) } else { Self::parse_body(raw, &names.tags) };
+        let mut filter = conditions(raw[..first].trim())?;
+        for (i, &(_, from)) in marks.iter().enumerate() {
+            let end = marks.get(i + 1).map_or(raw.len(), |next| next.0);
+            let words: Vec<_> = raw[from..end].split_whitespace().collect();
+            let (rest, songs) = (1..=words.len()).find_map(|n| {
+                let rest = conditions(&words[n..].join(" "))?;
+                Some((rest, names.composers.find(&words[..n].join(" "))?))
+            })?;
+            filter = filter.and(rest)?;
+            filter.composers.push(songs);
         }
         Some(filter)
     }
@@ -268,15 +381,12 @@ impl Filter {
             for start in 0..words.len() {
                 'span: for end in (start + 1..=words.len()).rev() {
                     let Some((mode, floor)) = FloorRange::parse(&words[start..end]) else { continue };
-                    let mut filter = Filter { modes: mode.into_iter().collect(), level: None, floor: Some(floor), bpm: None, tags: Vec::new() };
+                    let mut filter = Filter { modes: mode.into_iter().collect(), floor: Some(floor), ..Default::default() };
                     // 앞뒤를 이으면 "bp 15.1 m150"이 bpm150으로 읽혀서 따로 봄
                     for part in [&words[..start], &words[end..]].into_iter().filter(|p| !p.is_empty()) {
-                        let Some(rest) = Self::parse_conditions(&part.join(" "), names) else { continue 'span };
-                        if rest.level.is_some() || (filter.bpm.is_some() && rest.bpm.is_some()) {
-                            continue 'span;
-                        }
-                        filter.bpm = filter.bpm.or(rest.bpm);
-                        filter.tags.extend(rest.tags);
+                        let rest = Self::parse_conditions(&part.join(" "), names);
+                        let Some(both) = rest.and_then(|rest| filter.and(rest)) else { continue 'span };
+                        filter = both;
                     }
                     return Some(filter);
                 }
@@ -300,26 +410,20 @@ impl Filter {
             from = at + 1 + used;
         }
         rest.push(&text[from..]);
-        let mut filter = Filter { modes: Vec::new(), level: None, floor: None, bpm: None, tags };
+        let mut filter = Filter { tags, ..Default::default() };
         // 남은 글을 이어 붙이면 "sc1트릴:24"가 sc14로 읽혀서 조각마다 따로 봄
         for part in rest.into_iter().filter(|p| !p.is_empty()) {
-            let (mode, level, bpm) = Self::level_and_bpm(&keys(part)?)?;
-            // 레벨·BPM 조건은 하나씩만
-            if (level.is_some() && filter.level.is_some()) || (bpm.is_some() && filter.bpm.is_some()) {
-                return None;
-            }
-            filter.modes.extend(mode);
-            filter.level = filter.level.or(level);
-            filter.bpm = filter.bpm.or(bpm);
+            filter = filter.and(Self::level_and_bpm(&keys(part)?)?)?;
         }
         (filter.level.is_some() || filter.bpm.is_some() || !filter.tags.is_empty()).then_some(filter)
     }
 
     /// 레벨 조건, BPM 조건 또는 둘을 이은 꼴
-    fn level_and_bpm(keys: &str) -> Option<(Option<Mode>, Option<LevelQuery>, Option<BpmRange>)> {
+    fn level_and_bpm(keys: &str) -> Option<Filter> {
+        let filter = |mode: Option<Mode>, level, bpm| Filter { modes: mode.into_iter().collect(), level, bpm, ..Default::default() };
         let Some(at) = keys.find("bpm") else {
             let (mode, level) = LevelQuery::parse_keys(keys)?;
-            return Some((mode, Some(level), None));
+            return Some(filter(mode, Some(level), None));
         };
         let (before, after) = (&keys[..at], &keys[at + 3..]);
         // BPM 뒤에 레벨 조건이 오면 첫 영문자부터, 모드로 시작하면 ("bpm150 4bsc14") 그 숫자부터 레벨
@@ -339,7 +443,7 @@ impl Filter {
             _ => return None,
         };
         let bpm = BpmRange::parse(range.strip_prefix(':').unwrap_or(range))?;
-        Some((mode, level, Some(bpm)))
+        Some(filter(mode, level, Some(bpm)))
     }
 
     fn has_patterns(&self) -> bool {
@@ -350,14 +454,14 @@ impl Filter {
         self.modes.is_empty() && self.has_patterns()
     }
 
-    /// 조건에 맞는 곡 인덱스와 패턴, BPM만 있으면 패턴 None
+    /// 조건에 맞는 곡 인덱스와 패턴, BPM·작곡가만 있으면 패턴 None
     /// `mode`는 검색어에 모드가 없을 때 쓰는 설정 모드
     pub fn find(&self, songs: &[Song], mode: Mode, allow: impl Fn(usize) -> bool) -> Vec<(usize, Option<(Mode, Diff)>)> {
         let default = [mode];
         let modes = if self.modes.is_empty() { &default[..] } else { &self.modes };
         let mut hits = Vec::new();
         for (i, song) in songs.iter().enumerate() {
-            if !self.bpm.is_none_or(|b| b.matches(song)) || !allow(i) {
+            if !self.bpm.is_none_or(|b| b.matches(song)) || !self.composers.iter().all(|ids| ids.contains(&song.id)) || !allow(i) {
                 continue;
             }
             let key = dmpicker_nav::order_key(&song.name);

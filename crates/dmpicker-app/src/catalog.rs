@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 pub use dmpicker_search::Song;
-use dmpicker_search::{Diff, Filter, Mode, Searcher, TagNames};
+use dmpicker_search::{Diff, Filter, Mode, Names, Searcher};
 use dmpicker_update::store::JACKETS_DIR;
 
 use crate::keywords::{Keywords, UNREADABLE};
@@ -31,7 +31,7 @@ pub struct DlcPack {
 pub struct Catalog {
     pub songs: Vec<Song>,
     searcher: Searcher,
-    tag_names: TagNames,
+    names: Names,
     pub jacket_dir: PathBuf,
     keywords: Option<Keywords>,
     /// 검색에서 뺀 팩 코드, 곡 데이터를 바꿔도 이어 감
@@ -55,7 +55,7 @@ impl Catalog {
     fn new(cat: dmpicker_search::Catalog, dlc_names: Vec<(String, String)>, data_dir: &Path) -> Self {
         Self {
             searcher: Searcher::new(&cat),
-            tag_names: TagNames::from_songs(&cat.songs),
+            names: Names::from_songs(&cat.songs),
             songs: cat.songs,
             jacket_dir: data_dir.join(JACKETS_DIR),
             keywords: None,
@@ -197,14 +197,19 @@ impl Catalog {
         self.searcher.search_where(query, limit, |i| self.owns(i, owned)).into_iter().map(|h| h.index).collect()
     }
 
-    /// 검색어가 조건 검색이면 그 조건, 패턴 특성 이름은 지금 곡 데이터에 있는 것만
+    /// 검색어가 조건 검색이면 그 조건, 패턴 특성과 작곡가 이름은 지금 곡 데이터에 있는 것만
     pub fn parse_filter(&self, query: &str) -> Option<Filter> {
-        Filter::parse(query, &self.tag_names)
+        Filter::parse(query, &self.names)
     }
 
-    /// 특성 조건을 쓴 검색어, 조건이 틀려도 일반 검색 대신 빈 결과로
+    /// 채보 칸용, 작곡가 조건은 난이도를 안 정해서 뺌
     pub fn has_tag_syntax(&self, query: &str) -> bool {
-        self.tag_names.has_tag_syntax(query)
+        self.names.tags.has_tag_syntax(query)
+    }
+
+    /// 특성이나 작곡가 조건을 쓴 검색어, 조건이 틀려도 일반 검색 대신 빈 결과로
+    pub fn has_syntax(&self, query: &str) -> bool {
+        self.names.has_syntax(query)
     }
 
     /// 조건 검색은 무작위 후보를 빠뜨리지 않도록 개수 제한 없이 모음

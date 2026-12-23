@@ -240,19 +240,20 @@ impl Hay {
 }
 
 /// 전처리한 검색어
-struct Query {
+pub(crate) struct Query {
     compact: Vec<char>,
-    keys: Vec<char>,
+    /// 타자 자모, 한글이 아닌 글자는 그대로
+    pub(crate) keys: Vec<char>,
     has_hangul: bool,
     all_consonants: bool,
     /// 한글 검색어를 QWERTY로 바꾼 것 (실수로 한글 모드에서 친 경우)
-    latin_from_jamo: Option<Vec<char>>,
+    pub(crate) latin_from_jamo: Option<Vec<char>>,
     /// 영문 검색어를 2벌식 자모로 바꾼 것 (실수로 영문 모드에서 친 경우)
-    jamo_from_latin: Option<Vec<char>>,
+    pub(crate) jamo_from_latin: Option<Vec<char>>,
 }
 
 impl Query {
-    fn parse(raw: &str) -> Query {
+    pub(crate) fn parse(raw: &str) -> Query {
         let mut nc = Vec::with_capacity(raw.len());
         normalize_into(raw, &mut nc);
         let compact: Vec<char> = nc.iter().map(|n| n.c).collect();
