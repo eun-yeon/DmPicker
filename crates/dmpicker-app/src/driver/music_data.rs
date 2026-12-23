@@ -41,7 +41,6 @@ pub(crate) const RESOLUTION_NOTE: &str = "1280×720 이상에서 기록을 읽�
 const COVERED: &str = "마우스가 기록을 가렸어요";
 const MOUSE_SELECTION: &str = "마우스가 곡 목록을 건드렸어요";
 
-
 #[derive(Clone, Default)]
 pub struct Scan {
     pub songs: BTreeMap<SongId, Table>,

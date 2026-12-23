@@ -80,7 +80,6 @@ impl Issue {
             _ => false,
         }
     }
-
 }
 
 #[derive(Debug, PartialEq, Eq)]

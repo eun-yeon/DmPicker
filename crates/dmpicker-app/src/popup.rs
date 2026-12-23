@@ -2425,8 +2425,8 @@ impl Popup {
     }
 
     /// 결과 대신 보여 주는 안내 카드
-    /// 곡 데이터가 없으면 결과도 없어서 검색어가 있어도 보임, 나머지는 검색어가 비었을 때만
-    /// 첫 인식 전, 목록이 다름, 새 버전 순
+    /// 곡 데이터가 없거나 첫 인식 전이면 검색어가 있어도 보임, 나머지는 검색어가 비었을 때만
+    /// 곡 데이터, 첫 인식 전, 목록이 다름, 새 버전 순
     fn card(&self) -> Option<Card> {
         if self.view != View::Results {
             return None;
@@ -2736,7 +2736,7 @@ impl Popup {
         let s = self.scale;
         self.fonts = Some(Fonts::new(g, s)?);
 
-        // 모양 마스크: 바+버튼들은 프레임마다 녹여 붙인 경로 (`blob_path`), 패널은 따로 선명하게
+        // 모양 마스크: 바+버튼들은 프레임마다 녹여 붙인 경로 (`Beads::geometry`), 패널은 따로 선명하게
         let sheets = g.effect(&CLSID_D2D1Composite)?;
 
         // 그림자: 모양 마스크를 알림과 같은 그림자로 (`gfx::Shadow`)

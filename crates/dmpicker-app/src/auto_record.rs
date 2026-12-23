@@ -70,7 +70,6 @@ struct Entry {
     at: u64,
 }
 
-
 #[derive(Default)]
 struct Watch {
     online: bool,
@@ -153,7 +152,6 @@ struct Reader {
 }
 
 impl Reader {
-
     fn vouch(&mut self, pattern: Pattern, place: Place, jacket: RgbView) -> Option<Pattern> {
         // PC가 멈칫해 답이 한 번 늦으면 그 뒤로 전부 거절함, 켜 두는 동안 계속 써야 해서 새로 띄움
         if self.prover.lost() {

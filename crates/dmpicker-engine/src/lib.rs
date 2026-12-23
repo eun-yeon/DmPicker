@@ -18,7 +18,7 @@
 //!    Enter와 Esc는 정렬 창이 화면에 뜬 뒤에 쓰는 [`input::PopupKey`]로만 있음
 //!
 //! 안티치트(XIGNCODE3) 때문에 게임 프로세스 핸들을 안 열고 메모리도 안 읽고 가짜 포커스 메시지도 안 보냄
-//! 쓰는 건 FindWindow, PrintWindow / GDI 캡처, GetForegroundWindow, SetForegroundWindow, SendInput, PostMessage(글자 키만)뿐
+//! 쓰는 건 FindWindow, 창 크기·상태 조회, PrintWindow / GDI 캡처, GetForegroundWindow, SetForegroundWindow, ShowWindow(최소화된 창 펼치기만), SendInput, PostMessage(글자 키만)뿐
 
 pub mod best;
 pub mod features;

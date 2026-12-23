@@ -1,4 +1,4 @@
-//! V-Archive 기록 사본과 수동 갱신
+//! V-Archive 기록 사본과 조회
 
 pub mod upload;
 

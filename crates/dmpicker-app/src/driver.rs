@@ -2047,7 +2047,7 @@ impl SortIo for LiveSort<'_> {
 /// Enter·Esc 뒤엔 아무 키도 안 누름 (목록에서 Enter는 곡 시작, 온라인에선 채팅 열기, Esc는 메뉴 열기)
 /// Enter는 두 프레임 연속 곡 제목 A to Z에 강조가 보일 때 누름
 /// Esc는 떠 있는 정렬 창이 바꿀 필요가 없거나(이미 제목 A to Z) 방향키로 못 맞췄을 때만, Enter 없이
-/// `check`(취소, 손 떼기, 포커스)는 키마다 직전에, 목록을 기다리는 동안과 돌아온 뒤에도 돌림
+/// `check`(손 떼기, 포커스)는 키마다 직전에, 목록을 기다리는 동안과 돌아온 뒤에도 돌림, 취소는 `io`가 따로 봄
 /// 마지막 키 뒤에 건드려도 작업을 멈춤
 fn sort_by_title<S: SortIo>(io: &mut S, check: &dyn Fn() -> Result<(), Stop>) -> Result<S::Frame, Stop> {
     let fail = |why: &str| Stop::Failed(why.into());

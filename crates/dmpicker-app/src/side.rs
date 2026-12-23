@@ -506,7 +506,6 @@ impl Model {
         self.save_edit(cache) && self.rows.iter().filter(|r| self.candidate(r)).eq(before.iter())
     }
 
-
     pub fn detail(&self) -> Option<(Chart, &Table)> {
         let chart = self.editing.as_ref().map(|e| e.chart).or(self.hover)?;
         Some((chart, self.scan.songs.get(&chart.song)?))
@@ -3645,7 +3644,7 @@ fn head_badge(model: &Model) -> toast::Badge {
     }
 }
 
-/// 첫 스캔만 전체 곡 수로 어림하고, 연달아 들어오는 진행률은 목표만 갱신함
+/// 연달아 들어오는 진행률은 목표만 갱신함
 /// `rest`면 이미 본 결과라 바뀌는 움직임 없이 끝 모습
 fn sync_head(head: &mut BadgeMotion, badge: toast::Badge, opening: bool, rest: bool) {
     let snap = opening || !matches!(head.badge, toast::Badge::Progress(_));

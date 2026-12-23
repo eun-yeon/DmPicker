@@ -275,7 +275,7 @@ pub(crate) const W: f32 = 384.0;
 pub(crate) const H: f32 = 64.0;
 /// 게임 화면 가장자리에서 띄우는 거리
 pub(crate) const EDGE: f32 = 24.0;
-/// 글과 바를 둥근 끝에서 띄움
+/// 글을 둥근 끝에서 띄움
 const INSET: f32 = 24.0;
 /// 닫는 스프링, 열 땐 검색창처럼 살짝 튀고 (`OPEN`) 닫을 땐 안 튐
 pub(crate) const CLOSE: (f32, f32) = (520.0, 46.0);
@@ -992,7 +992,6 @@ impl Toast {
         }
         Ok(())
     }
-
 }
 
 /// `shown`에 띄운 메시지의 유지 시간을 재는 기준, 보통은 띄운 때

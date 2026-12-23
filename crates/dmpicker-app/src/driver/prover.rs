@@ -13,7 +13,7 @@ use dmpicker_engine::{Rgb, RgbView, SongId};
 
 /// 답을 못 받은 채로 한 자리에 쌓아 두는 조각 수, 느린 PC에서 밀리지 않게
 const PENDING: u32 = 3;
-/// 기준 특징은 곡마다 150KB라 화면에 보이는 만큼만 둠
+/// 기준 특징은 곡마다 200KB라 화면에 보이는 만큼만 둠
 const KEPT: usize = 48;
 /// 창 크기에 따라 게임이 화면 전체를 반 픽셀 왼쪽에 그리기도 함 (1366×768)
 const SHIFT: f32 = -0.5;

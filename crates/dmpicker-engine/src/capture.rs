@@ -208,7 +208,7 @@ fn capture_window(hwnd: Hwnd) -> Result<Rgb, CaptureError> {
     })
 }
 
-/// 가상 화면의 사각형을 GDI `BitBlt`로 캡처, PrintWindow가 지난 프레임을 주는 전용 전체 화면용
+/// 가상 화면의 사각형을 GDI `BitBlt`로 캡처, 조각만 찍으면 PrintWindow와 달리 게임이 한 프레임 늦지 않음
 /// 게임 위에 떠 있는 것도 같이 찍힘
 pub fn capture_screen_rect(rect: Rect) -> Result<Rgb, CaptureError> {
     if rect.is_empty() {

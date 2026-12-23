@@ -146,7 +146,6 @@ pub(super) fn owner(cache: &Cache) -> Result<u64, Problem> {
     cache.verified_member().ok_or(Problem::Refresh)
 }
 
-
 pub(crate) fn compare_tables<'a>(scan: impl IntoIterator<Item = (&'a SongId, &'a Table)>, cache: &Cache) -> Result<Plan, Problem> {
     let mut plan = Plan { user_no: owner(cache)?, entries: Vec::new(), review: Vec::new() };
     for (&song, table) in scan {
