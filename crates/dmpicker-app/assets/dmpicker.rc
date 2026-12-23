@@ -1,6 +1,7 @@
 #include <winver.h>
 
 1 ICON "icon.ico"
+1 24 "dmpicker.manifest"
 
 1 VERSIONINFO
 FILEVERSION DMPICKER_VERSION
