@@ -118,7 +118,7 @@ pub fn now() -> u64 {
     SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs()
 }
 
-#[derive(Clone)]
+#[derive(Clone, Default)]
 pub struct Cache {
     pub token: String,
     pub nickname: String,
@@ -129,21 +129,6 @@ pub struct Cache {
     /// 서버가 조회 토큰을 안 받아 줌
     denied: bool,
     generation: u64,
-}
-
-impl Default for Cache {
-    fn default() -> Self {
-        Self {
-            token: String::new(),
-            nickname: String::new(),
-            user_no: None,
-            modes: Default::default(),
-            loading: false,
-            failed: [false; 4],
-            denied: false,
-            generation: 0,
-        }
-    }
 }
 
 impl Cache {

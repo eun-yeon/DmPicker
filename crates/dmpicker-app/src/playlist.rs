@@ -278,16 +278,8 @@ impl Library {
         Ok(added)
     }
 
-    /// 쓸 곳이 없으면 안 쓰고 성공
     fn save_favorites(&self, favorites: &[u32]) -> bool {
-        let Some(root) = &self.root else { return true };
-        match crate::sys::save_file(&root.join("favorites.json"), json!(favorites).to_string().as_bytes()) {
-            Ok(()) => true,
-            Err(e) => {
-                eprintln!("save favorites: {e}");
-                false
-            }
-        }
+        self.save_list("favorites", json!(favorites))
     }
 
     fn path(&self, id: &str) -> Option<PathBuf> {
@@ -337,17 +329,15 @@ impl Library {
         }
     }
 
-    /// 쓸 곳이 없으면 안 쓰고 성공
     fn save_recent(&self) -> bool {
+        self.save_list("recent", self.recent.iter().map(Recent::json).collect())
+    }
+
+    /// 쓸 곳이 없으면 안 쓰고 성공
+    fn save_list(&self, name: &str, list: Value) -> bool {
         let Some(root) = &self.root else { return true };
-        let text = Value::Array(self.recent.iter().map(Recent::json).collect()).to_string();
-        match crate::sys::save_file(&root.join("recent.json"), text.as_bytes()) {
-            Ok(()) => true,
-            Err(e) => {
-                eprintln!("save recent: {e}");
-                false
-            }
-        }
+        let saved = crate::sys::save_file(&root.join(format!("{name}.json")), list.to_string().as_bytes());
+        saved.inspect_err(|e| eprintln!("save {name}: {e}")).is_ok()
     }
 }
 

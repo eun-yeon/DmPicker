@@ -205,9 +205,7 @@ fn post_status(slot: &Arc<Mutex<Option<Status>>>, hwnd: isize, text: impl Into<S
     let text = text.into();
     println!("STATUS {text}");
     *slot.lock().unwrap() = Some(Status { text, badge, secs });
-    unsafe {
-        let _ = PostMessageW(Some(HWND(hwnd as _)), WM_APP_STATUS, WPARAM(0), LPARAM(0));
-    }
+    sys::notify(hwnd, WM_APP_STATUS);
 }
 
 /// 선곡 목록이나 성과 화면에서만 열어 플레이 중에 포커스를 뺏지 않음
@@ -255,9 +253,7 @@ struct Done(isize);
 
 impl Drop for Done {
     fn drop(&mut self) {
-        unsafe {
-            let _ = PostMessageW(Some(HWND(self.0 as _)), WM_APP_OPEN, WPARAM(0), LPARAM(0));
-        }
+        sys::notify(self.0, WM_APP_OPEN);
     }
 }
 

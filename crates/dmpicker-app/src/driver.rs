@@ -607,9 +607,6 @@ fn match_table(rows: &[RowRead; NROWS], learned: &Learned) -> Vec<Vec<bool>> {
 /// 확실할 때만 그 위치를 주고, 맞는 줄 수도 같이 돌려줌
 fn locate(m: &[Vec<bool>]) -> (Option<usize>, usize) {
     let n = m[0].len();
-    if n == 0 {
-        return (None, 0);
-    }
     let mut best = (0usize, 0usize);
     let mut second = 0usize;
     for c in 0..n {
@@ -747,7 +744,11 @@ pub struct LiveIo<'a> {
     last: Option<[RowRead; NROWS]>,
 }
 
-impl LiveIo<'_> {
+impl<'a> LiveIo<'a> {
+    fn new(screen: &'a Screen, refs: &'a RefSet, learned: &'a Learned, cancel: &'a AtomicBool, hands: &'a HandsOff) -> Self {
+        Self { screen, refs, learned, cancel, hands, first: None, found: None, pressed: None, geom: None, mode_seen: None, keys: (0, 0), extra: false, last: None }
+    }
+
     /// 커서 자리와 맞는 줄 수, `extra`면 목록에 없는 줄이 낀 화면도 자리로 침
     fn place(&self, m: &[Vec<bool>]) -> (Option<usize>, usize) {
         let (pos, agree) = locate(m);
@@ -2156,21 +2157,7 @@ fn recheck(
     for (done, &i) in which.iter().enumerate() {
         progress(done);
         hands.check()?;
-        let mut io = LiveIo {
-            screen,
-            refs: &ctx.refs,
-            learned: l,
-            cancel,
-            hands,
-            first: None,
-            found: None,
-            pressed: None,
-            geom: None,
-            mode_seen: None,
-            keys: (0, 0),
-            extra,
-            last: None,
-        };
+        let mut io = LiveIo { extra, ..LiveIo::new(screen, &ctx.refs, l, cancel, hands) };
         match nav.navigate(&mut io, i) {
             Ok(_) => {}
             Err(NavError::Aborted(e @ (Abort::Cancelled | Abort::FocusLost | Abort::Touched | Abort::ChatOpen))) => return Err(e.into()),
@@ -2460,7 +2447,7 @@ fn walk_span(
         }
     };
     let mut nav = navigator(&model);
-    let mut io = LiveIo { screen, refs: &ctx.refs, learned: l, cancel, hands, first, found: None, pressed: None, geom: None, mode_seen: None, keys: (0, 0), extra: true, last: None };
+    let mut io = LiveIo { first, extra: true, ..LiveIo::new(screen, &ctx.refs, l, cancel, hands) };
     match nav.navigate(&mut io, span.lo) {
         Ok(_) => {}
         Err(NavError::Aborted(e @ (Abort::Cancelled | Abort::FocusLost | Abort::Touched | Abort::ChatOpen))) => return Err(e.into()),
@@ -2971,21 +2958,7 @@ fn pick_job(ctx: &Ctx, song: u32, mode: ButtonMode, diff: usize, cancel: &Atomic
             diagnostic!("model anomalies: {:?}", model.anomalies());
         }
         let mut nav = navigator(&model);
-        let mut io = LiveIo {
-            screen: &screen,
-            refs: &ctx.refs,
-            learned: &learned,
-            cancel,
-            hands: &hands,
-            first: first_rows.take(),
-            found: None,
-            pressed: None,
-            geom: Some(geom),
-            mode_seen,
-            keys: (0, 0),
-            extra: false,
-            last: None,
-        };
+        let mut io = LiveIo { first: first_rows.take(), geom: Some(geom), mode_seen, ..LiveIo::new(&screen, &ctx.refs, &learned, cancel, &hands) };
         let res = nav.navigate(&mut io, target);
         let found = io.found.take();
         geom = io.geom.unwrap_or(geom);

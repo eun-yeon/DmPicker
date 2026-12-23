@@ -44,35 +44,25 @@ pub struct Catalog {
 impl Catalog {
     /// 곡 데이터를 받기 전의 빈 검색 목록
     pub fn empty(data_dir: &Path) -> Self {
-        let cat = dmpicker_search::Catalog { songs: Vec::new() };
-        let searcher = Searcher::new(&cat);
-        Self {
-            songs: cat.songs,
-            searcher,
-            tag_names: TagNames::default(),
-            jacket_dir: data_dir.join(JACKETS_DIR),
-            keywords: None,
-            hidden_dlc: HashSet::new(),
-            hidden_songs: HashSet::new(),
-            dlc_names: Vec::new(),
-        }
+        Self::new(dmpicker_search::Catalog { songs: Vec::new() }, Vec::new(), data_dir)
     }
 
     /// 검증된 세대의 곡과 패턴을 검색 목록으로 준비
     pub fn from_feed(core: &dmpicker_update::Core, dynamic: &dmpicker_update::Dynamic, data_dir: &Path) -> Result<Self, String> {
-        let cat = dmpicker_search::Catalog::from_feed(core, dynamic)?;
-        let searcher = Searcher::new(&cat);
-        let tag_names = TagNames::from_songs(&cat.songs);
-        Ok(Self {
+        Ok(Self::new(dmpicker_search::Catalog::from_feed(core, dynamic)?, core.dlcs.clone(), data_dir))
+    }
+
+    fn new(cat: dmpicker_search::Catalog, dlc_names: Vec<(String, String)>, data_dir: &Path) -> Self {
+        Self {
+            searcher: Searcher::new(&cat),
+            tag_names: TagNames::from_songs(&cat.songs),
             songs: cat.songs,
-            searcher,
-            tag_names,
             jacket_dir: data_dir.join(JACKETS_DIR),
             keywords: None,
             hidden_dlc: HashSet::new(),
             hidden_songs: HashSet::new(),
-            dlc_names: core.dlcs.clone(),
-        })
+            dlc_names,
+        }
     }
 
     /// 곡 id별 제목, 작업 스레드와 나눠 씀

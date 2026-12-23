@@ -896,7 +896,7 @@ fn run_check(
     } = request;
     let state_path = root.join(feed::state::STATE_FILE);
     if wants_exe && !cancel.load(Ordering::Relaxed) {
-        check_exe_version(&exe_latest_url(), &state_path, &mut state, cancel);
+        check_exe_version(&exe_latest_url(), &mut state, cancel);
     }
     // 확인은 기한이 지나야 시작해서 아직 남은 기한은 이번 exe 응답이 준 것뿐, 지난 기한은 버림
     let exe_retry_after_until = state.retry_after_until.filter(|&t| t > now());
@@ -949,7 +949,7 @@ fn exe_latest_url() -> String {
 }
 
 /// 실패도 확인 시각을 남겨 검색창을 열 때마다 재시도하지 않게 함
-fn check_exe_version(url: &str, state_path: &Path, state: &mut UpdateState, cancel: &AtomicBool) {
+fn check_exe_version(url: &str, state: &mut UpdateState, cancel: &AtomicBool) {
     let result = http::first_redirect(url, feed::MANIFEST_TIMEOUT_SECS, cancel);
     if result.as_ref().is_err_and(http::Failure::cancelled) {
         return;
@@ -973,7 +973,6 @@ fn check_exe_version(url: &str, state_path: &Path, state: &mut UpdateState, canc
         }
     }
     state.record_exe_check(checked_at);
-    let _ = state.save(state_path);
 }
 
 struct Source {
