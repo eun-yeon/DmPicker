@@ -16,7 +16,6 @@
 //! * 가짜 포커스 메시지는 절대 안 보냄
 //! * 글자 키만 게임 창에 바로 넣음, 키보드 길로 보내면 입력기가 한글일 때 조합으로 바뀜
 
-use std::fmt;
 use std::thread::sleep;
 use std::time::Duration;
 
@@ -213,14 +212,6 @@ impl PopupKey {
 /// 게임이 포그라운드 창이 아니거나 아니게 됨, 동작 중단
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct FocusLost;
-
-impl fmt::Display for FocusLost {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "game window lost focus; key sequence aborted")
-    }
-}
-
-impl std::error::Error for FocusLost {}
 
 /// 게임 창이 실제 포그라운드 창인지
 pub fn is_foreground(game: Hwnd) -> bool {

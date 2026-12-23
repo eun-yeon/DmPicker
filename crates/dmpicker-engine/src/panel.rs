@@ -19,9 +19,9 @@
 //!
 //! [`button_mode`]는 패널 위 N BUTTON TUNES 배너 색으로 버튼 모드를 읽음, 위치는 칸처럼 잡음
 
-use crate::geom::{find_list, ListGeom};
+use crate::geom::ListGeom;
 use crate::img::{Rect, Rgb, RgbView};
-use crate::state::{layout_kind, ScreenKind, FREESTYLE_BAR_X, MIN_ROWS, ONLINE_BAR_X};
+use crate::state::{ScreenKind, FREESTYLE_BAR_X, ONLINE_BAR_X};
 use crate::REF_H;
 
 /// 압도적인 칸이 없을 때 선택으로 치는 `fill` 절대 기준 ([`states_from_metrics`])
@@ -146,13 +146,6 @@ pub fn button_mode(img: &Rgb, kind: ScreenKind, geom: &ListGeom) -> Option<u8> {
         .min_by(|a, b| a.1.total_cmp(&b.1))
         .filter(|(_, d)| *d <= BANNER_MAX_DIST)
         .map(|(b, _)| b)
-}
-
-/// 프레임의 칸 위치, 곡 목록을 찾아 프리스타일인지 온라인인지 가린 뒤 그 모드의 배치를 돌려줌
-/// 곡 목록이 안 보이거나 모르는 배치면 `None`, 테두리 검출은 안 씀
-pub fn find_diff_slots(img: &Rgb) -> Option<[Rect; 4]> {
-    let g = find_list(img).filter(|g| g.rows_seen >= MIN_ROWS)?;
-    slots_for(layout_kind(&g), &g)
 }
 
 /// 칸 하나에서 잰 스킨 무관 값 (뜻은 모듈 주석대로)
@@ -299,9 +292,4 @@ pub fn selected_difficulty(states: &[SlotState; 4]) -> Option<Difficulty> {
         (Some((i, _)), None) => Some(Difficulty::ALL[i]),
         _ => None,
     }
-}
-
-/// 칸 위치 찾고 상태까지 한 번에 읽기
-pub fn read_slots(img: &Rgb) -> Option<[SlotState; 4]> {
-    find_diff_slots(img).map(|r| slot_states(img, &r))
 }

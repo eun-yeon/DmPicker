@@ -27,8 +27,6 @@ pub enum ScreenKind {
 pub struct ScreenInfo {
     pub kind: ScreenKind,
     pub list: Option<ListGeom>,
-    /// 찾은 배치의 난이도 칸 위치 (목록 화면이 아니면 `None`)
-    pub slots: Option<[Rect; 4]>,
     /// 난이도 칸 상태 (목록 화면이 아니면 `None`)
     pub slot_states: Option<[SlotState; 4]>,
     /// 줄 막대가 격자 간격으로 또렷함 (목록이 없으면 false)
@@ -58,17 +56,14 @@ pub fn analyze(img: &Rgb) -> ScreenInfo {
         return ScreenInfo {
             kind: ScreenKind::Other,
             list: None,
-            slots: None,
             slot_states: None,
             at_rest: false,
         };
     };
-    let slots = slots_for(kind, &g);
     ScreenInfo {
         kind,
         list: Some(g),
-        slots,
-        slot_states: slots.map(|s| slot_states(img, &s)),
+        slot_states: slots_for(kind, &g).map(|s| slot_states(img, &s)),
         at_rest: at_rest(img, &g),
     }
 }

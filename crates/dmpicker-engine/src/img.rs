@@ -3,7 +3,6 @@
 
 use std::cell::RefCell;
 use std::collections::HashMap;
-use std::path::Path;
 use std::rc::Rc;
 
 /// 픽셀 단위 사각형 (`x`,`y` = 왼쪽 위, 오른쪽·아래 끝은 미포함)
@@ -93,22 +92,9 @@ impl Rgb {
 
     /// 지원하는 형식(PNG / WebP) 이미지 디코딩, 알파는 버림
     pub fn decode(bytes: &[u8]) -> Result<Self, image::ImageError> {
-        Ok(Self::from_image(image::load_from_memory(bytes)?))
-    }
-
-    /// PNG / WebP 파일 읽기, 알파는 버림
-    pub fn load(path: impl AsRef<Path>) -> Result<Self, image::ImageError> {
-        Ok(Self::from_image(image::open(path)?))
-    }
-
-    fn from_image(im: image::DynamicImage) -> Self {
-        let im = im.into_rgb8();
+        let im = image::load_from_memory(bytes)?.into_rgb8();
         let (w, h) = im.dimensions();
-        Rgb {
-            width: w as usize,
-            height: h as usize,
-            data: im.into_raw(),
-        }
+        Ok(Rgb { width: w as usize, height: h as usize, data: im.into_raw() })
     }
 
     /// 이미지 전체 view
@@ -140,11 +126,6 @@ impl Rgb {
     pub fn pixel(&self, x: usize, y: usize) -> [u8; 3] {
         let i = (y * self.width + x) * 3;
         [self.data[i], self.data[i + 1], self.data[i + 2]]
-    }
-
-    /// 안티앨리어싱 bilinear 크기 변경 (커널은 [`Op1d::blur_resize`]와 같음)
-    pub fn resize(&self, w: usize, h: usize) -> Rgb {
-        self.view().resize(w, h)
     }
 }
 

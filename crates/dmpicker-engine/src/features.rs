@@ -190,12 +190,8 @@ impl RefSet {
     }
 
     /// 기준 벡터 개수
-    pub fn len(&self) -> usize {
+    fn len(&self) -> usize {
         self.ids.len()
-    }
-
-    pub fn is_empty(&self) -> bool {
-        self.ids.is_empty()
     }
 
     /// `id`의 기준이 하나라도 있는지

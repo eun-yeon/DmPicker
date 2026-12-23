@@ -29,8 +29,6 @@ const SLACK_Y: f32 = 3.0;
 const SLACK_STEP: f32 = 1.5;
 /// 탭 줄 글자는 기본 간격에서 몇 픽셀 더 어긋남
 const STRIP_SLACK_X: f32 = 12.0;
-/// 지금 탭 오른쪽으로 확인하는 탭 줄 글자 수
-pub const STRIP_SLOTS: usize = 6;
 
 const FW: usize = 72;
 const FH: usize = 16;
@@ -81,7 +79,7 @@ pub fn all_track_offset(img: &Rgb, geom: &ListGeom, slots: usize) -> Option<usiz
     if scores(img, geom, 0.0, SLACK_X).any(|c| c >= CURRENT_MIN) {
         return Some(0);
     }
-    (1..=slots.min(STRIP_SLOTS)).find(|&k| {
+    (1..=slots).find(|&k| {
         let nominal = STRIP_DX + STRIP_PITCH * (k - 1) as f32;
         scores(img, geom, nominal, STRIP_SLACK_X).any(|c| c <= -STRIP_MIN)
     })
