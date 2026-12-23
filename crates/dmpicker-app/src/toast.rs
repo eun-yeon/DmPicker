@@ -789,6 +789,10 @@ impl Toast {
         self.after_fill = true;
     }
 
+    pub fn is_shown(&self) -> bool {
+        self.shown
+    }
+
     /// 자동으로 숨길 시간을 재는 기준 (`hold_start`)
     pub fn since(&self) -> Option<Instant> {
         hold_start(self.after_fill, &self.motion, self.shown_at)

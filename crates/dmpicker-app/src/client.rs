@@ -129,6 +129,7 @@ impl Site {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Switch {
     Popup(Toggle),
+    Screenshots,
     Broadcast,
     Autostart,
     CloseToTray,
@@ -138,6 +139,7 @@ impl Switch {
     fn name(self) -> &'static str {
         match self {
             Self::Popup(toggle) => toggle.text().0,
+            Self::Screenshots => "성과 자동 스크린샷",
             Self::Broadcast => "방송 모드",
             Self::Autostart => tray::AUTOSTART,
             Self::CloseToTray => "시스템 트레이 최소화",
@@ -148,15 +150,15 @@ impl Switch {
         match self {
             Self::Popup(toggle) => toggle.tip(),
             Self::Broadcast => Some("V-Archive 닉네임과 계정 파일 이름을 가림"),
-            Self::Autostart | Self::CloseToTray => None,
+            Self::Screenshots | Self::Autostart | Self::CloseToTray => None,
         }
     }
 }
 
-/// 설정 화면 차례, 검색창 설정과 같고 여기에만 있는 건 맨 아래
-const SWITCHES: [Switch; 7] = [
+/// 설정 화면 차례, 검색창 설정과 같고 여기에만 있는 건 그 아래
+const SWITCHES: [Switch; 8] = [
     Switch::Popup(Toggle::KeepQuery), Switch::Popup(Toggle::ShowDlc), Switch::Popup(Toggle::Glass), Switch::Popup(Toggle::AutoRecord),
-    Switch::Broadcast, Switch::Autostart, Switch::CloseToTray,
+    Switch::Screenshots, Switch::Broadcast, Switch::Autostart, Switch::CloseToTray,
 ];
 /// 종류를 고르는 버튼이 붙은 줄
 const AUTO: usize = Toggle::AutoRecord as usize;
@@ -485,7 +487,11 @@ impl Window {
             return;
         }
         self.wake();
-        for ((motion, (_, old)), (_, on)) in self.toggles.iter_mut().zip(&self.look.switches).zip(&look.switches) {
+        for (i, ((motion, (_, old)), (_, on))) in self.toggles.iter_mut().zip(&self.look.switches).zip(&look.switches).enumerate() {
+            // 자동 등록을 끄면 켜져 있던 모양 그대로 흐려짐
+            if SWITCHES[i] == Switch::Screenshots && on.is_none() {
+                continue;
+            }
             // 못 쓰다가 쓸 수 있게 된 건 켠 게 아니라서 노브가 안 움직임
             if old.is_some() && on.is_some() { motion.go(*on == Some(true)) } else { motion.snap(*on == Some(true)) }
         }
@@ -493,6 +499,10 @@ impl Window {
         if self.shown && self.page == Page::Link && self.look.link.linked != look.link.linked {
             self.swap.swap();
             self.hover = None;
+        }
+        // 토글이 잠기거나 풀릴 때 한 프레임에 튀지 않게 섞음
+        if self.shown && self.page == Page::Settings && self.look.switches[AUTO].1.is_some() != look.switches[AUTO].1.is_some() {
+            self.swap.swap();
         }
         self.menu.target = !look.folded as u8 as f32;
         self.kinds.mark(look.kinds);
@@ -1089,13 +1099,28 @@ impl Window {
             line.show(note, false, 0, self.frame);
             let pen = Pen { g, font: &f.sub, scale: p.s, tones: &[FAINT], width: span.1 - span.0, align: Align::Left };
             unsafe { line.draw(&pen, gfx::pt(x - BEARING, p.px(top + 20.0)))? };
-            if on.is_some() {
-                popup::draw_toggle(g, r, self.toggles[i].values(), self.lit(Hit::Switch(i)), p.s)?;
-            } else {
+            // 스크린샷은 보는 앞에서 잠기고 풀려서 자동 등록 토글 색과 같이 섞어 바꿈
+            let usable = if switch == Switch::Screenshots { alpha_step(self.toggles[AUTO].values().1) } else { on.is_some() as u8 as f32 };
+            let live = || popup::draw_toggle(g, r, self.toggles[i].values(), self.lit(Hit::Switch(i)), p.s);
+            if usable == 1.0 {
+                live()?;
+            } else if usable == 0.0 {
                 popup::draw_toggle_off(g, r, p.s)?;
+            } else {
+                unsafe {
+                    let fade = |alpha| g.dc.PushLayer(&D2D1_LAYER_PARAMETERS1 { contentBounds: r, ..gfx::layer(alpha, None) }, None);
+                    fade(1.0 - usable);
+                    popup::draw_toggle_off(g, r, p.s)?;
+                    g.dc.PopLayer();
+                    fade(usable);
+                    live()?;
+                    g.dc.PopLayer();
+                }
             }
             if i == AUTO {
-                self.kinds.draw_button(p, r, self.look.kinds, self.lit(Hit::Kinds(kind_menu::Part::Button)), self.toggles[i].values().1)?;
+                // 마우스를 올려 둔 채 연결이 끊기면 못 누르는데 강조만 남음
+                let lit = self.look.switches[AUTO].1 == Some(true) && self.lit(Hit::Kinds(kind_menu::Part::Button));
+                self.kinds.draw_button(p, r, self.look.kinds, lit, self.toggles[i].values().1)?;
             }
         }
         for (i, switch) in SWITCHES.into_iter().take(self.switches()).enumerate() {
@@ -1232,6 +1257,8 @@ fn refresh(a: &mut App) {
     let popup = &a.popup;
     let switches = SWITCHES.map(|switch| match switch {
         Switch::Popup(toggle) => popup.toggle_status(toggle),
+        Switch::Screenshots if popup.toggle_value(Toggle::AutoRecord) => ("등록한 성과를 사진 폴더에 저장", Some(popup.screenshots)),
+        Switch::Screenshots => ("자동 성과 등록을 켜면 사용 가능", None),
         Switch::Broadcast => ("화면에 보이는 계정 정보를 가림", Some(popup.broadcast)),
         Switch::Autostart => ("로그인하면 트레이에서 바로 시작", Some(tray::autostart_on())),
         Switch::CloseToTray => ("창을 닫아도 트레이에서 계속 실행", Some(popup.close_to_tray)),
@@ -1362,6 +1389,10 @@ fn press(a: &mut App, hit: Hit) -> Option<After> {
         Hit::MyPage => return Some(After::Open(varchive::MY_PAGE.to_owned())),
         Hit::Switch(i) => match SWITCHES[i] {
             Switch::Popup(toggle) => crate::flip(a, toggle),
+            Switch::Screenshots => {
+                flip(a, |p| &mut p.screenshots);
+                auto_record::sync(a);
+            }
             Switch::Broadcast => flip(a, |p| &mut p.broadcast),
             Switch::Autostart => tray::toggle_autostart(),
             Switch::CloseToTray => flip(a, |p| &mut p.close_to_tray),

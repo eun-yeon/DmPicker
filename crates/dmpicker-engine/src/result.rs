@@ -214,9 +214,18 @@ fn selected_for(frame: &Rgb, refs: &RefSet, kind: ScreenKind) -> Option<(Pattern
     Some((pattern, geom))
 }
 
+fn tone(p: &[u8]) -> u32 {
+    u32::from(p[0].min(p[1]).min(p[2]))
+}
+
+/// 완료창 점수 글자의 밝기, 나가느라 까맣게 어두워지는 중에도 기록은 읽힘
+/// 프리스타일과 프리매치 점수가 겹치는 높이만 봐서 다른 데 뜬 커서는 안 셈
+pub fn glow(frame: &Rgb) -> Option<f32> {
+    Some(part(frame, 40, 1004, 2480, 60)?.data.chunks_exact(3).map(tone).max()? as f32 / 255.0)
+}
+
 fn white(frame: &Rgb, x: i32, y: i32, w: i32, h: i32) -> Option<Rgb> {
     let mut im = part(frame, x, y, w, h)?;
-    let tone = |p: &[u8]| u32::from(p[0].min(p[1]).min(p[2]));
     // 필터를 켠 화면은 흰 글자도 150쯤이라 칸에서 가장 밝은 값을 흰색으로 봄
     let peak = im.data.chunks_exact(3).map(tone).max()?.max(120);
     for p in im.data.chunks_exact_mut(3) {

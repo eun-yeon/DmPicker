@@ -1851,6 +1851,8 @@ pub struct Popup {
     pub broadcast: bool,
     /// 클라이언트 창을 닫아도 앱은 안 꺼짐
     pub close_to_tray: bool,
+    /// 자동으로 등록한 판의 화면을 저장 (`shots`), 자동 성과 등록을 끄면 값만 남음
+    pub screenshots: bool,
     filter_sheet: record_filter::FilterInput,
     filter_dirty: bool,
     /// 붙여넣은 글이 조회 토큰이 아니거나 고른 파일이 계정 파일이 아니었음, 시트를 닫거나 다른 버튼을 누르거나 잠시 지나면 원래 설명으로
@@ -2184,6 +2186,7 @@ impl Popup {
             menu_folded: false,
             broadcast: false,
             close_to_tray: true,
+            screenshots: false,
             filter_sheet: record_filter::FilterInput::default(),
             filter_dirty: false,
             link_rejected: None,
@@ -5184,7 +5187,7 @@ impl Popup {
     }
 
     /// 곡 id의 이름, 곡 데이터에 없는 곡은 번호
-    fn song_name(&self, id: u32) -> String {
+    pub(crate) fn song_name(&self, id: u32) -> String {
         match self.catalog.songs.iter().find(|s| s.id == id) {
             Some(s) => s.name.clone(),
             None => unknown_song(id),

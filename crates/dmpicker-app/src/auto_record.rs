@@ -20,6 +20,7 @@ use windows::Win32::UI::WindowsAndMessaging::WM_APP;
 use crate::beam::Glow;
 use crate::driver::{frame_method, Prover};
 use crate::http::FailureKind;
+use crate::shots::{self, Shot};
 use crate::toast::Art;
 use crate::upload::{self, Chart, Outcome, Problem};
 use crate::{history, music, side, sys, varchive, App, Badge};
@@ -68,6 +69,13 @@ struct Entry {
     source: &'static str,
     /// 읽은 때, 재시도해도 그대로라 친 때로 침
     at: u64,
+    shot: Shot,
+}
+
+impl Entry {
+    fn new(kind: Kind, pattern: Pattern, judge: Judge, record: Record, source: &'static str) -> Self {
+        Self { kind, pattern, judge, record, source, at: 0, shot: Shot::default() }
+    }
 }
 
 #[derive(Default)]
@@ -112,7 +120,7 @@ impl Watch {
         }
         let record = record?;
         self.written = true;
-        Some(Entry { kind: self.kind(), pattern, judge: Judge::Standard, record, source: "result", at: 0 })
+        Some(Entry::new(self.kind(), pattern, Judge::Standard, record, "result"))
     }
 
     /// 완료창에서 벗어남, 선곡 화면에서 읽을 게 남았으면 참
@@ -141,7 +149,7 @@ impl Watch {
         }
         // 다 봤거나 친 곡에서 커서를 옮김
         let kind = std::mem::take(self).kind();
-        best.filter(|r| played && r.rate != 0).map(|record| Entry { kind, pattern, judge: Judge::Standard, record, source: "list", at: 0 })
+        best.filter(|r| played && r.rate != 0).map(|record| Entry::new(kind, pattern, Judge::Standard, record, "list"))
     }
 }
 
@@ -245,6 +253,30 @@ impl View {
     }
 }
 
+/// `secs`초 뒤의 게임 화면, 사진 스레드에서만 부름
+fn shoot_in(secs: u64) -> Option<Rgb> {
+    thread::sleep(Duration::from_secs(secs));
+    capture::find_game_window().and_then(View::open)?.whole()
+}
+
+/// 방금 읽은 완료창의 사진, MAX COMBO 배지는 점수보다 늦게 떠서 `later`로 잠깐 뒤에 다시 찍음
+/// 그새 넘어갔거나 다른 창이 덮었으면 처음 읽은 화면을 밝기만 되돌려 씀
+fn result_shot(mut frame: Rgb, screen: Screen, record: Record, refs: Arc<RefSet>, later: impl FnOnce() -> Option<Rgb> + Send + 'static) -> Shot {
+    Shot::of(move || {
+        let read = |f: &Rgb| match screen {
+            Screen::Match => result::match_result(f, &refs)?.1,
+            _ => result::read_result(f),
+        };
+        let glow = result::glow(&frame)?;
+        // 필터를 켠 화면은 흰 글자도 어두워서 처음 화면과 견줌
+        let later = later().filter(|f| result::glow(f) > Some(glow - 0.02) && read(f) == Some(record));
+        Some(later.unwrap_or_else(|| {
+            versus::brighten(&mut frame, glow);
+            frame
+        }))
+    })
+}
+
 /// 점수표를 안 기다리고 끝난 판에서 바로 읽은 기록
 const ROUND: &str = "round";
 
@@ -267,11 +299,20 @@ struct Versus {
     dim: Option<Instant>,
     /// 어두워지는 판에서 최종 값을 읽은 때
     ended: Option<Instant>,
+    /// 끝난 판의 화면과 그때 읽은 값
+    photo: Option<(Shot, Value)>,
+}
+
+/// 판에서 치는 동안 바뀌는 값
+type Value = (Pattern, u32, u32);
+
+fn value(r: versus::Round) -> Value {
+    (r.pattern, r.rate, r.breaks)
 }
 
 fn versus_entry(round: versus::Round, score: u32, source: &'static str) -> Entry {
     let record = Record { score, rate: round.rate, max_combo: round.breaks == 0 };
-    Entry { kind: Kind::Versus, pattern: round.pattern, judge: round.judge, record, source, at: 0 }
+    Entry::new(Kind::Versus, round.pattern, round.judge, record, source)
 }
 
 /// 끝까지 쳤을 때만 뜨는 화면, 중간에 나가면 바로 방으로 감
@@ -322,7 +363,6 @@ impl Versus {
 
     /// 마지막 노트가 끝나기 직전에 들어오면 앞 장은 옛 값이라 이어진 두 장이 같아야 최종 값
     fn fade(&mut self, round: versus::Round, now: Instant) {
-        let value = |r: versus::Round| (r.pattern, r.rate, r.breaks);
         let last = self.round.map(value);
         self.panel(Some(round), now);
         self.ended = (last == Some(value(round))).then_some(now);
@@ -359,6 +399,7 @@ impl Versus {
                 }
                 // 끝난 판은 0.5초면 사라짐, 더 오래 흐리면 오버레이나 ESC 창 뒤라 값이 더 바뀔 수 있음
                 self.away();
+                self.photo = None;
             }
             None => self.settle(reader),
         }
@@ -366,11 +407,37 @@ impl Versus {
         None
     }
 
+    /// 판이 어두워지기 시작하면 찍어서 밝기를 되돌림
+    /// 밝을 때 찍으려면 언제 끝날지 몰라 치는 내내 통째로 찍어야 해서 게임이 끊김
+    fn snap(&mut self, shoot: impl FnOnce() -> Option<Rgb> + Send + 'static) {
+        let Some((x, now)) = self.live.filter(|_| self.dim.is_some()).zip(self.round.map(value)) else {
+            self.photo = None;
+            return;
+        };
+        // 값이 바뀌었으면 앞 장은 마지막 노트가 끝나기 전 화면
+        if self.photo.as_ref().is_some_and(|(_, then)| *then == now) {
+            return;
+        }
+        let shot = Shot::of(move || {
+            let mut frame = shoot()?;
+            let glow = versus::glow(&frame.crop(versus::panel_rect(frame.rect(), x)), x)?;
+            versus::brighten(&mut frame, glow);
+            Some(frame)
+        });
+        self.photo = Some((shot, now));
+    }
+
+    /// `round`와 값이 같은 화면만
+    fn take_shot(&mut self, round: versus::Round) -> Shot {
+        self.photo.take().filter(|(_, then)| *then == value(round)).map(|(shot, _)| shot).unwrap_or_default()
+    }
+
     fn finish(&mut self) -> Option<Entry> {
         let round = self.round?;
+        let shot = self.take_shot(round);
         *self = Self { at: self.at, ..Self::default() };
         // 점수는 안 봤지만 올릴 땐 레이트만 씀
-        Some(versus_entry(round, round.rate * 100, ROUND))
+        Some(Entry { shot, ..versus_entry(round, round.rate * 100, ROUND) })
     }
 
     /// 치던 판을 제대로 못 보는 동안 레이트는 같은 채 BREAK가 생길 수 있음
@@ -393,9 +460,10 @@ impl Versus {
         if score / 100 != round.rate {
             return None;
         }
+        let shot = self.take_shot(round);
         self.round = None;
         self.seen = None;
-        Some(versus_entry(round, score, "versus"))
+        Some(Entry { shot, ..versus_entry(round, score, "versus") })
     }
 
     /// 끝난 판을 등록할 화면이나 점수표 숫자를 기다리는 중, 확인 키를 연타하면 금방 지나감
@@ -404,13 +472,24 @@ impl Versus {
         self.ended.is_some() || self.open && self.round.is_some()
     }
 
-    fn observe(&mut self, reader: &mut Reader, view: View, control: &Control, now: Instant) -> Option<Entry> {
+    fn observe(&mut self, reader: &mut Reader, view: View, control: &Control, now: Instant, later: fn(u64) -> Option<Rgb>) -> Option<Entry> {
+        let shots = control.shoots(Kind::Versus);
         self.open = false;
         // RESULT 띠는 판의 띠로도 보여서 먼저 봄
         self.ended = self.ended.filter(|&at| now - at < Duration::from_secs(6));
         if self.ended.is_some() && finished(&view) {
             control.visible.store(true, Ordering::Relaxed);
-            return self.finish();
+            let round = self.round?;
+            let mut entry = self.finish()?;
+            if shots {
+                // 점수표 숫자는 RESULT가 뜨고 3초쯤 뒤에 나옴, 그새 넘어갔으면 안 남김
+                // 동점으로 다시 치면 앞 라운드 줄까지만 있어서 번호도 봄
+                entry.shot = entry.shot.or(move || {
+                    let mine = |(number, score): (u32, u32)| round.number == Some(number) && score / 100 == round.rate;
+                    later(3).filter(|im| versus::board(im, round.right).is_some_and(mine))
+                });
+            }
+            return Some(entry);
         }
         let probe = view.part(versus::probe_rect)?;
         if let Some(x) = versus::panel_x(probe.view()) {
@@ -438,8 +517,13 @@ impl Versus {
             return None;
         }
         self.open = true;
-        let value = view.whole().and_then(|im| versus::board(&im, round.right));
-        self.board(value)
+        let im = view.whole();
+        let mut entry = self.board(im.as_ref().and_then(|im| versus::board(im, round.right)))?;
+        // PC가 멈칫해 어두워지는 판을 놓쳤거나 못 찍었으면 점수표를 남김
+        if shots {
+            entry.shot = entry.shot.or(move || im);
+        }
+        Some(entry)
     }
 }
 
@@ -447,8 +531,16 @@ impl Versus {
 struct Control {
     stop: AtomicBool,
     visible: AtomicBool,
+    /// 기록과 함께 화면도 찍는 종류
+    shots: [AtomicBool; 3],
     /// 새로 옮긴 재킷 폴더
     moved: Mutex<Option<PathBuf>>,
+}
+
+impl Control {
+    fn shoots(&self, kind: Kind) -> bool {
+        self.shots[kind as usize].load(Ordering::Relaxed)
+    }
 }
 
 fn monitor(mut reader: Reader, control: &Control, mut emit: impl FnMut(Entry) -> io::Result<()>) -> io::Result<()> {
@@ -475,6 +567,9 @@ fn monitor(mut reader: Reader, control: &Control, mut emit: impl FnMut(Entry) ->
         };
         let view = View::open(game);
         if let Some(soon) = view.as_ref().and_then(|v| duel.follow(&mut reader, v, Instant::now())) {
+            if control.shoots(Kind::Versus) {
+                duel.snap(|| view?.whole());
+            }
             delay = soon;
             continue;
         }
@@ -496,7 +591,7 @@ fn monitor(mut reader: Reader, control: &Control, mut emit: impl FnMut(Entry) ->
             Screen::Other => {
                 watch.away();
                 away_at = Instant::now();
-                if let Some(entry) = duel.observe(&mut reader, view, control, Instant::now()) {
+                if let Some(entry) = duel.observe(&mut reader, view, control, Instant::now(), shoot_in) {
                     emit(entry)?;
                 }
                 let soon = result_at.is_some_and(|t| t.elapsed() < SOON);
@@ -526,7 +621,11 @@ fn monitor(mut reader: Reader, control: &Control, mut emit: impl FnMut(Entry) ->
             watch.gap();
             continue;
         };
-        if let Some(entry) = reader.read(&mut watch, screen, &frame) {
+        if let Some(mut entry) = reader.read(&mut watch, screen, &frame) {
+            // 선곡 화면에서 읽었으면 완료창은 이미 지나감
+            if control.shoots(entry.kind) && matches!(screen, Screen::Result | Screen::Match) {
+                entry.shot = result_shot(frame, screen, entry.record, reader.refs.clone(), || shoot_in(1));
+            }
             emit(entry)?;
         }
     }
@@ -650,6 +749,8 @@ pub struct Jobs {
     failed: Vec<Entry>,
     sending: Option<Sending>,
     notices: VecDeque<(Instant, String, Badge, upload::Entry)>,
+    /// 스크린샷을 저장하지 못함, 저장 스레드가 켬
+    unsaved: Arc<AtomicBool>,
     /// 이 앱으로 등록한 기록, 최근 것부터, 못 보낸 줄은 앱을 끄면 사라짐
     done: VecDeque<Done>,
     /// 켜기 전까지 등록한 기록을 푸는 중, 창을 열 때 받음 (`take_history`)
@@ -884,6 +985,11 @@ pub fn sync(a: &mut App) {
         Some(m) if Arc::ptr_eq(&m.refs, refs) => m.follow(jackets),
         monitor => *monitor = Some(Monitor::start(a.popup.hwnd.0 as isize, refs.clone(), jackets.to_owned())),
     }
+    if let Some(m) = &a.auto.monitor {
+        for (shots, kind) in m.control.shots.iter().zip(a.popup.auto_kinds) {
+            shots.store(a.popup.screenshots && kind, Ordering::Relaxed);
+        }
+    }
 }
 
 pub fn settings_changed(a: &mut App) {
@@ -921,7 +1027,10 @@ fn start_next(a: &mut App) {
     });
 }
 
-fn received(a: &mut App, item: Entry, entry: upload::Entry, reply: Reply) {
+fn received(a: &mut App, mut item: Entry, entry: upload::Entry, reply: Reply) {
+    if matches!(reply, Ok(Outcome::Success(true))) && a.popup.screenshots {
+        save_shot(a, std::mem::take(&mut item.shot), &entry, item.at);
+    }
     // 파일을 잠깐 못 읽은 것까지 연결 해제로 치면 기다리던 기록이 사라지고 자동 등록도 꺼진 채 남음
     let account = a.auto.account;
     if matches!(reply, Err(Problem::AccountMismatch)) {
@@ -960,6 +1069,11 @@ fn received(a: &mut App, item: Entry, entry: upload::Entry, reply: Reply) {
     }
 }
 
+fn save_shot(a: &App, shot: Shot, entry: &upload::Entry, at: u64) {
+    let title = a.popup.song_name(entry.chart.song);
+    shots::save(shot, entry, &title, sys::local_day(at).unwrap_or_default(), a.auto.unsaved.clone());
+}
+
 pub fn receive(a: &mut App) {
     // 먼저 시작한 조회나 성과 등록이 사본을 교체한 뒤에 한 칸만 반영
     if !a.popup.records.loading && !a.side.model.busy() {
@@ -980,7 +1094,8 @@ pub fn receive(a: &mut App) {
         }
     }
     start_next(a);
-    if a.auto.notices.is_empty() {
+    let unsaved = a.auto.unsaved.load(Ordering::Relaxed);
+    if a.auto.notices.is_empty() && !unsaved {
         return;
     }
     let now = Instant::now();
@@ -1001,6 +1116,10 @@ pub fn receive(a: &mut App) {
             judge: glow(entry.judge).filter(|_| sent),
         };
         a.toast.show_record(&text, badge, 5.0, art);
+    } else if unsaved && visible && !a.toast.is_shown() {
+        // 바로 띄우면 방금 뜬 등록 알림을 덮음
+        a.auto.unsaved.store(false, Ordering::Relaxed);
+        a.toast.show("스크린샷 저장 실패\n사진 폴더에 저장하지 못했어요", Badge::Failed, Some(5.0));
     }
 }
 
