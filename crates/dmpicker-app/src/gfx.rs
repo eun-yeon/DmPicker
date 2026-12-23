@@ -483,6 +483,11 @@ impl Gfx {
 
     /// 아이콘을 가운데 (`cx`, `cy`)에 한 변 `size`인 상자로 채움, 경로는 처음 한 번만 만듦
     pub fn fill_icon(&self, icon: Icon, cx: f32, cy: f32, size: f32, brush: &ID2D1SolidColorBrush) -> Result<()> {
+        self.fill_turned(icon, (cx, cy), size, 0.0, brush)
+    }
+
+    /// 가운데를 축으로 `turn`바퀴 돌린 [`Gfx::fill_icon`]
+    pub fn fill_turned(&self, icon: Icon, (cx, cy): (f32, f32), size: f32, turn: f32, brush: &ID2D1SolidColorBrush) -> Result<()> {
         let cached = self.icons.borrow().get(&icon).cloned();
         let path = match cached {
             Some(p) => p,
@@ -492,8 +497,10 @@ impl Gfx {
                 p
             }
         };
-        let k = size / VIEW;
-        let place = windows_numerics::Matrix3x2 { M11: k, M12: 0.0, M21: 0.0, M22: k, M31: cx - VIEW / 2.0 * k, M32: cy - VIEW / 2.0 * k };
+        let (k, half) = (size / VIEW, VIEW / 2.0);
+        let (sin, cos) = (turn * std::f32::consts::TAU).sin_cos();
+        let (x, y) = (k * cos, k * sin);
+        let place = windows_numerics::Matrix3x2 { M11: x, M12: y, M21: -y, M22: x, M31: cx - half * (x - y), M32: cy - half * (x + y) };
         unsafe {
             let mut xf = windows_numerics::Matrix3x2::identity();
             self.dc.GetTransform(&mut xf);

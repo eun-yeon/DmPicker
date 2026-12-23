@@ -114,9 +114,11 @@ impl Menu {
         if lit || self.open {
             highlight(p, r, FILL_HOVER)?;
         }
-        let ink = p.g.brush(white(DISABLED.a + (SUB.a - DISABLED.a) * alpha_step(usable)))?;
+        let on = if lit || self.open { TEXT.a } else { SUB.a };
+        let ink = p.g.brush(white(DISABLED.a + (on - DISABLED.a) * alpha_step(usable)))?;
         p.text_line(&text, &p.f.item, (r.top, r.bottom - r.top), &ink, (r.left + pad, r.right - pad - arrow))?;
-        p.g.fill_icon(Icon::Down, r.right - pad - arrow / 2.0, (r.top + r.bottom) / 2.0, arrow, &ink)
+        // 메뉴가 떠 있는 동안 위를 봄
+        p.g.fill_turned(Icon::Down, (r.right - pad - arrow / 2.0, (r.top + r.bottom) / 2.0), arrow, self.fade.value() / 2.0, &ink)
     }
 
     /// 판 왼쪽 위가 (0, 0)

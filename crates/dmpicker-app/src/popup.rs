@@ -647,14 +647,14 @@ struct SwapPart {
 
 /// 같은 자리 아이콘 바꾸기 (바 왼쪽, 필터 버튼, 정렬 화살표), 마지막이 지금 아이콘이고 그 앞은 빠지는 중
 /// 빠지던 아이콘으로 되돌리면 그 자리에서 다시 들어옴
-struct IconSwap(Vec<SwapPart>);
+pub(crate) struct IconSwap(Vec<SwapPart>);
 
 impl IconSwap {
-    fn new(icon: Icon) -> Self {
+    pub(crate) fn new(icon: Icon) -> Self {
         Self(vec![SwapPart { icon, shown: Presence::new(1.0), wait: 0.0 }])
     }
 
-    fn go(&mut self, icon: Icon) {
+    pub(crate) fn go(&mut self, icon: Icon) {
         if self.0.last().is_some_and(|s| s.icon == icon) {
             return;
         }
@@ -671,7 +671,7 @@ impl IconSwap {
         }
     }
 
-    fn step(&mut self, dt: f32) {
+    pub(crate) fn step(&mut self, dt: f32) {
         for s in &mut self.0 {
             if s.wait > 0.0 {
                 s.wait -= dt;
@@ -692,12 +692,12 @@ impl IconSwap {
     }
 
     /// 지금 아이콘, 목록은 늘 하나 이상
-    fn icon(&self) -> Icon {
+    pub(crate) fn icon(&self) -> Icon {
         self.0[self.0.len() - 1].icon
     }
 
     /// 바뀌는 중, 끝나면 지금 아이콘 하나만 1로 남음
-    fn moving(&self) -> bool {
+    pub(crate) fn moving(&self) -> bool {
         self.0.len() > 1 || self.0.last().is_some_and(|s| s.wait > 0.0 || s.shown.moving())
     }
 
@@ -707,6 +707,18 @@ impl IconSwap {
             let (a, blur) = s.shown.look();
             (s.icon, ICON_SWAP_MIN + (1.0 - ICON_SWAP_MIN) * s.shown.value(), a, blur)
         })
+    }
+
+    /// 바뀌는 동안 번지게 그릴 그림, 다 바뀌었으면 비어 있어 부른 쪽이 지금 아이콘을 바로 그림
+    /// 창에 그리는 중엔 기록할 수 없어서 그 전에 부름
+    fn record(&self, g: &Gfx, (cx, cy): (f32, f32), size: f32, ink: D2D1_COLOR_F, s: f32) -> Result<Vec<ID2D1Image>> {
+        if !self.moving() {
+            return Ok(Vec::new());
+        }
+        let draw = |(icon, k, a, b): (Icon, f32, f32, f32)| unsafe {
+            soften(g, ICON_SWAP_BLUR * s * b, || g.fill_icon(icon, cx, cy, size * k, &g.brush(with_alpha(ink, alpha_step(a)))?))
+        };
+        self.parts().map(draw).collect()
     }
 }
 
@@ -1150,6 +1162,13 @@ impl<const N: usize, T: Copy + PartialEq> Beads<N, T> {
         } else {
             self.swell(k, false);
         }
+    }
+
+    /// 버튼 `k` 아이콘이 바뀌는 동안 [`Beads::draw`] 뒤에 겹쳐 그릴 그림
+    pub(crate) fn record_swap(&self, g: &Gfx, k: usize, swap: &IconSwap, lit: bool, s: f32) -> Result<Vec<ID2D1Image>> {
+        let (bx, by, _, _) = self.shape(k, true, s);
+        let ink = with_alpha(if lit { TEXT } else { SUB }, self.icon_alpha.value() * self.shown(k));
+        swap.record(g, (bx, by), (self.place.icon * s).round() * self.press[k].value, ink, s)
     }
 
     /// 버튼 `k`의 바탕과 아이콘, 호버 (`hover`)면 옅게 채우고 열린 보기 (`open`)면 눌린 채

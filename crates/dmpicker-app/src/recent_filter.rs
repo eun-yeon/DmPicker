@@ -12,7 +12,7 @@ use crate::anim::{Ease, Tween};
 use crate::day;
 use crate::gfx::{rect, rounded, white, DISABLED, FAINT, FILL_HOVER, FILL_STRONG, SUB, TEXT};
 use crate::icons::Icon;
-use crate::popup::{self, lay, Beads, Paint};
+use crate::popup::{self, lay, Beads, IconSwap, Paint};
 use crate::side::inside;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
@@ -25,6 +25,10 @@ pub struct Filter {
 impl Filter {
     pub fn active(&self) -> bool {
         *self != Self::default()
+    }
+
+    fn icon(&self) -> Icon {
+        if self.active() { Icon::FilterOn } else { Icon::Filter }
     }
 }
 
@@ -74,6 +78,8 @@ const HOVER: Duration = Duration::from_millis(100);
 pub struct Menu {
     pub filter: Filter,
     pub beads: Beads<1, bool>,
+    /// 버튼 아이콘, 조건을 켜면 채운 깔때기로 번지며 바뀜
+    pub icon: IconSwap,
     pub open: bool,
     /// 커서가 버튼이 나오는 자리에 있음
     near: bool,
@@ -101,6 +107,7 @@ impl Menu {
         Self {
             filter: Filter::default(),
             beads: Beads::at(place),
+            icon: IconSwap::new(Icon::Filter),
             open: false,
             near: false,
             held: false,
@@ -130,7 +137,13 @@ impl Menu {
 
     /// 창을 숨기거나 다른 화면으로 가면 움직임 없이 닫음
     pub fn reset(&mut self) {
-        *self = Self { filter: self.filter, today: self.today, marks: std::mem::take(&mut self.marks), ..Self::new(self.beads.place) };
+        *self = Self {
+            filter: self.filter,
+            icon: IconSwap::new(self.filter.icon()),
+            today: self.today,
+            marks: std::mem::take(&mut self.marks),
+            ..Self::new(self.beads.place)
+        };
         if self.filter.active() {
             self.beads.snap_out();
             self.held = true;
@@ -151,7 +164,7 @@ impl Menu {
     }
 
     pub fn moving(&self) -> bool {
-        !self.rested || !self.fade.done() || !self.dates_shown.done() || self.entering.is_some() || self.leaving.is_some() || self.beads.moving()
+        !self.rested || !self.fade.done() || !self.dates_shown.done() || self.entering.is_some() || self.leaving.is_some() || self.beads.moving() || self.icon.moving()
     }
 
     pub fn step(&mut self, dt: f32, s: f32) {
@@ -167,6 +180,8 @@ impl Menu {
         self.beads.step_reveal(dt);
         self.beads.step(dt, self.open, s);
         self.beads.rest();
+        self.icon.go(self.filter.icon());
+        self.icon.step(dt);
         if self.leaving.is_some_and(|t| now - t >= GRACE) {
             self.show_dates(false);
         }
@@ -376,10 +391,15 @@ impl Menu {
         p.text_line(&format!("{y}년 {m}월"), &f.item_bold, (head.top, head.bottom - head.top), &g.brush(TEXT)?, (p.px(TITLE_X), head.left))?;
         for (next, icon) in [(false, Icon::Back), (true, Icon::Forward)] {
             let r = Self::arrow(next, s);
-            if self.turns(next) && over == Some(Part::Month(next)) {
+            let ink = if !self.turns(next) {
+                DISABLED
+            } else if over == Some(Part::Month(next)) {
                 highlight(p, r, FILL_HOVER)?;
-            }
-            g.fill_icon(icon, (r.left + r.right) / 2.0, (r.top + r.bottom) / 2.0, p.px(16.0), &g.brush(if self.turns(next) { SUB } else { DISABLED })?)?;
+                TEXT
+            } else {
+                SUB
+            };
+            g.fill_icon(icon, (r.left + r.right) / 2.0, (r.top + r.bottom) / 2.0, p.px(16.0), &g.brush(ink)?)?;
         }
         for (i, name) in day::WEEKDAYS.into_iter().enumerate() {
             let r = Self::cell(i, s);
