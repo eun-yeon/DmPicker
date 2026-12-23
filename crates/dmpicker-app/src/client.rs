@@ -340,9 +340,10 @@ impl Window {
         }
         let mut r = RECT::default();
         let _ = unsafe { GetWindowRect(self.hwnd, &mut r) };
-        let (area, old) = (sys::monitor_work_area(sys::monitor_for_rect(&r)), self.scale);
+        let area = sys::monitor_work_area(sys::monitor_for_rect(&r));
         let size = self.rescale(area);
-        if self.scale != old {
+        // 최소화한 채 닫았다 열면 배율은 맞춰 둬도 창은 옛 크기로 돌아옴
+        if (r.right - r.left, r.bottom - r.top) != size {
             self.resize(sys::keep_inside(area, (r.left, r.top), size), size);
         }
         // 주사율이 다른 모니터일 수 있음
@@ -1358,6 +1359,8 @@ pub(crate) fn message(a: &mut App, msg: u32, wp: WPARAM, lp: LPARAM) -> (Option<
     let mut pressed = None;
     match msg {
         WM_CLOSE => w.hide(),
+        // Alt나 F10만 누르면 안 보이는 창 메뉴로 들어가서 다음 키까지 화면이 멈춤, Alt + Space는 그대로 둠
+        WM_SYSCOMMAND if wp.0 & 0xFFF0 == SC_KEYMENU as usize && lp.0 == 0 => return (Some(LRESULT(0)), None),
         WM_NCHITTEST => {
             let at = sys::mouse_in(w.hwnd, lp);
             let bar = at.1 < w.px(BAR_H) && w.hit(at).is_none();
