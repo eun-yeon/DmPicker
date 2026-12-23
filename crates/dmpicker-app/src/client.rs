@@ -29,6 +29,7 @@ use crate::kind_menu;
 use crate::live_text::{self, Align, LiveText, Pen, LIT_SECS, SWAP};
 use crate::popup::{self, lay, Badges, Crossfade, Fonts, Paint, Popup, Toggle, ToggleMotion};
 use crate::recent_filter::{self as filter, Filter, Part};
+use crate::scroll::Span;
 use crate::side::{List, RowLook, RowState, Search};
 use crate::{auto_record, day, link, side, sys, tray, varchive, After, App, APP_NAME};
 
@@ -166,6 +167,7 @@ enum Hit {
     Back,
     Forward,
     Search,
+    Scroll,
     Minimize,
     Close,
     Page(Page),
@@ -399,7 +401,7 @@ impl Window {
         (self.hover, self.cursor) = (None, None);
         self.release();
         self.end_search();
-        self.list.scroll.snap(0.0);
+        self.list.scroll.reset();
         self.reset_menus();
         let _ = unsafe { ShowWindow(self.hwnd, SW_HIDE) };
         // 다시 열 때까지 그래픽 메모리를 안 쥐고 있음, 숨기기 전에 버리면 빈 창이 하얗게 비침
@@ -421,6 +423,7 @@ impl Window {
                 self.toggles[i].release();
             }
             self.filter.beads.lost_capture();
+            self.list.scroll.release(self.px(lay::ROW_H));
             let _ = unsafe { ReleaseCapture() };
         }
     }
@@ -751,6 +754,9 @@ impl Window {
             if inside(self.field()) {
                 return Some(Hit::Search);
             }
+            if self.list.scroll.over(at) {
+                return Some(Hit::Scroll);
+            }
         }
         if self.page == Page::Settings && self.look.switches[AUTO].1 == Some(true) {
             if let Some(part) = self.kinds.hit(at, self.switch_rect(AUTO), self.scale) {
@@ -796,7 +802,13 @@ impl Window {
 
     /// 목록을 끝까지 내린 자리, 마지막 줄이 검색바 위까지 올라옴
     fn scroll_end(&self) -> f32 {
-        self.list.rows().saturating_sub(ROWS) as f32 * self.px(lay::ROW_H)
+        self.list.scroll_max(self.px(lay::ROW_H), ROWS)
+    }
+
+    fn span(&self) -> Option<Span> {
+        let (top, row_h) = (self.px(BAR_H + lay::PAD), self.px(lay::ROW_H));
+        let area = rect(self.menu_w(), top, self.px(W), top + row_h * ROWS as f32);
+        self.searchable().then(|| Span::new(area, row_h * self.list.rows() as f32, self.scale))
     }
 
     fn scroll_by(&mut self, delta: i32) {
@@ -808,8 +820,10 @@ impl Window {
 
     fn paint(&mut self) {
         let now = Instant::now();
-        let dt = (now - self.last).as_secs_f32();
+        // 막대가 사라질 때가 지나면 `wake`가 쉰 시간을 못 빼서, 오래 쉬었으면 한 프레임으로 침
+        let dt = Some((now - self.last).as_secs_f32()).filter(|&dt| dt < 0.1).unwrap_or(1.0 / gfx::TOAST_MAX_FPS as f32);
         self.last = now;
+        self.list.scroll.lay(self.span(), self.hover == Some(Hit::Scroll));
         self.list.step(dt);
         self.nav.step(dt);
         self.menu.step(dt);
@@ -1103,6 +1117,7 @@ impl Window {
         let Some(l) = recent else { return Ok(()) };
         // 줄은 떠 있는 검색바 뒤를 지나 창 아래 끝까지 이어짐, 끝을 흐리면 바 밑에서 끊겨 보임
         unsafe { popup::draw_scrolled(&g.dc, &l.rows, self.list_rect(), (p.px(lay::PAD), 0.0))? };
+        self.list.scroll.draw(g)?;
         self.draw_field(p, l)
     }
 
@@ -1256,7 +1271,7 @@ fn refresh(a: &mut App) {
         let midnight = c.made.today != today && made.filter.day.is_none();
         let same = still && c.made.filter == made.filter && !midnight;
         if !same {
-            c.list = List::new();
+            c.list.renew();
         }
         c.made = made;
         let judged = || auto.done(member).filter(|d| made.filter.judge.is_none_or(|j| j == d.entry.judge));
@@ -1330,7 +1345,7 @@ fn press(a: &mut App, hit: Hit) -> Option<After> {
         Hit::Back | Hit::Forward => a.client.retrace(hit == Hit::Back),
         // 누를 때 이미 캐럿을 둠
         Hit::Search => {}
-        Hit::Info(_) => {}
+        Hit::Info(_) | Hit::Scroll => {}
         Hit::Page(page) => a.client.go(page),
         Hit::Account => {
             let (cell, mut r) = (a.client.account_rect(), RECT::default());
@@ -1359,6 +1374,10 @@ fn press(a: &mut App, hit: Hit) -> Option<After> {
 
 /// 한글 조합 중에도 Esc와 화살표는 창에서 처리하고 자모와 Backspace는 입력기에 맡김
 fn key(w: &mut Window, key: VIRTUAL_KEY) -> VIRTUAL_KEY {
+    // 잡은 채로 화면을 바꾸면 목록이 줄 중간에 섬
+    if w.down == Some(Hit::Scroll) {
+        w.release();
+    }
     let Some(real) = (key == VK_PROCESSKEY).then(|| popup::ime_key(w.hwnd, false)).flatten() else { return key };
     if w.search.finish(w.hwnd) {
         w.typed();
@@ -1440,6 +1459,11 @@ pub(crate) fn message(a: &mut App, msg: u32, wp: WPARAM, lp: LPARAM) -> (Option<
             return (Some(LRESULT(0)), None);
         }
         WM_MOUSEMOVE if w.down == Some(Hit::Search) => w.place_caret(sys::mouse_at(lp).0, true),
+        WM_MOUSEMOVE if w.down == Some(Hit::Scroll) => {
+            if w.list.scroll.drag(sys::mouse_at(lp).1) {
+                w.wake();
+            }
+        }
         WM_MOUSEMOVE => {
             w.follow(sys::mouse_at(lp));
             sys::track_leave(w.hwnd);
@@ -1476,16 +1500,17 @@ pub(crate) fn message(a: &mut App, msg: u32, wp: WPARAM, lp: LPARAM) -> (Option<
             if w.down == Some(Hit::Search) {
                 w.place_caret(sys::mouse_at(lp).0, unsafe { GetKeyState(VK_SHIFT.0 as i32) } < 0);
             }
+            if w.down == Some(Hit::Scroll) {
+                let row_h = w.px(lay::ROW_H);
+                w.list.press(sys::mouse_at(lp).1, row_h, ROWS);
+            }
         }
         WM_LBUTTONUP => {
             w.wake();
             pressed = w.down.filter(|&d| w.hit(sys::mouse_at(lp)) == Some(d));
-            // 글을 끌어 고르는 동안엔 호버를 안 봤음
-            let dragged = w.down == Some(Hit::Search);
             w.release();
-            if dragged {
-                w.follow(sys::mouse_at(lp));
-            }
+            // 끄는 동안엔 호버를 안 봤음, 막대는 키로 먼저 놓였을 수도 있음
+            w.follow(sys::mouse_at(lp));
         }
         WM_CAPTURECHANGED => {
             w.wake();

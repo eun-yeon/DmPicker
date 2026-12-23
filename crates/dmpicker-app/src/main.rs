@@ -34,6 +34,7 @@ mod presets;
 mod recent_filter;
 mod record_filter;
 mod scene;
+mod scroll;
 mod side;
 mod sys;
 mod toast;

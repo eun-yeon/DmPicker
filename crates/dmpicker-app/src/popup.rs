@@ -30,6 +30,7 @@ use crate::live_text::{self, Align, LiveText, Pen, SWAP};
 use crate::icons::Icon;
 use crate::link;
 use crate::playlist::{self, Entry, Failure, Library, Pattern, Playlist, Recent, Reply};
+use crate::scroll::{Scroll, Span};
 use crate::sys;
 use crate::update::{DataNotice, OUTDATED_TEXT};
 use crate::{record_filter, varchive};
@@ -1454,6 +1455,8 @@ enum Hit {
     PresetDelete,
     /// 프리셋 시트의 완료 버튼
     DonePreset,
+    /// 넘치는 목록·시트의 스크롤 막대
+    Scroll,
 }
 
 /// 설정 시트의 토글, 값이 `toggles`의 자리
@@ -1891,13 +1894,13 @@ pub struct Popup {
     ended: Option<String>,
     selected: usize,
     scroll: usize, // 처음 보이는 결과
-    wheel_acc: i32, // 아직 줄로 안 바꾼 휠 값 (정밀 휠, 터치패드)
+    wheel_acc: i32, // 필터 레이트 칸에서 아직 칸으로 안 바꾼 휠 값
     view: View,
     pressed_in: View, // 마지막으로 누를 때의 보기
     sheet: Sheet,
     kb_focus: Option<usize>, // 설정 키보드 포커스 (`FOCUS_*`)
     settings_room: f32, // 패널 위에서 기준 영역 아래 16까지 px, 설정 시트가 더 길면 줄여서 스크롤
-    settings_scroll_s: Spring, // 설정 내용을 올린 px, 멈추면 정수
+    settings_scroll_s: Scroll, // 설정 내용을 올린 px, 멈추면 정수
     settings_scrolling: bool, // 스크롤이 멈춘 프레임까지 참, 그동안 커서 아래 호버를 다시 봄
     toggle_down: Option<Toggle>, // 누른 토글 (떼면 바뀜)
     exclude_rows: Vec<ExcludeRow>,
@@ -1907,7 +1910,7 @@ pub struct Popup {
     exclude_focus: Option<usize>, // 화살표로 고른 줄, 마우스를 움직이면 풀림
     exclude_down: Option<usize>, // 누른 줄 (떼면 바뀜)
     space_held: bool, // 컨트롤을 누른 Space, 뗄 때까지 반복과 공백 글자를 버림 (그사이 연 입력 칸, 줄이 빠져 포커스가 없어진 뒤도)
-    exclude_scroll_s: Spring, // 끝 오프셋은 한 줄보다 작을 수 있어 px로 저장함
+    exclude_scroll_s: Scroll, // 끝 오프셋은 한 줄보다 작을 수 있어 px로 저장함
     keyword_edit: Option<KeywordEdit>,
     roll_edit: Option<RollEdit>,
     hover: Hit,
@@ -1928,7 +1931,7 @@ pub struct Popup {
     shown: Tween,           // 패널 보임 0 .. 1, 나타나고 사라질 때의 페이드
     close: Tween,           // 닫는 동안 0에서 1로
     sel_y: Spring,          // 선택 강조 위쪽, 패널 px (높이는 한 줄)
-    scroll_s: Spring,       // 목록 오프셋 px, scroll x 줄 간격을 따라감
+    scroll_s: Scroll,       // 목록 오프셋 px, scroll x 줄 간격을 따라가고 막대를 끄는 동안엔 scroll이 따라옴
     seg: [SegThumb; 6],     // 세그먼트 손잡이 [모드, 난이도, 히스토리 탭, 검색 제외 탭, 정렬, 기록 상태]
     sheet_swap: Crossfade,  // 시트 내용, 보기나 카드가 바뀌면 겹쳐 바꿈
     exclude_hl: Option<Spring>, // 검색 제외 줄 강조 위쪽 (목록 맨 위에서), 줄을 옮기면 다른 목록 선택 강조처럼 미끄러짐
@@ -2212,7 +2215,7 @@ impl Popup {
             sheet: Sheet::Results,
             kb_focus: None,
             settings_room: f32::INFINITY,
-            settings_scroll_s: Spring::new(0.0, SCROLL_SPRING.0, SCROLL_SPRING.1),
+            settings_scroll_s: Scroll::new(),
             settings_scrolling: false,
             toggle_down: None,
             exclude_rows: Vec::new(),
@@ -2221,7 +2224,7 @@ impl Popup {
             exclude_focus: None,
             exclude_down: None,
             space_held: false,
-            exclude_scroll_s: Spring::new(0.0, SCROLL_SPRING.0, SCROLL_SPRING.1),
+            exclude_scroll_s: Scroll::new(),
             keyword_edit: None,
             roll_edit: None,
             hover: Hit::None,
@@ -2240,7 +2243,7 @@ impl Popup {
             shown: Tween::new(0.0),
             close: Tween::new(0.0),
             sel_y: SEL_SPRING,
-            scroll_s: Spring::new(0.0, SCROLL_SPRING.0, SCROLL_SPRING.1),
+            scroll_s: Scroll::new(),
             seg: [SegThumb::new(); 6],
             sheet_swap: Crossfade::new(),
             exclude_hl: None,
@@ -2418,7 +2421,7 @@ impl Popup {
                 || (self.shown.target() <= 0.0 && self.panel_h.value != 0.0) // 다 사라진 뒤 높이 정리 (`render`)
                 || self.closing
                 || !self.sel_y.settled()
-                || !self.scroll_s.settled()
+                || self.scroll_s.moving()
                 || self.seg.iter().any(|t| !t.settled())
                 || self.sheet_swap.animating()
                 || self.exclude_hl.is_some_and(|s| !s.settled_to(PANEL_REST))
@@ -2427,8 +2430,8 @@ impl Popup {
                 || self.toggles.iter().any(|t| !t.done())
                 || self.tips.iter().any(|t| !t.done())
                 || !self.glass_fade.done()
-                || !self.exclude_scroll_s.settled()
-                || !self.settings_scroll_s.settled()
+                || self.exclude_scroll_s.moving()
+                || self.settings_scroll_s.moving()
                 || self.settings_scrolling
                 || self.exclude_rows.iter().any(|r| r.removal.is_some() || !r.motion.done())
                 || self.preset_fold.is_some()
@@ -2712,6 +2715,7 @@ impl Popup {
         self.closing = true;
         self.end_hotkey_wait();
         self.end_drag();
+        self.release_scroll();
         self.release_toggle();
         self.beads.release();
         self.notify_composition(CPS_CANCEL); // 조합 중이던 글자는 숨겨질 때까지 그려 둠
@@ -3358,6 +3362,9 @@ impl Popup {
     }
 
     fn hit(&self, x: f32, y: f32) -> Hit {
+        if self.scroller().held() {
+            return Hit::Scroll;
+        }
         if let Some(k) = self.beads.hit((x, y), self.scale) {
             return [Hit::Filter, Hit::History, Hit::Gear][k];
         }
@@ -3374,6 +3381,9 @@ impl Popup {
         }
         if sg.alpha < 0.5 || self.shown.target() <= 0.0 {
             return Hit::Inside;
+        }
+        if self.scroller().over((x, y)) {
+            return Hit::Scroll;
         }
         if self.view == View::Exclude {
             if inside(&self.done_button(), x, y) {
@@ -3937,17 +3947,15 @@ impl Popup {
         if v.searches_sheet() {
             self.begin_list_search(restore);
         }
-        // 설정·필터에서 모은 휠 값이 다른 보기로 넘어가지 않게
-        if v == View::Filter || self.view == View::Filter
-            || ((v == View::Settings || self.view == View::Settings) && self.settings_scroll_max() > 0.0)
-        {
-            self.wheel_acc = 0;
-        }
+        self.release_scroll();
+        self.scroller_mut().lay(None, false);
+        // 필터에서 모은 휠 값이 다시 열 때까지 남지 않게
+        self.wheel_acc = 0;
         self.view = v;
         self.end_hotkey_wait();
         if v == View::Settings {
             let scrolled = self.settings_scroll_s.value != 0.0;
-            self.settings_scroll_s.snap(0.0);
+            self.settings_scroll_s.reset();
             self.settings_scrolling = false;
             // 사라지던 안내가 맨 위로 돌아간 줄에서 번쩍이지 않게
             self.tips.iter_mut().for_each(|t| t.snap(0.0));
@@ -4034,10 +4042,7 @@ impl Popup {
         if !self.view.searches_sheet() {
             self.searched = query;
         }
-        self.reset_rows();
-        if let Some(row) = selected.filter(|row| self.rows().contains(row)) {
-            self.restore_row(row, scroll);
-        }
+        self.refill_rows(selected.filter(|row| self.rows().contains(row)).map(|row| (row, scroll)));
         self.retarget_panel();
     }
 
@@ -4116,7 +4121,6 @@ impl Popup {
     fn close_exclude(&mut self) {
         self.set_view(View::Settings);
         self.hover = Hit::None;
-        self.wheel_acc = 0;
     }
 
     /// 검색 제외 시트에서 화살표로 고른 줄이 있으면 Space는 그 줄 토글, 없으면 찾는 글의 공백
@@ -4246,8 +4250,7 @@ impl Popup {
         self.exclude_focus = None;
         // 옛 목록 줄 자리에서 미끄러져 오지 않게 새 줄에 바로 생김
         self.exclude_hl = None;
-        self.exclude_scroll_s.snap(0.0);
-        self.wheel_acc = 0;
+        self.exclude_scroll_s.reset();
         self.retarget_panel();
     }
 
@@ -4309,29 +4312,12 @@ impl Popup {
     /// 포커스 묶음이 보이는 칸을 벗어나면 위아래 16 여유를 두고 따라감
     fn focus_settings(&mut self, focus: usize) {
         self.kb_focus = Some(focus);
-        let (top, bottom) = self.settings_group(focus);
-        let (offset, height) = (self.settings_scroll_s.target, self.settings_height());
-        if top < offset {
-            self.set_settings_scroll(top - self.px(16.0));
-        } else if bottom > offset + height {
-            self.set_settings_scroll(bottom + self.px(16.0) - height);
-        }
-    }
-
-    /// 정수 px에서 멈춰야 글자가 선명함
-    fn set_settings_scroll(&mut self, offset: f32) {
-        self.settings_scroll_s.target = offset.round().clamp(0.0, self.settings_scroll_max());
-    }
-
-    fn scroll_settings(&mut self, rows: i32) {
-        self.set_settings_scroll(self.settings_scroll_s.target + self.px(lay::SETTINGS_WHEEL) * rows as f32);
+        self.settings_scroll_s.reveal(self.settings_group(focus), self.px(16.0), self.settings_height(), self.settings_scroll_max());
     }
 
     /// 멈추면 목표 정수 px에 딱 맞춤, 멈춘 프레임까지 움직인 걸로 쳐서 마지막 자리에서도 호버를 다시 봄
     fn step_settings_scroll(&mut self, dt: f32) {
-        let moving = !self.settings_scroll_s.settled();
-        self.settings_scroll_s.run(dt);
-        self.settings_scrolling = moving;
+        self.settings_scrolling = self.settings_scroll_s.step(dt);
     }
 
     /// 고른 줄이 보이게 스크롤
@@ -4353,24 +4339,9 @@ impl Popup {
         (self.exclude_content_h() - self.exclude_list_h()).max(0.0).round()
     }
 
-    fn set_exclude_scroll(&mut self, offset: f32) {
-        self.exclude_scroll_s.target = offset.round().clamp(0.0, self.exclude_scroll_max());
-    }
-
-    fn scroll_exclude(&mut self, d: i32) {
-        self.set_exclude_scroll(self.exclude_scroll_s.target + self.px(self.exclude_tab.row_height()) * d as f32);
-    }
-
     fn fit_exclude_scroll(&mut self, i: usize) {
         let top = self.exclude_row_top(i);
-        let bottom = top + self.exclude_row_h(i);
-        let offset = self.exclude_scroll_s.target;
-        let height = self.exclude_list_h();
-        if top < offset {
-            self.set_exclude_scroll(top);
-        } else if bottom > offset + height {
-            self.set_exclude_scroll(bottom - height);
-        }
+        self.exclude_scroll_s.reveal((top, top + self.exclude_row_h(i)), 0.0, self.exclude_list_h(), self.exclude_scroll_max());
     }
 
     fn step_exclude_rows(&mut self, dt: f32) {
@@ -4396,8 +4367,9 @@ impl Popup {
                 };
             }
         }
-        self.set_exclude_scroll(self.exclude_scroll_s.target);
-        self.exclude_scroll_s.value = self.exclude_scroll_s.value.min(self.exclude_scroll_max());
+        let end = self.exclude_scroll_max();
+        self.exclude_scroll_s.target = self.exclude_scroll_s.target.min(end);
+        self.exclude_scroll_s.value = self.exclude_scroll_s.value.min(end);
         if let Some(i) = self.exclude_focus {
             self.fit_exclude_scroll(i);
         }
@@ -4640,7 +4612,8 @@ impl Popup {
             Ok(())
         })();
         unsafe { dc.PopAxisAlignedClip() };
-        result
+        result?;
+        self.exclude_scroll_s.draw(g)
     }
 
     /// 빈 목록 띠 가운데에 문구, 아랫줄이 있으면 두 줄 묶음을 가운데에 두고 사이 6
@@ -5097,10 +5070,7 @@ impl Popup {
         // 기다리는 동안 숨긴 패널은 아직 결과 시트가 아닐 수 있어 시트를 먼저 맞춘 뒤 줄을 고름
         self.retarget_panel();
         if self.sel_of == Sheet::Results {
-            self.reset_rows();
-            if let Some((row, scroll)) = restore {
-                self.restore_row(row, scroll);
-            }
+            self.refill_rows(restore);
         }
     }
 
@@ -5405,10 +5375,21 @@ impl Popup {
             }
         }
         self.selected = self.rows().iter().position(|r| *r == row).unwrap_or(0);
-        self.scroll = scroll;
+        self.scroll = scroll.min(self.rows().len().saturating_sub(self.page()));
         self.fit_scroll();
-        self.scroll_s.snap(self.scroll as f32 * self.px(lay::ROW_H));
+        // 막대를 잡고 있으면 줄 중간일 수 있음, 줄 수가 바뀌었으면 `lay`가 맞춤
+        if !self.scroll_s.held() {
+            self.scroll_s.snap(self.scroll as f32 * self.px(lay::ROW_H));
+        }
         self.retarget_selection(true);
+    }
+
+    /// 보던 목록을 다시 채움, 보던 줄이 있으면 스크롤 막대도 그대로 둠
+    fn refill_rows(&mut self, seen: Option<(Row, usize)>) {
+        match seen {
+            Some((row, scroll)) => self.restore_row(row, scroll),
+            None => self.reset_rows(),
+        }
     }
 
     /// 새 결과: 첫 줄 선택, 맨 위부터, 강조도 바로 그 줄로
@@ -5420,8 +5401,7 @@ impl Popup {
             0
         };
         self.scroll = 0;
-        self.scroll_s.snap(0.0);
-        self.wheel_acc = 0;
+        self.scroll_s.reset();
         self.retarget_selection(true);
     }
 
@@ -5473,11 +5453,10 @@ impl Popup {
     /// 휠: 목록을 `d`줄 스크롤, 강조는 자기 자리를 지키거나 커서 아래 줄로 감
     /// 그래서 선택은 늘 강조가 보여주는 줄, 사라지는 시트는 그대로 둠
     fn scroll_by(&mut self, d: i32, cursor: (f32, f32)) {
-        if !self.listing() {
+        if !self.listing() || self.scroll_s.held() {
             return;
         }
-        let page = self.page();
-        let max = self.rows().len().saturating_sub(page) as i32;
+        let max = self.rows().len().saturating_sub(self.page()) as i32;
         let ns = (self.scroll as i32 + d).clamp(0, max) as usize;
         if ns == self.scroll {
             return;
@@ -5490,19 +5469,126 @@ impl Popup {
             Hit::Row(_) => self.row_at(cursor.1, self.scroll_s.target),
             _ => None,
         };
-        // 보이는 줄 안에서 가장 가까운 고를 수 있는 줄, 없으면 지금 선택 그대로
-        let next = under.unwrap_or(ns + slot);
-        let rows = self.rows();
-        if let Some(next) = (ns..(ns + page).min(rows.len())).filter(|&i| rows[i].selectable()).min_by_key(|&i| i.abs_diff(next)) {
-            self.selected = next;
-        }
+        self.select_near(under.unwrap_or(ns + slot));
         self.fit_scroll();
         self.retarget_selection(false);
     }
 
+    /// 고른 줄이 보이는 줄 밖에 있음, 막대를 끄는 동안에만 생김
+    fn selection_away(&self) -> bool {
+        !(self.scroll..self.scroll + self.page()).contains(&self.selected)
+    }
+
+    /// 보이는 줄 안에서 `at`에 가장 가까운 고를 수 있는 줄, 없으면 지금 선택 그대로
+    fn select_near(&mut self, at: usize) {
+        let rows = self.rows();
+        let shown = self.scroll..(self.scroll + self.page()).min(rows.len());
+        if let Some(i) = shown.filter(|&i| rows[i].selectable()).min_by_key(|&i| i.abs_diff(at)) {
+            self.selected = i;
+        }
+    }
+
     fn set_scroll(&mut self, s: usize) {
+        // 막대를 잡은 동안엔 결과가 바뀌어도 손이 정한 자리 그대로
+        if self.scroll_s.held() {
+            return;
+        }
         self.scroll = s;
-        self.scroll_s.target = s as f32 * self.px(lay::ROW_H);
+        let top = s as f32 * self.px(lay::ROW_H);
+        self.scroll_s.go(top, top);
+    }
+
+    // ---------------------------------------------------------------- 스크롤
+
+    fn scroller(&self) -> &Scroll {
+        match self.view {
+            View::Settings => &self.settings_scroll_s,
+            View::Exclude => &self.exclude_scroll_s,
+            _ => &self.scroll_s,
+        }
+    }
+
+    fn scroller_mut(&mut self) -> &mut Scroll {
+        match self.view {
+            View::Settings => &mut self.settings_scroll_s,
+            View::Exclude => &mut self.exclude_scroll_s,
+            _ => &mut self.scroll_s,
+        }
+    }
+
+    /// 지금 보기에서 굴리는 자리, 다 편 시트 기준
+    fn span(&self) -> Option<Span> {
+        let (top, right) = (self.panel_top(), self.px(lay::MARGIN + lay::W));
+        let (from, view, full) = match self.view {
+            View::Settings => (0.0, self.settings_height(), self.px(lay::SETTINGS_H)),
+            View::Exclude => (self.px(lay::EXCLUDE_TOP + lay::PAD), self.exclude_list_h(), self.exclude_content_h()),
+            _ if self.listing() => (self.list_top(self.sheet_now()), self.px(lay::ROW_H) * self.page() as f32, self.px(lay::ROW_H) * self.rows().len() as f32),
+            _ => return None,
+        };
+        let area = rect(right - self.px(lay::W), top + from, right, top + from + view);
+        Some(Span::new(area, full, self.scale).in_plate(top, top + self.panel_target()))
+    }
+
+    /// 휠 한 칸
+    fn scroll_row(&self) -> f32 {
+        self.px(match self.view {
+            View::Settings => lay::SETTINGS_WHEEL,
+            View::Exclude => self.exclude_tab.row_height(),
+            _ => lay::ROW_H,
+        })
+    }
+
+    /// 마우스로 굴리면 키로 고른 컨트롤이 안 보이는 데로 가서 풂
+    fn unfocus_scrolled(&mut self) {
+        match self.view {
+            View::Settings => self.kb_focus = None,
+            View::Exclude => self.exclude_focus = None,
+            _ => {}
+        }
+    }
+
+    /// 휠과 막대의 빈 곳: 지금 보기를 `rows`칸 굴림
+    fn scroll_view(&mut self, rows: i32, cursor: (f32, f32)) {
+        if rows == 0 {
+            return;
+        }
+        self.unfocus_scrolled();
+        if !matches!(self.view, View::Settings | View::Exclude) {
+            self.search_now();
+            return self.scroll_by(rows, cursor);
+        }
+        let Some(span) = self.span() else { return };
+        self.last_mouse = Some((cursor.0 as i32, cursor.1 as i32));
+        let by = self.scroll_row() * rows as f32;
+        let s = self.scroller_mut();
+        s.go(s.target + by, span.end());
+        self.refresh_scroll_hover();
+    }
+
+    /// 막대로 옮긴 만큼 첫 줄 번호와 선택도 따라감, 강조는 제 칸을 지킴
+    fn follow_scroll(&mut self) {
+        if self.listing() {
+            let slot = self.selected.saturating_sub(self.scroll);
+            self.scroll = (self.scroll_s.target / self.px(lay::ROW_H)).round() as usize;
+            self.select_near(self.scroll + slot);
+            self.retarget_selection(false);
+        }
+    }
+
+    fn release_scroll(&mut self) {
+        let row = self.scroll_row();
+        if self.scroller_mut().release(row) {
+            // 끄는 사이 다 들어가게 됐으면 맨 위로만 가고 고른 줄은 그대로임
+            if self.span().is_some_and(|s| s.end() > 0.0) {
+                self.follow_scroll();
+            }
+            // 고를 줄이 하나도 안 보이는 자리에서 놓으면 고른 줄까지 마저 감
+            if self.listing() {
+                self.fit_scroll();
+                self.retarget_selection(false);
+            }
+            unsafe { let _ = ReleaseCapture(); }
+        }
     }
 
     /// `i`번째 줄을 고름, 무작위 줄이면 하나를 뽑음, 히스토리의 플레이리스트 줄이면 그 결과를 엶
@@ -5881,6 +5967,8 @@ impl Popup {
                 Some((0, Action::None))
             }
             WM_KEYDOWN | WM_SYSKEYDOWN => {
+                // 잡은 채로 고르면 안 보이는 줄이 골라짐
+                self.release_scroll();
                 let mut vk = VIRTUAL_KEY(wp.0 as u16);
                 if vk == VK_PROCESSKEY {
                     let space = self.space_held || self.space_toggles_row() || self.space_presses_setting() || self.space_presses_filter();
@@ -5990,25 +6078,8 @@ impl Popup {
                 if matches!(self.view, View::Results | View::History | View::Rolls | View::Exclude)
                     || (self.view == View::Settings && self.settings_scroll_max() > 0.0)
                 {
-                    let rows = wheel_steps(&mut self.wheel_acc, d);
-                    if rows != 0 {
-                        let (x, y) = sys::mouse_in(self.hwnd, lp);
-                        if self.view == View::Settings {
-                            self.kb_focus = None;
-                            self.last_mouse = Some((x as i32, y as i32));
-                            self.scroll_settings(-rows);
-                            return Some((0, Action::None));
-                        }
-                        if self.view == View::Exclude {
-                            self.exclude_focus = None;
-                            self.last_mouse = Some((x as i32, y as i32));
-                            self.scroll_exclude(-rows);
-                            self.refresh_scroll_hover();
-                            return Some((0, Action::None));
-                        }
-                        self.search_now();
-                        self.scroll_by(-rows, (x, y));
-                    }
+                    let rows = self.scroller_mut().steps(d);
+                    self.scroll_view(rows, sys::mouse_in(self.hwnd, lp));
                 }
                 Some((0, Action::None))
             }
@@ -6039,6 +6110,13 @@ impl Popup {
                 self.end_drag();
                 Some((0, Action::None))
             }
+            WM_LBUTTONUP if self.scroller().held() => {
+                self.release_scroll();
+                // 끄는 동안엔 호버를 안 봤음
+                let (x, y) = sys::mouse_at(lp);
+                self.on_mouse_move(x, y);
+                Some((0, Action::None))
+            }
             WM_LBUTTONUP if self.exclude_down.is_some() => {
                 let (x, y) = sys::mouse_at(lp);
                 let i = self.exclude_down.unwrap();
@@ -6061,6 +6139,13 @@ impl Popup {
                 }
                 Some((0, Action::None))
             }
+            // 키로 막대를 먼저 놓으면 끄는 동안 못 본 호버가 남음, 키로 고른 줄은 그대로 둠
+            WM_LBUTTONUP => {
+                let (x, y) = sys::mouse_at(lp);
+                self.last_mouse = Some((x as i32, y as i32));
+                let hover = self.hit(x, y);
+                (std::mem::replace(&mut self.hover, hover) != hover).then_some((0, Action::None))
+            }
             WM_CAPTURECHANGED => {
                 self.dragging = false;
                 if let Some(i) = self.exclude_down.take() {
@@ -6071,6 +6156,7 @@ impl Popup {
                     self.toggles[toggle as usize].release();
                 }
                 self.beads.lost_capture();
+                self.release_scroll();
                 None
             }
             WM_ACTIVATE => {
@@ -6233,6 +6319,10 @@ impl Popup {
             self.input_changed();
             return;
         }
+        if self.scroller_mut().drag(y) {
+            self.follow_scroll();
+            return;
+        }
         self.beads.drag((x, y), self.scale);
         if !self.tracking {
             sys::track_leave(self.hwnd);
@@ -6354,6 +6444,20 @@ impl Popup {
                     self.exclude_rows[i].motion.press();
                 }
                 unsafe { SetCapture(self.hwnd); }
+                Action::None
+            }
+            Hit::Scroll => {
+                match self.scroller_mut().press(y) {
+                    0 => {
+                        unsafe { SetCapture(self.hwnd); }
+                        self.unfocus_scrolled();
+                        self.follow_scroll();
+                    }
+                    d => {
+                        let page = self.span().map_or(0.0, |s| s.view() / self.scroll_row()) as i32;
+                        self.scroll_view(d * page, (x, y));
+                    }
+                }
                 Action::None
             }
             Hit::Rescan => Action::Scan,
@@ -6623,7 +6727,7 @@ impl Popup {
                 }
             }
         }
-        Ok(())
+        self.settings_scroll_s.draw(g)
     }
 
     /// 필터 시트 (다 편 시트 자리), `l0`·`r0`은 패널 안쪽 16 정렬선
@@ -6866,9 +6970,13 @@ impl Popup {
         }
         self.update_reveal(now);
         self.sel_y.step(dt);
-        self.scroll_s.run(dt);
         self.step_row_motion(dt);
-        self.exclude_scroll_s.run(dt);
+        let (span, over) = (self.span(), self.hover == Hit::Scroll);
+        if self.scroller_mut().lay(span, over) {
+            self.follow_scroll();
+        }
+        self.scroll_s.step(dt);
+        self.exclude_scroll_s.step(dt);
         self.step_settings_scroll(dt);
         self.refresh_scroll_hover();
         for (i, toggle) in Toggle::ALL.into_iter().enumerate() {
@@ -7045,13 +7153,14 @@ impl Popup {
                     return Ok(());
                 }
                 if self.sheet == Sheet::History && self.history_tab == HistoryTab::Presets {
-                    return self.draw_preset_list(ct + row0, panel);
+                    self.draw_preset_list(ct + row0, panel)?;
+                    return self.scroll_s.draw(g);
                 }
                 let rows = self.rows_of(self.sheet);
                 // 선택 강조: 한 줄 높이, 모서리가 패널과 동심 (반지름 = PANEL_R - PAD)
-                // 고를 수 없는 줄엔 없음
+                // 고를 수 없는 줄엔 없음, 막대로 그런 줄만 있는 자리를 지나는 동안에도
                 let inset = self.px(lay::PAD);
-                if rows.get(self.selected).is_none_or(|r| r.selectable()) {
+                if rows.get(self.selected).is_none_or(|r| r.selectable()) && !(self.scroll_s.held() && self.selection_away()) {
                     let hl = g.brush(white(FILL_SELECTED))?;
                     let t = ct + self.sel_y.value;
                     dc.FillRoundedRectangle(&rrect(panel.left + inset, t, panel.right - inset, t + pitch, self.px(lay::PANEL_R - lay::PAD)), &hl);
@@ -7151,7 +7260,7 @@ impl Popup {
                         dc.DrawTextLayout(gfx::pt(l0t, y), &nl, nb, D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT);
                     }
                 }
-                Ok(())
+                self.scroll_s.draw(g)
             };
 
             // 안내 카드: 제목과 설명을 한 덩어리로 가운데, 버튼은 오른쪽 16 정렬선 (없으면 글이 그 선까지)

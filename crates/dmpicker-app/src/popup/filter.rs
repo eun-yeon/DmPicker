@@ -127,10 +127,7 @@ impl Popup {
             self.selected = selected.and_then(|row| self.results.iter().position(|r| *r == row)).unwrap_or(0);
             self.scroll = scroll.min(self.selected);
         } else if self.listing() {
-            self.reset_rows();
-            if let Some(row) = selected {
-                self.restore_row(row, scroll);
-            }
+            self.refill_rows(selected.map(|row| (row, scroll)));
         }
         self.retarget_panel();
     }
