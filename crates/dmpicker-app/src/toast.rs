@@ -244,8 +244,8 @@ pub struct Toast {
     still: Option<([f32; 5], ID2D1Bitmap1)>,
     /// 합성기에 올렸으면 진행 링의 호와 빛 (gfx와 같이 만들고 버림)
     lights: Option<Lights>,
-    /// 결과 빛을 띄운 끝 배지의 `end_at`, 같은 결과에 두 번 안 띄움
-    glowed: Option<Instant>,
+    /// 결과 빛을 띄운 끝 배지의 `end_at`과 빛 색, 같은 결과에 두 번 안 띄움
+    glowed: Option<(Instant, Glow)>,
     placement: Option<(i32, i32, i32, i32)>,
     scale: f32,
     text: String,
@@ -667,9 +667,12 @@ impl Toast {
         if opening {
             // 빈 상태나 닫히던 알림이 아직 보이던 상태에서 시작
             self.fade_from = if self.shown { self.open.value.clamp(0.0, 1.0) } else { 0.0 };
-            // 그래픽을 준비한 시간은 열리는 움직임에서 뺌
+            // 그래픽을 준비한 시간은 열리는 움직임과 배지에서 뺌
             self.opened_at = Instant::now();
             self.last = self.opened_at;
+            if changed {
+                self.motion.end_at = self.motion.end_at.map(|_| self.opened_at);
+            }
             if !self.shown {
                 self.open.snap(0.0);
                 self.open.velocity = OPEN_KICK;
@@ -977,10 +980,12 @@ impl Toast {
         }
         // 빛이 안 돼도 알림은 띄움
         if let Some(l) = &self.lights {
-            // 결과 배지 모션이 시작될 때 결과 빛을 한 번
-            if self.motion.end_at.is_some() && self.glowed != self.motion.end_at {
-                self.glowed = self.motion.end_at;
-                if let Err(e) = l.ended(if self.motion.badge == Badge::Failed { Glow::Failed } else { self.judge().unwrap_or(Glow::Done) }) {
+            // 결과 배지 모션이 시작되거나 이어진 결과의 판정이 다를 때 결과 빛을 한 번
+            let tone = if self.motion.badge == Badge::Failed { Glow::Failed } else { self.judge().unwrap_or(Glow::Done) };
+            let end = self.motion.end_at.map(|at| (at, tone));
+            if end.is_some() && self.glowed != end {
+                self.glowed = end;
+                if let Err(e) = l.ended(tone) {
                     eprintln!("toast lights: {e:?}");
                 }
             }
