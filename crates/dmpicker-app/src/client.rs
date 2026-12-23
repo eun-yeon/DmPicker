@@ -947,7 +947,7 @@ impl Window {
         unsafe { g.dc.FillRectangle(&rect(0.0, y - p.px(1.0), self.menu_w(), y), &g.brush(faded(white(FILL_HOVER)))?) };
         let lit = alpha_step(self.inks[PAGES.len()].value());
         unsafe { g.dc.FillRoundedRectangle(&rounded(r, p.px(lay::BUTTON_R)), &g.brush(faded(white(FILL_HOVER * lit)))?) };
-        let (x, right, cy) = (r.left + p.px(ACCOUNT_INSET), r.right - p.px(ACCOUNT_INSET), (r.top + r.bottom) / 2.0);
+        let (x, right, cy) = (r.left + p.px(ACCOUNT_INSET), p.px(MENU_W) - p.px(lay::PAD) - p.px(ACCOUNT_INSET), (r.top + r.bottom) / 2.0);
         // 아이콘 양옆 빈칸을 뺌
         g.fill_icon(Icon::UpDown, right - p.px(3.0), cy, p.px(14.0), &g.brush(faded(white(FAINT.a + (TEXT.a - FAINT.a) * lit)))?)?;
         let (name, ink) = if self.look.nickname.is_empty() { ("연동 전", SUB) } else { (self.look.nickname.as_str(), TEXT) };
@@ -1471,7 +1471,8 @@ pub(crate) fn message(a: &mut App, msg: u32, wp: WPARAM, lp: LPARAM) -> (Option<
         }
         WM_MOUSEWHEEL => {
             let at = sys::mouse_in(w.hwnd, lp);
-            if w.page == Page::Recent && side::inside(&w.list_rect(), at) {
+            let over_menu = matches!(w.hit(at), Some(Hit::Filter(part)) if part != Part::Button);
+            if w.page == Page::Recent && side::inside(&w.list_rect(), at) && !over_menu {
                 w.scroll_by((wp.0 >> 16) as i16 as i32);
             }
         }
