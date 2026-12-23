@@ -66,11 +66,31 @@ fn records(values: &[Value]) -> Option<BTreeMap<(u32, Diff), Record>> {
     Some(records)
 }
 
+/// 방송 모드에서 가리는 글, `Display`가 없어서 다른 글에 그냥 섞으면 컴파일이 안 됨
+#[derive(Clone, Debug, Default, PartialEq)]
+pub(crate) struct Private(String);
+
+/// 가린 자리에 보이는 글, 원래 글의 길이도 안 드러나게 늘 같음
+/// 흐리게만 하면 후보 이름을 같은 글꼴로 그려 견줘서 알아낼 수 있음
+const HIDDEN: &str = "비공개";
+
+impl Private {
+    /// 화면에 그릴 글, `hide`는 방송 모드
+    pub(crate) fn shown(&self, hide: bool) -> &str {
+        if hide && !self.0.is_empty() { HIDDEN } else { &self.0 }
+    }
+
+    /// 가리지 않은 값, 저장과 사이트 주소에만 씀
+    pub(crate) fn real(&self) -> &str {
+        &self.0
+    }
+}
+
 /// 응답에 같이 오는 회원, 닉네임은 회원이 바꿀 수 있어서 화면과 바로가기 주소에만 씀
 #[derive(Clone, Debug, PartialEq)]
 struct Member {
     no: u64,
-    nickname: String,
+    nickname: Private,
 }
 
 fn parse_response(raw: &[u8], mode: Mode, received_at: u64) -> Option<(Member, Snapshot)> {
@@ -82,7 +102,7 @@ fn parse_response(raw: &[u8], mode: Mode, received_at: u64) -> Option<(Member, S
     if value["count"].as_u64()? != values.len() as u64 {
         return None;
     }
-    let member = Member { no: value["userNo"].as_u64()?, nickname: value["nickname"].as_str().unwrap_or_default().to_owned() };
+    let member = Member { no: value["userNo"].as_u64()?, nickname: Private(value["nickname"].as_str().unwrap_or_default().to_owned()) };
     Some((member, Snapshot { received_at, records: records(values)? }))
 }
 
@@ -121,7 +141,7 @@ pub fn now() -> u64 {
 #[derive(Clone, Default)]
 pub struct Cache {
     pub token: String,
-    pub nickname: String,
+    nickname: Private,
     user_no: Option<u64>,
     pub modes: [Option<Snapshot>; 4],
     pub loading: bool,
@@ -155,7 +175,7 @@ impl Cache {
         let text = |key: &str| value[key].as_str().map(str::to_owned);
         let mut cache = Self {
             token: text("tokenHash")?,
-            nickname: text("nickname")?,
+            nickname: Private(text("nickname")?),
             user_no: value["userNo"].as_u64(),
             denied: value["denied"].as_bool().unwrap_or_default(),
             ..Self::default()
@@ -185,7 +205,7 @@ impl Cache {
                 modes.insert(mode.label().to_owned(), mode_json);
             }
         }
-        let mut all = json!({ "version": 2, "tokenHash": mark(&self.token), "nickname": self.nickname, "userNo": self.user_no, "denied": self.denied });
+        let mut all = json!({ "version": 2, "tokenHash": mark(&self.token), "nickname": self.nickname.real(), "userNo": self.user_no, "denied": self.denied });
         all["modes"] = modes.into();
         all
     }
@@ -211,21 +231,25 @@ impl Cache {
     }
 
     /// 연결 시트의 조회 토큰 줄 설명, `account`는 계정 파일의 회원번호
-    pub(crate) fn link_note(&self, account: Option<u64>) -> String {
+    pub(crate) fn link_note(&self, account: Option<u64>, hide: bool) -> &str {
+        self.link_problem(account).unwrap_or_else(|| self.nickname.shown(hide))
+    }
+
+    /// 조회 토큰을 못 쓰는 까닭
+    pub(crate) fn link_problem(&self, account: Option<u64>) -> Option<&'static str> {
         if !self.connected() {
-            return "마이페이지에서 복사 후 등록".into();
+            return Some("마이페이지에서 복사 후 등록");
         }
         if self.checking() {
-            return "확인하는 중".into();
+            return Some("확인하는 중");
         }
         if self.denied {
-            return TOKEN_DENIED.into();
+            return Some(TOKEN_DENIED);
         }
         if self.user_no.is_none() {
-            return LOAD_FAILED.into();
+            return Some(LOAD_FAILED);
         }
-        let other = account.zip(self.user_no).is_some_and(|(a, b)| a != b);
-        if other { "계정 파일과 조회 토큰 불일치".into() } else { self.nickname.clone() }
+        account.zip(self.user_no).is_some_and(|(a, b)| a != b).then_some("계정 파일과 조회 토큰 불일치")
     }
 
     pub(crate) fn matches_account(&self, account: Option<u64>) -> bool {
@@ -241,9 +265,9 @@ impl Cache {
         self.user_no.filter(|_| self.connected() && !self.denied)
     }
 
-    /// 확인된 회원의 닉네임, 아직 모르거나 거절된 토큰이면 빈 글
-    pub(crate) fn member_name(&self) -> &str {
-        if self.verified_member().is_some() { &self.nickname } else { "" }
+    /// 확인된 회원의 닉네임, 아직 모르거나 거절된 토큰이면 None
+    pub(crate) fn member_name(&self) -> Option<&Private> {
+        self.verified_member().map(|_| &self.nickname)
     }
 
     pub(crate) fn complete(&self) -> bool {
@@ -294,7 +318,7 @@ impl Cache {
         true
     }
 
-    pub fn status(&self, mode: Mode, now: u64) -> String {
+    pub fn status(&self, mode: Mode, now: u64, hide: bool) -> String {
         if !self.connected() {
             return "마이페이지에서 조회 토큰 복사 후 등록".into();
         }
@@ -312,7 +336,7 @@ impl Cache {
             return "새로고침으로 기록 불러오기".into();
         };
         // 모드는 검색어에 따라 여럿일 수 있어서 안 붙임
-        format!("{} · {}", self.nickname, ago(snapshot.received_at, now))
+        format!("{} · {}", self.nickname.shown(hide), ago(snapshot.received_at, now))
     }
 }
 

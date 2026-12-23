@@ -323,6 +323,7 @@ fn apply_settings(p: &mut Popup, v: &serde_json::Value) {
         p.glass = b;
     }
     p.menu_folded = v["menu_folded"].as_bool().unwrap_or(false);
+    p.broadcast = v["broadcast"].as_bool().unwrap_or(false);
     p.close_to_tray = v["close_to_tray"].as_bool().unwrap_or(true);
     if let Some(codes) = v["hidden_dlc"].as_array() {
         p.set_hidden_dlc(codes.iter().filter_map(|code| code.as_str().map(str::to_owned)).collect());
@@ -339,7 +340,7 @@ fn settings_json(p: &Popup) -> serde_json::Value {
     let mut hidden_songs: Vec<_> = p.hidden_songs().iter().collect();
     hidden_songs.sort();
     serde_json::json!({ "mode": p.mode_choice.label(), "diff": p.diff_choice.label(), "hotkey": p.hotkey.label(), "keep_query": p.keep_query, "show_dlc": p.show_dlc, "glass": p.glass, "hidden_dlc": hidden_dlc, "hidden_songs": hidden_songs, "varchive_token": p.records.token,
-        "auto_record": p.auto_record, "auto_kinds": auto_kinds, "account_path": p.account_path, "music_count": p.music_count, "music_uploaded_at": p.music_uploaded_at, "music_tabs": p.music_tabs, "menu_folded": p.menu_folded, "close_to_tray": p.close_to_tray, "filter": p.record_filter.json(), "presets": p.presets_json() })
+        "auto_record": p.auto_record, "auto_kinds": auto_kinds, "account_path": p.account_path, "music_count": p.music_count, "music_uploaded_at": p.music_uploaded_at, "music_tabs": p.music_tabs, "menu_folded": p.menu_folded, "broadcast": p.broadcast, "close_to_tray": p.close_to_tray, "filter": p.record_filter.json(), "presets": p.presets_json() })
 }
 
 /// 저장하지 못하면 알림 (다시 켜면 예전 값으로 돌아감)

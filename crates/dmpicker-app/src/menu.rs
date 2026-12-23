@@ -13,6 +13,7 @@ use crate::gfx::{self, rect, rounded, white, Gfx, DISABLED, FAINT, FILL_HOVER, F
 use crate::hotkey::Hotkey;
 use crate::icons::Icon;
 use crate::popup::{lay, Fonts, Paint, Toggle, WM_MOUSELEAVE};
+use crate::varchive::Private;
 use crate::{auto_record, client, sys, tray, After, App, APP_NAME};
 
 const ROW_H: f32 = 28.0;
@@ -264,7 +265,7 @@ pub(crate) fn open(a: &mut App, x: i32, y: i32) {
     let auto = auto_record::switch(a);
     let mut info = vec![note(auto_record::summary(a))];
     if auto.is_some() {
-        info.insert(0, note(a.popup.records.member_name().to_owned()));
+        info.insert(0, note(a.popup.member_label().to_owned()));
     }
     let mut settings = vec![
         Item { text: Toggle::AutoRecord.text().0.into(), pick: auto.map(|_| Pick::AutoRecord), on: Some(auto == Some(true)) },
@@ -325,7 +326,7 @@ pub(crate) fn message(a: &mut App, msg: u32, wp: WPARAM, lp: LPARAM) -> (Option<
             Pick::Autostart => tray::toggle_autostart(),
             Pick::ResetHotkey => crate::reset_hotkey(a),
             Pick::Quit => crate::quit(a),
-            Pick::Site(site) => after = Some(After::Open(site.url(a.popup.records.member_name(), a.popup.mode_choice))),
+            Pick::Site(site) => after = Some(After::Open(site.url(a.popup.records.member_name().map_or("", Private::real), a.popup.mode_choice))),
         }
     }
     // 닫히는 길이 여럿이라 한곳에서 봄

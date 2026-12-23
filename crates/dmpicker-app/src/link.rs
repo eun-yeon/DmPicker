@@ -49,14 +49,15 @@ impl Look {
         let rejected = popup.link_rejected.map(|(button, _)| button);
         let token = match rejected {
             Some(Button::Paste) => NO_TOKEN.into(),
-            _ => popup.records.link_note(popup.account_no),
+            _ => popup.records.link_note(popup.account_no, popup.broadcast).into(),
         };
         let file = match &popup.account_path {
             _ if rejected == Some(Button::File) => "account.txt 파일이 아니에요".into(),
             None => "account.txt 등록".into(),
             Some(_) if popup.account_no.is_none() => "파일을 읽을 수 없음".into(),
             Some(path) => {
-                let name = path.file_name().unwrap_or_default().to_string_lossy();
+                // 사람이 바꾼 파일 이름엔 닉네임이 들어 있을 수 있음
+                let name = if popup.broadcast { "account.txt".into() } else { path.file_name().unwrap_or_default().to_string_lossy() };
                 match sys::local_label(popup.music_uploaded_at).filter(|_| popup.music_uploaded_at > 0) {
                     Some(when) => format!("{name} · 마지막 등록 {when}"),
                     None => name.into_owned(),

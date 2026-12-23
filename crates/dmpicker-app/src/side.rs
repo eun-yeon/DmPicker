@@ -72,7 +72,8 @@ pub enum Records {
     Waiting,
     Ready,
     Failed,
-    Link(String),
+    /// 연결을 고쳐야 하는 까닭
+    Link(&'static str),
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -555,14 +556,14 @@ impl Model {
                 Header::new(varchive::LOAD_FAILED, "", Some(Refresh))
             }
             Phase::Confirm => {
-                let link = if let Records::Link(note) = &self.records { Some(note) } else { None };
+                let link = if let Records::Link(note) = self.records { Some(note) } else { None };
                 if let Some(reason) = &self.stopped {
                     return Header::new("등록 중단", link.unwrap_or(reason), register);
                 }
                 // 못 알아본 곡이 있으면 쓰는 법 안내 대신 그 사실을 알림, 곡 데이터를 받은 뒤 다시 읽으면 들어옴
                 let unknown = self.scan.unknown_count();
                 let note = if let Some(note) = link {
-                    note.clone()
+                    note.to_owned()
                 } else if self.tab == 0 && self.search.found.is_none() && self.view == 0 {
                     if let Some((_, skipped)) = self.outcome {
                         self.outcome_note(skipped)
@@ -725,7 +726,7 @@ impl Model {
             // 보기 버튼이 연결 버튼으로 바뀌어도 나머지 줄을 볼 수 있게
             self.view = 0;
             self.hover = None;
-            self.records = Records::Link(if cache.connected() { cache.link_note(self.owner) } else { "조회 토큰 연결 후 등록 가능".into() });
+            self.records = Records::Link(cache.link_problem(self.owner).filter(|_| cache.connected()).unwrap_or("조회 토큰 연결 후 등록 가능"));
             return false;
         }
         self.records = if cache.loading {
@@ -2226,7 +2227,7 @@ impl Window {
         let t = &mut self.texts;
         t.title.clone_from(&header.title);
         t.note.clone_from(&header.note);
-        popup.records.member_name().clone_into(&mut t.nickname);
+        popup.member_label().clone_into(&mut t.nickname);
         let link = link::Look::new(popup);
         if self.settings && t.link.linked != link.linked {
             // 연결 뒤에는 같은 자리의 버튼이 달라짐

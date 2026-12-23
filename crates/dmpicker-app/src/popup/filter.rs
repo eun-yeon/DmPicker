@@ -373,7 +373,7 @@ impl Popup {
         if self.link_rejected.is_some() {
             return link::NO_TOKEN.into();
         }
-        self.records.status(self.mode_choice, varchive::now())
+        self.records.status(self.mode_choice, varchive::now(), self.broadcast)
     }
 
     pub(super) fn filter_marked(&self) -> bool {

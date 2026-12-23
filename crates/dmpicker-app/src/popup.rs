@@ -1844,6 +1844,8 @@ pub struct Popup {
     pub music_tabs: usize,
     /// 클라이언트 창 왼쪽 메뉴를 접어 둠
     pub menu_folded: bool,
+    /// 방송 모드, 계정 정보를 화면에서 가림 (`varchive::Private`)
+    pub broadcast: bool,
     /// 클라이언트 창을 닫아도 앱은 안 꺼짐
     pub close_to_tray: bool,
     filter_sheet: record_filter::FilterInput,
@@ -2177,6 +2179,7 @@ impl Popup {
             music_uploaded_at: 0,
             music_tabs: 0,
             menu_folded: false,
+            broadcast: false,
             close_to_tray: true,
             filter_sheet: record_filter::FilterInput::default(),
             filter_dirty: false,
@@ -2389,6 +2392,11 @@ impl Popup {
     /// 열려 있고 입력을 받는 중 (닫기 애니메이션 중엔 false)
     pub fn is_open(&self) -> bool {
         self.visible && !self.closing
+    }
+
+    /// 이름표에 그릴 닉네임, 연결 전이면 빈 글
+    pub(crate) fn member_label(&self) -> &str {
+        self.records.member_name().map_or("", |name| name.shown(self.broadcast))
     }
 
     /// 검색어: 입력한 글의 캐럿 자리에 조합 중인 글자를 끼움

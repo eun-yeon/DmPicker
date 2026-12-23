@@ -128,6 +128,7 @@ impl Site {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Switch {
     Popup(Toggle),
+    Broadcast,
     Autostart,
     CloseToTray,
 }
@@ -136,6 +137,7 @@ impl Switch {
     fn name(self) -> &'static str {
         match self {
             Self::Popup(toggle) => toggle.text().0,
+            Self::Broadcast => "방송 모드",
             Self::Autostart => tray::AUTOSTART,
             Self::CloseToTray => "시스템 트레이 최소화",
         }
@@ -144,15 +146,16 @@ impl Switch {
     fn tip(self) -> Option<&'static str> {
         match self {
             Self::Popup(toggle) => toggle.tip(),
+            Self::Broadcast => Some("V-Archive 닉네임과 계정 파일 이름을 가림"),
             Self::Autostart | Self::CloseToTray => None,
         }
     }
 }
 
 /// 설정 화면 차례, 검색창 설정과 같고 여기에만 있는 건 맨 아래
-const SWITCHES: [Switch; 6] = [
+const SWITCHES: [Switch; 7] = [
     Switch::Popup(Toggle::KeepQuery), Switch::Popup(Toggle::ShowDlc), Switch::Popup(Toggle::Glass), Switch::Popup(Toggle::AutoRecord),
-    Switch::Autostart, Switch::CloseToTray,
+    Switch::Broadcast, Switch::Autostart, Switch::CloseToTray,
 ];
 /// 종류를 고르는 버튼이 붙은 줄
 const AUTO: usize = Toggle::AutoRecord as usize;
@@ -373,6 +376,8 @@ impl Window {
                 for i in 0..self.inks.len() {
                     self.inks[i].snap(self.ink(i));
                 }
+                // 닫힌 사이 바뀐 글이 옛 글부터 번지며 나오지 않게 이어 그리던 걸 끊음
+                self.frame += 1;
                 self.paint();
                 if self.res.is_none() {
                     self.shown = false;
@@ -1211,11 +1216,12 @@ fn refresh(a: &mut App) {
     let popup = &a.popup;
     let switches = SWITCHES.map(|switch| match switch {
         Switch::Popup(toggle) => popup.toggle_status(toggle),
+        Switch::Broadcast => ("화면에 보이는 계정 정보를 가림", Some(popup.broadcast)),
         Switch::Autostart => ("로그인하면 트레이에서 바로 시작", Some(tray::autostart_on())),
         Switch::CloseToTray => ("창을 닫아도 트레이에서 계속 실행", Some(popup.close_to_tray)),
     });
     let look = Look {
-        nickname: popup.records.member_name().to_owned(),
+        nickname: popup.member_label().to_owned(),
         switches,
         kinds: popup.auto_kinds,
         link: link::Look::new(popup),
@@ -1340,6 +1346,7 @@ fn press(a: &mut App, hit: Hit) -> Option<After> {
         Hit::MyPage => return Some(After::Open(varchive::MY_PAGE.to_owned())),
         Hit::Switch(i) => match SWITCHES[i] {
             Switch::Popup(toggle) => crate::flip(a, toggle),
+            Switch::Broadcast => flip(a, |p| &mut p.broadcast),
             Switch::Autostart => tray::toggle_autostart(),
             Switch::CloseToTray => flip(a, |p| &mut p.close_to_tray),
         },
