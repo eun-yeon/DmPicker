@@ -1595,11 +1595,12 @@ fn peek_frame(img: &dmpicker_engine::Rgb) -> Option<Peek> {
     if kind != ScreenKind::Other {
         return Some(Peek::List(kind));
     }
-    // 빈 FAVORITE도 열고 곡을 고르면 ALL TRACK으로 감
-    if let Some((kind, _)) = tabs::empty_tab(img) {
-        return Some(Peek::List(kind));
+    // 빈 탭 찾기는 수십 ms 걸려서 성과 화면부터 봄
+    if music_data::inspect(img).is_some() {
+        return Some(Peek::Music { enough: img.height >= music_data::MIN_HEIGHT as usize });
     }
-    music_data::inspect(img).map(|_| Peek::Music { enough: img.height >= music_data::MIN_HEIGHT as usize })
+    // 빈 FAVORITE도 열고 곡을 고르면 ALL TRACK으로 감
+    tabs::empty_tab(img).map(|(kind, _)| Peek::List(kind))
 }
 
 /// 지금 화면에 보이는 그대로 읽음 (전용 전체 화면에선 PrintWindow가 지난 프레임을 줄 수 있음)
