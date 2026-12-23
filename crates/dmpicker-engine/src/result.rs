@@ -70,10 +70,10 @@ pub fn probe_rect(frame: Rect) -> Rect {
 }
 
 // 견본 그림에서의 위쪽 끝과 크기
-const LABELS: [(i32, i32, i32); 9] = [
+const LABELS: [(i32, i32, i32); 10] = [
     (0, 174, 34), (34, 151, 38), (72, 250, 34), (106, 231, 42),
     (148, 111, 24), (172, 144, 117), (289, 70, 24), (313, 70, 24),
-    (337, 304, 117),
+    (337, 304, 117), (454, 270, 34),
 ];
 const FREESTYLE: usize = 0;
 const BUTTON_TUNES: usize = 1;
@@ -84,6 +84,7 @@ const MAX_COMBO: usize = 5;
 const HARD_JUDGE: usize = 6;
 const MAX_JUDGE: usize = 7;
 const RESULT: usize = 8;
+const REWIND: usize = 9;
 
 /// 작은 창에선 글자가 한 픽셀까지 밀려 찍혀서 둘레도 봄
 /// 플레이 중에도 도니까 제자리가 전혀 안 닮았으면 바로 끝냄
@@ -337,15 +338,37 @@ fn judgements(frame: &Rgb) -> Option<[u32; 12]> {
     Some(counts)
 }
 
-fn verified(counts: &[u32; 12], score: u32, continued: bool) -> Option<Record> {
+// 여러 번 써도 한 번만 깎임
+const CONTINUED: u64 = 10_000;
+const REWOUND: u64 = 100_000;
+
+/// 일시정지했다가 이어서 치거나 되감으면 오른쪽 위에 뜨는 칸의 감점, 두 칸은 같은 자리에 뜸
+fn penalty(frame: &Rgb) -> Option<u64> {
+    let im = part(frame, 1980, 299, 278, 42)?;
+    let near = |name: usize| {
+        let at = |i: i32| Rect::new(3 + i % 3, 3 + i / 3, LABELS[name].1, LABELS[name].2);
+        (0..9).map(|i| likeness(im.sub(at(i)), name)).fold(0.0, f32::max)
+    };
+    // 칸이 없으면 0.3 아래, 두 이름은 서로 0.79까지 닮아서 더 닮은 쪽으로 봄
+    let (continued, rewound) = (near(CONTINUE), near(REWIND));
+    Some(if continued.max(rewound) < 0.6 {
+        0
+    } else if continued > rewound {
+        CONTINUED
+    } else {
+        REWOUND
+    })
+}
+
+fn verified(counts: &[u32; 12], score: u32, penalty: u64) -> Option<Record> {
     let weights = [100, 90, 80, 70, 60, 50, 40, 30, 20, 10, 1, 0];
     let total: u64 = counts.iter().copied().map(u64::from).sum();
     let sum: u64 = counts.iter().zip(weights).map(|(&n, w)| u64::from(n) * w).sum();
     // 소수점 이하는 버리고 표시값과 정확히 맞는 경우만 채택
     let lost = (10_000 * sum).checked_div(total)?.checked_sub(u64::from(score))?;
-    // 이어서 친 판은 딱 만 점 깎임
-    let fits = lost == if continued { 10_000 } else { 0 };
-    fits.then_some(Record { score, rate: score / 100, max_combo: counts[11] == 0 })
+    // 이어서 친 판은 MAX COMBO가 되지만 되감은 판은 BREAK가 0이어도 안 됨
+    let max_combo = counts[11] == 0 && penalty != REWOUND;
+    (lost == penalty).then_some(Record { score, rate: score / 100, max_combo })
 }
 
 /// 위쪽 띠의 재킷 칸과 그 안에서 재킷이 놓인 자리
@@ -374,7 +397,6 @@ pub fn read_result(frame: &Rgb) -> Option<Record> {
     if !rate_fits(&white(frame, 1176, 808, 208, 48)?, score) {
         return None;
     }
-    let continued = label(part(frame, 1980, 299, 258, 42)?.view(), Rect::new(4, 4, 250, 34), CONTINUE, 0.78);
-    verified(&judgements(frame)?, score, continued)
+    verified(&judgements(frame)?, score, penalty(frame)?)
 }
 
