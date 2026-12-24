@@ -1029,8 +1029,9 @@ impl Jobs {
         if let Err(problem) = reply {
             self.log(self.account, varchive::now(), entry, Some(side::reason(problem)));
             self.failed.push(item);
-            // 연결이 끊겼으면 나머지도 하나씩 시간 제한까지 기다리게 돼서, 바로 다음 기록 때로 미룸
-            if matches!(problem, Problem::Network(FailureKind::Network | FailureKind::Timeout)) {
+            // 연결이 끊겼거나 서버가 다 거절하면 나머지도 같은 답이라 다음 기록 때로 미룸
+            // 다른 번호는 그 기록만의 문제일 수 있어서 계속 보냄, 멈추면 맨 앞에서 뒤를 늘 막음
+            if matches!(problem, Problem::Network(FailureKind::Network | FailureKind::Timeout) | Problem::Response(401 | 429 | 502..=504)) {
                 self.failed.extend(self.batch.drain(..));
             }
         }
