@@ -10,7 +10,7 @@ use dmpicker_engine::SongId;
 use dmpicker_search::{Diff, Mode, Song};
 use serde_json::{json, Value};
 
-use super::{button, Badge, Cache, Record};
+use super::{button, Badge, Cache, Record, SongRecords};
 use crate::http::{FailureKind, RecordClient};
 
 pub struct Account {
@@ -58,14 +58,24 @@ impl Entry {
     pub(crate) fn better(chart: Chart, judge: Judge, score: u32, max_combo: bool, previous: Option<&Record>) -> Option<Self> {
         let rate = (score / 100) as u16;
         let max_combo = max_combo || score == 1_000_000;
-        // 레이트가 낮으면 MAX COMBO가 새로 생겨도 갱신 안 됨
-        previous.is_none_or(|r| (rate, max_combo) > (r.rate(), r.max_combo))
-            .then(|| Self { chart, judge, rate, max_combo, previous: previous.cloned(), replaces: previous.is_some() })
+        let entry = Self { chart, judge, rate, max_combo, previous: previous.cloned(), replaces: previous.is_some() };
+        previous.is_none_or(|old| entry.improves(old)).then_some(entry)
+    }
+
+    /// 서버는 레이트와 MAX COMBO를 따로 견줘서, 레이트가 낮아도 새 MAX COMBO는 붙음
+    pub(crate) fn improves(&self, old: &Record) -> bool {
+        self.rate > old.rate() || self.max_combo && !old.max_combo
+    }
+
+    /// 등록한 뒤 서버에 남는 기록
+    pub(crate) fn merged(&self) -> Record {
+        let old = self.previous.as_ref();
+        Record::from_rate(old.map_or(0, Record::rate).max(self.rate), self.max_combo || old.is_some_and(|r| r.max_combo))
     }
 
     /// 이전 기록에서 바뀐 레이트, 첫 기록은 0에서 시작하고 전 값을 모르면 새 레이트만
     pub(crate) fn change_text(&self) -> String {
-        let new = self.record().rate_text();
+        let new = self.merged().rate_text();
         match &self.previous {
             Some(old) => format!("{} → {new}", old.rate_text()),
             None if self.replaces => new,
@@ -76,7 +86,7 @@ impl Entry {
     /// 알림 제목과 목록 오른쪽 글
     pub(crate) fn news(&self) -> &'static str {
         match &self.previous {
-            Some(old) if old.rate() == self.rate => "신규 맥콤",
+            Some(old) if old.rate() >= self.rate => "신규 맥콤",
             None if !self.replaces => "신규 기록",
             _ => "기록 갱신",
         }
@@ -95,13 +105,13 @@ impl Entry {
     pub(crate) fn apply(&self, cache: &mut Cache) {
         let Chart { song, mode, diff } = self.chart;
         let Some(snapshot) = &mut cache.modes[mode.index()] else { return };
-        let old = snapshot.records.get(&(song, diff));
+        // 사본이 모르던 기록은 등록 직전에 받아서 `previous`에 있음
+        let mut new = self.merged();
         // 응답을 기다리는 동안 더 좋은 기록을 받았을 수 있음
-        let score = old.map_or(0.0, |r| r.score).max(self.record().score);
-        // 서버는 레이트가 올라도 예전 MAX COMBO를 지우지 않음
-        // 등록 직전에 받은 기록에만 있던 MAX COMBO도 사본에 남김
-        let max_combo = self.max_combo || old.into_iter().chain(&self.previous).any(|r| r.max_combo);
-        snapshot.records.insert((song, diff), Record { score, max_combo });
+        if let Some(old) = snapshot.records.get(&(song, diff)) {
+            new = Record { score: new.score.max(old.score), max_combo: new.max_combo || old.max_combo };
+        }
+        snapshot.records.insert((song, diff), new);
     }
 }
 
@@ -280,27 +290,42 @@ pub(crate) fn single_body(entry: &Entry, songs: &[Song]) -> Result<String, Probl
     request_body(entry, &titles(songs))
 }
 
-/// 그 곡만 새로 받아 다시 견준 뒤 보냄, 다른 곳에서 올린 기록이 있으면 사본의 전 기록이 틀림
-/// 하드와 맥스는 조회 API가 안 줘서 바로 보냄
-pub(crate) fn upload_one(account: &Account, token: &str, entry: &mut Entry, body: String) -> Result<Outcome, Problem> {
-    let client = client(account)?;
-    if entry.judge == Judge::Standard {
-        let url = format!("{}?title={}", super::url(entry.chart.mode), entry.chart.song);
-        if client.get(&url, token).is_ok_and(|raw| !recheck(entry, account.user_no, &raw)) {
-            return Ok(Outcome::Success(false));
-        }
+/// 새로 받은 그 곡 기록과 등록 답, 보낼 만큼 좋지 않아서 안 보냈으면 답이 없음
+pub(crate) type Sent = (Option<SongRecords>, Option<Result<Outcome, Problem>>);
+
+/// `better`는 사본보다 좋은지, 그 곡을 새로 못 받았을 때만 씀
+pub(crate) fn upload_one(account: &Account, token: &str, entry: &mut Entry, better: bool, body: String) -> Sent {
+    match client(account) {
+        Ok(client) => check_and_send(entry, account.user_no, better, |url| client.get(url, token).ok(), || submit(&client, account, body)),
+        Err(problem) => (None, better.then_some(Err(problem))),
     }
-    submit(&client, account, body)
 }
 
-/// 서버 기록이 이미 같거나 더 좋으면 false, 응답을 못 읽거나 다른 회원이면 사본과 견준 그대로 둠
-fn recheck(entry: &mut Entry, user: u64, raw: &[u8]) -> bool {
+/// 사본은 다른 곳에서 올리거나 지운 기록을 몰라서 그 곡만 새로 받아 견줌
+/// 하드와 맥스는 조회 API가 안 줘서 사본 대신 기억해 둔 값과 견준 `better`대로 보냄
+fn check_and_send(
+    entry: &mut Entry,
+    user: u64,
+    better: bool,
+    get: impl FnOnce(&str) -> Option<Vec<u8>>,
+    post: impl FnOnce() -> Result<Outcome, Problem>,
+) -> Sent {
     let Chart { song, mode, diff } = entry.chart;
-    let Some((_, latest)) = super::parse_response(raw, mode, 0).filter(|(member, _)| member.no == user) else { return true };
-    let previous = latest.records.get(&(song, diff));
-    let Some(fresh) = Entry::better(entry.chart, entry.judge, u32::from(entry.rate) * 100, entry.max_combo, previous) else { return false };
-    *entry = fresh;
-    true
+    let latest = (entry.judge == Judge::Standard)
+        .then(|| get(&format!("{}?title={song}", super::url(mode))))
+        .flatten()
+        .and_then(|raw| super::parse_response(&raw, mode, 0))
+        .filter(|(member, _)| member.no == user)
+        .map(|(_, records)| records.song(song));
+    let better = match &latest {
+        Some(records) => {
+            let previous = records[diff.index()].as_ref();
+            let fresh = Entry::better(entry.chart, entry.judge, u32::from(entry.rate) * 100, entry.max_combo, previous);
+            fresh.map(|fresh| *entry = fresh).is_some()
+        }
+        None => better,
+    };
+    (latest, better.then(post))
 }
 
 /// `updated`는 서버가 갱신했다고 답한 칸마다 바로 부름

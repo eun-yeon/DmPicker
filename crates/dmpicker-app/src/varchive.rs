@@ -52,6 +52,15 @@ pub struct Snapshot {
     pub records: BTreeMap<(u32, Diff), Record>,
 }
 
+/// 한 곡의 난이도별 기록 (`Diff::ALL` 차례)
+pub(crate) type SongRecords = [Option<Record>; 4];
+
+impl Snapshot {
+    pub(crate) fn song(&self, title: u32) -> SongRecords {
+        Diff::ALL.map(|diff| self.records.get(&(title, diff)).cloned())
+    }
+}
+
 /// 앱 곡 목록에 아직 없는 곡도 남김, 거르면 곡 데이터를 받기 전이나 새 DLC 곡 기록이 빠져 기록 없음으로 걸림
 fn records(values: &[Value]) -> Option<BTreeMap<(u32, Diff), Record>> {
     let mut records = BTreeMap::new();
@@ -285,6 +294,25 @@ impl Cache {
 
     pub fn record(&self, title: u32, mode: Mode, diff: Diff) -> Option<&Record> {
         self.modes[mode.index()].as_ref()?.records.get(&(title, diff))
+    }
+
+    pub(crate) fn song(&self, title: u32, mode: Mode) -> SongRecords {
+        self.modes[mode.index()].as_ref().map_or_else(Default::default, |s| s.song(title))
+    }
+
+    /// 그 곡만 새로 받은 기록으로 바꿈, 서버에서 지운 기록은 사본에서도 지움
+    /// 받는 동안 사본이 `before`에서 바뀌었으면 새로 받은 쪽이 옛 값일 수 있어서 그대로 둠
+    pub(crate) fn replace_song(&mut self, title: u32, mode: Mode, before: &SongRecords, latest: SongRecords) -> bool {
+        let Some(snapshot) = self.modes[mode.index()].as_mut().filter(|s| latest != *before && s.song(title) == *before) else {
+            return false;
+        };
+        for (diff, record) in Diff::ALL.into_iter().zip(latest) {
+            match record {
+                Some(record) => snapshot.records.insert((title, diff), record),
+                None => snapshot.records.remove(&(title, diff)),
+            };
+        }
+        true
     }
 
     // 등록을 시작할 때 복제한 사본에서 조회 진행 상태까지 되살리지 않게 기록만 가져옴

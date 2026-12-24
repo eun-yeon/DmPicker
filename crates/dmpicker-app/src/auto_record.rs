@@ -23,6 +23,7 @@ use crate::http::FailureKind;
 use crate::shots::{self, Shot};
 use crate::toast::Art;
 use crate::upload::{self, Chart, Outcome, Problem};
+use crate::varchive::SongRecords;
 use crate::{history, music, side, sys, varchive, App, Badge};
 
 pub const READY: u32 = WM_APP + 12;
@@ -58,6 +59,9 @@ impl Kind {
         }
     }
 }
+
+/// 완료창을 놓쳐서 선곡 화면이나 방에서 읽은 최고 기록
+const LIST: &str = "list";
 
 #[derive(Debug, PartialEq, Eq)]
 struct Entry {
@@ -149,7 +153,7 @@ impl Watch {
         }
         // 다 봤거나 친 곡에서 커서를 옮김
         let kind = std::mem::take(self).kind();
-        best.filter(|r| played && r.rate != 0).map(|record| Entry::new(kind, pattern, Judge::Standard, record, "list"))
+        best.filter(|r| played && r.rate != 0).map(|record| Entry::new(kind, pattern, Judge::Standard, record, LIST))
     }
 }
 
@@ -690,8 +694,10 @@ type Reply = Result<Outcome, Problem>;
 
 /// 보내기 직전에 전 기록을 다시 받아서 보낸 기록도 응답과 같이 옴
 struct Sending {
-    rx: Receiver<(upload::Entry, Reply)>,
+    rx: Receiver<(upload::Entry, upload::Sent)>,
     item: Option<Entry>,
+    /// 새로 받기 전 그 곡의 사본
+    before: SongRecords,
 }
 
 fn notice(entry: &upload::Entry, reply: &Reply) -> Option<(String, Badge)> {
@@ -722,6 +728,18 @@ fn chart(pattern: Pattern) -> Option<Chart> {
 /// 다른 버튼은 못 받았어도 이 버튼 사본만 있으면 됨
 fn ready(item: &Entry, cache: &varchive::Cache) -> bool {
     item.judge != Judge::Standard || chart(item.pattern).is_some_and(|c| cache.known(c.mode))
+}
+
+/// 사본보다 안 좋아도 서버 기록과 견줌
+/// 선곡 화면에서 읽은 건 이번 판이 아닌 전 최고 기록일 수 있음, 서버에서 일부러 지운 기록을 다시 올리게 돼서 뺌
+fn always_checked(item: &Entry) -> bool {
+    item.judge == Judge::Standard && item.source != LIST
+}
+
+/// 전 기록과 안 견준 채로 둠
+fn uncompared(item: &Entry) -> Option<upload::Entry> {
+    let Record { score, max_combo, .. } = item.record;
+    upload::Entry::better(chart(item.pattern)?, item.judge, score, max_combo, None)
 }
 
 /// 등록한 기록 하나, 못 보냈으면 그 이유
@@ -769,15 +787,14 @@ impl Jobs {
         let kept = self.done.len();
         self.done.retain(|d| {
             d.failed.is_none() || d.user != user || (d.entry.chart, d.entry.judge) != (entry.chart, entry.judge)
-                || (d.entry.rate, d.entry.max_combo) > (entry.rate, entry.max_combo)
+                || d.entry.improves(&entry.merged())
         });
         self.serial += usize::from(self.done.len() < kept);
     }
 
     /// 이미 올라가 있는 기록의 못 보냈던 줄을 지움
     fn clear_uploaded(&mut self, item: &Entry) {
-        let Record { score, max_combo, .. } = item.record;
-        if let Some(entry) = chart(item.pattern).and_then(|c| upload::Entry::better(c, item.judge, score, max_combo, None)) {
+        if let Some(entry) = uncompared(item) {
             self.clear_failed(self.account, &entry);
         }
     }
@@ -794,7 +811,7 @@ impl Jobs {
         self.done.retain(|d| {
             let c = d.entry.chart;
             d.failed.is_none() || user.is_none() || d.user != user || d.entry.judge != Judge::Standard
-                || cache.record(c.song, c.mode, c.diff).is_none_or(|r| (r.rate(), r.max_combo) < (d.entry.rate, d.entry.max_combo))
+                || cache.record(c.song, c.mode, c.diff).is_none_or(|r| d.entry.improves(r))
         });
         self.serial += usize::from(self.done.len() < kept);
     }
@@ -853,9 +870,11 @@ impl Jobs {
     fn remember(&mut self, entry: &upload::Entry, updated: bool, store: &Path) {
         let Some((code, user)) = upload::judge_code(entry.judge).zip(self.account) else { return };
         let key = judge_key(user, entry.chart, code);
-        // 서버는 레이트가 올라도 예전 맥스 콤보를 지우지 않음, 갱신되지 않은 기록의 맥스 콤보는 안 합침
-        let had = updated && entry.previous.as_ref().is_some_and(|r| r.max_combo);
-        self.judged.insert(key, (entry.rate, entry.max_combo || had, updated));
+        let (rate, had, known) = self.judged.get(&key).copied().unwrap_or((0, false, true));
+        // 맥스 콤보만 새로 붙어도 갱신됐다고 답해서, 모르던 전 레이트는 여전히 모름
+        let known = updated && (known || had || !entry.max_combo);
+        // 서버도 레이트와 맥스 콤보를 따로 좋은 쪽으로 남김
+        self.judged.insert(key, (rate.max(entry.rate), entry.max_combo || had, known));
         if let Err(e) = sys::save_file(&store.join(JUDGE_FILE), &serde_json::to_vec(&self.judged).unwrap()) {
             eprintln!("판정별 기록 저장 실패 {e}");
         }
@@ -886,28 +905,34 @@ impl Jobs {
     }
 
     fn enqueue(&mut self, item: Entry, cache: &varchive::Cache) {
-        if item.record.rate == 0 || ready(&item, cache) && self.candidate(&item, cache).is_none() {
+        if item.record.rate == 0 || !always_checked(&item) && ready(&item, cache) && self.candidate(&item, cache).is_none() {
             return;
         }
         self.pending.push_back(item);
     }
 
-    fn next(&mut self, cache: &varchive::Cache) -> Option<(Entry, upload::Entry)> {
+    /// 마지막 값은 사본보다 좋은지, 아니면 새로 받은 서버 기록보다 좋을 때만 보냄
+    fn next(&mut self, cache: &varchive::Cache) -> Option<(Entry, upload::Entry, bool)> {
         let ready = |item: &Entry| ready(item, cache);
         loop {
             if let Some(i) = self.batch.iter().position(ready) {
                 let item = self.batch.remove(i)?;
                 if let Some(entry) = self.candidate(&item, cache) {
-                    return Some((item, entry));
+                    return Some((item, entry, true));
                 }
                 self.clear_uploaded(&item);
                 continue;
             }
             // 새로 보낼 기록이 있어야 실패한 기록도 한 번씩 다시 보냄
             let new = self.pending.remove(self.pending.iter().position(ready)?)?;
-            let Some(entry) = self.candidate(&new, cache) else { continue };
+            let Some(entry) = self.candidate(&new, cache) else {
+                match uncompared(&new).filter(|_| always_checked(&new)) {
+                    Some(entry) => return Some((new, entry, false)),
+                    None => continue,
+                }
+            };
             if self.failed.is_empty() {
-                return Some((new, entry));
+                return Some((new, entry, true));
             }
             self.batch.extend(self.failed.drain(..));
             self.batch.push_back(new);
@@ -1007,24 +1032,38 @@ fn start_next(a: &mut App) {
     }
     let Some(user) = a.auto.account else { return };
     let Some(path) = &a.popup.account_path else { return };
-    let Some((item, mut entry)) = a.auto.next(&a.popup.records) else { return };
+    let Some((item, mut entry, better)) = a.auto.next(&a.popup.records) else { return };
     let (path, token, log) = (path.clone(), a.popup.records.token.clone(), music::logger(a));
     let origin = history::Origin { source: item.source, played: Some(item.at), score: (item.source != ROUND).then_some(item.record.score) };
     let body = upload::single_body(&entry, a.popup.songs());
     let (send, rx) = channel(a.popup.hwnd.0 as isize);
-    a.auto.sending = Some(Sending { rx, item: Some(item) });
+    let before = a.popup.records.song(entry.chart.song, entry.chart.mode);
+    a.auto.sending = Some(Sending { rx, item: Some(item), before });
     thread::spawn(move || {
-        let result = upload::read_account(&path).map_err(Problem::Account).and_then(|account| {
+        let account = upload::read_account(&path).map_err(Problem::Account).and_then(|account| {
             if account.user_no != user {
                 return Err(Problem::AccountMismatch);
             }
-            upload::upload_one(&account, &token, &mut entry, body?)
+            Ok((account, body?))
         });
-        if matches!(result, Ok(Outcome::Success(true))) {
+        let sent = match account {
+            Ok((account, body)) => upload::upload_one(&account, &token, &mut entry, better, body),
+            // 원래 안 보낼 판이면 실패를 알릴 것도 없음
+            Err(problem) => (None, better.then_some(Err(problem))),
+        };
+        if matches!(sent.1, Some(Ok(Outcome::Success(true)))) {
             log(user, &entry, &origin);
         }
-        send((entry, result));
+        send((entry, sent));
     });
+}
+
+fn records_changed(a: &mut App) {
+    // 사본은 다시 낮아질 수 있어서, 이미 올라간 기록이 기다리는 채로 남으면 그때 또 올라감
+    a.auto.settle(&a.popup.records);
+    crate::save_records(a);
+    a.popup.refresh_record_rows();
+    music::records_arrived(a);
 }
 
 fn received(a: &mut App, mut item: Entry, entry: upload::Entry, reply: Reply) {
@@ -1055,17 +1094,12 @@ fn received(a: &mut App, mut item: Entry, entry: upload::Entry, reply: Reply) {
         if entry.judge == Judge::Standard {
             if updated {
                 entry.apply(&mut a.popup.records);
-                crate::save_records(a);
-                a.popup.refresh_record_rows();
-                music::records_arrived(a);
+                records_changed(a);
             } else {
-                // 서버가 갱신하지 않음, 보낸 MAX COMBO를 사본의 더 높은 기록에 붙이면 진짜 MAX COMBO를 안 보내게 됨
+                // 서버에 이미 있던 기록이라 사본이 옛 값임
                 crate::request_records(a);
             }
         }
-    }
-    if a.popup.visible {
-        let _ = a.popup.render();
     }
 }
 
@@ -1077,9 +1111,18 @@ fn save_shot(a: &App, shot: Shot, entry: &upload::Entry, at: u64) {
 pub fn receive(a: &mut App) {
     // 먼저 시작한 조회나 성과 등록이 사본을 교체한 뒤에 한 칸만 반영
     if !a.popup.records.loading && !a.side.model.busy() {
-        if let Some((entry, reply)) = a.auto.sending.as_ref().and_then(|s| s.rx.try_recv().ok()) {
-            if let Some(item) = a.auto.sending.take().and_then(|s| s.item) {
-                received(a, item, entry, reply);
+        if let Some((entry, (latest, reply))) = a.auto.sending.as_ref().and_then(|s| s.rx.try_recv().ok()) {
+            if let Some(Sending { item: Some(item), before, .. }) = a.auto.sending.take() {
+                let Chart { song, mode, .. } = entry.chart;
+                if latest.is_some_and(|latest| a.popup.records.replace_song(song, mode, &before, latest)) {
+                    records_changed(a);
+                }
+                if let Some(reply) = reply {
+                    received(a, item, entry, reply);
+                }
+                if a.popup.visible {
+                    let _ = a.popup.render();
+                }
             }
         }
     }
