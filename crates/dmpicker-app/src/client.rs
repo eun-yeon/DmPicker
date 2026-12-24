@@ -1715,7 +1715,7 @@ fn press(a: &mut App, hit: Hit) -> Option<After> {
         Hit::Back | Hit::Forward => a.client.retrace(hit == Hit::Back),
         // 누를 때 이미 캐럿을 둠
         Hit::Search => {}
-        Hit::Info(_) | Hit::Scroll | Hit::Picks(pick_bar::Part::Body) | Hit::Chooser => {}
+        Hit::Info(_) | Hit::Scroll | Hit::Picks(pick_bar::Part::Body) | Hit::Kinds(kind_menu::Part::Body) | Hit::Chooser => {}
         Hit::Page(page) => a.client.press_page(page),
         Hit::Group(group) => a.client.go(Page::Settings, group),
         Hit::Account => {

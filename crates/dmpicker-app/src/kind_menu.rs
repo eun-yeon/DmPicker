@@ -25,6 +25,8 @@ pub enum Part {
     Button,
     /// `Kind::ALL` 차례
     Kind(usize),
+    /// 사라지는 메뉴
+    Body,
 }
 
 /// 토글 왼쪽에 붙는 버튼 자리
@@ -102,9 +104,9 @@ impl Menu {
     }
 
     pub fn hit(&self, at: (f32, f32), toggle: D2D_RECT_F, s: f32) -> Option<Part> {
-        let menu = self.menu(toggle, s);
-        if self.open && inside(&menu, at) {
-            return Some(Part::Kind(row_at(menu, at.1, COUNT, s)));
+        // 사라지는 동안에도 뒤에 있는 폴더 버튼을 막음
+        if let Some((menu, _)) = self.panel(toggle, s).filter(|(r, _)| inside(r, at)) {
+            return Some(if self.open { Part::Kind(row_at(menu, at.1, COUNT, s)) } else { Part::Body });
         }
         inside(&self.button(toggle, s), at).then_some(Part::Button)
     }
