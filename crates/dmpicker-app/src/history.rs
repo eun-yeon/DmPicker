@@ -43,8 +43,9 @@ pub struct Saved {
 pub type Key = (u64, u64, Chart, u16, bool);
 
 impl Saved {
-    fn key(&self) -> Key {
-        (self.user, self.at, self.entry.chart, self.entry.rate, self.entry.max_combo)
+    /// 하드와 맥스는 이룬 것을 안 세서 없음
+    fn key(&self) -> Option<Key> {
+        (self.entry.judge == Judge::Standard).then_some((self.user, self.at, self.entry.chart, self.entry.rate, self.entry.max_combo))
     }
 }
 
@@ -121,8 +122,17 @@ pub fn append(store: &Path, user: u64, at: u64, entry: &Entry, origin: &Origin) 
 /// 등록으로 이룬 것을 그 기록 뒤에 덧붙임, 그사이 지운 기록이면 안 남김
 pub fn achieve(store: &Path, feats: &[(Key, Feats)]) {
     let _guard = LOCK.lock();
-    let kept: Vec<Key> = parse_all(&read(store)).map(|s| s.key()).collect();
-    let lines: String = feats.iter().filter(|(key, _)| kept.contains(key)).map(|(key, feats)| feats_line(*key, feats)).collect();
+    let raw = read(store);
+    // 방금 등록한 기록이라 끝 쪽에 있음, 다 찾으면 앞은 안 풂
+    let (mut left, mut lines): (Vec<_>, _) = (feats.iter().collect(), String::new());
+    let mut saved = parse_all(&raw);
+    while !left.is_empty() {
+        let Some(key) = saved.next().map(|s| s.key()) else { break };
+        if let Some(i) = left.iter().position(|(k, _)| Some(*k) == key) {
+            let (key, feats) = left.swap_remove(i);
+            lines += &feats_line(*key, feats);
+        }
+    }
     if lines.is_empty() {
         return;
     }
@@ -144,25 +154,39 @@ fn write(path: &Path, line: &str) -> io::Result<()> {
     file.sync_data()
 }
 
-/// `gone`인 기록만 빼고 다시 씀, 깨진 줄과 모르는 형식은 그대로 남김
-pub fn remove(store: &Path, mut gone: impl FnMut(&Saved) -> bool) -> io::Result<()> {
+/// 최근 것부터 봐서 `gone`인 기록 `count`개만 빼고 다시 씀, 깨진 줄과 모르는 형식은 그대로 남김
+/// 대개 오늘 것을 지워서 다 찾으면 앞은 안 풂
+pub fn remove(store: &Path, mut count: usize, mut gone: impl FnMut(&Saved) -> bool) -> io::Result<()> {
     let _guard = LOCK.lock();
     let path = store.join(FILE);
     let raw = match std::fs::read(&path) {
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
         raw => raw?,
     };
-    let mut keys = Vec::new();
-    let kept: Vec<&[u8]> = raw.split_inclusive(|&b| b == b'\n').filter(|line| !match parse(line) {
-        Some(Line::Record(saved)) => {
-            let gone = gone(&saved);
-            keys.extend(gone.then(|| saved.key()));
-            gone
+    let mut lines: Vec<&[u8]> = raw.split_inclusive(|&b| b == b'\n').collect();
+    // 이룬 것은 그 기록보다 뒤에 적혀서 먼저 나옴
+    let mut feats = BTreeMap::new();
+    for i in (0..lines.len()).rev() {
+        if count == 0 {
+            break;
         }
-        Some(Line::Feats(key, _)) => keys.contains(&key),
-        None => false,
-    }).collect();
-    let kept = kept.concat();
+        match parse(lines[i]) {
+            Some(Line::Record(saved)) => {
+                let feats = saved.key().and_then(|key| feats.remove(&key));
+                if gone(&saved) {
+                    count -= 1;
+                    for i in feats.into_iter().chain([i]) {
+                        lines[i] = b"";
+                    }
+                }
+            }
+            Some(Line::Feats(key, _)) => {
+                feats.insert(key, i);
+            }
+            None => {}
+        }
+    }
+    let kept = lines.concat();
     if kept.len() == raw.len() { Ok(()) } else { sys::save_file(&path, &kept) }
 }
 
@@ -176,7 +200,7 @@ pub fn parse_all(raw: &[u8]) -> impl Iterator<Item = Saved> + '_ {
     // 이룬 것은 그 기록보다 뒤에 적혀서 거꾸로 읽으면 먼저 나옴
     let mut feats = BTreeMap::new();
     raw.rsplit(|&b| b == b'\n').filter_map(move |line| match parse(line)? {
-        Line::Record(saved) => Some(Saved { feats: feats.remove(&saved.key()).unwrap_or_default(), ..saved }),
+        Line::Record(saved) => Some(Saved { feats: saved.key().and_then(|key| feats.remove(&key)).unwrap_or_default(), ..saved }),
         Line::Feats(key, found) => {
             feats.insert(key, found);
             None

@@ -1,6 +1,6 @@
 //! 프리스타일과 온라인 대전의 성과 자동 등록
 
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, HashSet, VecDeque};
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -876,9 +876,10 @@ impl Jobs {
     /// 서버에 올라간 기록과 다시 보내려고 기다리는 기록은 안 건드림
     pub fn remove(&mut self, store: &Path, ids: &[usize]) -> std::io::Result<()> {
         // 못 보낸 기록은 파일에 없음, 똑같은 기록이 여럿이면 고른 수만큼만 지움
-        let mut gone: Vec<&Done> = self.done.iter().filter(|d| d.failed.is_none() && ids.contains(&d.id)).collect();
+        let ids: HashSet<_> = ids.iter().collect();
+        let mut gone: VecDeque<&Done> = self.done.iter().filter(|d| d.failed.is_none() && ids.contains(&d.id)).collect();
         if !gone.is_empty() {
-            history::remove(store, |saved| gone.iter().position(|d| d.matches(saved)).map(|i| gone.swap_remove(i)).is_some())?;
+            history::remove(store, gone.len(), |saved| gone.iter().position(|d| d.matches(saved)).and_then(|i| gone.remove(i)).is_some())?;
         }
         self.done.retain(|d| !ids.contains(&d.id));
         self.serial += 1;
