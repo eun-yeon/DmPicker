@@ -202,26 +202,21 @@ impl Cache {
         Some(cache)
     }
 
-    fn json(&self) -> Value {
-        let mut modes = serde_json::Map::new();
-        for mode in Mode::ALL {
-            if let Some(snapshot) = &self.modes[mode.index()] {
-                let records: Vec<Value> = snapshot.records.iter().map(|(&(title, diff), record)| json!({
-                    "title": title, "pattern": diff.label(), "score": record.score, "maxCombo": record.max_combo,
-                })).collect();
-                // json!에 넣으면 기록 수천 개를 통째로 한 번 더 복사함
-                let mut mode_json = json!({ "received_at": snapshot.received_at });
-                mode_json["records"] = records.into();
-                modes.insert(mode.label().to_owned(), mode_json);
-            }
-        }
-        let mut all = json!({ "version": 2, "tokenHash": mark(&self.token), "nickname": self.nickname.real(), "userNo": self.user_no, "denied": self.denied });
-        all["modes"] = modes.into();
-        all
+    /// 네 버튼을 거의 다 친 회원은 `Value`로 만드는 데만 20 ms 가까이 걸려서 바로 글로 씀
+    fn json(&self) -> String {
+        let modes: Vec<_> = Mode::ALL.into_iter().filter_map(|mode| {
+            let Snapshot { received_at, records } = self.modes[mode.index()].as_ref()?;
+            let records: Vec<_> = records.iter().map(|(&(title, diff), Record { score, max_combo })| {
+                format!(r#"{{"title":{title},"pattern":"{}","score":{score},"maxCombo":{max_combo}}}"#, diff.label())
+            }).collect();
+            Some(format!(r#""{}":{{"received_at":{received_at},"records":[{}]}}"#, mode.label(), records.join(",")))
+        }).collect();
+        let head = json!({ "version": 2, "tokenHash": mark(&self.token), "nickname": self.nickname.real(), "userNo": self.user_no, "denied": self.denied }).to_string();
+        format!(r#"{},"modes":{{{}}}}}"#, &head[..head.len() - 1], modes.join(","))
     }
 
     pub fn save(&self, path: &Path) -> Result<(), &'static str> {
-        crate::sys::save_file(path, self.json().to_string().as_bytes()).map_err(|_| "기록 저장 실패")
+        crate::sys::save_file(path, self.json().as_bytes()).map_err(|_| "기록 저장 실패")
     }
 
     pub fn set_token(&mut self, token: &str) {
