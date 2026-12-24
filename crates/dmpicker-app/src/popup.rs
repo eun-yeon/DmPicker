@@ -1781,7 +1781,7 @@ pub struct Popup {
     pub visible: bool,
     closing: bool, // 닫기 애니메이션 중 (창은 아직 보이고 입력은 무시)
     catalog: Catalog,
-    /// 검색 대상 곡 id (저장된 목록), `None`이면 첫 인식 전이라 전부
+    /// 고를 수 있는 곡 id (저장된 목록), `None`이면 첫 인식 전이라 검색을 막음
     owned: Option<HashSet<u32>>,
     /// 곡 이동 중 화면이 저장된 목록과 달랐음 (다른 계정, 새 곡)
     stale: bool,
@@ -5288,11 +5288,13 @@ impl Popup {
     }
 
     /// 히스토리 줄: 고른 탭에서 지금 목록에 있는 곡과 플레이리스트, 즐겨찾기는 곡이 있으면 맨 위에 무작위 줄
+    /// 인식한 목록이 없으면 골라도 갈 수 없어서 프리셋 말고는 비움 (`empty_text`가 안내)
     /// 히스토리 보기에선 그중 입력한 글에 맞는 줄만
     fn fill_history(&mut self) {
         self.history_query = if self.view == View::History { self.query() } else { String::new() };
         let owned = self.owned.as_ref();
         self.history = match self.history_tab {
+            HistoryTab::Recent | HistoryTab::Favorites if owned.is_none() => Vec::new(),
             HistoryTab::Recent => {
                 self.history_entries.clone_from(&self.library.recent);
                 self.history_entries
@@ -5862,6 +5864,7 @@ impl Popup {
         match self.sheet {
             Sheet::Rolls => self.roll_empty_text(),
             Sheet::History if self.history_tab == HistoryTab::Presets => self.preset_empty_text(),
+            Sheet::History if self.owned.is_none() => Some(SCAN_REQUIRED),
             Sheet::History if !self.history_query.trim().is_empty() => Some(if self.history_tab == HistoryTab::Favorites {
                 "즐겨찾기에 맞는 곡 없음"
             } else {
