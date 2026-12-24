@@ -398,6 +398,10 @@ impl Session {
                 WINHTTP_OPTION_AUTOLOGON_POLICY,
                 WINHTTP_AUTOLOGON_SECURITY_LEVEL_HIGH,
             )?;
+            // 많이 친 회원은 한 모드가 0.8 MB라 압축으로 받음, 50 KB쯤으로 줄어듦
+            if matches!(auth, Some((_, None))) {
+                option(&handle, WINHTTP_OPTION_DECOMPRESSION, WINHTTP_DECOMPRESSION_FLAG_GZIP)?;
+            }
             let (tx, rx) = mpsc::channel();
             let (headers, payload) = match auth {
                 Some((token, body)) => {
