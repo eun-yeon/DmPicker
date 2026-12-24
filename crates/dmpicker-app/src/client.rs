@@ -1154,7 +1154,8 @@ impl Window {
                     Some(blob) => Some(self.layers(&p, res, blob)?),
                     None => None,
                 };
-                let kinds = record_panel(&p, self.kinds.panel(self.switch_rect(AUTO), s), || self.kinds.draw(&p, self.over_kinds()))?;
+                let over = if let Some(Hit::Kinds(part)) = self.over() { Some(part) } else { None };
+                let kinds = record_panel(&p, self.kinds.panel(self.switch_rect(AUTO), s), || self.kinds.draw(&p, over))?;
                 let chooser = record_panel(&p, self.chooser_rect().map(|r| (r, self.chooser.value())), || self.draw_chooser(&p))?;
                 let list = popup::record(dc, || {
                     self.draw_page(&p, rows.as_ref())?;
@@ -1312,12 +1313,14 @@ impl Window {
     }
 
     unsafe fn layers(&self, p: &Paint, res: &Res, blob: ID2D1Geometry) -> Result<Layers> {
-        let (dc, over) = (&p.g.dc, self.over());
+        let dc = &p.g.dc;
+        let over = if let Some(Hit::Filter(part)) = self.over() { Some(part) } else { None };
         let rows = popup::record(dc, || self.draw_rows(p, res))?.cast()?;
         let bar = self.full_field();
         let live = &mut *self.live.borrow_mut();
         let picks = if self.picks.alpha() > 0.0 {
-            let content = popup::record(dc, || self.picks.draw(p, self.wide_field(), self.over_picks(), (&mut live.picked, self.frame)))?.cast()?;
+            let over = if let Some(Hit::Picks(part)) = self.over() { Some(part) } else { None };
+            let content = popup::record(dc, || self.picks.draw(p, self.wide_field(), over, (&mut live.picked, self.frame)))?.cast()?;
             Some((content, self.picks.alpha()))
         } else {
             None
@@ -1328,25 +1331,9 @@ impl Window {
         Ok(Layers { rows, blob, icon, picks, panels: [menu, modes?, dates?] })
     }
 
-    fn over(&self) -> Option<Part> {
-        match self.hover {
-            Some(hit @ Hit::Filter(part)) if self.lit(hit) => Some(part),
-            _ => None,
-        }
-    }
-
-    fn over_picks(&self) -> Option<pick_bar::Part> {
-        match self.hover {
-            Some(hit @ Hit::Picks(part)) if self.lit(hit) => Some(part),
-            _ => None,
-        }
-    }
-
-    fn over_kinds(&self) -> Option<kind_menu::Part> {
-        match self.hover {
-            Some(hit @ Hit::Kinds(part)) if self.lit(hit) => Some(part),
-            _ => None,
-        }
+    /// 강조할 칸, 다른 칸을 누르고 있으면 없음
+    fn over(&self) -> Option<Hit> {
+        self.hover.filter(|&hit| self.lit(hit))
     }
 
     /// 검색바와 녹아 붙은 선택 막대와 필터 버튼
@@ -1367,7 +1354,7 @@ impl Window {
             dc.FillGeometry(&l.blob, &g.brush(white(FILL_TRACK))?, None);
         }
         let icon = (!self.filter.icon.moving()).then(|| self.filter.icon.icon());
-        if self.filter.beads.draw(g, 0, icon, (self.over() == Some(Part::Button), self.filter.open), p.s)? {
+        if self.filter.beads.draw(g, 0, icon, (self.lit(Hit::Filter(Part::Button)), self.filter.open), p.s)? {
             l.icon.iter().for_each(|image| unsafe { dc.DrawImage(image, None, None, D2D1_INTERPOLATION_MODE_LINEAR, D2D1_COMPOSITE_MODE_SOURCE_OVER) });
         }
         g.fill_icon(Icon::Search, r.left + half, r.top + half, p.px(CELL_ICON), &g.brush(SUB)?)?;
@@ -1739,7 +1726,7 @@ fn press(a: &mut App, hit: Hit) -> Option<After> {
                 eprintln!("등록 내역을 지우지 못함 {e}");
             }
         }
-        Hit::MyPage => return Some(After::Open(varchive::MY_PAGE.to_owned())),
+        Hit::MyPage => return Some(After::Open(format!("{}/mypage", varchive::SITE))),
         Hit::Switch(i) => match SWITCHES[i] {
             Switch::Popup(toggle) => crate::flip(a, toggle),
             Switch::Screenshots => {

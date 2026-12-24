@@ -117,8 +117,6 @@ fn parse_response(raw: &[u8], mode: Mode, received_at: u64) -> Option<(Member, S
 }
 
 pub(crate) const SITE: &str = "https://v-archive.net";
-/// 조회 토큰을 복사하는 곳
-pub(crate) const MY_PAGE: &str = "https://v-archive.net/mypage";
 /// 받아 둔 기록 사본
 pub(crate) const CACHE_FILE: &str = "varchive.json";
 

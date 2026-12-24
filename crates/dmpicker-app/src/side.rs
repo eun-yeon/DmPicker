@@ -661,11 +661,13 @@ impl Model {
         }
         self.feed = Feed::default();
         self.phase = Phase::Hidden;
-        self.hover = None;
         self.editing = None;
-        self.tab = 0;
-        self.view = 0;
-        self.search = Search::default();
+        self.show_all();
+    }
+
+    /// 탭·보기·찾던 글을 처음으로, 모든 줄이 보임
+    fn show_all(&mut self) {
+        (self.tab, self.view, self.search, self.hover) = (0, 0, Search::default(), None);
     }
 
     pub(crate) fn start(&mut self) {
@@ -678,10 +680,7 @@ impl Model {
         self.feed = Feed::default();
         self.rows.clear();
         // 읽는 동안엔 전체 보기, 작은 판은 올릴 줄이 있으면 열려서 보기로 거르면 빈 판이 됨
-        self.tab = 0;
-        self.view = 0;
-        self.search = Search::default();
-        self.hover = None;
+        self.show_all();
     }
 
     pub(crate) fn positioned(&mut self, position: Position, cache: &Cache) {
@@ -925,10 +924,7 @@ impl Model {
             }
         }
         // 목록이 보내는 줄을 따라 내려가서 다 보이게 탭·찾던 글·보기를 풂
-        self.tab = 0;
-        self.search = Search::default();
-        self.view = 0;
-        self.hover = None;
+        self.show_all();
         if self.stopped.take().is_none() {
             self.uploaded = 0;
         }
@@ -1285,9 +1281,8 @@ impl List {
 
     /// 목록을 통째로 바꿈, 막대를 잡고 있었으면 놓을 때까지 손에 남음
     pub fn renew(&mut self) {
-        let mut scroll = std::mem::replace(&mut self.scroll, Scroll::new());
-        scroll.reset();
-        *self = Self { scroll, ..Self::new() };
+        self.scroll = std::mem::replace(self, Self::new()).scroll;
+        self.scroll.reset();
     }
 
     /// 읽을 때는 제 높이로 붙이고 확인 중에만 가운데 틈을 벌림

@@ -208,7 +208,7 @@ impl BadgeMotion {
     }
 }
 
-/// 기록 알림에 곁들이는 것: 친 곡의 재킷, 귀퉁이의 게임 배지, 하드·맥스 판정 색
+/// 기록 알림에 곁들이는 것: 친 곡의 재킷, 레이트에 붙는 배지, 하드·맥스 판정 색
 #[derive(Clone, PartialEq)]
 pub struct Art {
     pub jackets: std::path::PathBuf,
