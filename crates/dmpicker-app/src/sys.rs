@@ -214,10 +214,24 @@ pub fn monitor_for_rect(rc: &RECT) -> HMONITOR {
     unsafe { MonitorFromRect(rc, MONITOR_DEFAULTTONEAREST) }
 }
 
-pub fn monitor_work_area(m: HMONITOR) -> RECT {
+fn monitor_info(m: HMONITOR) -> MONITORINFO {
     let mut mi = MONITORINFO { cbSize: std::mem::size_of::<MONITORINFO>() as u32, ..Default::default() };
     unsafe { let _ = GetMonitorInfoW(m, &mut mi); }
-    mi.rcWork
+    mi
+}
+
+pub fn monitor_work_area(m: HMONITOR) -> RECT {
+    monitor_info(m).rcWork
+}
+
+/// `rc`에서 화면에 보이는 아래 끝
+/// 모니터만 한 창 모드는 제목 줄만큼 밀려서 아래가 작업 표시줄 뒤나 화면 밖으로 나감
+/// 테두리 없는 창은 작업 표시줄까지 덮음
+pub fn seen_bottom(rc: &RECT) -> i32 {
+    let mi = monitor_info(monitor_for_rect(rc));
+    let (screen, work) = (mi.rcMonitor, mi.rcWork);
+    let full = rc.left <= screen.left && rc.right >= screen.right && rc.top <= screen.top && rc.bottom >= screen.bottom;
+    rc.bottom.min(if full { screen.bottom } else { work.bottom })
 }
 
 /// 창이 `area`보다 크면 왼쪽이나 위를 맞춤

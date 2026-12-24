@@ -1,8 +1,10 @@
 //! 게임 위에 뜨는 상태 알림 캡슐, 포커스를 안 가져가고 클릭은 통과함
 //! 검색창처럼 제자리에서 열고 닫힘, 살짝 작은 크기에서 튀어 오르듯 커짐
 
+use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
+use dmpicker_engine::Rect;
 use windows::core::{w, Interface, Result};
 use windows::Win32::Foundation::{HWND, RECT};
 use windows::Win32::Graphics::Direct2D::Common::*;
@@ -19,7 +21,7 @@ use crate::anim::{open_scale, Ease, Spring, Tween, OPEN, OPEN_FADE, OPEN_KICK};
 use crate::beam::{self, Beam, Glow, Kind};
 use crate::gfx::{self, alpha_step, circle, rect, white, with_alpha, Gfx, BEARING, MARGIN, SUB, TEXT};
 use crate::live_text::{self, Align, LiveText, Pen, Shine, SWAP_LIT};
-use crate::popup::{self, badge_bitmaps, draw_jacket, glass_level, load_jacket, Badges, Crossfade, QUICK_EASE, QUICK_SECS};
+use crate::popup::{self, badge_bitmaps, draw_jacket, glass_level, load_jacket, Badges, Crossfade, Popup, QUICK_EASE, QUICK_SECS};
 use crate::scene::Scene;
 use crate::{sys, varchive};
 
@@ -238,7 +240,7 @@ pub struct Toast {
     /// 재킷과 레이트에 붙는 배지 그림, gfx와 같이 버림
     picture: Option<ID2D1Bitmap1>,
     badges: Option<Badges>,
-    glass: bool,        // 검색창의 유리 효과 설정 (`set_glass`)
+    glass: bool,        // 검색창의 유리 효과 설정 (`follow`)
     glass_ok: bool,     // 윈도우 11이라 켤 수 있음
     glass_paused: bool, // 띄울 때 읽은 `sys::glass_paused`
     glass_fade: Tween,  // 유리 효과가 보이는 정도, 떠 있을 때 설정을 바꾸면 검색창 토글 색과 같이 바뀜
@@ -254,6 +256,9 @@ pub struct Toast {
     /// 결과 빛을 띄운 끝 배지의 `end_at`과 빛 색, 같은 결과에 두 번 안 띄움
     glowed: Option<(Instant, Glow)>,
     placement: Option<(i32, i32, i32, i32)>,
+    /// 게임 아래쪽에 띄우는 설정과, 지금 떠 있는 알림이 아래쪽인지
+    /// 떠 있을 때 설정을 바꿔도 튀지 않게 그 자리에서 마저 닫히고 다음 알림부터 옮김
+    low: (bool, bool),
     scale: f32,
     text: String,
     /// 윗줄과 아랫줄, 숫자는 굴리고 글은 겹쳐 바꿈
@@ -295,6 +300,26 @@ pub(crate) fn anchor() -> (RECT, f32) {
     let anchor = game.unwrap_or_else(sys::cursor_work_area);
     let scale = sys::ui_scale(&anchor, game.is_some());
     (anchor, scale)
+}
+
+/// 아래쪽에 뜬 캡슐의 화면 자리
+static LOW_AT: Mutex<Option<Rect>> = Mutex::new(None);
+
+/// 화면의 `rect`를 아래쪽 알림이 덮음, 화면을 읽는 스레드에서 부름
+/// 창이 작은데 윈도우 배율이 크면 캡슐이 온라인 결과의 DJ POWER 줄까지 올라옴
+pub(crate) fn covers(rect: Rect) -> bool {
+    LOW_AT.lock().unwrap().is_some_and(|at| at.intersect(&rect).is_some())
+}
+
+/// 알림 창의 위 끝, 캡슐이 게임 위나 아래에서 24
+/// 창은 여백만큼 게임 밖으로 나감 (클릭이 통과해서 괜찮음)
+pub(crate) fn window_top(anchor: &RECT, scale: f32, low: bool) -> i32 {
+    let out = ((MARGIN - EDGE) * scale).ceil() as i32;
+    if low {
+        sys::seen_bottom(anchor) + out - ((H + 2.0 * MARGIN) * scale) as i32
+    } else {
+        anchor.top - out
+    }
 }
 
 /// 배지: 지름 24 DIP 원, 중심이 캡슐 안쪽으로 이만큼, 글은 그 뒤에
@@ -493,6 +518,7 @@ impl Toast {
             lights: None,
             glowed: None,
             placement: None,
+            low: (false, false),
             scale: 1.0,
             text: String::new(),
             lines: [LiveText::new(SWAP_LIT), LiveText::new(SWAP_LIT)],
@@ -515,10 +541,17 @@ impl Toast {
         self.glass_ok && self.glass && !self.glass_paused
     }
 
-    /// 유리 효과 설정 (앱이 검색창 설정을 넘김)
-    pub fn set_glass(&mut self, on: bool) {
-        self.glass = on;
+    /// 유리 효과와 띄우는 자리는 앱 설정을 따름
+    pub fn follow(&mut self, popup: &Popup) {
+        self.glass = popup.glass;
+        self.low.0 = popup.low_toast;
         self.follow_glass();
+    }
+
+    fn pick_side(&mut self) {
+        if !self.shown {
+            self.low.1 = self.low.0;
+        }
     }
 
     /// 숨어 있으면 바로, 떠 있으면 검색창 토글 색과 같은 시간에 바뀜
@@ -558,6 +591,7 @@ impl Toast {
         if !self.shown {
             self.motion = BadgeMotion::new();
         }
+        self.pick_side();
         let was_progress = matches!(self.motion.badge, Badge::Progress(_));
         let snap = opening || !was_progress;
         let (line1, line2) = text.split_once('\n').map_or((text, None), |(a, b)| (a, Some(b)));
@@ -622,14 +656,15 @@ impl Toast {
         let scale = self.scale;
         let (w, h) = (((W + 2.0 * MARGIN) * scale) as i32, ((H + 2.0 * MARGIN) * scale) as i32);
         let x = (anchor.left + anchor.right) / 2 - w / 2;
-        // 캡슐 위 끝이 게임 위에서 24, 창은 여백만큼 게임 위로 나감 (클릭이 통과해서 괜찮음)
-        let y = anchor.top + ((EDGE - MARGIN) * scale).floor() as i32;
+        let y = window_top(&anchor, scale, self.low.1);
         // 같은 진행 알림을 갱신할 때 창을 매번 맨 앞으로 옮기지 않음
         let placement = (x, y, w, h);
         let progress = lit && !snap && !moved && self.placement == Some(placement) && self.gfx.is_some();
         if !progress {
             let placed = unsafe { SetWindowPos(self.hwnd, Some(HWND_TOPMOST), x, y, w, h, SWP_NOACTIVATE | SWP_SHOWWINDOW) };
             self.placement = placed.ok().map(|_| placement);
+            let m = (MARGIN * scale) as i32;
+            *LOW_AT.lock().unwrap() = self.low.1.then(|| Rect::new(x + m, y + m, w - 2 * m, h - 2 * m));
         }
         match &self.gfx {
             None => {
@@ -781,6 +816,7 @@ impl Toast {
         self.last = now;
         if self.open.target == 0.0 && self.open.value < CLOSED {
             self.shown = false;
+            *LOW_AT.lock().unwrap() = None;
             self.end_swap();
             if let Some(l) = &self.lights {
                 l.stop();

@@ -25,7 +25,7 @@ use crate::toast::Art;
 use crate::upload::{self, Chart, Outcome, Problem};
 use crate::varchive::feat::{self, Before, Feats};
 use crate::varchive::SongRecords;
-use crate::{history, music, side, sys, varchive, App, Badge};
+use crate::{history, music, side, sys, toast, varchive, App, Badge};
 
 pub const READY: u32 = WM_APP + 12;
 pub(crate) const NO_UPLOADS: &str = "등록한 기록 없음";
@@ -239,10 +239,12 @@ impl View {
         Some(Self { game, area: frame.rect(), frame: Some(frame) })
     }
 
-    pub fn part(&self, cut: impl FnOnce(Rect) -> Rect) -> Option<Rgb> {
+    pub fn part(&self, cut: impl Fn(Rect) -> Rect) -> Option<Rgb> {
         let rect = cut(self.area);
         match &self.frame {
             Some(frame) => Some(frame.crop(rect)),
+            // 알림이 덮은 자리는 창에서 찍음, 안 그러면 다른 화면으로 넘어간 줄 알고 같은 판을 다시 읽음
+            None if toast::covers(rect) && frame_method() == CaptureMethod::PrintWindow => capture::capture(self.game, CaptureMethod::PrintWindow).ok().map(|f| f.crop(cut(f.rect()))),
             // 찍는 사이 다른 앱이 앞에 왔으면 그 앱을 찍은 것
             None => capture::capture_screen_rect(rect).ok().filter(|_| input::is_foreground(self.game)),
         }

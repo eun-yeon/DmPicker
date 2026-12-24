@@ -1961,6 +1961,8 @@ pub(crate) struct Window {
     close: Tween,
     /// 바 아래 판 (작은 판이면 판 하나) 높이 px, 줄 수를 따라 늘고 줆
     card_h: Spring,
+    /// 알림이 아래쪽에 떠서 읽는 중인 줄은 그 위에 붙음
+    low: bool,
     /// 바 아래 판이 보이는 정도, 검색창 시트처럼 창과 같이 한 번에 뜨며 나타남
     card_shown: Tween,
     list: List,
@@ -2045,6 +2047,7 @@ impl Window {
             opened_at: Instant::now(),
             close: Tween::new(0.0),
             card_h: Spring::new(0.0, popup::PANEL_SPRING.0, popup::PANEL_SPRING.1),
+            low: false,
             card_shown: Tween::new(0.0),
             list: List::new(),
             tabs: popup::SegThumb::new(),
@@ -2382,8 +2385,16 @@ impl Window {
             }
             Kind::Preview => {
                 let w = ((toast::W + 2.0 * MARGIN) * scale) as i32;
-                let y = anchor.top + ((toast::EDGE - MARGIN) * scale).floor() as i32 + self.px(toast::H + lay::GAP) as i32;
-                (center - w / 2, y, w, (margin * 2.0 + self.panel_height(self.page)) as i32)
+                let h = (margin * 2.0 + self.panel_height(self.page)) as i32;
+                self.low = popup.low_toast;
+                let notice = toast::window_top(&anchor, scale, self.low);
+                // 판이 알림 캡슐에서 `GAP`만큼 떨어짐
+                let y = if self.low {
+                    notice - self.px(lay::GAP) as i32 + (margin * 2.0) as i32 - h
+                } else {
+                    notice + self.px(toast::H + lay::GAP) as i32
+                };
+                (center - w / 2, y, w, h)
             }
             Kind::Panel => {
                 // 상세 판이 작업 영역 밖으로 나갈 때만 작업 영역 안에 들 만큼 왼쪽으로 당김
@@ -2709,10 +2720,14 @@ impl Window {
     }
 
     /// 줄 목록 판, 가운데 창은 바 아래
+    /// 읽는 중엔 알림에 붙은 쪽 끝이 제자리라 알림이 아래에 있으면 위로 커짐
     fn side_rect(&self) -> D2D_RECT_F {
         let m = self.px(MARGIN);
-        let w = if self.kind == Kind::Preview { toast::W } else { lay::W };
-        let top = if self.kind == Kind::Preview { m } else { self.card_rest().top };
+        let (w, top) = match self.kind {
+            Kind::Preview if self.low => (toast::W, self.size.1 as f32 - m - self.card_h.value),
+            Kind::Preview => (toast::W, m),
+            _ => (lay::W, self.card_rest().top),
+        };
         rect(m, top, m + self.px(w), top + self.card_h.value)
     }
 

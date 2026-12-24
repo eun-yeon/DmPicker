@@ -141,6 +141,7 @@ enum Switch {
     Screenshots,
     BanPick,
     Broadcast,
+    LowToast,
     Autostart,
     CloseToTray,
 }
@@ -152,6 +153,7 @@ impl Switch {
             Self::Screenshots => "자동 성과 스크린샷",
             Self::BanPick => "밴픽 상수 보기",
             Self::Broadcast => "방송 모드",
+            Self::LowToast => "알림 아래에 표시",
             Self::Autostart => tray::AUTOSTART,
             Self::CloseToTray => "시스템 트레이 최소화",
         }
@@ -161,15 +163,15 @@ impl Switch {
         match self {
             Self::Popup(toggle) => toggle.tip(),
             Self::Broadcast => Some("V-Archive 닉네임과 계정 파일 이름을 가림"),
-            Self::Screenshots | Self::BanPick | Self::Autostart | Self::CloseToTray => None,
+            Self::Screenshots | Self::BanPick | Self::LowToast | Self::Autostart | Self::CloseToTray => None,
         }
     }
 }
 
 /// 설정 화면 차례, 검색창 설정과 같고 여기에만 있는 건 그 아래
-const SWITCHES: [Switch; 9] = [
+const SWITCHES: [Switch; 10] = [
     Switch::Popup(Toggle::KeepQuery), Switch::Popup(Toggle::ShowDlc), Switch::Popup(Toggle::Glass), Switch::Popup(Toggle::AutoRecord),
-    Switch::Screenshots, Switch::BanPick, Switch::Broadcast, Switch::Autostart, Switch::CloseToTray,
+    Switch::Screenshots, Switch::BanPick, Switch::Broadcast, Switch::LowToast, Switch::Autostart, Switch::CloseToTray,
 ];
 /// 종류를 고르는 버튼이 붙은 줄
 const AUTO: usize = Toggle::AutoRecord as usize;
@@ -1593,6 +1595,7 @@ fn refresh(a: &mut App) {
         Switch::Screenshots => ("자동 성과 등록을 켜면 사용 가능", None),
         Switch::BanPick => ("행이봇 상수를 밴픽 화면에 표시", Some(popup.ban_pick)),
         Switch::Broadcast => ("화면에 보이는 계정 정보를 가림", Some(popup.broadcast)),
+        Switch::LowToast => ("알림을 게임 화면 아래쪽에 표시", Some(popup.low_toast)),
         Switch::Autostart => ("로그인하면 트레이에서 바로 시작", Some(tray::autostart_on())),
         Switch::CloseToTray => ("창을 닫아도 트레이에서 계속 실행", Some(popup.close_to_tray)),
     });
@@ -1741,6 +1744,10 @@ fn press(a: &mut App, hit: Hit) -> Option<After> {
             }
             Switch::BanPick => flip(a, |p| &mut p.ban_pick),
             Switch::Broadcast => flip(a, |p| &mut p.broadcast),
+            Switch::LowToast => {
+                flip(a, |p| &mut p.low_toast);
+                a.toast.follow(&a.popup);
+            }
             Switch::Autostart => tray::toggle_autostart(),
             Switch::CloseToTray => flip(a, |p| &mut p.close_to_tray),
         },

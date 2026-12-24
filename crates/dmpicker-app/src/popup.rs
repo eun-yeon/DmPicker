@@ -1874,6 +1874,8 @@ pub struct Popup {
     pub menu_folded: bool,
     /// 방송 모드, 계정 정보를 화면에서 가림 (`varchive::Private`)
     pub broadcast: bool,
+    /// 알림을 게임 화면 아래쪽에 띄움
+    pub low_toast: bool,
     /// 클라이언트 창을 닫아도 앱은 안 꺼짐
     pub close_to_tray: bool,
     /// 자동으로 등록한 판의 화면을 저장 (`shots`), 자동 성과 등록을 끄면 값만 남음
@@ -2214,6 +2216,7 @@ impl Popup {
             music_tabs: 0,
             menu_folded: false,
             broadcast: false,
+            low_toast: false,
             close_to_tray: true,
             screenshots: false,
             ban_pick: false,

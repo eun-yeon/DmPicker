@@ -332,6 +332,7 @@ fn apply_settings(p: &mut Popup, v: &serde_json::Value) {
     }
     p.menu_folded = v["menu_folded"].as_bool().unwrap_or(false);
     p.broadcast = v["broadcast"].as_bool().unwrap_or(false);
+    p.low_toast = v["low_toast"].as_bool().unwrap_or(false);
     p.close_to_tray = v["close_to_tray"].as_bool().unwrap_or(true);
     p.screenshots = v["screenshots"].as_bool().unwrap_or(false);
     p.ban_pick = v["ban_pick"].as_bool().unwrap_or(false);
@@ -350,7 +351,7 @@ fn settings_json(p: &Popup) -> serde_json::Value {
     let mut hidden_songs: Vec<_> = p.hidden_songs().iter().collect();
     hidden_songs.sort();
     serde_json::json!({ "mode": p.mode_choice.label(), "diff": p.diff_choice.label(), "hotkey": p.hotkey.label(), "keep_query": p.keep_query, "show_dlc": p.show_dlc, "glass": p.glass, "hidden_dlc": hidden_dlc, "hidden_songs": hidden_songs, "varchive_token": p.records.token,
-        "auto_record": p.auto_record, "auto_kinds": auto_kinds, "screenshots": p.screenshots, "ban_pick": p.ban_pick, "account_path": p.account_path, "music_count": p.music_count, "music_uploaded_at": p.music_uploaded_at, "music_tabs": p.music_tabs, "menu_folded": p.menu_folded, "broadcast": p.broadcast, "close_to_tray": p.close_to_tray, "filter": p.record_filter.json(), "presets": p.presets_json() })
+        "auto_record": p.auto_record, "auto_kinds": auto_kinds, "screenshots": p.screenshots, "ban_pick": p.ban_pick, "account_path": p.account_path, "music_count": p.music_count, "music_uploaded_at": p.music_uploaded_at, "music_tabs": p.music_tabs, "menu_folded": p.menu_folded, "broadcast": p.broadcast, "low_toast": p.low_toast, "close_to_tray": p.close_to_tray, "filter": p.record_filter.json(), "presets": p.presets_json() })
 }
 
 /// 저장하지 못하면 알림 (다시 켜면 예전 값으로 돌아감)
@@ -700,7 +701,7 @@ pub(crate) fn flip_kind(a: &mut App, i: usize) {
 /// 토글이나 고르는 값이 바뀜, 바로 적용하고 저장
 fn settings_chosen(a: &mut App) {
     auto_record::settings_changed(a);
-    a.toast.set_glass(a.popup.glass);
+    a.toast.follow(&a.popup);
     save_settings(a);
 }
 
@@ -1138,7 +1139,7 @@ fn main() -> Result<()> {
             a.auto.load_judges(&a.store);
             a.auto.load_history(&a.store);
             music::read_member(&mut a.popup);
-            a.toast.set_glass(a.popup.glass);
+            a.toast.follow(&a.popup);
             mirror::open();
             a.popup.load_history(store_dir());
             a.popup.warm_up();
