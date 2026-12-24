@@ -1118,7 +1118,7 @@ pub(crate) const CHAT: &str = "채팅 입력창을 닫고 다시 시도해 주�
 const NOT_HERE: &str = "선곡 화면에서 다시 시도해 주세요";
 const TAB_ASK: &str = "ALL TRACK 탭으로 바꾼 뒤 다시 시도해 주세요";
 /// 온라인 방에선 방장만 목록을 움직임
-const NOT_HOST: &str = "방장만 곡을 고를 수 있어요";
+pub(crate) const NOT_HOST: &str = "방장만 곡을 고를 수 있어요";
 /// 앞뒤가 안 맞는 인식 (오인식, 키와 다르게 움직인 목록), 저장 안 함
 const MISREAD: &str = "목록을 제대로 읽지 못했어요. 다시 인식해 주세요";
 
@@ -1589,6 +1589,12 @@ impl From<Stop> for JobResult {
 pub enum Peek {
     List(ScreenKind),
     Music { enough: bool },
+    /// 온라인 방인데 방장이 아님, 창을 열어 두면 방장이 곡을 시작해도 남아서 키를 가져감
+    Guest,
+}
+
+fn is_guest(img: &dmpicker_engine::Rgb) -> bool {
+    room::list(img).is_some_and(|g| room::not_host_at(img, &g))
 }
 
 fn peek_frame(img: &dmpicker_engine::Rgb) -> Option<Peek> {
@@ -1617,6 +1623,13 @@ pub fn peek() -> Option<Peek> {
         }
         let Ok(img) = capture::capture(game, CaptureMethod::ScreenBlt) else { continue };
         if let Some(found) = peek_frame(&img) {
+            if is_guest(&img) {
+                // 우리 알림이 방장 표시를 가리면 방장도 손님으로 보여서, 곡을 고를 때와 같은 방법으로 한 번 더 봄
+                // 그새 목록이 사라졌으면 방장이 곡을 시작한 것이라 아무것도 안 띄움
+                let img = capture::capture(game, frame_method()).ok()?;
+                let list = room::list(&img)?;
+                return Some(if room::not_host_at(&img, &list) { Peek::Guest } else { found });
+            }
             return Some(found);
         }
     }

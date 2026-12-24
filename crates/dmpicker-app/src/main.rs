@@ -249,7 +249,7 @@ fn request_open(a: &mut App) {
         *slot.lock().unwrap() = kind.map(|screen| {
             let owned = match &screen {
                 driver::Peek::List(k) => driver::searchable(&store, *k, &titles),
-                driver::Peek::Music { .. } => None,
+                driver::Peek::Music { .. } | driver::Peek::Guest => None,
             };
             (screen, owned)
         });
@@ -985,6 +985,11 @@ fn on_message(a: &mut App, hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> (Opt
                         request_records(a);
                     }
                     a.side.card(&a.popup);
+                    return (Some(LRESULT(0)), None);
+                }
+                driver::Peek::Guest => {
+                    // 방장이 곡을 시작하면 로딩 안에 사라지게 짧게
+                    a.toast.show(driver::NOT_HOST, Badge::None, Some(2.0));
                     return (Some(LRESULT(0)), None);
                 }
                 driver::Peek::List(kind) => kind,
