@@ -38,7 +38,6 @@ impl Popup {
     }
 
     pub(super) fn preset_rows(&mut self) -> Vec<Row> {
-        self.history_entries.clear();
         // 최근·즐겨찾기 탭처럼 공백만 친 건 안 찾음, 기호만 친 글은 찾아서 맞는 게 없음
         let finding = !self.history_query.trim().is_empty();
         let query = dmpicker_search::normalize(&self.history_query);
@@ -85,7 +84,6 @@ impl Popup {
             return Action::None;
         };
         self.presets.insert(0, preset);
-        let before = self.history.clone();
         self.fill_history();
         // 강조는 그 자리 새 프리셋 줄에 바로, 섞는 동안 강조까지 미끄러지면 옛 층 강조와 두 개로 보임
         self.selected = 0;
@@ -94,7 +92,8 @@ impl Popup {
         self.retarget_selection(true);
         // 다시 채운 목록에 옛 줄 번호 호버가 남지 않게, 마우스를 움직이면 다시 정함
         self.hover = Hit::Inside;
-        self.start_preset_motion(&before);
+        // 처음 저장하면 빈 목록 안내 띠가 접힘, 줄 뒤에 붙어서 다른 줄은 제자리
+        self.preset_fold = (self.presets.len() == 1).then(|| (RowFold::new(), self.history.len()));
         self.list_swap.swap();
         self.retarget_panel();
         Action::Choice
@@ -204,24 +203,7 @@ impl Popup {
     }
 }
 
-/// 그릴 줄 하나, 위쪽은 목록 맨 위에서 스크롤 전 px
-struct Band {
-    /// None은 첫 프리셋을 저장해 빠지는 빈 목록 안내
-    row: Option<Row>,
-    top: f32,
-    height: f32,
-    alpha: f32,
-    /// 접히는 중, 제 높이 안으로 잘라 그림
-    moving: bool,
-}
-
 impl Popup {
-    /// 첫 프리셋을 저장하면 끝의 빈 목록 안내 띠가 접힘, `before`는 저장 전 줄이고 목록을 다시 채운 뒤 부름
-    /// 저장 줄 자리는 그대로 새 프리셋 줄이라 다른 줄은 제자리, 접히는 띠는 줄 뒤에 붙음
-    fn start_preset_motion(&mut self, before: &[Row]) {
-        self.preset_fold = (before.last() == Some(&Row::PresetEmpty)).then(|| (RowFold::new(), self.history.len()));
-    }
-
     /// 줄 모션을 `dt`만큼, 판 높이는 줄을 같은 프레임에 따라감 (`follow_rows`)
     pub(super) fn step_preset_motion(&mut self, dt: f32) {
         if self.preset_fold.is_none() {
@@ -249,82 +231,40 @@ impl Popup {
         self.preset_fold.filter(|&(_, rows)| rows == self.history.len()).map(|(fold, _)| fold)
     }
 
-    fn preset_bands(&self) -> Vec<Band> {
-        let row_h = self.px(lay::ROW_H);
-        let empty_h = self.px(lay::EXCLUDE_EMPTY_H);
-        let mut bands = Vec::new();
-        let mut top = 0.0;
-        let mut push = |row, full: f32, fold: Option<RowFold>| {
-            let height = full * fold.map_or(1.0, RowFold::height);
-            let alpha = fold.map_or(1.0, |f| f.alpha);
-            bands.push(Band { row, top, height, alpha, moving: fold.is_some() });
-            top += height;
-        };
-        for &row in &self.history {
-            push(Some(row), if row == Row::PresetEmpty { empty_h } else { row_h }, None);
-        }
-        if let Some(fold) = self.preset_motion() {
-            push(None, empty_h, Some(fold));
-        }
-        bands
-    }
-
     /// 다 편 판에서 줄 목록 높이, 한 화면 줄 수를 넘으면 그만큼 (줄이 없으면 문구 한 줄)
     /// 빈 목록 안내는 검색 제외의 빈 목록과 같은 높이 띠
     pub(super) fn preset_list_h(&self) -> f32 {
         if self.history.is_empty() {
             return self.px(lay::ROW_H);
         }
-        let content = self.preset_bands().last().map_or(0.0, |b| b.top + b.height);
-        content.min(self.px(lay::ROW_H) * lay::ROWS as f32)
+        let (row_h, empty_h) = (self.px(lay::ROW_H), self.px(lay::EXCLUDE_EMPTY_H));
+        let rows: f32 = self.history.iter().map(|&row| if row == Row::PresetEmpty { empty_h } else { row_h }).sum();
+        let fold = self.preset_motion().map_or(0.0, |fold| empty_h * fold.height());
+        (rows + fold).min(row_h * lay::ROWS as f32)
     }
 
-    /// 프리셋 탭 줄 목록: 선택 강조와 저장 줄·프리셋 줄·빈 목록 안내, 첫 프리셋을 저장하는 동안엔 접히는 빈 목록 안내 띠
-    /// `top`은 첫 줄 자리 위쪽, `panel`은 지금 판
-    pub(super) fn draw_preset_list(&self, top: f32, panel: D2D_RECT_F) -> Result<()> {
-        let g = self.gfx.as_ref().unwrap();
-        let dc = &g.dc;
-        let inset = self.px(lay::PAD);
-        if self.history.get(self.selected).is_none_or(|r| r.selectable()) {
-            let t = self.panel_top() + self.sel_y.value;
-            let hl = rrect(panel.left + inset, t, panel.right - inset, t + self.px(lay::ROW_H), self.px(lay::PANEL_R - lay::PAD));
-            unsafe { dc.FillRoundedRectangle(&hl, &g.brush(white(FILL_SELECTED))?) };
-        }
+    /// 프리셋 탭 줄 목록: 저장 줄·프리셋 줄·빈 목록 안내, 첫 프리셋을 저장하는 동안엔 접히는 빈 목록 안내 띠
+    pub(super) fn draw_preset_list(&self, panel: D2D_RECT_F, shown: &[usize]) -> Result<()> {
         // 레벨 칸이 없어 글은 16 정렬선까지
         let right = panel.right - self.px(lay::INSET);
-        let clip = rect(panel.left, top, panel.right, top + self.preset_list_h());
-        unsafe { dc.PushAxisAlignedClip(&clip, D2D1_ANTIALIAS_MODE_ALIASED) };
-        let result = (|| -> Result<()> {
-            for band in self.preset_bands() {
-                let y = top + band.top - self.scroll_s.value;
-                if band.alpha <= 0.0 || y + band.height <= clip.top || y >= clip.bottom {
-                    continue;
-                }
-                if band.moving {
-                    unsafe {
-                        dc.PushAxisAlignedClip(&rect(panel.left, y, panel.right, y + band.height), D2D1_ANTIALIAS_MODE_ALIASED);
-                        dc.PushLayer(&gfx::layer(band.alpha, None), None);
-                    }
-                }
-                let drawn = match band.row {
-                    Some(Row::PresetSave) => self.draw_preset_save(y, right),
-                    Some(Row::Preset(i)) => self.presets.get(i).map_or(Ok(()), |p| self.draw_preset_row(y, right, p)),
-                    Some(Row::PresetEmpty) => self.preset_empty_text().map_or(Ok(()), |text| self.draw_empty(rect(panel.left, y, panel.right, y), (text, None))),
-                    Some(_) => Ok(()),
-                    None => self.draw_empty(rect(panel.left, y, panel.right, y), (NO_PRESETS, None)),
-                };
-                if band.moving {
-                    unsafe {
-                        dc.PopLayer();
-                        dc.PopAxisAlignedClip();
-                    }
-                }
-                drawn?;
-            }
-            Ok(())
-        })();
-        unsafe { dc.PopAxisAlignedClip() };
-        result
+        self.draw_rows(panel, self.preset_list_h(), shown, |k, y| match self.history[shown[k]] {
+            Row::PresetSave => self.draw_preset_save(y, right),
+            Row::Preset(i) => self.presets.get(i).map_or(Ok(()), |p| self.draw_preset_row(y, right, p)),
+            _ => self.preset_empty_text().map_or(Ok(()), |text| self.draw_empty(rect(panel.left, y, panel.right, y), (text, None))),
+        })?;
+        let Some(fold) = self.preset_motion().filter(|fold| fold.alpha > 0.0) else { return Ok(()) };
+        let dc = &self.gfx.as_ref().unwrap().dc;
+        let y = self.panel_top() + self.list_top(Sheet::History) + self.row_top(self.history.len());
+        unsafe {
+            dc.PushAxisAlignedClip(&rect(panel.left, y, panel.right, y + self.px(lay::EXCLUDE_EMPTY_H) * fold.height()), D2D1_ANTIALIAS_MODE_ALIASED);
+            dc.PushLayer(&gfx::layer(fold.alpha, None), None);
+        }
+        let drawn = self.draw_empty(rect(panel.left, y, panel.right, y), (NO_PRESETS, None));
+        unsafe {
+            dc.PopLayer();
+            dc.PopAxisAlignedClip();
+        }
+        drawn
     }
 
     /// 프리셋 줄: 재킷 자리에 돋보기, 윗줄 이름 (없으면 검색어)과 아랫줄 (`Preset::row_text`)

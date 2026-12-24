@@ -37,6 +37,7 @@ use crate::{record_filter, varchive};
 
 mod filter;
 mod presets;
+mod reorder;
 
 const LIMIT: usize = 50;
 pub(crate) const NO_MATCH: &str = "일치하는 곡 없음";
@@ -77,6 +78,8 @@ const KNOB_EASE: Ease = Ease(0.34, 1.56, 0.64, 1.0);
 /// 토글 색은 노브보다 짧게 따로, 눌렸던 노브도 이걸로 돌아옴
 /// 유리 효과 전환도 토글 색과 같이 이걸로 (알림 포함)
 pub(crate) const QUICK_SECS: f32 = 0.18;
+/// 누른 채 세로로 이만큼 넘게 움직여야 끌기
+pub(crate) const DRAG_START: f32 = 4.0;
 pub(crate) const QUICK_EASE: Ease = Ease(0.16, 1.0, 0.3, 1.0);
 /// 토글을 누르는 동안 노브가 천천히 세로로 눌려 캡슐이 됨 (가로는 그대로)
 const PRESS_Y: f32 = 10.0 / 12.0;
@@ -1898,13 +1901,15 @@ pub struct Popup {
     scroll: usize, // 처음 보이는 결과
     wheel_acc: i32, // 필터 레이트 칸에서 아직 칸으로 안 바꾼 휠 값
     view: View,
-    pressed_in: View, // 마지막으로 누를 때의 보기
+    pressed_in: (View, bool), // 마지막으로 누를 때의 보기, 끌 수 있는 줄이었는지
     sheet: Sheet,
     kb_focus: Option<usize>, // 설정 키보드 포커스 (`FOCUS_*`)
     settings_room: f32, // 패널 위에서 기준 영역 아래 16까지 px, 설정 시트가 더 길면 줄여서 스크롤
     settings_scroll_s: Scroll, // 설정 내용을 올린 px, 멈추면 정수
     settings_scrolling: bool, // 스크롤이 멈춘 프레임까지 참, 그동안 커서 아래 호버를 다시 봄
     toggle_down: Option<Toggle>, // 누른 토글 (떼면 바뀜)
+    row_down: Option<reorder::Grab>, // 떼면 고르고 움직이면 `reorder`로
+    reorder: Option<reorder::Reorder>,
     exclude_rows: Vec<ExcludeRow>,
     exclude_tab: ExcludeTab,
     /// 닫히는 동안 원래 검색어로 돌아가도 빈 목록 문구는 유지함
@@ -2214,13 +2219,15 @@ impl Popup {
             scroll: 0,
             wheel_acc: 0,
             view: View::Results,
-            pressed_in: View::Results,
+            pressed_in: (View::Results, false),
             sheet: Sheet::Results,
             kb_focus: None,
             settings_room: f32::INFINITY,
             settings_scroll_s: Scroll::new(),
             settings_scrolling: false,
             toggle_down: None,
+            row_down: None,
+            reorder: None,
             exclude_rows: Vec::new(),
             exclude_tab: ExcludeTab::Dlc,
             exclude_filtered: false,
@@ -2438,6 +2445,7 @@ impl Popup {
                 || self.settings_scrolling
                 || self.exclude_rows.iter().any(|r| r.removal.is_some() || !r.motion.done())
                 || self.preset_fold.is_some()
+                || self.reorder.as_ref().is_some_and(reorder::Reorder::moving)
                 || self.live.borrow_mut().all().any(|t| t.moving(self.frame_no)))
     }
 
@@ -2718,6 +2726,7 @@ impl Popup {
         self.closing = true;
         self.end_hotkey_wait();
         self.end_drag();
+        self.cancel_row();
         self.release_scroll();
         self.release_toggle();
         self.beads.release();
@@ -2738,6 +2747,7 @@ impl Popup {
     fn finish_hide(&mut self) {
         self.closing = false;
         self.visible = false;
+        self.reorder = None;
         for b in self.beams.iter().flat_map(Beams::all) {
             b.stop();
         }
@@ -3368,6 +3378,9 @@ impl Popup {
         if self.scroller().held() {
             return Hit::Scroll;
         }
+        if self.row_down.is_some() || self.holding_row() {
+            return Hit::Inside;
+        }
         if let Some(k) = self.beads.hit((x, y), self.scale) {
             return [Hit::Filter, Hit::History, Hit::Gear][k];
         }
@@ -3512,7 +3525,7 @@ impl Popup {
         // 스크롤 중엔 줄이 아직 `scroll` 위치가 아니라 그려진 위치에 있음
         // 첫 프리셋을 저장해 빈 목록 안내 띠가 접히는 동안엔 안 받음
         if self.listing() && !self.preset_rows_moving() {
-            if let Some(i) = self.row_at(y, self.scroll_s.value) {
+            if let Some(i) = self.row_at(y, self.scroll_s.value).and_then(|i| self.drawn_row(i, y)) {
                 return Hit::Row(i);
             }
         }
@@ -3527,8 +3540,7 @@ impl Popup {
         if y < top || y >= top + pitch * self.visible_rows() as f32 {
             return None;
         }
-        let i = ((y - top + off) / pitch) as usize;
-        (i < self.rows().len()).then_some(i)
+        Some(((y - top + off) / pitch) as usize).filter(|&i| i < self.rows().len())
     }
 
     // ---------------------------------------------------------------- 상태 변경
@@ -4827,11 +4839,9 @@ impl Popup {
         if self.view == View::History && self.history_tab == HistoryTab::Presets {
             self.seen = self.query();
             self.ended = None;
-            let before = self.history.clone();
-            self.fill_history();
             // 공백만 쳤거나 찾아도 같은 줄이면 접히던 띠도 이어감
             // 줄이 바뀌면 버려야 줄을 따라가던 판 빠르기를 판 스프링이 이어받음
-            if self.history != before {
+            if self.fill_history() {
                 self.preset_fold = None;
             }
             self.retarget_panel();
@@ -5290,9 +5300,11 @@ impl Popup {
     /// 히스토리 줄: 고른 탭에서 지금 목록에 있는 곡과 플레이리스트, 즐겨찾기는 곡이 있으면 맨 위에 무작위 줄
     /// 인식한 목록이 없으면 골라도 갈 수 없어서 프리셋 말고는 비움 (`empty_text`가 안내)
     /// 히스토리 보기에선 그중 입력한 글에 맞는 줄만
-    fn fill_history(&mut self) {
+    /// 줄이 달라졌으면 참
+    fn fill_history(&mut self) -> bool {
         self.history_query = if self.view == View::History { self.query() } else { String::new() };
         let owned = self.owned.as_ref();
+        let before = std::mem::take(&mut self.history);
         self.history = match self.history_tab {
             HistoryTab::Recent | HistoryTab::Favorites if owned.is_none() => Vec::new(),
             HistoryTab::Recent => {
@@ -5307,7 +5319,6 @@ impl Popup {
                     .collect()
             }
             HistoryTab::Favorites => {
-                self.history_entries.clear();
                 let songs: Vec<Row> = self.library.favorites.iter().filter_map(|&id| self.catalog.pick(id, owned).map(Row::Song)).collect();
                 let random = (!songs.is_empty()).then_some(Row::Random);
                 random.into_iter().chain(songs).collect()
@@ -5317,12 +5328,15 @@ impl Popup {
         if self.history_tab != HistoryTab::Presets && !self.history_query.trim().is_empty() {
             self.history = self.find_in_history(&self.history_query);
         }
+        let changed = self.keep_reorder(before);
         if self.view == View::History {
             self.searched.clone_from(&self.history_query);
         }
-        if self.sel_of == Sheet::History {
+        // 끌던 줄이 그대로면 보던 자리도 그대로
+        if self.sel_of == Sheet::History && !self.holding_row() {
             self.reset_rows();
         }
+        changed
     }
 
     /// 히스토리 줄 중 `q`에 맞는 줄: 곡은 결과 검색과 같은 규칙, 플레이리스트는 이름으로 찾아 곡 뒤에
@@ -5392,6 +5406,7 @@ impl Popup {
     /// 보던 목록을 다시 채움, 보던 줄이 있으면 스크롤 막대도 그대로 둠
     fn refill_rows(&mut self, seen: Option<(Row, usize)>) {
         match seen {
+            _ if self.holding_row() => {}
             Some((row, scroll)) => self.restore_row(row, scroll),
             None => self.reset_rows(),
         }
@@ -5466,12 +5481,19 @@ impl Popup {
         if ns == self.scroll {
             return;
         }
+        self.lift_row(cursor.1);
         let slot = self.selected.saturating_sub(self.scroll);
         self.set_scroll(ns);
+        // 잡은 줄은 포인터 아래에 남고 목록만 지나감 (`step_reorder`)
+        if self.holding_row() {
+            return;
+        }
         self.hover = self.hit(cursor.0, cursor.1);
         // 멈췄을 때 커서 아래에 오는 줄
         let under = match self.hover {
             Hit::Row(_) => self.row_at(cursor.1, self.scroll_s.target),
+            // 옮기던 줄이 돌아가는 사이의 빈틈
+            Hit::Inside if self.reorder.is_some() => self.row_at(cursor.1, self.scroll_s.target),
             _ => None,
         };
         self.select_near(under.unwrap_or(ns + slot));
@@ -5976,6 +5998,9 @@ impl Popup {
                 // 잡은 채로 고르면 안 보이는 줄이 골라짐
                 self.release_scroll();
                 let mut vk = VIRTUAL_KEY(wp.0 as u16);
+                if self.cancel_row() && vk == VK_ESCAPE {
+                    return Some((0, Action::None));
+                }
                 if vk == VK_PROCESSKEY {
                     let space = self.space_held || self.space_toggles_row() || self.space_presses_setting() || self.space_presses_filter();
                     vk = ime_key(self.hwnd, space)?;
@@ -6103,10 +6128,16 @@ impl Popup {
                 // 카드의 릴리즈 페이지는 두 번 열림
                 // 보기가 바뀌면 검색 제외 버튼 자리엔 DLC 줄이, 완료 버튼 자리엔 히스토리 탭이 오고 판이 줄면 창 밖이 되기도 함
                 // 바의 버튼은 빠르게 열고 닫게 둠
-                // 다른 자리는 보통 누름이라 토글·입력 칸·버튼은 그대로
+                // 다른 자리는 보통 누름이라 토글·입력 칸·버튼은 그대로, 끌 수 있는 줄도 뗄 때 골라서 놓자마자 다시 잡을 수 있음
                 use record_filter::Control::{Refresh, Reset, Token};
-                let moved = std::mem::replace(&mut self.pressed_in, self.view) != self.view && y >= self.panel_top();
-                let acts = matches!(self.hit(x, y), Hit::Row(_) | Hit::CardButton | Hit::FilterControl(Reset | Token | Refresh));
+                let hit = self.hit(x, y);
+                let grab = matches!(hit, Hit::Row(i) if self.reorderable(i));
+                let (view, grabbed) = std::mem::replace(&mut self.pressed_in, (self.view, grab));
+                let moved = view != self.view && y >= self.panel_top();
+                let acts = match hit {
+                    Hit::Row(_) => !(grab && grabbed),
+                    hit => matches!(hit, Hit::CardButton | Hit::FilterControl(Reset | Token | Refresh)),
+                };
                 if msg == WM_LBUTTONDBLCLK && (moved || acts) {
                     return Some((0, Action::None));
                 }
@@ -6115,6 +6146,10 @@ impl Popup {
             WM_LBUTTONUP if self.dragging => {
                 self.end_drag();
                 Some((0, Action::None))
+            }
+            WM_LBUTTONUP if self.row_down.is_some() || self.holding_row() => {
+                let (x, y) = sys::mouse_at(lp);
+                Some((0, self.release_row(x, y)))
             }
             WM_LBUTTONUP if self.scroller().held() => {
                 self.release_scroll();
@@ -6154,6 +6189,7 @@ impl Popup {
             }
             WM_CAPTURECHANGED => {
                 self.dragging = false;
+                self.cancel_row();
                 if let Some(i) = self.exclude_down.take() {
                     self.exclude_rows[i].motion.release();
                 }
@@ -6327,6 +6363,9 @@ impl Popup {
         }
         if self.scroller_mut().drag(y) {
             self.follow_scroll();
+            return;
+        }
+        if self.drag_row(y) {
             return;
         }
         self.beads.drag((x, y), self.scale);
@@ -6507,6 +6546,10 @@ impl Popup {
             Hit::DonePreset => self.save_preset_name(),
             // 예전 검색어 결과가 보이던 줄을 누르면 대신 지금 결과를 띄움
             Hit::Row(_) if self.search_now() => Action::None,
+            Hit::Row(i) if self.reorderable(i) => {
+                self.press_row(i, y);
+                Action::None
+            }
             Hit::Row(i) if self.rows()[i].selectable() => {
                 self.selected = i;
                 self.choose(i)
@@ -6982,6 +7025,7 @@ impl Popup {
             self.follow_scroll();
         }
         self.scroll_s.step(dt);
+        self.step_reorder(dt);
         self.exclude_scroll_s.step(dt);
         self.step_settings_scroll(dt);
         self.refresh_scroll_hover();
@@ -7015,17 +7059,19 @@ impl Popup {
             return Ok(());
         }
 
-        // 화면에 그릴 결과: 보이는 범위 + 스크롤 중 미끄러져 들어오는 줄
+        // 화면에 그릴 결과: 스크롤 중 미끄러져 들어오거나 끄는 줄에 비켜나는 줄까지
         let pitch = self.px(lay::ROW_H);
-        let off = self.scroll_s.value;
         let listed = matches!(self.sheet, Sheet::Results | Sheet::History | Sheet::Rolls);
         let n_rows = self.rows_of(self.sheet).len();
         let foot = self.foot_of(self.sheet);
         let n_page = n_rows.min(page_above(foot.as_ref()));
         let shown: Vec<usize> = if listed {
-            let first = (off / pitch).floor().max(0.0) as usize;
-            let end = ((off / pitch + n_page as f32).ceil() as usize).min(n_rows);
-            (first..end).collect()
+            let end = pitch * n_page as f32;
+            let seen = |y: f32| y > -pitch && y < end;
+            // 옮기는 줄이 없으면 다 제 칸에 있음, 조건 검색은 만 줄 가까이 나옴
+            let first = (self.scroll_s.value / pitch) as usize;
+            let near = if self.reorder.is_some() { 0..n_rows } else { first..n_rows.min(first + n_page + 1) };
+            near.filter(|&i| seen(self.row_top(i))).collect()
         } else {
             Vec::new()
         };
@@ -7159,35 +7205,24 @@ impl Popup {
                     return Ok(());
                 }
                 if self.sheet == Sheet::History && self.history_tab == HistoryTab::Presets {
-                    self.draw_preset_list(ct + row0, panel)?;
+                    self.draw_preset_list(panel, &shown)?;
                     return self.scroll_s.draw(g);
                 }
                 let rows = self.rows_of(self.sheet);
-                // 선택 강조: 한 줄 높이, 모서리가 패널과 동심 (반지름 = PANEL_R - PAD)
-                // 고를 수 없는 줄엔 없음, 막대로 그런 줄만 있는 자리를 지나는 동안에도
-                let inset = self.px(lay::PAD);
-                if rows.get(self.selected).is_none_or(|r| r.selectable()) && !(self.scroll_s.held() && self.selection_away()) {
-                    let hl = g.brush(white(FILL_SELECTED))?;
-                    let t = ct + self.sel_y.value;
-                    dc.FillRoundedRectangle(&rrect(panel.left + inset, t, panel.right - inset, t + pitch, self.px(lay::PANEL_R - lay::PAD)), &hl);
-                }
-
                 let floor_b = g.brush(FAINT)?;
                 let off_b = g.brush(DISABLED)?;
                 let lvl_w = self.px(self.level_w());
-                let lvl_r = panel.right - inset - self.px(8.0);
-                // 줄은 줄 영역 안에서 미끄러짐 (멈추면 딱 보이는 줄만이라 잘림 없음)
-                let top = ct + row0;
+                let lvl_r = panel.right - self.px(lay::PAD) - self.px(8.0);
                 // 히스토리·뽑은 기록은 그 안에서 찾은 글 기준
                 let bpm = match self.sheet {
                     Sheet::History => self.catalog.parse_filter(&self.history_query).is_some_and(|f| f.bpm.is_some()),
                     Sheet::Rolls => self.catalog.parse_filter(&self.searched).is_some_and(|f| f.bpm.is_some()),
                     _ => self.bpm_rows,
                 };
-                dc.PushAxisAlignedClip(&rect(panel.left, top, panel.right, top + pitch * n_page as f32), D2D1_ANTIALIAS_MODE_ALIASED);
-                for (k, &j) in shown.iter().enumerate() {
+                // 줄은 줄 영역 안에서 미끄러짐 (멈추면 딱 보이는 줄만이라 잘림 없음)
+                self.draw_rows(panel, pitch * n_page as f32, &shown, |k, y| {
+                    let j = shown[k];
                     let row = rows[j];
-                    let y = ct + (row0 + pitch * j as f32 - off);
                     // 제목, 아랫줄과 그 꼬리
                     let (title, sub, tail) = match row {
                         // 즐겨찾기에서 필터에 맞는 곡이 없으면 무작위 줄 자리에 문구와 필터 초기화 버튼
@@ -7199,16 +7234,14 @@ impl Popup {
                                 let l = g.layout(filter::FILTER_EMPTY_TEXT, &f.item, (button.left - self.px(8.0) - x).max(0.0), pitch)?;
                                 l.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER)?;
                                 dc.DrawTextLayout(gfx::pt(x, y), &l, &sub_b, D2D1_DRAW_TEXT_OPTIONS_NONE);
-                                draw_button(g, &f.item, button, filter::FILTER_RESET_LABEL, self.hover == Hit::FilterControl(record_filter::Control::Reset), s)?;
-                                continue;
+                                return draw_button(g, &f.item, button, filter::FILTER_RESET_LABEL, self.hover == Hit::FilterControl(record_filter::Control::Reset), s);
                             }
                             // 플레이리스트 문구는 결과 줄 기준이라 히스토리의 무작위 줄엔 안 씀
                             let note = self.playlist_random_note(rows).filter(|_| self.sheet == Sheet::Results);
-                            self.draw_random_row(y, lvl_r - lvl_w, &note.unwrap_or_else(|| self.random_note(self.sheet)))?;
-                            continue;
+                            return self.draw_random_row(y, lvl_r - lvl_w, &note.unwrap_or_else(|| self.random_note(self.sheet)));
                         }
                         // 프리셋 탭은 따로 그림 (`draw_preset_list`)
-                        Row::PresetSave | Row::Preset(_) | Row::PresetEmpty => continue,
+                        Row::PresetSave | Row::Preset(_) | Row::PresetEmpty => return Ok(()),
                         Row::Playlist(_) => {
                             let (title, sub) = self.history_playlist_text(j).unwrap_or_default();
                             (Cow::Owned(title), Cow::Owned(sub), None)
@@ -7247,11 +7280,10 @@ impl Popup {
                     // 레벨 칸: 레벨 "HD 11"은 곡 이름과, 서열표 "13.4"는 아랫줄과 같은 글자 기준선
                     // 그 모드·난이도 패턴이 없는 곡은 비우고 (플레이리스트·뽑은 기록은 채보만), 서열표가 없는 패턴은 아래만 비움
                     // 고를 수 없는 줄은 서열표도 흐리게
-                    let Some((label, floor)) = self.level_text(row) else { continue };
+                    let Some((label, floor)) = self.level_text(row) else { return Ok(()) };
                     let fb = if dim { &off_b } else { &floor_b };
-                    self.paint().draw_row_end(lvl_r, lvl_w, bases, &label, floor.map(|fl| format!("{fl:.1}")).as_deref(), (title_b, fb))?;
-                }
-                dc.PopAxisAlignedClip();
+                    self.paint().draw_row_end(lvl_r, lvl_w, bases, &label, floor.map(|fl| format!("{fl:.1}")).as_deref(), (title_b, fb))
+                })?;
 
                 // 플레이리스트 결과 아래 칸: 줄 목록 아래 12부터 효과·목표 줄 (16 + 간격 4), 그 아래 코멘트
                 // 코멘트가 없거나 무작위 줄을 고르면 이름과 곡 수를 보조 글자로
@@ -7467,7 +7499,7 @@ impl Popup {
             let random = (random_sheet && has_panel && listed && self.rows_of(self.sheet).get(self.selected) == Some(&Row::Random))
                 .then(|| {
                     let inset = self.px(lay::PAD);
-                    let y = list_top + pitch * self.selected as f32 - off;
+                    let y = list_top + self.row_top(self.selected);
                     // 히스토리 탭을 바꾸는 동안엔 새 줄 목록과 같이 섞여 나타남
                     let list_a = alpha_step(self.list_swap.shown.value());
                     (rect(panel.left + inset, y, panel.right - inset, y + pitch), content_a * list_a)

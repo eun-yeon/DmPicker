@@ -205,7 +205,7 @@ impl Recent {
 pub struct Library {
     /// 최신순, 최대 `RECENT_MAX`줄
     pub recent: Vec<Recent>,
-    /// 최근에 추가한 곡부터, 개수 제한 없음
+    /// 새로 추가한 곡은 맨 앞에 오고 끌어서 순서를 바꿈, 개수 제한 없음
     pub favorites: Vec<u32>,
     /// 히스토리에 있는 플레이리스트만, 응답이 안 와도 이걸로 보여 줌
     pub copies: HashMap<String, Playlist>,
@@ -259,11 +259,7 @@ impl Library {
     }
 
     /// 없으면 맨 앞에 넣고 있으면 뺀 뒤 저장, 바뀐 뒤 즐겨찾기인지 돌려줌
-    /// 저장 실패 때 기존 목록을 유지하도록 파일에 쓴 뒤에만 메모리를 바꿈
     pub fn toggle_favorite(&mut self, id: u32) -> Result<bool, &'static str> {
-        if self.favorites_unreadable {
-            return Err(FAVORITES_UNREADABLE);
-        }
         let added = !self.is_favorite(id);
         let mut favorites = self.favorites.clone();
         if added {
@@ -271,11 +267,26 @@ impl Library {
         } else {
             favorites.retain(|&i| i != id);
         }
+        self.set_favorites(favorites).map(|()| added)
+    }
+
+    /// 목록에 보이는 곡을 `shown` 순서로 바꾸고 저장, 안 보이는 곡은 제자리
+    pub fn arrange_favorites(&mut self, shown: &[u32]) -> Result<(), &'static str> {
+        let mut next = shown.iter();
+        let favorites = self.favorites.iter().map(|id| if shown.contains(id) { *next.next().unwrap_or(id) } else { *id }).collect();
+        self.set_favorites(favorites)
+    }
+
+    /// 저장 실패 때 기존 목록을 유지하도록 파일에 쓴 뒤에만 메모리를 바꿈
+    fn set_favorites(&mut self, favorites: Vec<u32>) -> Result<(), &'static str> {
+        if self.favorites_unreadable {
+            return Err(FAVORITES_UNREADABLE);
+        }
         if !self.save_favorites(&favorites) {
             return Err(FAVORITES_SAVE_FAILED);
         }
         self.favorites = favorites;
-        Ok(added)
+        Ok(())
     }
 
     fn save_favorites(&self, favorites: &[u32]) -> bool {

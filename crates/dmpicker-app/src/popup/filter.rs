@@ -101,10 +101,8 @@ impl Popup {
         let selected = rows.get(self.selected).copied();
         let scroll = self.scroll;
         if self.view == View::History && self.history_tab == HistoryTab::Presets {
-            let before = self.history.clone();
-            self.fill_history();
             // 모드·난이도로 저장 줄이 생기거나 빠지면 판이 바뀐 것, 접히던 줄 모션은 줄 수가 안 맞아 버림
-            if self.history != before {
+            if self.fill_history() {
                 self.list_swap.swap();
                 self.preset_fold = None;
             }
