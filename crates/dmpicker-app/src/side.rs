@@ -1982,6 +1982,8 @@ pub(crate) struct Window {
     /// 창이 보임, 나가는 중에도 참
     shown: bool,
     closing: bool,
+    /// 등록 중에 다른 프로그램으로 가서 숨어 있음
+    pub away: bool,
     /// 지금 카드에 가장자리 빛을 켬, 닫히는 동안에도 마지막 값 그대로
     card_lit: bool,
     open: Spring,
@@ -2070,6 +2072,7 @@ impl Window {
             page: 1,
             shown: false,
             closing: false,
+            away: false,
             card_lit: false,
             open: Spring::new(0.0, OPEN.0, OPEN.1),
             opened_at: Instant::now(),
@@ -2152,7 +2155,12 @@ impl Window {
         }
         if self.res.is_none() {
             // 안 보이는 창이 포커스와 Enter를 가져가지 않게, 읽은 결과는 남아서 다시 열면 됨
-            self.model.close();
+            // 등록은 뒤에서 이어지고 있어서 모델까지 닫으면 끝나기 전에 다른 등록이 시작될 수 있음
+            if matches!(self.model.phase, Phase::Uploading { .. }) {
+                self.away = true;
+            } else {
+                self.model.close();
+            }
             self.hide();
             return;
         }
@@ -2233,13 +2241,31 @@ impl Window {
         }
     }
 
-    /// 창이 포커스를 가짐, 등록 중엔 다른 창으로 가도 안 닫혀서 끝난 뒤 이걸로 정함
+    /// 등록 중에 게임이 키를 받으면 곡을 시작할 수 있고, 그러면 플레이 위에 창이 남음
+    /// 그래서 게임이 앞이면 창이 앞을 되찾고 다른 프로그램이 앞이면 숨음 (주기 타이머에서 부름)
+    pub fn hold_front(&mut self, popup: &Popup) {
+        if !matches!(self.model.phase, Phase::Uploading { .. }) || self.focused() {
+            return;
+        }
+        let front = unsafe { GetForegroundWindow() };
+        if game_front() {
+            self.away = false;
+            sys::allow_front();
+            self.show(popup);
+        } else if !self.away && !front.0.is_null() && !sys::is_capture_tool(front) {
+            self.away = true;
+            self.leave();
+        }
+    }
+
+    /// 창이 포커스를 가짐, 등록 중 다른 프로그램에 가 있을 수 있어서 끝난 뒤 이걸로 정함
     pub fn focused(&self) -> bool {
         unsafe { GetForegroundWindow() == self.hwnd }
     }
 
     /// 모델은 바로 닫고 창은 마지막 그림 그대로 나감
     pub fn close(&mut self) {
+        self.away = false;
         self.model.close();
         self.leave();
     }
@@ -2255,7 +2281,7 @@ impl Window {
 
     /// 모델이 닫혔으면 나가는 움직임만 이어서 그림 (`frame`)
     fn draw(&mut self, popup: &Popup, header: &Header) {
-        if !self.model.visible() {
+        if !self.model.visible() || self.away {
             return;
         }
         let kind = match self.model.phase {
@@ -2560,7 +2586,7 @@ impl Window {
             return;
         }
         self.texts.empty = if self.model.search.found.is_some() { NO_MATCH } else { VIEW_EMPTY[self.model.view] };
-        if matches!(self.model.phase, Phase::Uploading { done: 0, .. }) && self.sweep.is_none() {
+        if matches!(self.model.phase, Phase::Uploading { done, .. } if done == 0 || opening) && self.sweep.is_none() {
             self.start_sweep();
         }
         let tabs = if matches!(self.model.phase, Phase::Uploading { .. }) { DISABLED.a } else { 1.0 };

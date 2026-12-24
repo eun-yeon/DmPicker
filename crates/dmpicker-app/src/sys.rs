@@ -17,7 +17,7 @@ use windows::Win32::System::SystemInformation::OSVERSIONINFOW;
 use windows::Win32::System::Time::{FileTimeToSystemTime, SystemTimeToTzSpecificLocalTime};
 use windows::Win32::UI::Accessibility::{HIGHCONTRASTW, HCF_HIGHCONTRASTON};
 use windows::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
-use windows::Win32::UI::Input::KeyboardAndMouse::{TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT};
+use windows::Win32::UI::Input::KeyboardAndMouse::{SendInput, TrackMouseEvent, INPUT, INPUT_MOUSE, TME_LEAVE, TRACKMOUSEEVENT};
 use windows::Win32::UI::WindowsAndMessaging::*;
 
 /// 유리 효과를 켤 수 있는 윈도우 11 (빌드 22000 이상), 처음 한 번만 확인함
@@ -347,6 +347,15 @@ pub fn ui_scale(rc: &RECT, game: bool) -> f32 {
     }
     let (w, h) = ((rc.right - rc.left) as f32, (rc.bottom - rc.top) as f32);
     dpi.max(h.min(w * 9.0 / 16.0) / 1080.0)
+}
+
+/// 방금 다른 창을 누른 뒤엔 윈도우가 `SetForegroundWindow`를 거절함
+/// 움직임도 버튼도 없는 마우스 입력을 먼저 보내면 마지막 입력이 우리 것이라 받아 줌
+pub fn allow_front() {
+    let nothing = INPUT { r#type: INPUT_MOUSE, ..Default::default() };
+    unsafe {
+        SendInput(&[nothing], size_of::<INPUT>() as i32);
+    }
 }
 
 /// 스크린샷·녹화 도구, 이 중 하나가 포커스를 가져가도 검색창은 안 닫힘

@@ -162,7 +162,8 @@ fn game_front() -> bool {
 }
 
 fn sync_hotkey(a: &mut App) {
-    let busy = a.job.as_ref().is_some_and(|(_, h)| !h.is_finished());
+    // 등록 창이 숨은 동안 다른 프로그램에서 같은 단축키를 눌러도 등록이 취소되지 않게
+    let busy = !a.side.away && a.job.as_ref().is_some_and(|(_, h)| !h.is_finished());
     let want = a.popup.visible || game_front() || busy || unsafe { GetForegroundWindow() } == a.side.hwnd;
     if want && !a.hotkey_on {
         a.hotkey_on = register_hotkey(a.popup.hwnd, a.popup.hotkey);
@@ -942,6 +943,7 @@ fn on_message(a: &mut App, hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> (Opt
         return (Some(LRESULT(0)), None);
     }
     if msg == WM_TIMER && wp.0 == TIMER_FOREGROUND {
+        a.side.hold_front(&a.popup);
         sync_hotkey(a);
         a.popup.settle();
         a.toast.settle();
