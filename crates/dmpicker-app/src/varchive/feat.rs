@@ -357,11 +357,6 @@ impl Floor {
     }
 }
 
-/// 새로 넘은 단계 가운데 가장 높은 것
-fn newest<const N: usize>(goals: [Goal; N], old: [bool; N], new: [bool; N]) -> Option<Goal> {
-    (0..N).find(|&i| new[i] && !old[i]).map(|i| goals[i])
-}
-
 /// 서버 값이 먼저, 기록이 없어 응답에 안 나온 채보만 곡 데이터로 채움
 fn places(board: &Board, songs: &[Song], mode: Mode) -> Places {
     let mut places = Places::new();
@@ -387,10 +382,13 @@ fn place_feats(old: &Board, new: &Board, place: Place, places: &Places) -> Vec<F
     if charts.len() < 2 {
         return feats;
     }
-    let all = newest(ALL, was.all, is.all);
-    feats.extend(all.map(|goal| Feat::All(floor, goal)));
     // 최고 기록과 평균은 절반을 넘게 친 층만, 막 다 채운 판은 전 패턴 한 줄로 끝남
     let filled = is.done == charts.len() && was.done < is.done;
+    let mut passed = ALL.into_iter().enumerate().filter(|&(i, _)| is.all[i] && !was.all[i]).map(|(_, goal)| goal);
+    let all = passed.next();
+    // 이미 다 채운 층은 맥스 콤보와 레이트를 같이 넘으면 둘 다
+    let rate = passed.next().filter(|_| all == Some(Goal::MaxCombo) && !filled);
+    feats.extend(rate.into_iter().chain(all).map(|goal| Feat::All(floor, goal)));
     if is.done * 2 > charts.len() && !filled {
         // 100 %가 되면 서버도 안 알림
         if is.best > was.best && is.best < FULL {
