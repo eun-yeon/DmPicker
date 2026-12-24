@@ -1212,8 +1212,12 @@ impl Item {
         1.0 + (self.look.height() - 1.0) * self.open.value.max(0.0)
     }
 
+    fn unfolded(&self) -> f32 {
+        self.grow.value.max(0.0) * self.opened()
+    }
+
     fn height(&self) -> f32 {
-        self.grow.value.max(0.0) * self.fold.map_or(1.0, RowFold::height) * self.opened()
+        self.unfolded() * self.fold.map_or(1.0, RowFold::height)
     }
 
     /// 들어오며 또렷해지고 빠지며 흐려짐, 뺀 줄은 고를 수 없는 줄 글자만큼
@@ -1409,7 +1413,15 @@ impl List {
                 self.scroll.target = i as f32 * row_h;
             }
         }
-        self.scroll.target = self.scroll.target.min(end);
+        self.fit(end);
+    }
+
+    /// 줄이 빠져 끝이 당겨지면 접히는 줄과 같은 빠르기로 올라감, 다르면 그 아래 줄이 밀렸다가 돌아옴
+    pub fn fit(&mut self, end: f32) {
+        if self.scroll.target > end {
+            self.scroll.tune(popup::PANEL_SPRING);
+            self.scroll.target = end;
+        }
     }
 
     /// 최근 것이 맨 위에 붙고 남는 줄끼리는 차례가 안 바뀌는 목록 (최근 등록)
@@ -1548,14 +1560,30 @@ impl List {
     fn bands_from(&self, top: f32, row_h: f32, first: usize) -> impl Iterator<Item = Band> + '_ {
         let skip = if self.moving_rows || self.uneven { 0 } else { first };
         let mut y = top + skip as f32 * row_h;
+        // 같이 접히는 줄들의 접힌 정도와 남은 높이
+        let mut block: Option<(f32, f32)> = None;
         self.items.iter().enumerate().skip(skip).map(move |(index, it)| {
-            let h = row_h * it.height();
+            let mut h = row_h * it.unfolded();
+            let fold = it.fold.map(RowFold::height);
+            if block.map(|(f, _)| f) != fold {
+                block = fold.map(|f| (f, f * row_h * self.folding(index, f)));
+            }
+            if let Some((_, left)) = &mut block {
+                h = h.min(*left);
+                *left -= h;
+            }
             let above = it.look.above() * it.open.value.max(0.0);
             let line = y + ((it.grow.value - 1.0) * it.opened() + above) * row_h;
             let band = Band { index, y: line, top: y, bottom: y + h, cut: h < it.look.height() * row_h - 0.01 };
             y += h;
             band
         })
+    }
+
+    /// 같이 지운 이웃 줄은 한 덩어리로 아래쪽부터 접음, 줄마다 접으면 줄 수만큼 글자가 눌려 겹쳐 보임
+    /// `index`부터 `fold`만큼 접힌 줄들의 접기 전 높이
+    fn folding(&self, index: usize, fold: f32) -> f32 {
+        self.items[index..].iter().take_while(|it| it.fold.is_some_and(|f| f.height() == fold)).map(Item::unfolded).sum()
     }
 
     /// `area` (위, 아래) 안에 조금이라도 보이는 줄, `top`은 맨 위로 올렸을 때 첫 줄 자리

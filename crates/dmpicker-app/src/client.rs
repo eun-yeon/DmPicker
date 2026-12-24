@@ -1664,7 +1664,8 @@ fn refresh(a: &mut App) {
         let row_h = c.px(lay::ROW_H);
         c.list.merge(rows, same && watched, row_h);
         // 못 보냈던 줄이 지워지면 끝이 당겨짐
-        c.list.scroll.target = c.list.scroll.target.min(c.scroll_end());
+        let end = c.scroll_end();
+        c.list.fit(end);
         if let Some(res) = c.res.as_mut().filter(|_| moved) {
             res.jackets.clear();
         }
