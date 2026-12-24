@@ -432,7 +432,7 @@ fn count_feats(boards: [&Board; 4], steps: &[Step], mut found: impl FnMut(usize,
 
 /// `after`에서 등록을 하나씩 되돌렸다가 차례로 다시 넣으며 그때마다 이룬 것을 봄
 /// 승급은 처음과 끝만 견줘서 마지막 등록에 붙임, 한꺼번에 많이 올리면 거쳐 간 티어가 줄줄이 나옴
-fn feats(last: Board, steps: &[Step], places: &Places, now: Option<&Now>) -> Vec<Feats> {
+fn feats(last: Board, steps: &[Step], places: &Places, now: impl FnOnce() -> Option<Now>) -> Vec<Feats> {
     let mut board = last.clone();
     for step in steps.iter().rev() {
         let key = (step.chart.song, step.chart.diff);
@@ -442,6 +442,8 @@ fn feats(last: Board, steps: &[Step], places: &Places, now: Option<&Now>) -> Vec
         };
     }
     let first = sum(&top(&board));
+    // 티어 점수는 TOP 50 합이 올라야 바뀌어서 그때만 받음
+    let now = (sum(&top(&last)) > first + 1e-6).then(now).flatten();
     let mut all: Vec<Feats> = Vec::with_capacity(steps.len());
     for (i, step) in steps.iter().enumerate() {
         let key = (step.chart.song, step.chart.diff);
@@ -457,7 +459,7 @@ fn feats(last: Board, steps: &[Step], places: &Places, now: Option<&Now>) -> Vec
             let gain = sum(&is) - sum(&was);
             // 50개까지는 칠 때마다 들어감, 티어 점수가 없는 기록도 서버가 개수에 넣음
             if let Some(new) = rank(&is).filter(|_| old.len() >= TOP && gain > 1e-6) {
-                feats.lines.push(Feat::Top(rank(&was), new, now.map_or(0, |n| tenths(gain * n.ratio))));
+                feats.lines.push(Feat::Top(rank(&was), new, now.as_ref().map_or(0, |n| tenths(gain * n.ratio))));
             }
         }
         all.push(feats);
@@ -473,7 +475,7 @@ fn feats(last: Board, steps: &[Step], places: &Places, now: Option<&Now>) -> Vec
     all
 }
 
-/// 등록이 다 끝난 뒤 갱신된 버튼의 기록과 티어를 받아 등록마다 이룬 것을 셈, 못 받은 버튼은 아무것도 안 붙임
+/// 등록이 다 끝난 뒤 갱신된 버튼의 기록을 받아 등록마다 이룬 것을 셈, 못 받은 버튼은 아무것도 안 붙임
 /// `get`은 주소를 받아 본문을 줌
 pub fn look(user: u64, done: &[(Chart, Before)], songs: &[Song], get: impl Fn(&str) -> Option<Vec<u8>> + Sync) -> Vec<Feats> {
     // 등록 직전 기록을 모르면 되돌릴 수 없어서, 그 버튼은 그 뒤에 등록한 것부터 셈
@@ -481,20 +483,17 @@ pub fn look(user: u64, done: &[(Chart, Before)], songs: &[Song], get: impl Fn(&s
     let (at, steps): (Vec<usize>, Vec<Step>) =
         done.iter().enumerate().filter(|&(i, _)| known(i)).filter_map(|(i, &(chart, before))| Some((i, Step { chart, before: before? }))).unzip();
     let changed = |mode| steps.iter().any(|s| s.chart.mode == mode);
-    let (mut boards, tiers) = std::thread::scope(|scope| {
-        let tier = |mode| get(&format!("{SITE}/api/v2/open-token/archive/tier/{}", button(mode)));
-        let tiers = std::thread::Builder::new().spawn_scoped(scope, move || each(changed, tier)).ok();
-        (Boards::fetch(user, changed, &get), tiers.and_then(|t| t.join().ok()).unwrap_or_default())
-    });
+    let mut boards = Boards::fetch(user, changed, &get);
     let mut all = vec![Feats::default(); done.len()];
-    for (mode, tier) in Mode::ALL.into_iter().zip(tiers) {
-        let Some(board) = &boards.0[mode.index()] else { continue };
+    let found = each(changed, |mode| {
+        let board = boards.0[mode.index()].as_ref()?;
         let (at, steps): (Vec<usize>, Vec<Step>) =
             at.iter().zip(&steps).filter(|(_, s)| s.chart.mode == mode).map(|(&i, s)| (i, Step { ..*s })).unzip();
-        let now = tier.and_then(|raw| now(&raw, user));
-        for (i, feats) in at.into_iter().zip(feats(board.clone(), &steps, &places(board, songs, mode), now.as_ref())) {
-            all[i] = feats;
-        }
+        let now = || now(&get(&format!("{SITE}/api/v2/open-token/archive/tier/{}", button(mode)))?, user);
+        Some(at.into_iter().zip(feats(board.clone(), &steps, &places(board, songs, mode), now)).collect::<Vec<_>>())
+    });
+    for (i, feats) in found.into_iter().flatten().flatten() {
+        all[i] = feats;
     }
     // 채보 수는 네 버튼을 다 되돌려야 해서, 직전 기록을 모르는 등록이 어느 버튼에든 있으면 그 뒤부터
     let from = done.iter().rposition(|(_, before)| before.is_none()).map_or(0, |last| at.partition_point(|&i| i < last));
