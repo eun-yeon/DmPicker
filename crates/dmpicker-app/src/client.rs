@@ -28,7 +28,7 @@ use crate::icons::Icon;
 use crate::kind_menu;
 use crate::live_text::{self, Align, LiveText, Pen, LIT_SECS, SWAP};
 use crate::popup::{self, lay, Badges, Crossfade, Fonts, Paint, Popup, Toggle, ToggleMotion};
-use crate::recent_filter::{self as filter, Filter, Part};
+use crate::recent_filter::{self as filter, Filter, Flyout, Part};
 use crate::scroll::Span;
 use crate::side::{List, RowLook, RowState, Search};
 use crate::{auto_record, day, link, shots, side, sys, tray, varchive, After, App, APP_NAME};
@@ -205,11 +205,13 @@ struct Look {
 struct Live {
     switches: [LiveText; SWITCHES.len()],
     link: [LiveText; 2],
+    /// 필터 메뉴의 등록한 수
+    count: LiveText,
 }
 
 impl Live {
     fn all(&mut self) -> impl Iterator<Item = &mut LiveText> {
-        self.switches.iter_mut().chain(&mut self.link)
+        self.switches.iter_mut().chain(&mut self.link).chain([&mut self.count])
     }
 }
 
@@ -310,6 +312,7 @@ impl Window {
             live: RefCell::new(Live {
                 switches: std::array::from_fn(|_| LiveText::new(SWAP)),
                 link: std::array::from_fn(|_| LiveText::new(SWAP)),
+                count: LiveText::new(SWAP),
             }),
             frame: 0,
             toggles: std::array::from_fn(|_| ToggleMotion::new()),
@@ -851,6 +854,8 @@ impl Window {
         // 막대가 사라질 때가 지나면 `wake`가 쉰 시간을 못 빼서, 오래 쉬었으면 한 프레임으로 침
         let dt = Some((now - self.last).as_secs_f32()).filter(|&dt| dt < 0.1).unwrap_or(1.0 / gfx::TOAST_MAX_FPS as f32);
         self.last = now;
+        // 가만히 있는 커서 밑으로 메뉴가 오거나, 왼쪽 메뉴를 접어 내용이 밀려날 수 있음, 이번에 멈춰도 멈춘 자리로 다시 봄
+        let moving = self.searchable() && self.filter.moving() || self.kinds.moving() || !self.menu.settled_to(1e-3);
         self.list.scroll.lay(self.span(), self.hover == Some(Hit::Scroll));
         self.list.step(dt);
         self.nav.step(dt);
@@ -859,8 +864,6 @@ impl Window {
         if self.searchable() {
             self.filter.step(dt, self.scale);
         }
-        // 가만히 있는 커서 밑으로 버튼이나 메뉴가 오거나, 왼쪽 메뉴를 접어 내용이 밀려날 수 있음
-        let moving = self.searchable() && self.filter.moving() || self.kinds.moving() || !self.menu.settled_to(1e-3);
         if let Some(at) = self.cursor.filter(|_| moving && self.down.is_none()) {
             if self.hit(at) != self.hover {
                 self.follow(at);
@@ -1039,10 +1042,11 @@ impl Window {
         let (dc, over) = (&p.g.dc, self.over());
         let rows = popup::record(dc, || self.draw_rows(p, res))?.cast()?;
         let bar = self.full_field();
-        let menu = record_panel(p, self.filter.menu(bar, p.s), || self.filter.draw_menu(p, over))?;
-        let dates = record_panel(p, self.filter.calendar(bar, p.s), || self.filter.draw_dates(p, over))?;
+        let live = &mut *self.live.borrow_mut();
+        let menu = record_panel(p, self.filter.menu(bar, p.s), || self.filter.draw_menu(p, over, (&mut live.count, self.frame)))?;
+        let [modes, dates] = Flyout::ALL.map(|f| record_panel(p, self.filter.beside(f, bar, p.s), || self.filter.draw_beside(f, p, over)));
         let icon = self.filter.beads.record_swap(p.g, 0, &self.filter.icon, over == Some(Part::Button) || self.filter.open, p.s)?;
-        Ok(Layers { rows, blob, icon, menu, dates })
+        Ok(Layers { rows, blob, icon, panels: [menu, modes?, dates?] })
     }
 
     fn over(&self) -> Option<Part> {
@@ -1082,9 +1086,7 @@ impl Window {
         let fit = |caret_x, end, room| popup::fit_scroll(self.text_scroll.get(), caret_x, end, room);
         let moved = p.draw_input(r, self.field_text(), side::SEARCH_HINT, (&self.search.edit, &self.search.preedit), caret, fit)?;
         self.text_scroll.set(moved);
-        for panel in l.menu.iter().chain(&l.dates) {
-            show_panel(p, panel);
-        }
+        l.panels.iter().flatten().for_each(|panel| show_panel(p, panel));
         Ok(())
     }
 
@@ -1224,14 +1226,14 @@ struct Layers {
     blob: ID2D1Geometry,
     /// 바뀌는 중인 필터 버튼 아이콘
     icon: Vec<ID2D1Image>,
-    menu: Option<Panel>,
-    dates: Option<Panel>,
+    /// 필터 메뉴와 옆 판들, 뒤가 위에 뜸
+    panels: [Option<Panel>; 1 + Flyout::ALL.len()],
 }
 
 /// 그림과 불투명도
 type Panel = (ID2D1Image, f32);
 
-/// 메뉴와 달력의 판, 바탕까지 한 그림으로 만들어 통째로 흐려짐, `draw`는 판 왼쪽 위가 (0, 0)
+/// 메뉴와 옆 판, 바탕까지 한 그림으로 만들어 통째로 흐려짐, `draw`는 판 왼쪽 위가 (0, 0)
 unsafe fn record_panel(p: &Paint, shown: Option<(D2D_RECT_F, f32)>, draw: impl FnOnce() -> Result<()>) -> Result<Option<Panel>> {
     let Some((r, alpha)) = shown else { return Ok(None) };
     let image = popup::record(&p.g.dc, || {
@@ -1327,13 +1329,14 @@ fn refresh(a: &mut App) {
             c.list.renew();
         }
         c.made = made;
-        let judged = || auto.done(member).filter(|d| made.filter.judge.is_none_or(|j| j == d.entry.judge));
-        c.filter.marks = judged().map(|d| d.day).collect();
+        let kept = || auto.done(member).filter(|d| made.filter.keeps(&d.entry));
+        c.filter.marks = kept().map(|d| d.day).collect();
         // 쌓여도 하루치만 만듦
         let day = made.filter.day.unwrap_or(today);
-        let shown = || judged().filter(|d| d.day == day);
+        let shown = || kept().filter(|d| d.day == day);
         c.refind = false;
         c.filter.today = today;
+        c.filter.count = shown().filter(|d| d.failed.is_none()).count();
         let watched = still && c.shown && c.page == Page::Recent;
         if midnight {
             // 열린 메뉴도 옛 화면에 담겨 목록과 같이 겹쳐 사라짐

@@ -7,10 +7,10 @@ use windows::Win32::Graphics::Direct2D::Common::D2D_RECT_F;
 
 use crate::anim::Tween;
 use crate::auto_record::Kind;
-use crate::gfx::{alpha_step, rect, white, DISABLED, FAINT, FILL_HOVER, SUB, TEXT};
+use crate::gfx::{alpha_step, rect, white, DISABLED, FILL_HOVER, SUB, TEXT};
 use crate::icons::Icon;
 use crate::popup::{self, lay, Paint};
-use crate::recent_filter::{fade, highlight, row_rect, EDGE, GAP, MENU_W, STEP};
+use crate::recent_filter::{draw_check, fade, highlight, row_rect, EDGE, GAP, MENU_W, STEP};
 use crate::side::inside;
 
 const COUNT: usize = Kind::ALL.len();
@@ -129,15 +129,7 @@ impl Menu {
     /// 판 왼쪽 위가 (0, 0)
     pub fn draw(&self, p: &Paint, over: Option<Part>) -> Result<()> {
         for (i, kind) in Kind::ALL.into_iter().enumerate() {
-            let r = row_rect(EDGE + STEP * i as f32, p.s);
-            let (left, right) = (r.left + p.px(lay::PAD), r.right - p.px(lay::PAD));
-            if over == Some(Part::Kind(i)) {
-                highlight(p, r, FILL_HOVER)?;
-            }
-            let on = alpha_step(self.marks[i].value());
-            p.text_line(kind.name(), &p.f.item, (r.top, r.bottom - r.top), &p.g.brush(white(FAINT.a + (TEXT.a - FAINT.a) * on))?, (left, right))?;
-            let size = p.px(16.0);
-            p.g.fill_icon(Icon::Check, right - size / 2.0, (r.top + r.bottom) / 2.0, size, &p.g.brush(white(TEXT.a * on))?)?;
+            draw_check(p, row_rect(EDGE + STEP * i as f32, MENU_W, p.s), kind.name(), self.marks[i].value(), over == Some(Part::Kind(i)))?;
         }
         Ok(())
     }

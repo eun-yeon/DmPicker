@@ -836,6 +836,7 @@ impl<const N: usize, T: Copy + PartialEq> Beads<N, T> {
         *self = Self { path, ..Self::at(self.place) };
     }
 
+    /// 머무름 없이 처음부터 다 나온 채
     pub(crate) fn snap_out(&mut self) {
         self.out = true;
         self.reveal.iter_mut().for_each(|r| r.snap(1.0));
@@ -7649,16 +7650,6 @@ impl Paint<'_> {
             dc.FillGeometry(&shape, &g.brush(white(FILL_OVER))?, None);
             gfx::draw_rim(g, &shape, (r.top, r.bottom))
         }
-    }
-
-    pub fn text_right(&self, text: &str, font: &IDWriteTextFormat, (top, h): (f32, f32), b: &ID2D1SolidColorBrush, right: f32) -> Result<()> {
-        let l = self.g.layout(text, font, right, h)?;
-        unsafe {
-            l.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER)?;
-            l.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_TRAILING)?;
-            self.g.dc.DrawTextLayout(gfx::pt(0.0, top), &l, b, D2D1_DRAW_TEXT_OPTIONS_NONE);
-        }
-        Ok(())
     }
 
     /// 줄 강조 왼쪽이 `left`, 위쪽이 `y`인 줄의 제목과 아랫줄, 재킷 자리 오른쪽 10부터 `right`까지 (넘치면 말줄임)

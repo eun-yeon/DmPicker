@@ -1,23 +1,30 @@
-//! 최근 등록 필터: 검색바 오른쪽 버튼 위로 판정 메뉴가 뜨고, 날짜 줄에서는 옆에 달력이 뜸
+//! 최근 등록 필터: 검색바 오른쪽 버튼 위로 메뉴가 뜨고, 버튼 줄과 날짜 줄에서는 옆에 고르는 판이 뜸
 
 use std::collections::HashSet;
 use std::time::{Duration, Instant};
 
 use dmpicker_engine::result::versus::Judge;
+use dmpicker_search::Mode;
 use windows::core::Result;
 use windows::Win32::Foundation::HWND;
 use windows::Win32::Graphics::Direct2D::Common::D2D_RECT_F;
 
 use crate::anim::{Ease, Tween};
 use crate::day;
-use crate::gfx::{rect, rounded, white, DISABLED, FAINT, FILL_HOVER, FILL_STRONG, SUB, TEXT};
+use crate::gfx::{alpha_step, pt, rect, rounded, white, DISABLED, FAINT, FILL_HOVER, FILL_STRONG, SUB, TEXT};
 use crate::icons::Icon;
-use crate::popup::{self, lay, Beads, IconSwap, Paint};
+use crate::live_text::{self, Align, LiveText, Pen};
+use crate::popup::{self, draw_right, lay, Beads, IconSwap, Paint};
 use crate::side::inside;
+use crate::varchive::upload::Entry;
+
+const MODES: usize = Mode::ALL.len();
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
 pub struct Filter {
     pub judge: Option<Judge>,
+    /// 끈 모드, `Mode::ALL` 차례
+    pub off: [bool; MODES],
     /// 고른 날 (`day`), 없으면 오늘
     pub day: Option<i32>,
 }
@@ -25,6 +32,22 @@ pub struct Filter {
 impl Filter {
     pub fn active(&self) -> bool {
         *self != Self::default()
+    }
+
+    /// 날짜는 달력에 표시할 다른 날도 세야 해서 따로 봄
+    pub fn keeps(&self, e: &Entry) -> bool {
+        self.judge.is_none_or(|j| j == e.judge) && !self.off[e.chart.mode.index()]
+    }
+
+    /// 다 끄면 볼 게 없어서 하나 남은 모드는 못 끔
+    fn turns(&self, mode: usize) -> bool {
+        self.off[mode] || self.off.iter().filter(|&&off| !off).count() > 1
+    }
+
+    /// 메뉴 줄에 적는 켠 모드
+    fn modes(&self) -> String {
+        let on: Vec<_> = Mode::ALL.into_iter().filter(|m| !self.off[m.index()]).map(Mode::label).collect();
+        if on.len() == MODES { "전체".into() } else { on.join(", ") }
     }
 
     fn icon(&self) -> Icon {
@@ -35,13 +58,33 @@ impl Filter {
 const JUDGES: [(Option<Judge>, &str); 4] =
     [(None, "모든 판정"), (Some(Judge::Standard), "일반 판정"), (Some(Judge::Hard), "하드 판정"), (Some(Judge::Max), "맥스 판정")];
 
+/// 메뉴 줄에 머무르면 옆에 뜨는 판
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Flyout {
+    Modes,
+    Dates,
+}
+
+impl Flyout {
+    pub const ALL: [Self; 2] = [Self::Modes, Self::Dates];
+
+    fn size(self) -> (f32, f32) {
+        match self {
+            Self::Modes => (MODES_W, EDGE + STEP * MODES as f32),
+            Self::Dates => DATES,
+        }
+    }
+}
+
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Part {
     Button,
     /// 메뉴 빈 곳, 눌러도 안 닫힘
     Body,
     Judge(usize),
-    When,
+    /// 옆에 판이 뜨는 줄
+    More(Flyout),
+    Mode(usize),
     /// 다음 달이면 참
     Month(bool),
     Day(i32),
@@ -53,12 +96,12 @@ pub const EDGE: f32 = 4.0;
 const INSET: f32 = 12.0;
 pub const RADIUS: f32 = EDGE + lay::BUTTON_R;
 pub const MENU_W: f32 = 192.0;
-const MENU: (f32, f32) = (MENU_W, WHEN_Y + ROW + EDGE);
-/// 판정 줄들의 아래 끝
-const ROWS_H: f32 = STEP * JUDGES.len() as f32;
-/// 날짜 줄, 구분선 위아래로 띄움
-const WHEN_Y: f32 = ROWS_H + EDGE * 2.0 + 1.0;
-/// 검색바와 메뉴, 메뉴와 달력 사이
+const MENU: (f32, f32) = (MENU_W, MORE_Y + STEP * Flyout::ALL.len() as f32);
+/// 판정 줄과 옆에 판이 뜨는 줄, 저마다 위 구분선 위아래로 `EDGE`씩 띄움, 맨 위는 등록한 수
+const JUDGE_Y: f32 = EDGE + STEP + 1.0 + EDGE;
+const MORE_Y: f32 = JUDGE_Y + STEP * JUDGES.len() as f32 + 1.0 + EDGE;
+const MODES_W: f32 = 96.0;
+/// 검색바와 메뉴, 메뉴와 옆 판 사이
 pub const GAP: f32 = 8.0;
 pub const STEP: f32 = ROW + EDGE;
 /// 달력 제목 줄 높이, 칸만큼 높으면 제목이 요일 쪽으로 내려와 보임
@@ -70,9 +113,9 @@ const DAYS_Y: f32 = WEEK_Y + 16.0 + EDGE;
 /// 달마다 줄 수가 달라도 크기가 안 바뀌게 늘 여섯 줄
 const DATES: (f32, f32) = (STEP * 7.0 - EDGE + INSET * 2.0, DAYS_Y + STEP * 6.0 - EDGE + INSET);
 
-/// 달력 쪽으로 비스듬히 가는 동안은 다른 줄을 지나도 이만큼 안 닫힘
+/// 옆 판 쪽으로 비스듬히 가는 동안은 다른 줄을 지나도 이만큼 안 닫힘
 const GRACE: Duration = Duration::from_millis(300);
-/// 날짜 줄에 이만큼 머무르면 옆에 뜸, 판정 줄로 지나가는 길엔 안 뜸
+/// 줄에 이만큼 머무르면 옆에 뜸, 판정 줄로 지나가는 길엔 안 뜸
 const HOVER: Duration = Duration::from_millis(100);
 
 pub struct Menu {
@@ -81,22 +124,26 @@ pub struct Menu {
     /// 버튼 아이콘, 조건을 켜면 채운 깔때기로 번지며 바뀜
     pub icon: IconSwap,
     pub open: bool,
-    /// 커서가 버튼이 나오는 자리에 있음
-    near: bool,
-    /// 메뉴나 켜 둔 조건 때문에 버튼을 내놓고 있음
-    held: bool,
     /// 다 멈춘 모습까지 그림
     rested: bool,
     /// 기록이 있는 날, 달력에서 그날과 오늘만 누를 수 있음
     pub marks: HashSet<i32>,
-    /// 메뉴와 달력의 불투명도
+    /// 고른 조건으로 등록한 수, 못 보낸 기록은 뺌
+    pub count: usize,
+    /// 모드마다 켜진 정도
+    modes: [Tween; MODES],
+    /// 메뉴의 불투명도
     fade: Tween,
-    dates: bool,
-    dates_shown: Tween,
-    /// 날짜 줄 위에서 마지막으로 본 커서, 여기서 달력 양 끝까지의 세모 안이면 그쪽으로 가는 중
-    anchor: Option<(f32, f32)>,
-    leaving: Option<Instant>,
-    entering: Option<Instant>,
+    /// 옆에 뜬 판
+    flyout: Option<Flyout>,
+    /// 옆 판의 불투명도, `Flyout::ALL` 차례
+    shown: [Tween; Flyout::ALL.len()],
+    /// 마지막으로 본 커서
+    cursor: (f32, f32),
+    /// 판을 띄운 줄 위에서 마지막으로 본 커서, 여기서 판 양 끝까지의 세모 안이면 그쪽으로 가는 중
+    anchor: (f32, f32),
+    /// 옆 판을 바꿀 때와 바꿀 판, 없으면 닫음
+    next: Option<(Instant, Option<Flyout>)>,
     pub today: i32,
     /// 달력에 보이는 달의 1일
     month: i32,
@@ -104,21 +151,23 @@ pub struct Menu {
 
 impl Menu {
     pub fn new(place: popup::Place) -> Self {
+        let mut beads = Beads::at(place);
+        beads.snap_out();
         Self {
             filter: Filter::default(),
-            beads: Beads::at(place),
+            beads,
             icon: IconSwap::new(Icon::Filter),
             open: false,
-            near: false,
-            held: false,
             rested: true,
             marks: HashSet::new(),
+            count: 0,
+            modes: [Tween::new(1.0); MODES],
             fade: Tween::new(0.0),
-            dates: false,
-            dates_shown: Tween::new(0.0),
-            anchor: None,
-            leaving: None,
-            entering: None,
+            flyout: None,
+            shown: [Tween::new(0.0); Flyout::ALL.len()],
+            cursor: (0.0, 0.0),
+            anchor: (0.0, 0.0),
+            next: None,
             today: 0,
             month: 0,
         }
@@ -131,7 +180,7 @@ impl Menu {
         self.open = open;
         fade(&mut self.fade, open);
         if !open {
-            self.show_dates(false);
+            self.show(None);
         }
     }
 
@@ -142,79 +191,91 @@ impl Menu {
             icon: IconSwap::new(self.filter.icon()),
             today: self.today,
             marks: std::mem::take(&mut self.marks),
+            count: self.count,
+            modes: self.filter.off.map(|off| Tween::new(!off as u8 as f32)),
             ..Self::new(self.beads.place)
         };
-        if self.filter.active() {
-            self.beads.snap_out();
-            self.held = true;
-        }
     }
 
-    fn show_dates(&mut self, on: bool) {
-        (self.leaving, self.entering) = (None, None);
-        if self.dates == on {
+    fn show(&mut self, to: Option<Flyout>) {
+        self.next = None;
+        if self.flyout == to {
             return;
         }
-        self.dates = on;
-        fade(&mut self.dates_shown, on);
-        if on {
+        // 가만히 있는 커서 밑에서 바뀌면 그 자리가 새 판으로 가는 출발점
+        (self.flyout, self.anchor) = (to, self.cursor);
+        for f in Flyout::ALL {
+            fade(&mut self.shown[f as usize], to == Some(f));
+        }
+        if to == Some(Flyout::Dates) {
             let (y, m, _) = day::date(self.filter.day.unwrap_or(self.today));
             self.month = day::number((y, m, 1));
         }
     }
 
+    /// 커서가 움직일 때마다 불러도 처음 잰 때보다 미뤄지지 않음
+    fn plan(&mut self, to: Option<Flyout>, wait: Duration) {
+        let at = Instant::now() + wait;
+        self.next = Some((self.next.filter(|n| n.1 == to).map_or(at, |n| n.0.min(at)), to));
+    }
+
+    fn done(&self) -> bool {
+        self.fade.done() && self.shown.iter().chain(&self.modes).all(Tween::done)
+    }
+
     pub fn moving(&self) -> bool {
-        !self.rested || !self.fade.done() || !self.dates_shown.done() || self.entering.is_some() || self.leaving.is_some() || self.beads.moving() || self.icon.moving()
+        !self.rested || !self.done() || self.next.is_some() || self.beads.moving() || self.icon.moving()
     }
 
     pub fn step(&mut self, dt: f32, s: f32) {
-        let now = Instant::now();
-        self.rested = self.fade.done() && self.dates_shown.done();
-        // 조건을 켠 채 버튼이 숨으면 기록이 사라진 것처럼 보임
-        let hold = self.open || self.filter.active();
-        // 붙잡은 동안 커서가 떠났으면 놓을 때부터 셈
-        if std::mem::replace(&mut self.held, hold) && !hold && !self.near {
-            self.beads.left();
+        for (mode, off) in self.modes.iter_mut().zip(self.filter.off) {
+            mode.go(!off as u8 as f32, popup::QUICK_SECS, popup::QUICK_EASE);
         }
-        self.beads.update(now, hold.then_some(true), false);
-        self.beads.step_reveal(dt);
+        self.rested = self.done();
         self.beads.step(dt, self.open, s);
         self.beads.rest();
         self.icon.go(self.filter.icon());
         self.icon.step(dt);
-        if self.leaving.is_some_and(|t| now - t >= GRACE) {
-            self.show_dates(false);
-        }
-        if self.entering.is_some_and(|t| now - t >= HOVER) {
-            self.show_dates(true);
+        if let Some((_, to)) = self.next.filter(|n| Instant::now() >= n.0) {
+            self.show(to);
         }
     }
 
-    /// `bar`는 버튼이 들어가 있을 때의 검색바
+    /// `bar`는 버튼까지 덮는 자리
     fn menu_rect(bar: D2D_RECT_F, s: f32) -> D2D_RECT_F {
         let px = |v: f32| (v * s).round();
         let bottom = bar.top - px(GAP);
         rect(bar.right - px(MENU.0), bottom - px(MENU.1), bar.right, bottom)
     }
 
-    fn dates_rect(bar: D2D_RECT_F, s: f32) -> D2D_RECT_F {
+    fn flyout_rect(f: Flyout, bar: D2D_RECT_F, s: f32) -> D2D_RECT_F {
         let px = |v: f32| (v * s).round();
-        let menu = Self::menu_rect(bar, s);
+        let (menu, (w, h)) = (Self::menu_rect(bar, s), f.size());
         let right = menu.left - px(GAP);
-        rect(right - px(DATES.0), menu.bottom - px(DATES.1), right, menu.bottom)
+        rect(right - px(w), menu.bottom - px(h), right, menu.bottom)
     }
 
     pub fn menu(&self, bar: D2D_RECT_F, s: f32) -> Option<(D2D_RECT_F, f32)> {
         (self.open || !self.fade.done()).then(|| (Self::menu_rect(bar, s), self.fade.value()))
     }
 
-    pub fn calendar(&self, bar: D2D_RECT_F, s: f32) -> Option<(D2D_RECT_F, f32)> {
-        (self.dates || !self.dates_shown.done()).then(|| (Self::dates_rect(bar, s), self.dates_shown.value()))
+    pub fn beside(&self, f: Flyout, bar: D2D_RECT_F, s: f32) -> Option<(D2D_RECT_F, f32)> {
+        let shown = &self.shown[f as usize];
+        (self.flyout == Some(f) || !shown.done()).then(|| (Self::flyout_rect(f, bar, s), shown.value()))
     }
 
-    /// 판 왼쪽 위에서 본 줄 자리, `i`가 판정 수와 같으면 날짜 줄
-    fn row(i: usize, s: f32) -> D2D_RECT_F {
-        row_rect(if i < JUDGES.len() { EDGE + STEP * i as f32 } else { WHEN_Y }, s)
+    /// 메뉴 왼쪽 위에서 본 줄 자리
+    fn judge(i: usize, s: f32) -> D2D_RECT_F {
+        row_rect(JUDGE_Y + STEP * i as f32, MENU_W, s)
+    }
+
+    fn more(f: Flyout, s: f32) -> D2D_RECT_F {
+        row_rect(MORE_Y + STEP * f as usize as f32, MENU_W, s)
+    }
+
+    /// 옆 판 왼쪽 위에서 본 줄 자리
+    fn mode(i: usize, s: f32) -> D2D_RECT_F {
+        row_rect(EDGE + STEP * i as f32, MODES_W, s)
     }
 
     /// 앞뒤 달 버튼, 아래 금요일과 토요일 열의 칸과 같은 폭
@@ -252,73 +313,70 @@ impl Menu {
     }
 
     pub fn hit(&self, at: (f32, f32), bar: D2D_RECT_F, s: f32) -> Option<Part> {
-        // 다 나온 자리로 봄, 버튼이 튀어나오며 커서 밑을 지나갔다 돌아와서 지금 자리로 보면 강조가 깜빡임
-        let (x, y, r) = self.beads.circle(0, s);
-        if self.beads.shown(0) > 0.0 && (at.0 - x).powi(2) + (at.1 - y).powi(2) <= r * r {
+        if self.beads.hit(at, s).is_some() {
             return Some(Part::Button);
         }
-        if !self.open {
+        // 사라지는 판도 다 사라질 때까지 뒤를 막음, 그동안 우클릭하면 가려진 줄이 골라짐
+        let covered = Flyout::ALL.into_iter().filter_map(|f| self.beside(f, bar, s)).chain(self.menu(bar, s)).any(|(r, _)| inside(&r, at));
+        if !covered {
             return None;
+        }
+        if !self.open {
+            return Some(Part::Body);
         }
         let local = |r: D2D_RECT_F| (at.0 - r.left, at.1 - r.top);
         let half = EDGE / 2.0 * s;
         // 줄 사이도 가까운 줄로 침, 오갈 때 강조가 끊기지 않음
         let near = |r: D2D_RECT_F, at| inside(&rect(r.left - half, r.top - half, r.right + half, r.bottom + half), at);
-        let (menu, dates) = (Self::menu_rect(bar, s), Self::dates_rect(bar, s));
-        if self.dates && inside(&dates, at) {
-            let at = local(dates);
+        let menu = Self::menu_rect(bar, s);
+        if let Some((f, r)) = self.flyout.map(|f| (f, Self::flyout_rect(f, bar, s))).filter(|(_, r)| inside(r, at)) {
+            let at = local(r);
+            if f == Flyout::Modes {
+                return Some((0..MODES).find(|&i| self.filter.turns(i) && near(Self::mode(i, s), at)).map_or(Part::Body, Part::Mode));
+            }
             if let Some(next) = [false, true].into_iter().find(|&next| near(Self::arrow(next, s), at)) {
                 return Some(if self.turns(next) { Part::Month(next) } else { Part::Body });
             }
             return Some(self.cells().find(|&(i, n)| self.opens(n) && near(Self::cell(i, s), at)).map_or(Part::Body, |(_, n)| Part::Day(n)));
         }
         if !inside(&menu, at) {
-            return None;
+            return Some(Part::Body);
         }
         let at = local(menu);
-        let row = (0..=JUDGES.len()).find(|&i| near(Self::row(i, s), at));
-        Some(row.map_or(Part::Body, |i| if i < JUDGES.len() { Part::Judge(i) } else { Part::When }))
+        let mut rows = (0..JUDGES.len()).map(|i| (Self::judge(i, s), Part::Judge(i))).chain(Flyout::ALL.map(|f| (Self::more(f, s), Part::More(f))));
+        Some(rows.find(|&(r, _)| near(r, at)).map_or(Part::Body, |(_, part)| part))
     }
 
-    /// `bar`는 버튼이 들어가 있을 때의 검색바
+    /// `bar`는 버튼까지 덮는 자리
     pub fn track(&mut self, at: (f32, f32), over: Option<Part>, bar: D2D_RECT_F, s: f32) {
-        self.near = self.beads.zone(rect(bar.left, bar.top, bar.right - self.beads.bar_cut(s), bar.bottom), at, s);
-        self.beads.track(self.near, self.open || self.held);
         self.beads.drag(at, s);
         if !self.open {
             return;
         }
-        let dates = Self::dates_rect(bar, s);
-        if over == Some(Part::When) {
-            self.anchor = Some(at);
-            self.leaving = None;
-            if !self.dates {
-                self.entering.get_or_insert_with(Instant::now);
-            }
+        self.cursor = at;
+        let row = if let Some(Part::More(f)) = over { Some(f) } else { None };
+        if row.is_some() && row == self.flyout {
+            self.anchor = at;
+        }
+        let beside = self.flyout.map(|f| Self::flyout_rect(f, bar, s));
+        if row == self.flyout || beside.is_some_and(|r| inside(&r, at)) {
+            self.next = None;
             return;
         }
-        self.entering = None;
-        if self.dates && inside(&dates, at) {
-            self.leaving = None;
-        } else if self.dates {
-            let to = |y| (dates.right, y);
-            let heading = self.anchor.is_some_and(|a| in_triangle(at, a, to(dates.top - GAP * s), to(dates.bottom + GAP * s)));
-            if heading {
-                self.leaving.get_or_insert_with(Instant::now);
-            } else {
-                self.show_dates(false);
-            }
+        let heading = beside.is_some_and(|r| in_triangle(at, self.anchor, (r.right, r.top - GAP * s), (r.right, r.bottom + GAP * s)));
+        if heading {
+            self.plan(row, GRACE);
+        } else if row.is_some() {
+            self.plan(row, HOVER);
+        } else {
+            self.show(None);
         }
     }
 
     pub fn left(&mut self) {
-        self.near = false;
-        self.entering = None;
-        if !self.held {
-            self.beads.left();
-        }
-        if self.dates {
-            self.leaving.get_or_insert_with(Instant::now);
+        self.next = None;
+        if self.flyout.is_some() {
+            self.plan(None, GRACE);
         }
     }
 
@@ -331,8 +389,9 @@ impl Menu {
         match part {
             Part::Button => self.set_open(!self.open),
             Part::Body => {}
-            Part::When => self.show_dates(true),
+            Part::More(f) => self.show(Some(f)),
             Part::Month(next) => self.month = self.next_month(if next { 1 } else { -1 }),
+            Part::Mode(i) => self.filter.off[i] = !self.filter.off[i],
             Part::Judge(i) => {
                 self.filter.judge = JUDGES[i].0;
                 self.set_open(false);
@@ -344,10 +403,10 @@ impl Menu {
         }
     }
 
-    /// Esc, 달력부터 하나씩 닫음, 닫을 게 없으면 거짓
+    /// Esc, 옆 판부터 하나씩 닫음, 닫을 게 없으면 거짓
     pub fn back(&mut self) -> bool {
-        if self.dates {
-            self.show_dates(false);
+        if self.flyout.is_some() {
+            self.show(None);
         } else if self.open {
             self.set_open(false);
         } else {
@@ -356,13 +415,25 @@ impl Menu {
         true
     }
 
-    /// 판 왼쪽 위가 (0, 0), 달력도 같음
-    pub fn draw_menu(&self, p: &Paint, over: Option<Part>) -> Result<()> {
+    /// 판 왼쪽 위가 (0, 0), 옆 판도 같음, `count`는 등록한 수를 그릴 글과 프레임 번호
+    pub fn draw_menu(&self, p: &Paint, over: Option<Part>, (count, frame): (&mut LiveText, u64)) -> Result<()> {
         let (g, f) = (p.g, p.f);
         let right = |r: D2D_RECT_F| r.right - p.px(lay::PAD);
-        let text = g.brush(TEXT)?;
+        let (text, sub) = (g.brush(TEXT)?, g.brush(SUB)?);
+        let r = row_rect(EDGE, MENU_W, p.s);
+        let left = r.left + p.px(lay::PAD);
+        p.text_line("등록한 성과", &f.item, (r.top, r.bottom - r.top), &sub, (left, right(r)))?;
+        count.show(&format!("{}개", self.count), false, 0, frame);
+        let pen = Pen { g, font: &f.item, scale: p.s, tones: &[SUB], width: right(r) - left, align: Align::Right };
+        unsafe {
+            count.draw(&pen, pt(left, r.top + (r.bottom - r.top - live_text::line_height(g, &f.item)?) / 2.0))?;
+            for y in [JUDGE_Y, MORE_Y] {
+                let y = p.px(y - EDGE - 1.0);
+                g.dc.FillRectangle(&rect(p.px(INSET), y, p.px(MENU.0 - INSET), y + p.s.round().max(1.0)), &g.brush(white(FILL_HOVER))?);
+            }
+        }
         for (i, (judge, name)) in JUDGES.into_iter().enumerate() {
-            let r = Self::row(i, p.s);
+            let r = Self::judge(i, p.s);
             if over == Some(Part::Judge(i)) {
                 highlight(p, r, FILL_HOVER)?;
             }
@@ -372,19 +443,34 @@ impl Menu {
                 g.fill_icon(Icon::Check, right(r) - size / 2.0, (r.top + r.bottom) / 2.0, size, &text)?;
             }
         }
-        let r = Self::row(JUDGES.len(), p.s);
-        let y = p.px(ROWS_H + EDGE);
-        unsafe { g.dc.FillRectangle(&rect(p.px(INSET), y, p.px(MENU.0 - INSET), y + p.s.round().max(1.0)), &g.brush(white(FILL_HOVER))?) };
-        if self.dates || over == Some(Part::When) {
-            highlight(p, r, FILL_HOVER)?;
+        for more in Flyout::ALL {
+            let (name, value) = match more {
+                Flyout::Modes => ("버튼", self.filter.modes()),
+                Flyout::Dates => ("날짜", day::name(self.filter.day.unwrap_or(self.today), self.today)),
+            };
+            let r = Self::more(more, p.s);
+            if self.flyout == Some(more) || over == Some(Part::More(more)) {
+                highlight(p, r, FILL_HOVER)?;
+            }
+            p.text_line(name, &f.item, (r.top, r.bottom - r.top), &text, (r.left + p.px(lay::PAD), right(r)))?;
+            let size = p.px(14.0);
+            g.fill_icon(Icon::Forward, right(r) - size / 2.0 + p.px(3.0), (r.top + r.bottom) / 2.0, size, &sub)?;
+            draw_right(g, &f.item, (r.top, r.bottom - r.top), right(r) - size, &value, SUB)?;
         }
-        p.text_line("날짜", &f.item, (r.top, r.bottom - r.top), &text, (r.left + p.px(lay::PAD), right(r)))?;
-        let (size, sub) = (p.px(14.0), g.brush(SUB)?);
-        g.fill_icon(Icon::Forward, right(r) - size / 2.0 + p.px(3.0), (r.top + r.bottom) / 2.0, size, &sub)?;
-        p.text_right(&day::name(self.filter.day.unwrap_or(self.today), self.today), &f.item, (r.top, r.bottom - r.top), &sub, right(r) - size)
+        Ok(())
     }
 
-    pub fn draw_dates(&self, p: &Paint, over: Option<Part>) -> Result<()> {
+    pub fn draw_beside(&self, f: Flyout, p: &Paint, over: Option<Part>) -> Result<()> {
+        if f == Flyout::Dates {
+            return self.draw_dates(p, over);
+        }
+        for (i, mode) in Mode::ALL.into_iter().enumerate() {
+            draw_check(p, Self::mode(i, p.s), mode.label(), self.modes[i].value(), over == Some(Part::Mode(i)))?;
+        }
+        Ok(())
+    }
+
+    fn draw_dates(&self, p: &Paint, over: Option<Part>) -> Result<()> {
         let (g, f, s) = (p.g, p.f, p.s);
         let (y, m, _) = day::date(self.month);
         let head = Self::arrow(false, s);
@@ -419,10 +505,21 @@ impl Menu {
     }
 }
 
-/// 판 왼쪽 위에서 본, 위쪽이 `top`인 메뉴 줄
-pub fn row_rect(top: f32, s: f32) -> D2D_RECT_F {
+/// 판 왼쪽 위에서 본, 위쪽이 `top`인 메뉴 줄, `width`는 판 폭
+pub fn row_rect(top: f32, width: f32, s: f32) -> D2D_RECT_F {
     let px = |v: f32| (v * s).round();
-    rect(px(EDGE), px(top), px(MENU_W - EDGE), px(top) + px(ROW))
+    rect(px(EDGE), px(top), px(width - EDGE), px(top) + px(ROW))
+}
+
+/// 따로따로 켜고 끄는 메뉴 줄, `on`은 켜진 정도
+pub fn draw_check(p: &Paint, r: D2D_RECT_F, name: &str, on: f32, lit: bool) -> Result<()> {
+    let (left, right) = (r.left + p.px(lay::PAD), r.right - p.px(lay::PAD));
+    if lit {
+        highlight(p, r, FILL_HOVER)?;
+    }
+    let (on, size) = (alpha_step(on), p.px(16.0));
+    p.text_line(name, &p.f.item, (r.top, r.bottom - r.top), &p.g.brush(white(FAINT.a + (TEXT.a - FAINT.a) * on))?, (left, right))?;
+    p.g.fill_icon(Icon::Check, right - size / 2.0, (r.top + r.bottom) / 2.0, size, &p.g.brush(white(TEXT.a * on))?)
 }
 
 pub fn highlight(p: &Paint, r: D2D_RECT_F, a: f32) -> Result<()> {
