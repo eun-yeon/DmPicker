@@ -1085,7 +1085,9 @@ pub fn settings_changed(a: &mut App) {
     let was_on = a.auto.account.is_some();
     sync(a);
     a.auto.keep(a.popup.auto_kinds);
-    if !was_on && a.auto.account.is_some() {
+    // MUSIC DATA를 등록하는 중에 다시 받으면 등록해서 고친 사본을 덮음, 등록이 끝나면 어차피 맞춰짐
+    let uploading = matches!(a.side.model.phase, side::Phase::Uploading { .. });
+    if !was_on && a.auto.account.is_some() && !uploading {
         crate::request_records(a);
     }
 }
@@ -1122,9 +1124,14 @@ fn start_next(a: &mut App) {
     });
 }
 
-/// 보내던 게 다 끝나면 등록한 버튼의 기록을 한 번씩만 다시 받아서 이룬 것을 셈
-pub(crate) fn look_for_feats(a: &mut App) {
+/// 기다리는 기록부터 보내고, 다 보냈으면 등록한 버튼의 기록을 한 번씩만 다시 받아서 이룬 것을 셈
+pub(crate) fn go_on(a: &mut App) {
+    start_next(a);
     if a.auto.fresh.is_empty() || a.auto.looking || a.auto.sending.is_some() || a.side.model.busy() {
+        return;
+    }
+    // 새 토큰이 누구 것인지 확인하는 동안은 기다림
+    if a.popup.records.checking() {
         return;
     }
     // 그사이 다른 회원으로 바꿨으면 조회 토큰도 다른 회원 것
@@ -1234,8 +1241,7 @@ pub fn receive(a: &mut App) {
             crate::request_records(a);
         }
     }
-    start_next(a);
-    look_for_feats(a);
+    go_on(a);
     let unsaved = a.auto.unsaved.load(Ordering::Relaxed);
     if a.auto.notices.is_empty() && !unsaved {
         return;

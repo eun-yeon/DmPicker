@@ -249,7 +249,7 @@ pub fn receive(a: &mut App) {
     if reading {
         read_progress(a);
     }
-    crate::auto_record::look_for_feats(a);
+    crate::auto_record::go_on(a);
 }
 
 pub fn records_arrived(a: &mut App) {
