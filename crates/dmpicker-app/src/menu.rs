@@ -141,7 +141,7 @@ impl Window {
         let (w, h) = self.size();
         let (w, h) = (w as i32, h as i32);
         // 줄 수가 달라졌을 때만 크기를 바꿈, 장치를 매번 새로 만들면 드라이버가 핸들을 조금씩 남김
-        if self.res.as_mut().is_some_and(|r| r.gfx.lost() || r.gfx.size != (w as f32, h as f32) && r.gfx.resize(w as u32, h as u32).is_err()) {
+        if self.res.as_mut().is_some_and(|r| !r.gfx.fit(w as u32, h as u32)) {
             self.res = None;
         }
         let left = if x + w <= area.right { x } else { x - w };

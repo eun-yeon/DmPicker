@@ -3,11 +3,12 @@
 
 use std::cell::Cell;
 use std::path::Path;
+use std::sync::mpsc::{self, Receiver};
 use std::sync::OnceLock;
 
 use dmpicker_engine::Rect;
 use windows::core::{s, w, Result, HSTRING, PCWSTR};
-use windows::Win32::Foundation::{FILETIME, HWND, LPARAM, POINT, RECT, SYSTEMTIME, WPARAM};
+use windows::Win32::Foundation::{COLORREF, FILETIME, HWND, LPARAM, POINT, RECT, SYSTEMTIME, WPARAM};
 use windows::Win32::Graphics::Gdi::*;
 use windows::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
 use windows::Win32::System::Power::{GetSystemPowerStatus, SYSTEM_POWER_STATUS};
@@ -102,6 +103,16 @@ pub fn create_popup(class: PCWSTR, style: WNDCLASS_STYLES, title: &str, ex_style
         RegisterClassExW(&wc);
         CreateWindowExW(ex_style, class, &HSTRING::from(title), WS_POPUP, 0, 0, 0, 0, None, None, Some(hinst.into()), None)
     }
+}
+
+/// 게임 위에 뜨는 창, 포커스를 안 가져가고 클릭은 통과함
+pub fn create_overlay(class: PCWSTR, title: &str, wndproc: WNDPROC) -> Result<HWND> {
+    let ex = WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_NOACTIVATE | WS_EX_TRANSPARENT | WS_EX_LAYERED | WS_EX_NOREDIRECTIONBITMAP;
+    let hwnd = create_popup(class, WNDCLASS_STYLES::default(), title, ex, wndproc)?;
+    unsafe {
+        let _ = SetLayeredWindowAttributes(hwnd, COLORREF(0), 255, LWA_ALPHA);
+    }
+    Ok(hwnd)
 }
 
 /// 클립보드의 유니코드 글 형식
@@ -395,6 +406,17 @@ pub fn notify(hwnd: isize, message: u32) {
     unsafe {
         let _ = PostMessageW(Some(HWND(hwnd as _)), message, WPARAM(0), LPARAM(0));
     }
+}
+
+/// 작업 스레드가 값을 넣을 때마다 `hwnd`에 `message`를 보내는 통로
+pub fn channel<T: Send + 'static>(hwnd: isize, message: u32) -> (impl Fn(T) + Send + 'static, Receiver<T>) {
+    let (tx, rx) = mpsc::channel();
+    let send = move |value| {
+        if tx.send(value).is_ok() {
+            notify(hwnd, message);
+        }
+    };
+    (send, rx)
 }
 
 /// 유닉스 초가 이 PC 시간대로 며칠인지 (`day`)

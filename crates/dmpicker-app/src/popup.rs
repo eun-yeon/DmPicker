@@ -1856,6 +1856,8 @@ pub struct Popup {
     pub close_to_tray: bool,
     /// 자동으로 등록한 판의 화면을 저장 (`shots`), 자동 성과 등록을 끄면 값만 남음
     pub screenshots: bool,
+    /// 밴픽 화면에 서열표 층수와, 고르는 곡의 패턴 특성을 표시 (`ban_pick`)
+    pub ban_pick: bool,
     filter_sheet: record_filter::FilterInput,
     filter_dirty: bool,
     /// 붙여넣은 글이 조회 토큰이 아니거나 고른 파일이 계정 파일이 아니었음, 시트를 닫거나 다른 버튼을 누르거나 잠시 지나면 원래 설명으로
@@ -2192,6 +2194,7 @@ impl Popup {
             broadcast: false,
             close_to_tray: true,
             screenshots: false,
+            ban_pick: false,
             filter_sheet: record_filter::FilterInput::default(),
             filter_dirty: false,
             link_rejected: None,
@@ -7989,6 +7992,16 @@ pub(crate) fn draw_centered(g: &Gfx, font: &IDWriteTextFormat, r: D2D_RECT_F, la
     unsafe {
         let l = g.layout_centered(label, font, r.right - r.left, r.bottom - r.top)?;
         g.dc.DrawTextLayout(gfx::pt(r.left, r.top), &l, &g.brush(ink)?, D2D1_DRAW_TEXT_OPTIONS_NONE);
+    }
+    Ok(())
+}
+
+pub(crate) fn draw_right(g: &Gfx, font: &IDWriteTextFormat, (top, h): (f32, f32), right: f32, text: &str, ink: D2D1_COLOR_F) -> Result<()> {
+    let l = g.layout(text, font, right, h)?;
+    unsafe {
+        l.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER)?;
+        l.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_TRAILING)?;
+        g.dc.DrawTextLayout(gfx::pt(0.0, top), &l, &g.brush(ink)?, D2D1_DRAW_TEXT_OPTIONS_NONE);
     }
     Ok(())
 }

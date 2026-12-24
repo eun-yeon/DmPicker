@@ -6,6 +6,7 @@
 mod account_file;
 mod anim;
 mod auto_record;
+mod ban_pick;
 mod beam;
 mod blob;
 mod catalog;
@@ -86,6 +87,7 @@ struct App {
     side: side::Window,
     music: music::Jobs,
     auto: auto_record::Jobs,
+    ban_pick: ban_pick::Window,
     client: client::Window,
     menu: menu::Window,
     choosing_file: bool,
@@ -329,6 +331,7 @@ fn apply_settings(p: &mut Popup, v: &serde_json::Value) {
     p.broadcast = v["broadcast"].as_bool().unwrap_or(false);
     p.close_to_tray = v["close_to_tray"].as_bool().unwrap_or(true);
     p.screenshots = v["screenshots"].as_bool().unwrap_or(false);
+    p.ban_pick = v["ban_pick"].as_bool().unwrap_or(false);
     if let Some(codes) = v["hidden_dlc"].as_array() {
         p.set_hidden_dlc(codes.iter().filter_map(|code| code.as_str().map(str::to_owned)).collect());
     }
@@ -344,7 +347,7 @@ fn settings_json(p: &Popup) -> serde_json::Value {
     let mut hidden_songs: Vec<_> = p.hidden_songs().iter().collect();
     hidden_songs.sort();
     serde_json::json!({ "mode": p.mode_choice.label(), "diff": p.diff_choice.label(), "hotkey": p.hotkey.label(), "keep_query": p.keep_query, "show_dlc": p.show_dlc, "glass": p.glass, "hidden_dlc": hidden_dlc, "hidden_songs": hidden_songs, "varchive_token": p.records.token,
-        "auto_record": p.auto_record, "auto_kinds": auto_kinds, "screenshots": p.screenshots, "account_path": p.account_path, "music_count": p.music_count, "music_uploaded_at": p.music_uploaded_at, "music_tabs": p.music_tabs, "menu_folded": p.menu_folded, "broadcast": p.broadcast, "close_to_tray": p.close_to_tray, "filter": p.record_filter.json(), "presets": p.presets_json() })
+        "auto_record": p.auto_record, "auto_kinds": auto_kinds, "screenshots": p.screenshots, "ban_pick": p.ban_pick, "account_path": p.account_path, "music_count": p.music_count, "music_uploaded_at": p.music_uploaded_at, "music_tabs": p.music_tabs, "menu_folded": p.menu_folded, "broadcast": p.broadcast, "close_to_tray": p.close_to_tray, "filter": p.record_filter.json(), "presets": p.presets_json() })
 }
 
 /// 저장하지 못하면 알림 (다시 켜면 예전 값으로 돌아감)
@@ -866,6 +869,14 @@ fn on_message(a: &mut App, hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> (Opt
         auto_record::receive(a);
         return (Some(LRESULT(0)), None);
     }
+    if msg == ban_pick::READY {
+        a.ban_pick.receive(a.popup.songs());
+        return (Some(LRESULT(0)), None);
+    }
+    if msg == WM_TIMER && hwnd == a.ban_pick.hwnd {
+        a.ban_pick.follow();
+        return (Some(LRESULT(0)), None);
+    }
     if msg == music::READY {
         music::receive(a);
         return (Some(LRESULT(0)), None);
@@ -935,6 +946,7 @@ fn on_message(a: &mut App, hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> (Opt
         update_tick(a);
         a.toast.tick();
         auto_record::receive(a);
+        a.ban_pick.sync(a.refs.as_ref().filter(|_| a.popup.ban_pick));
         let expired = a.popup.expire_rejected(std::time::Instant::now());
         client::sync(a);
         if expired {
@@ -1087,6 +1099,7 @@ fn main() -> Result<()> {
             },
             music: music::Jobs::default(),
             auto: auto_record::Jobs::default(),
+            ban_pick: ban_pick::Window::new(Some(wndproc))?,
             client: {
                 let client = client::Window::new(Some(wndproc))?;
                 CLIENT.with(|c| c.set(client.hwnd));
@@ -1154,7 +1167,7 @@ fn main() -> Result<()> {
         let timer = CreateWaitableTimerExW(None, windows::core::PCWSTR::null(), CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_ALL_ACCESS.0).ok();
         let mut frame_start = std::time::Instant::now();
         loop {
-            let animating = with_app(|a| a.popup.animating() || a.toast.animating() || a.side.animating() || a.client.animating()).unwrap_or(false);
+            let animating = with_app(|a| a.popup.animating() || a.toast.animating() || a.side.animating() || a.client.animating() || a.ban_pick.animating()).unwrap_or(false);
             if animating {
                 while PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
                     if msg.message == WM_QUIT {
@@ -1187,6 +1200,9 @@ fn main() -> Result<()> {
                     }
                     if a.client.animating() {
                         a.client.step();
+                    }
+                    if a.ban_pick.animating() {
+                        a.ban_pick.frame();
                     }
                     frame_wait(popup, frame_start.elapsed())
                 }).unwrap_or_default();

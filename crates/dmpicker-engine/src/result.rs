@@ -1,5 +1,6 @@
 //! 프리스타일과 온라인 대전의 화면 구분, 패턴과 기록 판독
 
+pub mod ban;
 mod column;
 mod header;
 pub mod versus;
@@ -70,10 +71,10 @@ pub fn probe_rect(frame: Rect) -> Rect {
 }
 
 // 견본 그림에서의 위쪽 끝과 크기
-const LABELS: [(i32, i32, i32); 10] = [
+const LABELS: [(i32, i32, i32); 11] = [
     (0, 174, 34), (34, 151, 38), (72, 250, 34), (106, 231, 42),
     (148, 111, 24), (172, 144, 117), (289, 70, 24), (313, 70, 24),
-    (337, 304, 117), (454, 270, 34),
+    (337, 304, 117), (454, 270, 34), (488, 75, 29),
 ];
 const FREESTYLE: usize = 0;
 const BUTTON_TUNES: usize = 1;
@@ -85,6 +86,7 @@ const HARD_JUDGE: usize = 6;
 const MAX_JUDGE: usize = 7;
 const RESULT: usize = 8;
 const REWIND: usize = 9;
+const RATE: usize = 10;
 
 /// 작은 창에선 글자가 한 픽셀까지 밀려 찍혀서 둘레도 봄
 /// 플레이 중에도 도니까 제자리가 전혀 안 닮았으면 바로 끝냄

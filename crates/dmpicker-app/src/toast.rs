@@ -4,7 +4,7 @@
 use std::time::{Duration, Instant};
 
 use windows::core::{w, Interface, Result};
-use windows::Win32::Foundation::{COLORREF, HWND, RECT};
+use windows::Win32::Foundation::{HWND, RECT};
 use windows::Win32::Graphics::Direct2D::Common::*;
 use windows::Win32::Graphics::Direct2D::*;
 use windows::Win32::Graphics::DirectWrite::*;
@@ -467,11 +467,7 @@ impl Lights {
 
 impl Toast {
     pub fn new(wndproc: WNDPROC) -> Result<Self> {
-        let ex = WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_NOACTIVATE | WS_EX_TRANSPARENT | WS_EX_LAYERED | WS_EX_NOREDIRECTIONBITMAP;
-        let hwnd = sys::create_popup(w!("DmPickerToast"), WNDCLASS_STYLES::default(), &format!("{} status", crate::APP_NAME), ex, wndproc)?;
-        unsafe {
-            let _ = SetLayeredWindowAttributes(hwnd, COLORREF(0), 255, LWA_ALPHA);
-        }
+        let hwnd = sys::create_overlay(w!("DmPickerToast"), &format!("{} status", crate::APP_NAME), wndproc)?;
         Ok(Self {
             hwnd,
             art: None,

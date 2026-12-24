@@ -24,7 +24,9 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
     KEYEVENTF_EXTENDEDKEY, KEYEVENTF_KEYUP, KEYEVENTF_SCANCODE, VIRTUAL_KEY,
 };
 use windows::Win32::Foundation::{LPARAM, WPARAM};
-use windows::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, PostMessageW, SetForegroundWindow, ShowWindow, SW_RESTORE, WM_KEYDOWN, WM_KEYUP};
+use windows::Win32::UI::WindowsAndMessaging::{
+    GetForegroundWindow, GetGUIThreadInfo, GetWindowThreadProcessId, PostMessageW, SetForegroundWindow, ShowWindow, GUITHREADINFO, SW_RESTORE, WM_KEYDOWN, WM_KEYUP,
+};
 
 use crate::capture::Hwnd;
 
@@ -216,6 +218,12 @@ pub struct FocusLost;
 /// 게임 창이 실제 포그라운드 창인지
 pub fn is_foreground(game: Hwnd) -> bool {
     unsafe { GetForegroundWindow() == game.raw() }
+}
+
+/// 제목 줄이나 테두리를 잡고 게임 창을 옮기거나 늘리는 중인지, Windows에만 묻고 게임 프로세스는 안 엶
+pub fn is_held(game: Hwnd) -> bool {
+    let mut info = GUITHREADINFO { cbSize: size_of::<GUITHREADINFO>() as u32, ..Default::default() };
+    unsafe { GetGUIThreadInfo(GetWindowThreadProcessId(game.raw(), None), &mut info) }.is_ok() && info.hwndMoveSize == game.raw()
 }
 
 /// 게임을 포그라운드로 올려 달라고 Windows에 요청 (SetForegroundWindow만, 가짜 포커스 메시지 없음)

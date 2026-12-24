@@ -68,12 +68,13 @@ pub const MAX_FPS: u32 = 240;
 pub const TOAST_MAX_FPS: u32 = 120;
 
 /// UI 글꼴, exe에 넣어 둬서 설치 안 된 PC에서도 같은 글꼴로 보임
-/// 쓰는 굵기 (400 · 500 · 600)만, 배포본 woff2 그대로
+/// Pretendard는 쓰는 굵기 (400 · 500 · 600)만 배포본 그대로, Floor는 층수에 나오는 글자만 모아 둔 것
 const UI_FAMILY: &str = "Pretendard";
-static UI_FONTS: [&[u8]; 3] = [
+static UI_FONTS: [&[u8]; 4] = [
     include_bytes!("../assets/fonts/Pretendard-Regular.woff2"),
     include_bytes!("../assets/fonts/Pretendard-Medium.woff2"),
     include_bytes!("../assets/fonts/Pretendard-SemiBold.woff2"),
+    include_bytes!("../assets/fonts/Floor.woff2"),
 ];
 
 thread_local! {
@@ -138,7 +139,7 @@ enum Stage {
 
 impl Gfx {
     /// `max_fps`: [`MAX_FPS`] (검색창) 또는 [`TOAST_MAX_FPS`] (알림·성과 패널)
-    /// `effects`는 합성기로 빛을 겹치는 창만: 빛 띠를 비출 글 모양 칸의 높이 (알림·성과 패널), 유리 효과 마스크 칸과 흐림 층까지 만들지
+    /// `effects`는 합성기로 빛을 겹치거나 방송용 창에 비치는 창만: 빛 띠를 비출 글 모양 칸의 높이 (알림·성과 패널), 유리 효과 마스크 칸과 흐림 층까지 만들지
     pub fn new(hwnd: HWND, width: u32, height: u32, max_fps: u32, effects: Option<(u32, bool)>) -> Result<Self> {
         let (shine_height, glass) = effects.unwrap_or_default();
         unsafe {
@@ -364,6 +365,11 @@ impl Gfx {
         unsafe { self.swapchain.GetDevice::<ID3D11Device>().and_then(|d| d.GetDeviceRemovedReason()) }.is_err()
     }
 
+    /// 남겨 둔 장치를 이 크기로 이어 씀, 못 쓰게 됐으면 false라 버리고 새로 만들어야 함
+    pub fn fit(&mut self, width: u32, height: u32) -> bool {
+        !self.lost() && (self.size == (width as f32, height as f32) || self.resize(width, height).is_ok())
+    }
+
     /// 창이 있는 모니터의 주사율을 다시 읽음 (창을 띄울 때 호출)
     pub fn retune(&self, hwnd: HWND) {
         // Present는 1..=4만 받음 (주사율이 상한의 4배를 넘으면 상한보다 조금 빨라짐)
@@ -514,9 +520,18 @@ impl Gfx {
 
     /// UI 글자 형식, exe에 넣어 둔 글꼴로 그림
     pub fn ui_format(&self, size: f32, weight: DWRITE_FONT_WEIGHT) -> Result<IDWriteTextFormat> {
+        self.format(UI_FAMILY, size, weight)
+    }
+
+    /// 게임 숫자와 같은 모양, 숫자와 점과 `층`만 있음
+    pub fn floor_format(&self, size: f32) -> Result<IDWriteTextFormat> {
+        self.format("Floor", size, DWRITE_FONT_WEIGHT_BLACK)
+    }
+
+    fn format(&self, family: &str, size: f32, weight: DWRITE_FONT_WEIGHT) -> Result<IDWriteTextFormat> {
         unsafe {
             let f = self.dwrite.CreateTextFormat(
-                &HSTRING::from(UI_FAMILY),
+                &HSTRING::from(family),
                 self.ui_fonts.as_ref(),
                 weight,
                 DWRITE_FONT_STYLE_NORMAL,
@@ -854,7 +869,7 @@ pub fn fade_layer(bounds: D2D_RECT_F, brush: &ID2D1Brush) -> D2D1_LAYER_PARAMETE
     D2D1_LAYER_PARAMETERS1 { contentBounds: bounds, opacityBrush: std::mem::ManuallyDrop::new(Some(unsafe { std::mem::transmute_copy(brush) })), ..layer(1.0, None) }
 }
 
-pub fn color(r: f32, g: f32, b: f32, a: f32) -> D2D1_COLOR_F {
+pub const fn color(r: f32, g: f32, b: f32, a: f32) -> D2D1_COLOR_F {
     D2D1_COLOR_F { r, g, b, a }
 }
 

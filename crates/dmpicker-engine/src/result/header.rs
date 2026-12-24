@@ -2,20 +2,20 @@
 
 use std::sync::OnceLock;
 
-use super::part;
+use super::{lift, part};
 use crate::features::dot;
 use crate::geom::value;
 use crate::img::{luma_feature, luma_shifts, Rect, Rgb, RgbView};
 use crate::panel::Difficulty;
 
 /// 견본 차례대로의 버튼 수
-pub(super) const BUTTONS: [u8; 4] = [4, 5, 6, 8];
+const BUTTONS: [u8; 4] = [4, 5, 6, 8];
 
 fn sheet() -> Rgb {
     Rgb::decode(include_bytes!("../../assets/result_header.png")).expect("header")
 }
 
-pub(super) fn samples() -> &'static [[Vec<f32>; 4]; 2] {
+fn samples() -> &'static [[Vec<f32>; 4]; 2] {
     // 완료창 1440p 자리 그대로 놓은 견본, 숫자가 몇 픽셀만 어긋나도 900p에서 8이 기준에 못 미침
     static SAMPLES: OnceLock<[[Vec<f32>; 4]; 2]> = OnceLock::new();
     SAMPLES.get_or_init(|| {
@@ -71,8 +71,19 @@ pub(super) fn band(frame: &Rgb, x: i32) -> Option<(u8, Difficulty)> {
     Some((BUTTONS[mode], Difficulty::ALL[only(diffs, 0.70)?]))
 }
 
+/// 재킷 아래나 라운드 판의 작은 띠, 견본 칸보다 사방 두 칸씩 크게 자른 버튼 숫자와 난이도 글자
+pub(super) fn small(digit: &Rgb, text: &Rgb) -> Option<(u8, Difficulty)> {
+    let read = |im: Rgb, size, samples, floor| {
+        only(around(im.view(), Rect::new(0, 0, im.width as i32 - 4, im.height as i32 - 4), size, samples), floor)
+    };
+    let [buttons, levels] = samples();
+    let mode = read(lift(digit, |p| p[0].min(p[1]).min(p[2])), (34, 44), buttons, 0.82)?;
+    let diff = read(lift(text, value), (60, 11), levels, 0.78)?;
+    Some((BUTTONS[mode], Difficulty::ALL[diff]))
+}
+
 /// 720p의 한 픽셀인 두 칸씩 사방으로 더 잘라 온 조각에서 자리마다 본 가장 닮은 값
-pub(super) fn around(im: RgbView<'_>, r: Rect, size: (usize, usize), samples: &[Vec<f32>]) -> [f32; 4] {
+fn around(im: RgbView<'_>, r: Rect, size: (usize, usize), samples: &[Vec<f32>]) -> [f32; 4] {
     let mut best = [0.0f32; 4];
     luma_shifts(im, r, &[0, 1, 2, 3, 4], &[0, 2, 4], size, |_, ink| {
         best.iter_mut().zip(samples).for_each(|(b, sample)| *b = b.max(dot(ink, sample)));
@@ -80,7 +91,7 @@ pub(super) fn around(im: RgbView<'_>, r: Rect, size: (usize, usize), samples: &[
     best
 }
 
-pub(super) fn only(scores: [f32; 4], floor: f32) -> Option<usize> {
+fn only(scores: [f32; 4], floor: f32) -> Option<usize> {
     let mut hits = (0..4).filter(|&i| scores[i] >= floor);
     let index = hits.next()?;
     hits.next().is_none().then_some(index)

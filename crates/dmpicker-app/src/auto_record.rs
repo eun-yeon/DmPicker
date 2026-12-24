@@ -4,7 +4,7 @@ use std::collections::{BTreeMap, VecDeque};
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::{self, Receiver};
+use std::sync::mpsc::Receiver;
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -220,9 +220,9 @@ impl Reader {
 }
 
 /// 지금 보는 게임 화면
-struct View {
+pub(crate) struct View {
     game: capture::Hwnd,
-    area: Rect,
+    pub area: Rect,
     /// 앞 창이 아닐 때 창에서 찍은 화면, 앞 창이면 None
     frame: Option<Rgb>,
 }
@@ -230,7 +230,7 @@ struct View {
 impl View {
     /// 앞 창이 아니면 다른 창이 덮고 있을 수 있어 창을 통째로 찍고, 최소화했으면 못 봄
     /// 통째로 찍으면 게임이 한 프레임 늦어서 플레이 중일 수 있는 앞 창에선 화면의 조각만 찍음
-    fn open(game: capture::Hwnd) -> Option<Self> {
+    pub fn open(game: capture::Hwnd) -> Option<Self> {
         if input::is_foreground(game) {
             return Some(Self { game, area: capture::frame_rect_screen(game)?, frame: None });
         }
@@ -238,7 +238,7 @@ impl View {
         Some(Self { game, area: frame.rect(), frame: Some(frame) })
     }
 
-    fn part(&self, cut: impl FnOnce(Rect) -> Rect) -> Option<Rgb> {
+    pub fn part(&self, cut: impl FnOnce(Rect) -> Rect) -> Option<Rgb> {
         let rect = cut(self.area);
         match &self.frame {
             Some(frame) => Some(frame.crop(rect)),
@@ -248,7 +248,7 @@ impl View {
     }
 
     /// 창이 모니터 밖으로 나가 있거나 알림이 덮어도 온전한 화면
-    fn whole(self) -> Option<Rgb> {
+    pub fn whole(self) -> Option<Rgb> {
         self.frame.or_else(|| {
             let method = frame_method();
             let frame = capture::capture(self.game, method).ok()?;
@@ -635,16 +635,6 @@ fn monitor(mut reader: Reader, control: &Control, mut emit: impl FnMut(Entry) ->
     }
 }
 
-fn channel<T: Send + 'static>(hwnd: isize) -> (impl Fn(T) + Send + 'static, Receiver<T>) {
-    let (tx, rx) = mpsc::channel();
-    let send = move |value| {
-        if tx.send(value).is_ok() {
-            sys::notify(hwnd, READY);
-        }
-    };
-    (send, rx)
-}
-
 struct Monitor {
     refs: Arc<RefSet>,
     jackets: PathBuf,
@@ -654,7 +644,7 @@ struct Monitor {
 
 impl Monitor {
     fn start(hwnd: isize, refs: Arc<RefSet>, jackets: PathBuf) -> Self {
-        let (send, rx) = channel(hwnd);
+        let (send, rx) = sys::channel(hwnd, READY);
         let control = Arc::new(Control::default());
         let (shared, dir, flag) = (refs.clone(), jackets.clone(), control.clone());
         thread::spawn(move || {
@@ -719,7 +709,7 @@ pub fn glow(judge: Judge) -> Option<Glow> {
     }
 }
 
-fn chart(pattern: Pattern) -> Option<Chart> {
+pub(crate) fn chart(pattern: Pattern) -> Option<Chart> {
     let mode = Mode::ALL.into_iter().find(|&m| varchive::button(m) == pattern.button)?;
     Some(Chart { song: pattern.song, mode, diff: Diff::ALL[pattern.diff as usize] })
 }
@@ -1036,7 +1026,7 @@ fn start_next(a: &mut App) {
     let (path, token, log) = (path.clone(), a.popup.records.token.clone(), music::logger(a));
     let origin = history::Origin { source: item.source, played: Some(item.at), score: (item.source != ROUND).then_some(item.record.score) };
     let body = upload::single_body(&entry, a.popup.songs());
-    let (send, rx) = channel(a.popup.hwnd.0 as isize);
+    let (send, rx) = sys::channel(a.popup.hwnd.0 as isize, READY);
     let before = a.popup.records.song(entry.chart.song, entry.chart.mode);
     a.auto.sending = Some(Sending { rx, item: Some(item), before });
     thread::spawn(move || {

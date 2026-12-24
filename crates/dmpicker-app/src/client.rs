@@ -130,6 +130,7 @@ impl Site {
 enum Switch {
     Popup(Toggle),
     Screenshots,
+    BanPick,
     Broadcast,
     Autostart,
     CloseToTray,
@@ -140,6 +141,7 @@ impl Switch {
         match self {
             Self::Popup(toggle) => toggle.text().0,
             Self::Screenshots => "자동 성과 스크린샷",
+            Self::BanPick => "밴픽 상수 보기",
             Self::Broadcast => "방송 모드",
             Self::Autostart => tray::AUTOSTART,
             Self::CloseToTray => "시스템 트레이 최소화",
@@ -150,15 +152,15 @@ impl Switch {
         match self {
             Self::Popup(toggle) => toggle.tip(),
             Self::Broadcast => Some("V-Archive 닉네임과 계정 파일 이름을 가림"),
-            Self::Screenshots | Self::Autostart | Self::CloseToTray => None,
+            Self::Screenshots | Self::BanPick | Self::Autostart | Self::CloseToTray => None,
         }
     }
 }
 
 /// 설정 화면 차례, 검색창 설정과 같고 여기에만 있는 건 그 아래
-const SWITCHES: [Switch; 8] = [
+const SWITCHES: [Switch; 9] = [
     Switch::Popup(Toggle::KeepQuery), Switch::Popup(Toggle::ShowDlc), Switch::Popup(Toggle::Glass), Switch::Popup(Toggle::AutoRecord),
-    Switch::Screenshots, Switch::Broadcast, Switch::Autostart, Switch::CloseToTray,
+    Switch::Screenshots, Switch::BanPick, Switch::Broadcast, Switch::Autostart, Switch::CloseToTray,
 ];
 /// 종류를 고르는 버튼이 붙은 줄
 const AUTO: usize = Toggle::AutoRecord as usize;
@@ -723,7 +725,7 @@ impl Window {
 
     /// `i`번째 설정 줄 위쪽 (DIP)
     fn line_top(i: usize) -> f32 {
-        BAR_H + lay::INSET + lay::LINE_H * i as f32
+        BAR_H + lay::INSET + lay::ROW_H * i as f32
     }
 
     fn switch_rect(&self, i: usize) -> D2D_RECT_F {
@@ -1281,6 +1283,7 @@ fn refresh(a: &mut App) {
         Switch::Popup(toggle) => popup.toggle_status(toggle),
         Switch::Screenshots if popup.toggle_value(Toggle::AutoRecord) => ("등록한 성과를 사진 폴더에 저장", Some(popup.screenshots)),
         Switch::Screenshots => ("자동 성과 등록을 켜면 사용 가능", None),
+        Switch::BanPick => ("행이봇 상수를 밴픽 화면에 표시", Some(popup.ban_pick)),
         Switch::Broadcast => ("화면에 보이는 계정 정보를 가림", Some(popup.broadcast)),
         Switch::Autostart => ("로그인하면 트레이에서 바로 시작", Some(tray::autostart_on())),
         Switch::CloseToTray => ("창을 닫아도 트레이에서 계속 실행", Some(popup.close_to_tray)),
@@ -1415,6 +1418,7 @@ fn press(a: &mut App, hit: Hit) -> Option<After> {
                 flip(a, |p| &mut p.screenshots);
                 auto_record::sync(a);
             }
+            Switch::BanPick => flip(a, |p| &mut p.ban_pick),
             Switch::Broadcast => flip(a, |p| &mut p.broadcast),
             Switch::Autostart => tray::toggle_autostart(),
             Switch::CloseToTray => flip(a, |p| &mut p.close_to_tray),
