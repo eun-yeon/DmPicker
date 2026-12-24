@@ -2983,7 +2983,7 @@ fn pick_job(ctx: &Ctx, song: u32, mode: ButtonMode, diff: usize, cancel: &Atomic
                     o.presses, o.rounds, o.mismatches, o.dropped, o.elapsed_ms, o.hold_ms
                 );
                 diagnostic!("job: arrived, applying mode/difficulty");
-                let diff_note = match apply_chart(&io, mode, diff, o.hold_ms.max(30)) {
+                let mut diff_note = match apply_chart(&io, mode, diff, o.hold_ms.max(30)) {
                     Ok(note) => note,
                     Err(e @ (Abort::Cancelled | Abort::FocusLost | Abort::Touched | Abort::ChatOpen)) => return Stop::from(e).into(),
                     Err(e) => {
@@ -2996,10 +2996,10 @@ fn pick_job(ctx: &Ctx, song: u32, mode: ButtonMode, diff: usize, cancel: &Atomic
                 if cancel.load(Ordering::Relaxed) {
                     return JobResult::Cancelled;
                 }
-                if let Err(stop) = hands.check() {
-                    return stop.into();
-                }
                 match arrived {
+                    // 맞추는 키를 다 보낸 뒤 사용자가 누른 키는 대개 곡을 시작한 것
+                    // 화면이 넘어가 확인하지 못한 것이라 로딩 중에 알리면 방해만 됨
+                    _ if hands.check().is_err() => diff_note = diff_note.filter(|note| note != CHART_ASK),
                     Ok(true) => {}
                     Ok(false) => {
                         diagnostic!("job: the selected song is not {song}");

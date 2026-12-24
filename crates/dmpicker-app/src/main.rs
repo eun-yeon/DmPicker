@@ -355,6 +355,13 @@ fn settings_json(p: &Popup) -> serde_json::Value {
         "auto_record": p.auto_record, "auto_kinds": auto_kinds, "screenshots": p.screenshots, "ban_pick": p.ban_pick, "account_path": p.account_path, "music_count": p.music_count, "music_uploaded_at": p.music_uploaded_at, "music_tabs": p.music_tabs, "menu_folded": p.menu_folded, "broadcast": p.broadcast, "low_toast": p.low_toast, "close_to_tray": p.close_to_tray, "filter": p.record_filter.json(), "presets": p.presets_json() })
 }
 
+/// 게임만 앞에 있을 때는 늦게 온 답을 저장한 것이라, 곡을 치는 중에 뜰 수 있음
+fn save_failed(a: &mut App, note: &str) {
+    if !game_front() || a.popup.visible || a.side.model.visible() {
+        a.toast.show(note, Badge::None, Some(3.0));
+    }
+}
+
 /// 저장하지 못하면 알림 (다시 켜면 예전 값으로 돌아감)
 fn save_settings(a: &mut App) -> bool {
     a.popup.take_filter_changed();
@@ -366,7 +373,7 @@ fn save_settings(a: &mut App) -> bool {
     }
     let ok = sys::save_file(&settings_path(), settings_json(&a.popup).to_string().as_bytes()).is_ok();
     if !ok {
-        a.toast.show("설정 저장 실패", Badge::None, Some(3.0));
+        save_failed(a, "설정 저장 실패");
     }
     ok
 }
@@ -527,7 +534,7 @@ fn on_action(a: &mut App, act: Action) -> Option<After> {
 
 fn save_records(a: &mut App) {
     if let Err(note) = a.popup.records.save(&a.store.join(varchive::CACHE_FILE)) {
-        a.toast.show(note, Badge::None, Some(3.0));
+        save_failed(a, note);
     }
 }
 
