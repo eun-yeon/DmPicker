@@ -737,6 +737,7 @@ pub struct Done {
     /// 받은 차례 (`Jobs::serial`), 같은 채보의 줄도 이걸로 가림
     pub id: usize,
     user: Option<u64>,
+    at: u64,
     /// 등록하거나 못 보낸 날 (`day`)
     pub day: i32,
     pub entry: upload::Entry,
@@ -745,7 +746,13 @@ pub struct Done {
 
 impl Done {
     fn new(user: Option<u64>, at: u64, entry: upload::Entry, failed: Option<String>) -> Self {
-        Self { id: 0, user, day: sys::local_day(at).unwrap_or_default(), entry, failed }
+        Self { id: 0, user, at, day: sys::local_day(at).unwrap_or_default(), entry, failed }
+    }
+
+    /// 파일에 남은 그 기록, 전 기록은 파일에 레이트로만 남아 점수와 다를 수 있어서 안 견줌
+    fn matches(&self, saved: &history::Saved) -> bool {
+        let key = |user, at, e: &upload::Entry| (user, at, e.chart, e.judge, e.rate, e.max_combo, e.replaces);
+        key(self.user, self.at, &self.entry) == key(Some(saved.user), saved.at, &saved.entry)
     }
 }
 
@@ -818,6 +825,19 @@ impl Jobs {
         self.clear_failed(user, entry);
         self.serial += 1;
         self.done.push_front(Done { id: self.serial, ..Done::new(user, at, entry.clone(), failed) });
+    }
+
+    /// 목록과 저장한 내역에서 지움, 파일에서 못 지우면 목록도 그대로
+    /// 서버에 올라간 기록과 다시 보내려고 기다리는 기록은 안 건드림
+    pub fn remove(&mut self, store: &Path, ids: &[usize]) -> std::io::Result<()> {
+        // 못 보낸 기록은 파일에 없음, 똑같은 기록이 여럿이면 고른 수만큼만 지움
+        let mut gone: Vec<&Done> = self.done.iter().filter(|d| d.failed.is_none() && ids.contains(&d.id)).collect();
+        if !gone.is_empty() {
+            history::remove(store, |saved| gone.iter().position(|d| d.matches(saved)).map(|i| gone.swap_remove(i)).is_some())?;
+        }
+        self.done.retain(|d| !ids.contains(&d.id));
+        self.serial += 1;
+        Ok(())
     }
 
     /// 파일은 바로 읽고 푸는 건 다른 스레드에 맡김, 그 뒤에 덧붙는 기록은 따로 알려서 (`music::logger`) 두 번 안 들어감

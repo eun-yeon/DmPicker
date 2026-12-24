@@ -1,7 +1,6 @@
 //! 성과 등록 작업과 창 메시지
 
 use std::sync::mpsc::{self, Receiver, Sender};
-use std::sync::Mutex;
 
 use dmpicker_engine::music_data::Table;
 use dmpicker_engine::SongId;
@@ -107,8 +106,7 @@ pub(crate) fn logger(a: &App) -> impl Fn(u64, &upload::Entry, &history::Origin) 
     let (store, send) = (a.store.clone(), sender(a));
     move |user, entry, origin| {
         // 자동 등록이 답을 받는 사이 성과 등록 창이 등록을 시작할 수 있음, 파일과 목록의 차례와 날이 같게 묶음
-        static LOCK: Mutex<()> = Mutex::new(());
-        let _guard = LOCK.lock();
+        let _guard = history::LOCK.lock();
         let at = crate::varchive::now();
         history::append(&store, user, at, entry, origin);
         send(Event::Registered(user, at, entry.clone()));
@@ -297,9 +295,15 @@ fn command(a: &mut App, cmd: Command) -> Option<After> {
             let chart = model.rows.get(index)?.chart();
             if model.save_edit(cache) {
                 if let Some(i) = model.rows.iter().position(|r| r.chart() == chart) {
-                    model.toggle(i);
+                    a.side.begin_swipe(i);
                 }
             }
+        }
+        Command::Reach(index) => {
+            if !model.reach(index) {
+                return None;
+            }
+            model.hover = model.rows.get(index).map(|r| r.chart());
         }
         Command::Tab(index) => {
             if model.save_edit(cache) {

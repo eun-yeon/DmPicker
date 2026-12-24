@@ -4,15 +4,20 @@
 use std::fs::OpenOptions;
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::Path;
+use std::sync::Mutex;
 
 use dmpicker_engine::result::versus::Judge;
 use dmpicker_search::{Diff, Mode};
 use serde_json::{json, Value};
 
+use crate::sys;
 use crate::upload::{judge_code, Chart, Entry};
 use crate::varchive::Record;
 
 const FILE: &str = "varchive-history.jsonl";
+
+/// 파일을 고치는 동안 잡음, 지우려고 다시 쓰는 사이에 덧붙인 줄은 사라짐
+pub static LOCK: Mutex<()> = Mutex::new(());
 
 /// 등록할 때만 알고 나중에 못 채우는 것
 pub struct Origin {
@@ -94,6 +99,19 @@ fn write(path: &Path, line: &str) -> io::Result<()> {
     let gap = if last == *b"\n" { "" } else { "\n" };
     file.write_all(format!("{gap}{line}").as_bytes())?;
     file.sync_data()
+}
+
+/// `gone`인 기록만 빼고 다시 씀, 깨진 줄과 모르는 형식은 그대로 남김
+pub fn remove(store: &Path, mut gone: impl FnMut(&Saved) -> bool) -> io::Result<()> {
+    let _guard = LOCK.lock();
+    let path = store.join(FILE);
+    let raw = match std::fs::read(&path) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+        raw => raw?,
+    };
+    let kept: Vec<&[u8]> = raw.split_inclusive(|&b| b == b'\n').filter(|line| !parse(line).is_some_and(|s| gone(&s))).collect();
+    let kept = kept.concat();
+    if kept.len() == raw.len() { Ok(()) } else { sys::save_file(&path, &kept) }
 }
 
 /// 쌓이면 읽는 것보다 푸는 게 오래 걸려서 (`parse_all`) 둘로 나눔

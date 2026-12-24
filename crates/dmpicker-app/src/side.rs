@@ -34,6 +34,7 @@ use crate::music_data::{CellInk, Position, Scan, RESOLUTION_NOTE};
 use crate::popup::{self, lay, Badges, CardLive, Fonts, Found, Paint, Popup, RowFold, NO_MATCH};
 use crate::record_filter;
 use crate::scroll::{Scroll, Span};
+use crate::swipe::Swipe;
 use crate::sys;
 use crate::toast::{self, BadgeMotion};
 use crate::upload::{self, Chart, Entry, Plan, Problem, Progress};
@@ -93,7 +94,9 @@ pub enum Command {
     Refresh,
     Close,
     Hover(Option<usize>),
+    /// 줄을 오른쪽 버튼으로 누름, 뗄 때까지 지나간 줄도 같은 쪽으로 (`Reach`)
     Toggle(usize),
+    Reach(usize),
     /// 바 오른쪽 보기 전환, 누를 때마다 다음 보기 (`VIEWS`)
     View,
     /// V-Archive 연결 시트 열기·닫기 (톱니)
@@ -142,6 +145,24 @@ pub enum RowState {
     Excluded,
     Registered,
     Failed(String),
+}
+
+impl RowState {
+    /// 등록할 줄, 까닭이 `cut`이면 보내다 끊긴 줄이라 이어서 보냄
+    /// 서버가 거절한 줄은 다시 보내도 같아서 직접 고를 때만
+    fn picked(&self, cut: Option<&String>) -> bool {
+        match self {
+            Self::Pending => true,
+            Self::Failed(why) => cut == Some(why),
+            Self::Excluded | Self::Registered => false,
+        }
+    }
+
+    fn pick(&mut self, on: bool, cut: Option<&String>) {
+        if *self != Self::Registered && self.picked(cut) != on {
+            *self = if on { Self::Pending } else { Self::Excluded };
+        }
+    }
 }
 
 #[derive(Clone, PartialEq)]
@@ -377,6 +398,8 @@ pub struct Model {
     // 스크롤하는 동안에도 상세 판의 곡이 바뀌지 않게 칸으로 기억
     pub hover: Option<Chart>,
     pub editing: Option<CellEdit>,
+    /// 오른쪽 버튼으로 쓸고 있음
+    swipe: Option<Swipe<Chart, Row>>,
     pub sending: Option<Chart>,
     resume_confirm: bool,
     stopped: Option<String>,
@@ -418,9 +441,8 @@ impl Model {
     }
 
     fn candidate(&self, row: &Row) -> bool {
-        // 보내다 끊긴 줄만 이어서 보냄, 서버가 거절한 줄은 다시 보내도 같아서 직접 고를 때만
-        let cut = |why: &String| self.phase == Phase::Confirm && self.stopped.as_ref() == Some(why);
-        row.selected() || matches!(row, Row::Score { state: RowState::Failed(why), .. } if cut(why))
+        let cut = self.stopped.as_ref().filter(|_| self.phase == Phase::Confirm);
+        matches!(row, Row::Score { state, .. } if state.picked(cut))
     }
 
     /// 지금 보이는 줄: 고른 탭, 바에서 찾은 곡, 보기에 다 맞는 줄
@@ -490,7 +512,9 @@ impl Model {
             let row = &self.rows[i];
             let turn = if select { matches!(row, Row::Score { state: RowState::Excluded, .. }) } else { self.candidate(row) };
             if turn && self.in_tab(row) {
-                self.toggle(i);
+                if let Row::Score { state, .. } = &mut self.rows[i] {
+                    *state = if select { RowState::Pending } else { RowState::Excluded };
+                }
             }
         }
     }
@@ -799,16 +823,30 @@ impl Model {
         }
     }
 
-    pub(crate) fn toggle(&mut self, index: usize) {
-        if !self.can_select() {
-            return;
+    /// 줄을 뒤집고 이어서 지나가는 줄도 같은 쪽으로 맞추기 시작 (`reach`), 고를 수 없는 줄에선 안 함
+    fn begin_swipe(&mut self, index: usize) {
+        let Some(row) = self.rows.get(index).filter(|_| self.can_select()) else { return };
+        if matches!(row, Row::Score { state, .. } if *state != RowState::Registered) {
+            self.swipe = Some(Swipe::new(row.chart(), !self.candidate(row)));
+            self.reach(index);
         }
-        let Some(on) = self.rows.get(index).map(|row| self.candidate(row)) else { return };
-        if let Row::Score { state, .. } = &mut self.rows[index] {
-            if *state != RowState::Registered {
-                *state = if on { RowState::Excluded } else { RowState::Pending };
+    }
+
+    /// 누른 줄부터 `index`까지 보이는 줄만 맞춤
+    pub(crate) fn reach(&mut self, index: usize) -> bool {
+        let Some(to) = self.rows.get(index).map(Row::chart) else { return false };
+        let Some(mut swipe) = self.swipe.take() else { return false };
+        // 마우스가 움직일 때마다 와서, 닿은 줄이 그대로면 `Swipe`가 줄을 하나도 안 꺼냄
+        let mut rows = std::mem::take(&mut self.rows);
+        // 확인할 칸도 끝이 될 수 있어서 같이 넘기고 값만 안 바꿈
+        let shown = rows.iter_mut().filter(|r| self.in_tab(r)).map(|row| (row.chart(), row));
+        let moved = swipe.reach(to, shown, |row, on| {
+            if let Row::Score { state, .. } = row {
+                state.pick(on, self.stopped.as_ref());
             }
-        }
+        });
+        (self.rows, self.swipe) = (rows, Some(swipe));
+        moved
     }
 
     pub fn begin_edit(&mut self, chart: Chart, cache: &Cache) {
@@ -995,8 +1033,8 @@ const CONFIRM_ROWS: usize = 7;
 const TABS: [&str; 5] = ["전체", "4B", "5B", "6B", "8B"];
 /// 바 오른쪽 보기 전환: 전체, 신규 기록만, 오른 기록만
 const VIEWS: [&str; 3] = ["전체", "신규", "갱신"];
-const SELECT_ALL: &str = "전체 선택";
-const EXCLUDE_ALL: &str = "전체 해제";
+pub(crate) const SELECT_ALL: &str = "전체 선택";
+pub(crate) const EXCLUDE_ALL: &str = "전체 해제";
 /// 상세 판 표: 라벨 열 32에 칸 96 x 4, 칸 높이·모서리·사이는 키워드 칩과 같음
 const LABEL_W: f32 = 32.0;
 const CELL_W: f32 = 96.0;
@@ -1084,7 +1122,9 @@ impl RowLook {
 
 pub(crate) struct Item {
     /// 최근 등록의 줄 번호 (`auto_record::Done`), 성과 등록 창은 채보로 가려서 안 씀
-    id: usize,
+    pub id: usize,
+    /// 최근 등록에서 고름
+    pub picked: bool,
     row: Row,
     pub look: RowLook,
     /// 가운데 끼는 줄만 틈을 벌림
@@ -1113,7 +1153,7 @@ impl Item {
             fade.go(1.0, motion::FADE_IN.0, motion::FADE_IN.1);
         }
         let dim = Tween::new(look.dim as u8 as f32);
-        Self { id, row, look, grow, fade, dim, fold: None, next: None }
+        Self { id, picked: false, row, look, grow, fade, dim, fold: None, next: None }
     }
 
     fn reveal(&mut self) {
@@ -1123,7 +1163,7 @@ impl Item {
     }
 
     /// 접히며 빠지는 줄이 아님
-    fn live(&self) -> bool {
+    pub fn live(&self) -> bool {
         self.fold.is_none()
     }
 
@@ -1464,6 +1504,17 @@ impl List {
             .filter(move |b| b.bottom > b.top && b.bottom > area.0)
     }
 
+    /// 첫 줄이 `top`에 있을 때 `y`에 있는 줄, 접히는 줄은 빼고
+    pub fn at(&self, top: f32, row_h: f32, y: f32) -> Option<usize> {
+        self.bands(top, row_h).find(|b| self.items[b.index].live() && y >= b.top && y < b.bottom).map(|b| b.index)
+    }
+
+    /// 접히고 벌어지던 줄까지 다 멈췄을 때 `y`에 오는 줄, 목록 밖이면 끝 줄
+    pub fn nearest(&self, top: f32, row_h: f32, y: f32) -> Option<usize> {
+        let mut live = (0..self.items.len()).filter(|&i| self.items[i].live());
+        live.clone().nth(((y - top) / row_h) as usize).or_else(|| live.next_back())
+    }
+
     fn hover_top(&self, row_h: f32) -> Option<f32> {
         let chart = self.hovered?;
         self.bands(0.0, row_h).find_map(|b| {
@@ -1492,11 +1543,20 @@ impl List {
         pages == 0
     }
 
-    /// 휠 한 칸에 한 줄, 정밀 휠은 모아서, `end`까지
+    /// 휠 한 칸에 한 줄, 정밀 휠은 모아서, `end`까지, 목록이 움직이면 참
     pub fn wheel_by(&mut self, delta: i32, row_h: f32, end: f32) -> bool {
-        let rows = self.scroll.steps(delta);
-        self.scroll.go(self.scroll.target + rows as f32 * row_h, end);
-        rows != 0
+        let (rows, was) = (self.scroll.steps(delta), self.scroll.target);
+        self.scroll.go(was + rows as f32 * row_h, end);
+        self.scroll.target != was
+    }
+
+    /// 구르던 목록을 `y`에 보이는 줄에서 세움, 굴러가 버리면 조금만 끌어도 옆줄까지 골라짐
+    pub fn stop(&mut self, (top, y): (f32, f32), row_h: f32, end: f32) {
+        let Some(i) = self.at(top - self.scroll.value, row_h, y) else { return };
+        let row = self.items[..i].iter().filter(|it| it.live()).count() as f32;
+        // 남은 빠르기로 누른 줄이 지나갔다 돌아옴
+        self.scroll.velocity = 0.0;
+        self.scroll.go((row - ((y - top) / row_h).floor()) * row_h, end);
     }
 
     /// 한 번에 `page`줄이 보일 때 가장 많이 올린 자리
@@ -2325,6 +2385,7 @@ impl Window {
             self.contents.swap();
         }
         if switching || refind {
+            self.end_swipe();
             self.list.renew();
         }
         // 등록이 끝난 뒤 탭을 바꿔도 빛은 마지막 바퀴를 마저 돌고 옅어짐
@@ -2848,8 +2909,7 @@ impl Window {
         let k = 1.0 - (1.0 - popup::CLOSE_SCALE) * (1.0 - fade);
         let (sx, sy) = (sx * k, sy * k);
         let win = Matrix3x2 { M11: sx, M12: 0.0, M21: 0.0, M22: sy, M31: cx * (1.0 - sx), M32: cy * (1.0 - sy) };
-        let text = ((fade - popup::CLOSE_TEXT_GONE) / (1.0 - popup::CLOSE_TEXT_GONE)).clamp(0.0, 1.0);
-        (win, alpha, text)
+        (win, alpha, popup::content_alpha(fade))
     }
 
     /// 그림자, 판, 판 모양으로 자른 내용, 유리 효과 마스크 (내보내기는 부른 쪽)
@@ -3283,6 +3343,7 @@ impl Window {
         // 다른 데로 캡처를 뺏기면 끌던 선택은 거기서 멈추고 누른 버튼은 안 바꾸고 놓음
         if msg == WM_CAPTURECHANGED {
             self.dragging = false;
+            self.model.swipe = None;
             self.beads.lost_capture();
             self.dirty |= self.list.scroll.release(self.px(lay::ROW_H));
             return None;
@@ -3305,6 +3366,10 @@ impl Window {
                 if self.list.scroll.drag(at.1) {
                     self.dirty = true;
                     return None;
+                }
+                let slop = self.px(popup::DRAG_START);
+                if let Some(swipe) = &mut self.model.swipe {
+                    return if swipe.moved(at.1, slop) { self.reach_at(at) } else { None };
                 }
                 self.beads.drag(at, self.scale);
                 self.set_lit(self.button_at(at).or_else(|| self.cell_at(at)));
@@ -3329,6 +3394,7 @@ impl Window {
                 self.beads.left();
                 (self.kind == Kind::Panel && self.model.editing.is_none()).then_some(Command::Hover(None))
             }
+            WM_LBUTTONDOWN | WM_LBUTTONDBLCLK | WM_LBUTTONUP if self.model.swipe.is_some() => None,
             // 휠처럼 고치던 칸은 그대로 둠
             WM_LBUTTONDOWN | WM_LBUTTONDBLCLK if self.sheet_swap.fresh() && self.list.scroll.over(at) => {
                 let row_h = self.px(lay::ROW_H);
@@ -3384,9 +3450,16 @@ impl Window {
                 self.beads.release();
                 None
             }
-            // 검색창의 줄 메뉴처럼 뗄 때 반응, 탭이나 시트를 바꾸는 동안 옛 목록이 더 진하면 안 받음
-            WM_RBUTTONUP if self.kind == Kind::Panel && !self.settings && self.sheet_swap.fresh() && self.contents.fresh() => {
+            // 누르는 순간 바뀌어야 이어서 쓸 수 있음, 탭이나 시트를 바꾸는 동안 옛 목록이 더 진하면 안 받음
+            WM_RBUTTONDOWN | WM_RBUTTONDBLCLK if self.dragging || self.list.scroll.held() || self.beads.down.is_some() => None,
+            WM_RBUTTONDOWN | WM_RBUTTONDBLCLK if self.kind == Kind::Panel && !self.settings && self.sheet_swap.fresh() && self.contents.fresh() => {
+                self.mouse = Some(point);
                 self.row_at(at, self.list.scroll.value).map(Command::Toggle)
+            }
+            WM_RBUTTONUP if self.model.swipe.is_some() => {
+                self.end_swipe();
+                // 목록 밖에서 떼면 끝 줄 강조와 상세 판이 다음에 움직일 때까지 남음
+                self.hover_at(at, self.list.scroll.target)
             }
             WM_MOUSEWHEEL if self.kind == Kind::Panel && !self.settings => {
                 let row_h = self.px(lay::ROW_H);
@@ -3395,7 +3468,8 @@ impl Window {
                 }
                 self.dirty = true;
                 // 멈췄을 때 커서 아래 오는 줄
-                self.mouse.and_then(|m| self.hover_at(self.panel_point(m), self.list.scroll.target))
+                let at = self.panel_point(self.mouse?);
+                if self.model.swipe.is_some() { self.reach_at(at) } else { self.hover_at(at, self.list.scroll.target) }
             }
             _ => None,
         }
@@ -3427,6 +3501,27 @@ impl Window {
             }
         }
         self.release_scroll();
+        self.end_swipe();
+    }
+
+    /// 누른 줄을 뒤집고 뗄 때까지 지나가는 줄도 맞춤
+    pub(crate) fn begin_swipe(&mut self, index: usize) {
+        self.model.begin_swipe(index);
+        let Some(y) = self.mouse.map(|at| self.panel_point(at).1) else { return };
+        if let Some(swipe) = &mut self.model.swipe {
+            swipe.down = Some(y);
+            unsafe { SetCapture(self.hwnd) };
+            let row_h = self.px(lay::ROW_H);
+            self.list.stop((self.rows_top(), y), row_h, self.list.scroll_max(row_h, self.page));
+        }
+    }
+
+    fn end_swipe(&mut self) {
+        if self.model.swipe.take().is_some() {
+            unsafe {
+                let _ = ReleaseCapture();
+            }
+        }
     }
 
     fn release_scroll(&mut self) {
@@ -3553,16 +3648,26 @@ impl Window {
         if x < side.left || x >= side.right || y < self.rows_top() || y >= area.bottom - self.px(lay::PAD) || self.list.scroll.over((x, y)) {
             return None;
         }
-        let top = self.rows_top() - scroll;
-        let band = self.list.bands(top, self.px(lay::ROW_H)).find(|b| self.list.items[b.index].fold.is_none() && y >= b.top && y < b.bottom)?;
-        let chart = self.list.items[band.index].row.chart();
+        self.model_row(self.list.at(self.rows_top() - scroll, self.px(lay::ROW_H), y)?)
+    }
+
+    /// 쓸다가 닿은 줄, 목록 밖이면 보이는 끝 줄이고 굴리는 중이면 멈췄을 때 커서 아래 오는 줄
+    fn reach_at(&self, (_, y): (f32, f32)) -> Option<Command> {
+        let (top, bottom) = (self.rows_top(), self.list_rect().bottom - self.px(lay::PAD));
+        let item = self.list.nearest(top - self.list.scroll.target, self.px(lay::ROW_H), y.clamp(top, bottom - 1.0))?;
+        self.model_row(item).map(Command::Reach)
+    }
+
+    fn model_row(&self, item: usize) -> Option<usize> {
+        let chart = self.list.items[item].row.chart();
         self.model.rows.iter().position(|r| r.chart() == chart)
     }
 
     /// `repeat`은 누르고 있어 되풀이된 키, 칸을 고치거나 바에 칠 때만 받음
     pub fn key(&mut self, popup: &Popup, key: VIRTUAL_KEY, repeat: bool) -> Option<Command> {
-        // 잡은 채로 탭이나 시트가 바뀌면 목록이 줄 중간에 섬
+        // 잡은 채로 탭이나 시트가 바뀌면 목록이 줄 중간에 서고, 쓸던 줄은 안 보이는 목록에 남음
         self.release_scroll();
+        self.end_swipe();
         if let Some(edit) = &mut self.model.editing {
             let down = |k: VIRTUAL_KEY| unsafe { GetKeyState(k.0 as i32) } < 0;
             match key {

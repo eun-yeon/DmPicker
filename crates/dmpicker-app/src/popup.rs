@@ -86,7 +86,7 @@ const PRESS_Y: f32 = 10.0 / 12.0;
 const PRESS_SECS: f32 = 0.42;
 const PRESS_EASE: Ease = Ease(0.33, 1.0, 0.68, 1.0);
 /// 닫기: 판이 이 불투명도까지 흐려질 때쯤 글과 줄은 이미 사라짐
-pub(crate) const CLOSE_TEXT_GONE: f32 = 0.5;
+const CLOSE_TEXT_GONE: f32 = 0.5;
 /// 패널 페이드, 높이는 그동안 바 아래에서 펼쳐지고 접힘 (`panel_h`)
 pub(crate) const SHEET_IN_SECS: f32 = 0.22;
 pub(crate) const SHEET_OUT_SECS: f32 = 0.16;
@@ -788,9 +788,15 @@ pub(crate) struct Place {
 
 const BAR_PLACE: Place = Place { right: lay::MARGIN + lay::W, top: lay::MARGIN, h: lay::BAR_H, icon: lay::ICON };
 
+/// 바에서 `v`만큼 나온 것의 내용이 보이는 정도, 거의 다 나와야 (진행 0.6부터) 보이고 눌림
+pub(crate) fn emerged(v: f32) -> f32 {
+    ((v - 0.6) / 0.3).clamp(0.0, 1.0)
+}
+
 /// 바 오른쪽 버튼 `N`개: 머무르면 바 끝에서 사슬처럼 짜내듯 하나씩 나오고 떠나면 거꾸로 들어감
 /// 바와 녹아 붙은 한 덩어리 (`geometry`), 누르면 부풀고 움직이는 동안 가로로 늘어남
-/// 검색창은 필터·히스토리·톱니, 성과 등록 창은 톱니 하나, 최근 등록은 필터 하나, `T`는 누를 때의 보기
+/// 검색창은 필터·히스토리·톱니, 성과 등록 창은 톱니 하나, 최근 등록은 늘 나와 있는 필터 하나 (`snap_out`)와 줄을 고를 때 나오는 선택 막대
+/// `T`는 누를 때의 보기
 pub(crate) struct Beads<const N: usize, T> {
     pub place: Place,
     reveal: [Spring; N],                 // 버튼별 0 숨김 .. 1 표시, 튐
@@ -801,6 +807,7 @@ pub(crate) struct Beads<const N: usize, T> {
     letgo: [bool; N],                    // 짧게 눌렀다 뗀 버튼, 누름이 75 %까지 보인 뒤 돌아감
     at: Option<(f32, f32)>,              // 버튼을 누른 채인 커서 자리 (px), 버튼이 움직여도 원 안인지 다시 봄
     stretch: [Spring; N],                // 버튼별 가로로 늘어난 정도, 가로 속도를 따라감
+    pub(crate) nudge: Spring,            // 옆에서 튀어나온 막대에 밀려난 거리 (DIP), 그림만 밀리고 누르는 자리는 그대로
     icon_alpha: Tween,                   // 버튼 아이콘
     hover_since: Option<Instant>,        // 드러내는 영역에 들어온 때
     leave_since: Option<Instant>,        // 판 밖으로 나간 때
@@ -823,6 +830,7 @@ impl<const N: usize, T: Copy + PartialEq> Beads<N, T> {
             letgo: [false; N],
             at: None,
             stretch: [Spring::new(0.0, BEAD_STRETCH.0, BEAD_STRETCH.1); N],
+            nudge: Spring::new(0.0, BEAD_STRETCH.0, BEAD_STRETCH.1),
             icon_alpha: Tween::new(0.0),
             hover_since: None,
             leave_since: None,
@@ -878,10 +886,9 @@ impl<const N: usize, T: Copy + PartialEq> Beads<N, T> {
         (x, gy, rad * (0.55 + 0.45 * r[k].clamp(0.0, 1.2)))
     }
 
-    /// 버튼 `k`의 아이콘이 보이는 정도, 거의 다 나와야 (진행 0.6부터) 보이고 눌림
-    /// 바나 다른 버튼 속에 숨은 버튼은 0
+    /// 버튼 `k`의 아이콘이 보이는 정도, 바나 다른 버튼 속에 숨은 버튼은 0
     pub(crate) fn shown(&self, k: usize) -> f32 {
-        ((self.reveal[k].value - 0.6) / 0.3).clamp(0.0, 1.0)
+        emerged(self.reveal[k].value)
     }
 
     /// 버튼 `k`를 그리는 타원 (x, y, 가로 반지름, 세로 반지름), 움직이는 동안 가로로 늘어남 (넓이 그대로)
@@ -891,7 +898,12 @@ impl<const N: usize, T: Copy + PartialEq> Beads<N, T> {
         let p = self.press[k].value;
         let r = r * if full { p } else { p.min(1.0) };
         let st = 1.0 + self.stretch[k].value.max(0.0);
-        (x, y, r * st, r / st)
+        (x + self.nudge.value * s, y, r * st, r / st)
+    }
+
+    /// 바 속에 다 숨은 버튼은 안 그림
+    pub(crate) fn drawn(&self, k: usize) -> bool {
+        self.reveal[k].value > 0.02
     }
 
     pub(crate) fn step_reveal(&mut self, dt: f32) {
@@ -907,6 +919,7 @@ impl<const N: usize, T: Copy + PartialEq> Beads<N, T> {
         }
         // 커서가 가만히 있어도 버튼이 움직여 누른 자리가 원 밖이 될 수 있음
         self.follow_press(s);
+        self.nudge.step(dt);
         // `now`의 x를 시간으로 미분 (DIP/초), 앞 버튼은 뒤 버튼들이 나오는 만큼 왼쪽으로 비켜남
         let d = self.place.h;
         let lead = 0.65 * d * self.reveal[0].velocity;
@@ -931,7 +944,7 @@ impl<const N: usize, T: Copy + PartialEq> Beads<N, T> {
                 sp.snap(sp.target);
             }
         }
-        for sp in self.press.iter_mut().chain(self.stretch.iter_mut()) {
+        for sp in self.press.iter_mut().chain(&mut self.stretch).chain([&mut self.nudge]) {
             if sp.settled_to(BEAD_REST) {
                 sp.snap(sp.target);
             }
@@ -941,7 +954,7 @@ impl<const N: usize, T: Copy + PartialEq> Beads<N, T> {
     pub(crate) fn moving(&self) -> bool {
         self.reveal.iter().any(|r| !r.settled())
             || self.follow.iter().any(Option::is_some)
-            || self.press.iter().chain(&self.stretch).any(|s| !s.settled_to(BEAD_REST))
+            || self.press.iter().chain(&self.stretch).chain([&self.nudge]).any(|s| !s.settled_to(BEAD_REST))
             || !self.icon_alpha.done()
             || self.hover_since.is_some()
             || self.leave_since.is_some()
@@ -953,7 +966,7 @@ impl<const N: usize, T: Copy + PartialEq> Beads<N, T> {
         let (hw, hh) = ((bar.right - bar.left) / 2.0, (bar.bottom - bar.top) / 2.0);
         let r = (bar.bottom - bar.top).min((lay::BAR_R * s).round() * 2.0) / 2.0;
         let bar = blob::Shape::Bar { cx: (bar.left + hw) as f64, hw: hw as f64, hh: hh as f64, r: r.min(hw) as f64 };
-        let drawn = || (0..N).filter(|&k| self.reveal[k].value > 0.02);
+        let drawn = || (0..N).filter(|&k| self.drawn(k));
         let bead_ellipse = |k: usize, full: bool| {
             let (cx, _, rx, ry) = self.shape(k, full, s);
             blob::Shape::Ellipse { cx: cx as f64, rx: rx as f64, ry: ry as f64 }
@@ -965,7 +978,13 @@ impl<const N: usize, T: Copy + PartialEq> Beads<N, T> {
 
     /// 녹여 붙인 바+버튼들 경로 (창 px), 모양이 지난 프레임과 같으면 그대로 씀
     pub(crate) fn geometry(&mut self, g: &Gfx, bar: D2D_RECT_F, s: f32) -> Result<ID2D1PathGeometry1> {
-        let shapes = self.shapes(bar, s);
+        self.geometry_with(g, bar, None, s)
+    }
+
+    /// `beside`는 바와 버튼 사이에 같이 녹여 붙일 모양
+    pub(crate) fn geometry_with(&mut self, g: &Gfx, bar: D2D_RECT_F, beside: Option<blob::Shape>, s: f32) -> Result<ID2D1PathGeometry1> {
+        let mut shapes = self.shapes(bar, s);
+        shapes.0.extend(beside);
         if let Some((last, path)) = &self.path {
             if *last == shapes {
                 return Ok(path.clone());
@@ -997,12 +1016,12 @@ impl<const N: usize, T: Copy + PartialEq> Beads<N, T> {
         (0..N)
             .flat_map(|k| {
                 let ((x, _, rx, ry), (_, _, fx, fy)) = (self.shape(k, false, s), self.shape(k, true, s));
-                if self.reveal[k].value > 0.02 { [x, rx, ry, fx, fy] } else { [0.0; 5] }
+                if self.drawn(k) { [x, rx, ry, fx, fy] } else { [0.0; 5] }
             })
             .collect()
     }
 
-    /// 지금 그려진 원으로 판정한 버튼, 아이콘이 보이는 버튼만 (`shown`), 둘이 걸리면 가운데가 가까운 쪽
+    /// 지금 자리의 원으로 판정한 버튼 (`nudge`는 뺌), 아이콘이 보이는 버튼만 (`shown`), 둘이 걸리면 가운데가 가까운 쪽
     pub(crate) fn hit(&self, (x, y): (f32, f32), s: f32) -> Option<usize> {
         (0..N)
             .filter_map(|k| {
@@ -7428,7 +7447,7 @@ impl Popup {
             dc.SetTransform(&shrink);
             // 닫을 땐 글과 줄이 판보다 먼저 흐려짐, 뒤의 게임이 또렷이 비치기 전에 사라짐
             if self.closing {
-                dc.PushLayer(&gfx::layer(((fade - CLOSE_TEXT_GONE) / (1.0 - CLOSE_TEXT_GONE)).clamp(0.0, 1.0), None), None);
+                dc.PushLayer(&gfx::layer(content_alpha(fade), None), None);
             }
 
             // 5) 검색 바 내용
@@ -7977,6 +7996,11 @@ pub(crate) fn draw_button(g: &Gfx, font: &IDWriteTextFormat, r: D2D_RECT_F, labe
 pub(crate) fn draw_pill_button(g: &Gfx, font: &IDWriteTextFormat, r: D2D_RECT_F, label: &str, lit: bool) -> Result<()> {
     fill_button(g, &rounded(r, (r.bottom - r.top) / 2.0), lit)?;
     draw_centered(g, font, r, label, TEXT)
+}
+
+/// 판이 `fade`만큼 보일 때 그 안 내용의 불투명도
+pub(crate) fn content_alpha(fade: f32) -> f32 {
+    ((fade - CLOSE_TEXT_GONE) / (1.0 - CLOSE_TEXT_GONE)).clamp(0.0, 1.0)
 }
 
 pub(crate) fn draw_centered(g: &Gfx, font: &IDWriteTextFormat, r: D2D_RECT_F, label: &str, ink: D2D1_COLOR_F) -> Result<()> {

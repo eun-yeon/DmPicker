@@ -27,10 +27,12 @@ use crate::gfx::{self, alpha_step, rect, rounded, white, Gfx, Retarget, BEARING,
 use crate::icons::Icon;
 use crate::kind_menu;
 use crate::live_text::{self, Align, LiveText, Pen, LIT_SECS, SWAP};
+use crate::pick_bar;
 use crate::popup::{self, lay, Badges, Crossfade, Fonts, Paint, Popup, Toggle, ToggleMotion};
 use crate::recent_filter::{self as filter, Filter, Flyout, Part};
 use crate::scroll::Span;
-use crate::side::{List, RowLook, RowState, Search};
+use crate::side::{Band, List, RowLook, RowState, Search};
+use crate::swipe::Swipe;
 use crate::{auto_record, day, link, shots, side, sys, tray, varchive, After, App, APP_NAME};
 
 const STYLE: WINDOW_STYLE = WINDOW_STYLE(WS_CAPTION.0 | WS_SYSMENU.0 | WS_MINIMIZEBOX.0);
@@ -181,6 +183,7 @@ enum Hit {
     Page(Page),
     Account,
     Filter(Part),
+    Picks(pick_bar::Part),
     MyPage,
     Switch(usize),
     Info(usize),
@@ -207,11 +210,13 @@ struct Live {
     link: [LiveText; 2],
     /// 필터 메뉴의 등록한 수
     count: LiveText,
+    /// 고른 수
+    picked: LiveText,
 }
 
 impl Live {
     fn all(&mut self) -> impl Iterator<Item = &mut LiveText> {
-        self.switches.iter_mut().chain(&mut self.link).chain([&mut self.count])
+        self.switches.iter_mut().chain(&mut self.link).chain([&mut self.count, &mut self.picked])
     }
 }
 
@@ -230,6 +235,9 @@ pub(crate) struct Window {
     list: List,
     made: Made,
     filter: filter::Menu,
+    picks: pick_bar::Bar,
+    /// 오른쪽 버튼으로 줄을 쓸고 있음
+    swipe: Option<Swipe<usize, bool>>,
     search: Search,
     /// 검색바에 입력하는 중
     typing: bool,
@@ -258,6 +266,8 @@ pub(crate) struct Window {
     hover: Option<Hit>,
     cursor: Option<(f32, f32)>,
     down: Option<Hit>,
+    /// 마지막으로 누른 게 선택 막대, 이어서 온 두 번째 누름은 그새 바뀐 버튼이나 막대가 들어간 검색바에 떨어져서 버림
+    on_picks: bool,
     /// 판정 이름을 지나가는 빛 띠 (초), 게임이 앞에 있으면 (`resting`) 다 지나간 자리에서 쉼
     band: f32,
     resting: bool,
@@ -296,6 +306,8 @@ impl Window {
             list: List::new(),
             made: Made::default(),
             filter: filter::Menu::new(popup::Place { right: W - lay::INSET, top: H - lay::INSET - FIELD_H, h: FIELD_H, icon: CELL_ICON }),
+            picks: pick_bar::Bar::new(FIELD_H),
+            swipe: None,
             search: Search::default(),
             typing: false,
             refind: false,
@@ -313,6 +325,7 @@ impl Window {
                 switches: std::array::from_fn(|_| LiveText::new(SWAP)),
                 link: std::array::from_fn(|_| LiveText::new(SWAP)),
                 count: LiveText::new(SWAP),
+                picked: LiveText::new(SWAP),
             }),
             frame: 0,
             toggles: std::array::from_fn(|_| ToggleMotion::new()),
@@ -321,6 +334,7 @@ impl Window {
             hover: None,
             cursor: None,
             down: None,
+            on_picks: false,
             band: 0.0,
             resting: false,
             judged: Cell::new(false),
@@ -342,6 +356,7 @@ impl Window {
             let row = self.list.scroll.target / self.px(lay::ROW_H);
             self.scale = scale;
             self.list.scroll.snap(row * self.px(lay::ROW_H));
+            self.picks.snap(self.has_picks());
         }
         (self.px(W) as i32, self.px(H) as i32)
     }
@@ -415,6 +430,7 @@ impl Window {
         self.release();
         self.end_search();
         self.list.scroll.reset();
+        self.pick_all(false);
         self.reset_menus();
         let _ = unsafe { ShowWindow(self.hwnd, SW_HIDE) };
         // 다시 열 때까지 그래픽 메모리를 안 쥐고 있음, 숨기기 전에 버리면 빈 창이 하얗게 비침
@@ -430,7 +446,14 @@ impl Window {
         self.res = None;
     }
 
+    fn end_swipe(&mut self) {
+        if self.swipe.take().is_some() {
+            let _ = unsafe { ReleaseCapture() };
+        }
+    }
+
     fn release(&mut self) {
+        self.end_swipe();
         if let Some(down) = self.down.take() {
             if let Hit::Switch(i) = down {
                 self.toggles[i].release();
@@ -447,7 +470,7 @@ impl Window {
 
     /// 판정 이름의 빛 띠 말고 움직이는 게 있음
     fn moving(&self) -> bool {
-        self.dirty || self.searchable() && self.filter.moving() || self.swap.animating() || !self.nav.settled_to(1e-3) || !self.menu.settled_to(1e-3) || self.list.moving()
+        self.dirty || self.searchable() && (self.filter.moving() || self.picks.moving()) || self.swap.animating() || !self.nav.settled_to(1e-3) || !self.menu.settled_to(1e-3) || self.list.moving()
             || self.toggles.iter().any(|t| !t.done())
             || self.kinds.moving()
             || self.tips.iter().any(|t| !t.done())
@@ -538,6 +561,8 @@ impl Window {
     fn reset_menus(&mut self) {
         self.filter.reset();
         self.kinds.reset();
+        let on = self.has_picks();
+        self.picks.snap(on);
         self.tips.iter_mut().for_each(|t| t.snap(0.0));
     }
 
@@ -582,6 +607,8 @@ impl Window {
     fn turn(&mut self, page: Page) {
         self.wake();
         self.end_search();
+        self.release();
+        self.pick_all(false);
         self.reset_menus();
         self.page = page;
         self.nav.target = page as usize as f32;
@@ -694,10 +721,17 @@ impl Window {
     }
 
     fn field(&self) -> D2D_RECT_F {
+        let r = self.wide_field();
+        rect(r.left, r.top, r.right - self.picks.cut(self.scale), r.bottom)
+    }
+
+    /// 선택 막대까지 덮는 검색바 자리
+    fn wide_field(&self) -> D2D_RECT_F {
         let r = self.full_field();
         rect(r.left, r.top, r.right - self.filter.beads.bar_cut(self.scale), r.bottom)
     }
 
+    /// 필터 버튼까지 덮는 검색바 자리
     fn full_field(&self) -> D2D_RECT_F {
         let bottom = self.px(H - lay::INSET);
         rect(self.menu_w() + self.px(lay::INSET), bottom - self.px(FIELD_H), self.px(W - lay::INSET), bottom)
@@ -779,8 +813,12 @@ impl Window {
             if let Some(part) = self.filter.hit(at, self.full_field(), self.scale) {
                 return Some(Hit::Filter(part));
             }
+            // 덜 갈라져서 겹친 데는 검색바가 먼저
             if inside(self.field()) {
                 return Some(Hit::Search);
+            }
+            if let Some(part) = self.picks.hit(at, self.wide_field(), self.scale) {
+                return Some(Hit::Picks(part));
             }
             if self.list.scroll.over(at) {
                 return Some(Hit::Scroll);
@@ -831,20 +869,77 @@ impl Window {
         }
     }
 
-    /// 목록을 끝까지 내린 자리, 마지막 줄이 검색바 위까지 올라옴
+    /// 목록을 끝까지 내린 자리, 마지막 줄이 떠 있는 바 위까지 올라옴
     fn scroll_end(&self) -> f32 {
         self.list.scroll_max(self.px(lay::ROW_H), ROWS)
     }
 
+    /// 맨 위로 올렸을 때 첫 줄 자리
+    fn list_top(&self) -> f32 {
+        self.px(BAR_H + lay::PAD)
+    }
+
     fn span(&self) -> Option<Span> {
-        let (top, row_h) = (self.px(BAR_H + lay::PAD), self.px(lay::ROW_H));
+        let (top, row_h) = (self.list_top(), self.px(lay::ROW_H));
         let area = rect(self.menu_w(), top, self.px(W), top + row_h * ROWS as f32);
         self.searchable().then(|| Span::new(area, row_h * self.list.rows() as f32, self.scale))
     }
 
-    fn scroll_by(&mut self, delta: i32) {
+    fn scroll_by(&mut self, delta: i32) -> bool {
         self.wake();
-        self.list.wheel_by(delta, self.px(lay::ROW_H), self.scroll_end());
+        self.list.wheel_by(delta, self.px(lay::ROW_H), self.scroll_end())
+    }
+
+    // ---------------------------------------------------------------- 줄 고르기
+
+    /// 고른 줄의 번호
+    fn picked(&self) -> impl Iterator<Item = usize> + '_ {
+        self.list.items.iter().filter(|it| it.picked && it.live()).map(|it| it.id)
+    }
+
+    fn has_picks(&self) -> bool {
+        self.picked().next().is_some()
+    }
+
+    /// 지금 보이는 날과 찾은 결과를 모두 고르거나 뺌
+    fn pick_all(&mut self, on: bool) {
+        self.list.items.iter_mut().filter(|it| it.live()).for_each(|it| it.picked = on);
+        self.wake();
+    }
+
+    /// 누른 줄을 뒤집고 뗄 때까지 지나가는 줄도 같은 쪽으로
+    fn begin_swipe(&mut self, at: (f32, f32)) {
+        let (top, row_h) = (self.list_top(), self.px(lay::ROW_H));
+        // 바 위아래 틈에도 줄이 비치는데 거기서 누르면 가려진 줄이 골라짐
+        let seen = self.searchable() && side::inside(&rect(self.menu_w(), top, self.px(W), top + row_h * ROWS as f32), at);
+        if !seen || !self.swap.fresh() || self.hit(at).is_some() {
+            return;
+        }
+        let Some(i) = self.list.at(top - self.list.scroll.value, row_h, at.1) else { return };
+        self.close_menus();
+        let mut swipe = Swipe::new(self.list.items[i].id, !self.list.items[i].picked);
+        swipe.down = Some(at.1);
+        self.swipe = Some(swipe);
+        unsafe { SetCapture(self.hwnd) };
+        self.swipe_to(i);
+        self.list.stop((top, at.1), row_h, self.scroll_end());
+    }
+
+    fn swipe_to(&mut self, i: usize) {
+        let (Some(swipe), to) = (&mut self.swipe, self.list.items[i].id) else { return };
+        let rows = self.list.items.iter_mut().filter(|it| it.live()).map(|it| (it.id, &mut it.picked));
+        if swipe.reach(to, rows, |picked, on| *picked = on) {
+            self.wake();
+        }
+    }
+
+    /// 쓸다가 닿은 높이, 목록 밖이면 보이는 끝 줄이고 굴리는 중이면 멈췄을 때 커서 아래 오는 줄까지
+    fn swipe_at(&mut self, y: f32) {
+        let (top, row_h) = (self.list_top(), self.px(lay::ROW_H));
+        let y = y.clamp(top, top + row_h * ROWS as f32 - 1.0);
+        if let Some(i) = self.list.nearest(top - self.list.scroll.target, row_h, y) {
+            self.swipe_to(i);
+        }
     }
 
     // ---------------------------------------------------------------- 그리기
@@ -855,16 +950,19 @@ impl Window {
         let dt = Some((now - self.last).as_secs_f32()).filter(|&dt| dt < 0.1).unwrap_or(1.0 / gfx::TOAST_MAX_FPS as f32);
         self.last = now;
         // 가만히 있는 커서 밑으로 메뉴가 오거나, 왼쪽 메뉴를 접어 내용이 밀려날 수 있음, 이번에 멈춰도 멈춘 자리로 다시 봄
-        let moving = self.searchable() && self.filter.moving() || self.kinds.moving() || !self.menu.settled_to(1e-3);
+        let moving = self.searchable() && (self.filter.moving() || self.picks.moving()) || self.kinds.moving() || !self.menu.settled_to(1e-3);
         self.list.scroll.lay(self.span(), self.hover == Some(Hit::Scroll));
         self.list.step(dt);
         self.nav.step(dt);
         self.menu.step(dt);
         self.kinds.step();
         if self.searchable() {
+            let picked = self.picked().count();
+            self.picks.step(dt, picked, picked == self.list.rows(), self.scale);
+            self.filter.beads.nudge.target = self.picks.push(self.scale);
             self.filter.step(dt, self.scale);
         }
-        if let Some(at) = self.cursor.filter(|_| moving && self.down.is_none()) {
+        if let Some(at) = self.cursor.filter(|_| moving && self.down.is_none() && self.swipe.is_none()) {
             if self.hit(at) != self.hover {
                 self.follow(at);
             }
@@ -915,11 +1013,12 @@ impl Window {
                 res.jackets.entry(song).or_insert_with(|| popup::load_jacket(&res.gfx, &self.jacket_dir, song));
             }
         }
-        let (bar, searchable) = (self.field(), self.searchable());
         let Some(res) = &self.res else { return Ok(()) };
         self.judged.set(false);
         let p = Paint { g: &res.gfx, f: &res.fonts, s };
-        let blob = if searchable { Some(self.filter.beads.geometry(p.g, bar, s)?.cast()?) } else { None };
+        self.picks.lay(&p)?;
+        let (bar, picks) = (self.field(), self.picks.shape(self.wide_field(), s));
+        let blob = if self.searchable() { Some(self.filter.beads.geometry_with(p.g, bar, picks, s)?.cast()?) } else { None };
         let (g, dc) = (p.g, &p.g.dc);
         unsafe {
             // 번지며 바뀌는 글은 기록을 시작하기 전에 미리 그려 둠
@@ -991,7 +1090,7 @@ impl Window {
             let (left, band) = (x + size + p.px(lay::PAD), (r.top, r.bottom - r.top));
             p.text_line(name, &f.item, band, &g.brush(faded(ink))?, (left, right))?;
             if i == Page::Recent as usize {
-                self.draw_picked(p, band, &g.brush(faded(SUB))?, (left + p.measure(name, &f.item), right))?;
+                self.draw_day(p, band, &g.brush(faded(SUB))?, (left + p.measure(name, &f.item), right))?;
             }
         }
         // 계정 칸, 다른 칸과 떨어져 있어 호버에 판을 깖
@@ -1009,7 +1108,7 @@ impl Window {
     }
 
     /// 달력에서 고른 날을 화면 이름 옆에 작게, 오늘이면 안 씀, 같은 띠 가운데라 이름과 높이 가운데가 맞음
-    fn draw_picked(&self, p: &Paint, band: (f32, f32), b: &ID2D1SolidColorBrush, (left, right): (f32, f32)) -> Result<()> {
+    fn draw_day(&self, p: &Paint, band: (f32, f32), b: &ID2D1SolidColorBrush, (left, right): (f32, f32)) -> Result<()> {
         let Some(day) = self.filter.filter.day else { return Ok(()) };
         p.text_line(&day::short(day, self.filter.today), &p.f.small, band, b, (left + p.px(lay::CHIP_GAP), right))
     }
@@ -1043,15 +1142,28 @@ impl Window {
         let rows = popup::record(dc, || self.draw_rows(p, res))?.cast()?;
         let bar = self.full_field();
         let live = &mut *self.live.borrow_mut();
+        let picks = if self.picks.alpha() > 0.0 {
+            let content = popup::record(dc, || self.picks.draw(p, self.wide_field(), self.over_picks(), (&mut live.picked, self.frame)))?.cast()?;
+            Some((content, self.picks.alpha()))
+        } else {
+            None
+        };
         let menu = record_panel(p, self.filter.menu(bar, p.s), || self.filter.draw_menu(p, over, (&mut live.count, self.frame)))?;
         let [modes, dates] = Flyout::ALL.map(|f| record_panel(p, self.filter.beside(f, bar, p.s), || self.filter.draw_beside(f, p, over)));
         let icon = self.filter.beads.record_swap(p.g, 0, &self.filter.icon, over == Some(Part::Button) || self.filter.open, p.s)?;
-        Ok(Layers { rows, blob, icon, panels: [menu, modes?, dates?] })
+        Ok(Layers { rows, blob, icon, picks, panels: [menu, modes?, dates?] })
     }
 
     fn over(&self) -> Option<Part> {
         match self.hover {
             Some(hit @ Hit::Filter(part)) if self.lit(hit) => Some(part),
+            _ => None,
+        }
+    }
+
+    fn over_picks(&self) -> Option<pick_bar::Part> {
+        match self.hover {
+            Some(hit @ Hit::Picks(part)) if self.lit(hit) => Some(part),
             _ => None,
         }
     }
@@ -1063,11 +1175,14 @@ impl Window {
         }
     }
 
-    /// 검색바와 녹아 붙은 필터 버튼, 뒤로 지나가는 줄이 흐리게 비침
-    /// 한 모양이라 바에 호버 밝기를 넣으면 버튼까지 같이 깜빡임, 곡 검색 바처럼 안 넣음
+    /// 검색바와 녹아 붙은 선택 막대와 필터 버튼
+    /// 바와 버튼이 한 모양이라 바에 호버 밝기를 넣으면 버튼까지 같이 깜빡임, 곡 검색 바처럼 안 넣음
     fn draw_field(&self, p: &Paint, l: &Layers) -> Result<()> {
         let (g, dc, r, area) = (p.g, &p.g.dc, self.field(), self.full_field());
         let half = (r.bottom - r.top) / 2.0;
+        // 튀거나 밀려난 버튼은 자리 밖으로 조금 나감
+        let out = p.px(lay::INSET);
+        let area = rect(area.left, area.top - out, area.right + out, area.bottom + out);
         unsafe {
             // 흐린 그림은 빈 데가 투명해서 먼저 덮지 않으면 뒤 글이 또렷하게 겹침
             dc.FillGeometry(&l.blob, &g.brush(TINT)?, None);
@@ -1086,7 +1201,7 @@ impl Window {
         let fit = |caret_x, end, room| popup::fit_scroll(self.text_scroll.get(), caret_x, end, room);
         let moved = p.draw_input(r, self.field_text(), side::SEARCH_HINT, (&self.search.edit, &self.search.preedit), caret, fit)?;
         self.text_scroll.set(moved);
-        l.panels.iter().flatten().for_each(|panel| show_panel(p, panel));
+        l.picks.iter().chain(l.panels.iter().flatten()).for_each(|panel| show_panel(p, panel));
         Ok(())
     }
 
@@ -1103,7 +1218,7 @@ impl Window {
         p.text_line(name, &f.page, (0.0, p.px(BAR_H)), &g.brush(title)?, (title_x, p.px(W)))?;
         if self.page == Page::Recent {
             let sub = D2D1_COLOR_F { a: SUB.a * alpha_step(1.0 - self.menu.value), ..SUB };
-            self.draw_picked(p, (0.0, p.px(BAR_H)), &g.brush(sub)?, (title_x + p.measure(name, &f.page), p.px(W)))?;
+            self.draw_day(p, (0.0, p.px(BAR_H)), &g.brush(sub)?, (title_x + p.measure(name, &f.page), p.px(W)))?;
         }
         for (i, switch) in SWITCHES.into_iter().take(self.switches()).enumerate() {
             let (note, on) = self.look.switches[i];
@@ -1193,6 +1308,20 @@ impl Window {
             popup::draw_centered(g, &p.f.item, area, empty, SUB)?;
         }
         let row_h = p.px(lay::ROW_H);
+        // 이어서 고른 줄은 한 덩어리, 접히며 흐려지는 줄이 섞여도 남는 줄의 강조는 그대로
+        let mut picks: Vec<(Band, f32)> = Vec::new();
+        for b in visible(&self.list, area, p.s).filter(|b| self.list.items[b.index].picked) {
+            let alpha = self.list.items[b.index].alpha();
+            match picks.last_mut().filter(|(last, _)| last.index + 1 == b.index) {
+                Some((last, most)) => (last.index, last.bottom, *most) = (b.index, b.bottom, most.max(alpha)),
+                None => picks.push((b, alpha)),
+            }
+        }
+        for (b, alpha) in picks {
+            let r = rect(area.left + p.px(lay::PAD), b.top, area.right - p.px(lay::PAD), b.bottom);
+            let fill = white(alpha_step(FILL_SELECTED * alpha));
+            unsafe { g.dc.FillRoundedRectangle(&rounded(r, p.px(lay::PANEL_R - lay::PAD)), &g.brush(fill)?) };
+        }
         for b in visible(&self.list, area, p.s) {
             let it = &self.list.items[b.index];
             let row = &it.look;
@@ -1220,12 +1349,14 @@ struct Made {
     today: i32,
 }
 
-/// 최근 등록 화면에서 먼저 기록해 두는 그림, `blob`은 바와 필터 버튼이 녹아 붙은 모양
+/// 최근 등록 화면에서 먼저 기록해 두는 그림, `blob`은 바와 선택 막대와 필터 버튼이 녹아 붙은 모양
 struct Layers {
     rows: ID2D1Image,
     blob: ID2D1Geometry,
     /// 바뀌는 중인 필터 버튼 아이콘
     icon: Vec<ID2D1Image>,
+    /// 선택 막대의 내용
+    picks: Option<Panel>,
     /// 필터 메뉴와 옆 판들, 뒤가 위에 뜸
     panels: [Option<Panel>; 1 + Flyout::ALL.len()],
 }
@@ -1326,6 +1457,7 @@ fn refresh(a: &mut App) {
         let midnight = c.made.today != today && made.filter.day.is_none();
         let same = still && c.made.filter == made.filter && !midnight;
         if !same {
+            c.end_swipe();
             c.list.renew();
         }
         c.made = made;
@@ -1401,7 +1533,7 @@ fn press(a: &mut App, hit: Hit) -> Option<After> {
         Hit::Back | Hit::Forward => a.client.retrace(hit == Hit::Back),
         // 누를 때 이미 캐럿을 둠
         Hit::Search => {}
-        Hit::Info(_) | Hit::Scroll => {}
+        Hit::Info(_) | Hit::Scroll | Hit::Picks(pick_bar::Part::Body) => {}
         Hit::Page(page) => a.client.go(page),
         Hit::Account => {
             let (cell, mut r) = (a.client.account_rect(), RECT::default());
@@ -1413,6 +1545,16 @@ fn press(a: &mut App, hit: Hit) -> Option<After> {
         }
         Hit::Filter(part) => {
             a.client.filter.press(part);
+        }
+        Hit::Picks(pick_bar::Part::All) => {
+            let on = !a.client.picks.all;
+            a.client.pick_all(on);
+        }
+        Hit::Picks(pick_bar::Part::Delete) => {
+            let ids: Vec<_> = a.client.picked().collect();
+            if let Err(e) = a.auto.remove(&a.store, &ids) {
+                eprintln!("등록 내역을 지우지 못함 {e}");
+            }
         }
         Hit::MyPage => return Some(After::Open(varchive::MY_PAGE.to_owned())),
         Hit::Switch(i) => match SWITCHES[i] {
@@ -1523,6 +1665,12 @@ pub(crate) fn message(a: &mut App, msg: u32, wp: WPARAM, lp: LPARAM) -> (Option<
             sync(a);
             return (Some(LRESULT(0)), None);
         }
+        WM_MOUSEMOVE if w.swipe.is_some() => {
+            let (y, slop) = (sys::mouse_at(lp).1, w.px(popup::DRAG_START));
+            if w.swipe.as_mut().is_some_and(|s| s.moved(y, slop)) {
+                w.swipe_at(y);
+            }
+        }
         WM_MOUSEMOVE if w.down == Some(Hit::Search) => w.place_caret(sys::mouse_at(lp).0, true),
         WM_MOUSEMOVE if w.down == Some(Hit::Scroll) => {
             if w.list.scroll.drag(sys::mouse_at(lp).1) {
@@ -1538,11 +1686,18 @@ pub(crate) fn message(a: &mut App, msg: u32, wp: WPARAM, lp: LPARAM) -> (Option<
             (w.hover, w.cursor) = (None, None);
             w.filter.left();
         }
+        WM_RBUTTONDOWN | WM_RBUTTONDBLCLK if w.down.is_none() => w.begin_swipe(sys::mouse_at(lp)),
+        WM_RBUTTONUP if w.swipe.is_some() => {
+            w.release();
+            w.follow(sys::mouse_at(lp));
+        }
+        WM_LBUTTONDOWN | WM_LBUTTONDBLCLK | WM_LBUTTONUP if w.swipe.is_some() => {}
         // 연결하면 붙여넣기 자리에 연결 해제가 와서 두 번 누르면 바로 풀림, 마이페이지와 폴더는 두 번 열림
-        WM_LBUTTONDBLCLK if matches!(w.hit(sys::mouse_at(lp)), Some(Hit::Link(_) | Hit::MyPage | Hit::Folder)) => {}
+        WM_LBUTTONDBLCLK if w.on_picks || matches!(w.hit(sys::mouse_at(lp)), Some(Hit::Link(_) | Hit::MyPage | Hit::Folder)) => {}
         WM_LBUTTONDOWN | WM_LBUTTONDBLCLK => {
             w.wake();
             w.down = w.hit(sys::mouse_at(lp)).filter(|&h| h != Hit::Account || !a.menu.just_left());
+            w.on_picks = matches!(w.down, Some(Hit::Picks(_)));
             match w.down {
                 Some(Hit::Filter(Part::Button)) => w.filter.hold(sys::mouse_at(lp), w.hwnd),
                 Some(_) => unsafe {
@@ -1552,6 +1707,11 @@ pub(crate) fn message(a: &mut App, msg: u32, wp: WPARAM, lp: LPARAM) -> (Option<
             }
             if !matches!(w.down, Some(Hit::Filter(_) | Hit::Kinds(_))) {
                 w.close_menus();
+            }
+            // 목록을 내려 가며 더 고를 수 있게 스크롤 막대는 빼고 어디를 눌러도 고른 줄이 풀림
+            // 검색바는 바로 넓어지면 긴 검색어가 커서 밑에서 밀려 글자가 골라지므로 뗄 때 풀림
+            if !matches!(w.down, Some(Hit::Picks(_) | Hit::Scroll | Hit::Search)) {
+                w.pick_all(false);
             }
             if let Some(Hit::Switch(i)) = w.down {
                 w.toggles[i].press();
@@ -1573,6 +1733,9 @@ pub(crate) fn message(a: &mut App, msg: u32, wp: WPARAM, lp: LPARAM) -> (Option<
         WM_LBUTTONUP => {
             w.wake();
             pressed = w.down.filter(|&d| w.hit(sys::mouse_at(lp)) == Some(d));
+            if w.down == Some(Hit::Search) {
+                w.pick_all(false);
+            }
             w.release();
             // 끄는 동안엔 호버를 안 봤음, 막대는 키로 먼저 놓였을 수도 있음
             w.follow(sys::mouse_at(lp));
@@ -1583,6 +1746,12 @@ pub(crate) fn message(a: &mut App, msg: u32, wp: WPARAM, lp: LPARAM) -> (Option<
         }
         WM_MOUSEWHEEL => {
             let at = sys::mouse_in(w.hwnd, lp);
+            if w.swipe.is_some() {
+                if w.scroll_by((wp.0 >> 16) as i16 as i32) {
+                    w.swipe_at(at.1);
+                }
+                return (Some(LRESULT(0)), None);
+            }
             let over_menu = matches!(w.hit(at), Some(Hit::Filter(part)) if part != Part::Button);
             if w.page == Page::Recent && side::inside(&w.list_rect(), at) && !over_menu {
                 w.scroll_by((wp.0 >> 16) as i16 as i32);
@@ -1614,6 +1783,10 @@ pub(crate) fn message(a: &mut App, msg: u32, wp: WPARAM, lp: LPARAM) -> (Option<
             VK_ESCAPE if w.filter.back() || w.kinds.back() => {
                 w.release();
                 w.wake();
+            }
+            VK_ESCAPE if w.has_picks() => {
+                w.release();
+                w.pick_all(false);
             }
             VK_ESCAPE if w.typing || w.search.changed() || !w.search.text().is_empty() => {
                 w.end_search();

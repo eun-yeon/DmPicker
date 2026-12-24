@@ -550,6 +550,11 @@ pub unsafe fn line_height(g: &Gfx, font: &IDWriteTextFormat) -> Result<f32> {
     Ok(m.height)
 }
 
+/// 숫자가 다 구른 뒤 한 줄의 폭 (px)
+pub unsafe fn width(g: &Gfx, font: &IDWriteTextFormat, text: &str) -> Result<f32> {
+    advance(&g.layout_tabular(text, font, WIDE, WIDE)?)
+}
+
 unsafe fn advance(l: &IDWriteTextLayout) -> Result<f32> {
     let mut m = DWRITE_TEXT_METRICS::default();
     l.GetMetrics(&mut m)?;
