@@ -660,6 +660,17 @@ impl Searcher {
     /// `allow`가 받아 주는 곡 (catalog 인덱스) 안에서만 [`Searcher::search`]
     /// 플레이어가 가진 곡만 찾을 때 등
     pub fn search_where(&self, query: &str, limit: usize, allow: impl Fn(usize) -> bool) -> Vec<Hit> {
+        self.run(query, limit, false, allow)
+    }
+
+    /// 순위 없이 원래 순서로 걸러 보는 목록용, 개수 제한 없음
+    /// 검색어로 시작하는 이름·별칭·키워드가 있으면 (조합 중·초성 포함) 약하게 맞은 곡 (`COMPOSER_SUB` 이하)은 뺌
+    /// 순위가 안 보이면 "zet"에 "Cra-z-y (f-e-a-t. Yina)"가 섞여도 제대로 맞은 곡과 구별이 안 됨
+    pub fn filter_where(&self, query: &str, allow: impl Fn(usize) -> bool) -> Vec<Hit> {
+        self.run(query, usize::MAX, true, allow)
+    }
+
+    fn run(&self, query: &str, limit: usize, strict: bool, allow: impl Fn(usize) -> bool) -> Vec<Hit> {
         let n = self.len();
         if limit == 0 || n == 0 {
             return Vec::new();
@@ -673,9 +684,13 @@ impl Searcher {
         // 1. 모든 키에서 compact (음절까지 정확한) 매치
         let ql = q.compact.len();
         let mut whole = false; // 검색어가 후보 곡의 이름·별칭·키워드·아티스트와 똑같음
+        // 검색어로 시작하는 이름·별칭·키워드가 있음, 찾는 곡이 목록에 없으면 엉뚱한 곡 대신 비도록 `allow` 밖의 곡도 셈
+        let mut titled = false;
+        let titles = |key: &KeyRef, off: usize| off == 0 && matches!(key.kind, Kind::Name | Kind::Alias | Kind::User);
         self.compact.for_each_match(&q.compact, |key, off, fl| {
             let exact = off == 0 && ql == key.len as usize;
             whole |= exact && matches!(key.kind, Kind::Name | Kind::Alias | Kind::User | Kind::Composer) && allow(key.song as usize);
+            titled |= titles(key, off);
             if mid_word_into_next(fl) {
                 return;
             }
@@ -696,6 +711,8 @@ impl Searcher {
             let kl = q.keys.len();
             let cap = if whole { KEYSTROKE_MAX } else { i32::MAX };
             self.keystroke.for_each_match(&q.keys, |key, off, fl| {
+                // "러브모"를 치는 중의 "러븜"에서 약한 곡이 잠깐 떴다 사라지지 않게
+                titled |= titles(key, off);
                 if fl & F_START != 0 && !mid_word_into_next(fl) {
                     let s = direct_score(key.kind, off, kl, key.len as usize, fl);
                     if s > 0 {
@@ -709,6 +726,7 @@ impl Searcher {
         if q.all_consonants {
             let kl = q.keys.len();
             self.chosung.for_each_match(&q.keys, |key, off, fl| {
+                titled |= titles(key, off);
                 let s = chosung_score(key.kind, off, kl, key.len as usize, fl & F_WORD != 0);
                 bump(&mut best, key.song, s);
             });
@@ -733,7 +751,7 @@ impl Searcher {
         }
 
         for (song, b) in best.iter_mut().enumerate() {
-            if !allow(song) {
+            if !allow(song) || strict && titled && *b <= COMPOSER_SUB {
                 *b = i32::MIN; // 결과에서도, 아래 대체 검색에서도 뺌
             }
         }

@@ -3597,7 +3597,7 @@ impl Popup {
         if !q.trim().is_empty() {
             let id = |i: usize| self.catalog.songs[i].id;
             let ids: HashSet<_> = rows.iter().filter_map(|r| r.song()).map(id).collect();
-            let found = self.found(self.find_in(&q, Some(&ids)));
+            let found = self.find_ids(&q, &ids);
             rows.retain(|r| match *r {
                 Row::Song(i) => found.song(id(i)),
                 Row::Chart(i, mode, diff) => found.chart(id(i), mode, diff),
@@ -5275,13 +5275,13 @@ impl Popup {
         found
     }
 
-    /// 곡 id `ids` 안에서 검색창과 같은 규칙으로 찾음, 성과 등록 목록을 거를 때 씀
-    /// 목록엔 검색에서 숨긴 곡도 있어서 같이 찾고, 걸러 보는 거라 개수 제한 없이
+    /// 원래 순서로 보여 주는 목록 (최근 등록·성과 등록·뽑은 기록)을 곡 id `ids` 안에서 거름
+    /// 목록엔 검색에서 숨긴 곡도 있어서 같이 찾고, 검색창과 달리 그 글로 시작하는 제목이 있으면 약하게 맞은 곡은 뺌
     pub(crate) fn find_ids(&self, q: &str, ids: &HashSet<u32>) -> Found {
         let songs = &self.catalog.songs;
         let rows = self.find_with(
             q,
-            |q| self.catalog.search_owned(q, ids.len(), Some(ids)),
+            |q| self.catalog.search_list(q, ids),
             |f| f.find(songs, self.mode_choice, |i| ids.contains(&songs[i].id)),
         );
         self.found(rows)

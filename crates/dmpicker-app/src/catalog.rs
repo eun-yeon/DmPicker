@@ -197,6 +197,11 @@ impl Catalog {
         self.searcher.search_where(query, limit, |i| self.owns(i, owned)).into_iter().map(|h| h.index).collect()
     }
 
+    /// 곡 id `ids` 안에서 걸러 볼 곡, 꺼 둔 팩·숨긴 곡도 찾음
+    pub fn search_list(&self, query: &str, ids: &HashSet<u32>) -> Vec<usize> {
+        self.searcher.filter_where(query, |i| self.owns(i, Some(ids))).into_iter().map(|h| h.index).collect()
+    }
+
     /// 검색어가 조건 검색이면 그 조건, 패턴 특성과 작곡가 이름은 지금 곡 데이터에 있는 것만
     pub fn parse_filter(&self, query: &str) -> Option<Filter> {
         Filter::parse(query, &self.names)
