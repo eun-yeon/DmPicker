@@ -2,6 +2,7 @@
 
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
+use std::ops::Range;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
@@ -23,7 +24,7 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 use windows::Win32::UI::WindowsAndMessaging::*;
 
 use crate::anim::{Ease, Spring, Tween};
-use crate::gfx::{self, alpha_step, rect, rounded, white, Gfx, Retarget, BEARING, DISABLED, FAINT, FILL_FRAME, FILL_HOVER, FILL_SELECTED, FILL_TRACK, SUB, TEXT, TINT};
+use crate::gfx::{self, alpha_step, rect, rounded, rrect, white, with_alpha, Gfx, Retarget, BEARING, DISABLED, FAINT, FILL_FRAME, FILL_HOVER, FILL_SELECTED, FILL_TRACK, SUB, TEXT, TINT};
 use crate::icons::Icon;
 use crate::kind_menu;
 use crate::live_text::{self, Align, LiveText, Pen, LIT_SECS, SWAP};
@@ -73,12 +74,18 @@ enum Page {
     Settings,
 }
 
-/// `Page` 차례 그대로
+/// `Page` 차례 그대로, 하위 칸이 이어지는 설정은 맨 끝
 const PAGES: [(Page, Icon, &str); 3] = [
     (Page::Recent, Icon::History, "최근 등록"),
     (Page::Link, Icon::Upload, "V-Archive"),
     (Page::Settings, Icon::Settings, "설정"),
 ];
+
+/// 화면과 그때 고른 설정의 하위 칸
+type Place = (Page, usize);
+
+/// 메뉴 칸과 하위 칸을 더한 수
+const CELLS: usize = PAGES.len() + GROUPS.len();
 
 /// 계정 칸 안쪽 양옆 여백, 거기서 연 메뉴의 줄 둘레 4와 줄 안쪽 8을 더한 값
 pub(crate) const ACCOUNT_INSET: f32 = 12.0;
@@ -171,6 +178,14 @@ const SHOTS: usize = AUTO + 1;
 const _: () = assert!(matches!(SWITCHES[SHOTS], Switch::Screenshots));
 const FOLDER: &str = "폴더 열기";
 
+/// 설정의 하위 칸, 이름과 거기 나오는 `SWITCHES` 줄
+const GROUPS: [(&str, Range<usize>); 3] = [("검색창", 0..AUTO), ("플레이", AUTO..BROADCAST), ("기타", BROADCAST..SWITCHES.len())];
+const BROADCAST: usize = SHOTS + 2;
+const _: () = assert!(matches!(SWITCHES[BROADCAST], Switch::Broadcast));
+/// 하위 칸 왼쪽의 세로선, 밝은 부분은 고른 칸의 글 높이만큼
+const LINE_W: f32 = 2.0;
+const LINE_LIT: f32 = 16.0;
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Hit {
     Fold,
@@ -181,6 +196,8 @@ enum Hit {
     Minimize,
     Close,
     Page(Page),
+    /// 설정의 하위 칸 (`GROUPS` 차례)
+    Group(usize),
     Account,
     Filter(Part),
     Picks(pick_bar::Part),
@@ -248,14 +265,20 @@ pub(crate) struct Window {
     jacket_dir: PathBuf,
     pub scale: f32,
     page: Page,
+    /// 설정에서 고른 하위 칸, 다른 화면에 다녀와도 그대로
+    group: usize,
     /// 뒤로 갈 화면과 앞으로 갈 화면, 끝이 가장 가까움
-    trail: (Vec<Page>, Vec<Page>),
+    trail: (Vec<Place>, Vec<Place>),
     /// 왼쪽 메뉴를 편 정도
     menu: Spring,
     /// 고른 메뉴 강조가 있는 칸
     nav: Spring,
-    /// 메뉴 칸마다 글이 밝은 정도, 고르거나 마우스를 올리면 1, 맨 뒤는 계정 칸
-    inks: [Tween; PAGES.len() + 1],
+    /// 설정의 하위 칸이 보이는 정도
+    groups: Tween,
+    /// 세로선의 밝은 부분이 있는 하위 칸
+    line: Spring,
+    /// 메뉴 칸마다 글이 밝은 정도, 고르거나 마우스를 올리면 1, 하위 칸까지 차례대로이고 맨 뒤는 계정 칸
+    inks: [Tween; CELLS + 1],
     swap: Crossfade,
     live: RefCell<Live>,
     /// 그린 프레임 번호 (`LiveText::show`)
@@ -316,10 +339,13 @@ impl Window {
             jacket_dir: PathBuf::new(),
             scale: 1.0,
             page: Page::Recent,
+            group: 0,
             trail: Default::default(),
             menu: Spring::new(1.0, popup::PANEL_SPRING.0, popup::PANEL_SPRING.1),
             nav: popup::SEL_SPRING,
-            inks: [Tween::new(0.0); PAGES.len() + 1],
+            groups: Tween::new(0.0),
+            line: popup::SEL_SPRING,
+            inks: [Tween::new(0.0); CELLS + 1],
             swap: Crossfade::new(),
             live: RefCell::new(Live {
                 switches: std::array::from_fn(|_| LiveText::new(SWAP)),
@@ -401,8 +427,10 @@ impl Window {
                 for (motion, (_, on)) in self.toggles.iter_mut().zip(&self.look.switches) {
                     motion.snap(*on == Some(true));
                 }
-                self.nav.snap(self.nav.target);
-                self.menu.snap(self.menu.target);
+                for spring in [&mut self.nav, &mut self.menu, &mut self.line] {
+                    spring.snap(spring.target);
+                }
+                self.groups.snap((self.page == Page::Settings) as u8 as f32);
                 for i in 0..self.inks.len() {
                     self.inks[i].snap(self.ink(i));
                 }
@@ -470,7 +498,8 @@ impl Window {
 
     /// 판정 이름의 빛 띠 말고 움직이는 게 있음
     fn moving(&self) -> bool {
-        self.dirty || self.searchable() && (self.filter.moving() || self.picks.moving()) || self.swap.animating() || !self.nav.settled_to(1e-3) || !self.menu.settled_to(1e-3) || self.list.moving()
+        self.dirty || self.searchable() && (self.filter.moving() || self.picks.moving()) || self.swap.animating() || self.list.moving()
+            || [&self.nav, &self.menu, &self.line].iter().any(|s| !s.settled_to(1e-3)) || !self.groups.done()
             || self.toggles.iter().any(|t| !t.done())
             || self.kinds.moving()
             || self.tips.iter().any(|t| !t.done())
@@ -534,7 +563,7 @@ impl Window {
             self.hover = None;
         }
         // 토글이 잠기거나 풀릴 때 한 프레임에 튀지 않게 섞음
-        if self.shown && self.page == Page::Settings && self.look.switches[AUTO].1.is_some() != look.switches[AUTO].1.is_some() {
+        if self.shown && self.switches().contains(&AUTO) && self.look.switches[AUTO].1.is_some() != look.switches[AUTO].1.is_some() {
             self.swap.swap();
         }
         self.menu.target = !look.folded as u8 as f32;
@@ -586,11 +615,22 @@ impl Window {
         unsafe { DefWindowProcW(self.hwnd, WM_NCACTIVATE, WPARAM(0), LPARAM(0)) };
     }
 
-    fn go(&mut self, page: Page) {
-        if self.page != page {
-            self.trail.0.push(self.page);
+    fn go(&mut self, page: Page, group: usize) {
+        let from = (self.page, self.group);
+        if from != (page, group) {
+            self.trail.0.push(from);
             self.trail.1.clear();
-            self.turn(page);
+            self.turn(page, group);
+        }
+    }
+
+    /// 위아래 키로 옮길 옆 칸, 하위 칸은 설정 자리에서 차례대로 이어짐
+    fn beside(&self, down: bool) -> Option<Hit> {
+        let at = self.page as usize + if self.page == Page::Settings { self.group } else { 0 };
+        let next = at.checked_add_signed(if down { 1 } else { -1 })?;
+        match next.checked_sub(Page::Settings as usize) {
+            Some(group) => (group < GROUPS.len()).then_some(Hit::Group(group)),
+            None => Some(Hit::Page(PAGES[next].0)),
         }
     }
 
@@ -598,20 +638,30 @@ impl Window {
     fn retrace(&mut self, back: bool) {
         let (behind, ahead) = &mut self.trail;
         let (from, to) = if back { (behind, ahead) } else { (ahead, behind) };
-        if let Some(page) = from.pop() {
-            to.push(self.page);
-            self.turn(page);
+        if let Some((page, group)) = from.pop() {
+            to.push((self.page, self.group));
+            self.turn(page, if page == Page::Settings { group } else { self.group });
         }
     }
 
-    fn turn(&mut self, page: Page) {
+    fn turn(&mut self, page: Page, group: usize) {
         self.wake();
         self.end_search();
         self.release();
         self.pick_all(false);
         self.reset_menus();
-        self.page = page;
+        (self.page, self.group) = (page, group);
         self.nav.target = page as usize as f32;
+        // 안 보이던 선은 고른 칸에서 바로 나타남
+        if self.groups.value() < 0.01 {
+            self.line.snap(group as f32);
+        } else {
+            self.line.target = group as f32;
+        }
+        // 키로 옮기면 메뉴 위에 멈춘 커서 밑에 하위 칸이 생기거나 없어짐
+        if let Some(at) = self.cursor.filter(|at| at.0 < self.menu_w()) {
+            self.point(at);
+        }
         self.swap.swap();
     }
 
@@ -760,13 +810,18 @@ impl Window {
         rect(self.menu_w(), self.px(top), self.px(W), self.px(top + link::HEIGHT))
     }
 
-    /// `i`번째 설정 줄 위쪽 (DIP)
+    /// 화면의 `i`번째 줄 위쪽 (DIP)
     fn line_top(i: usize) -> f32 {
         BAR_H + lay::INSET + lay::ROW_H * i as f32
     }
 
+    /// 설정 줄 `i`의 위쪽 (DIP), 고른 하위 칸의 첫 줄부터 셈
+    fn switch_top(&self, i: usize) -> f32 {
+        Self::line_top(i.saturating_sub(self.switches().start))
+    }
+
     fn switch_rect(&self, i: usize) -> D2D_RECT_F {
-        let (right, cy) = (self.px(W - lay::INSET), self.px(Self::line_top(i) + 2.0 + lay::BUTTON_H / 2.0));
+        let (right, cy) = (self.px(W - lay::INSET), self.px(self.switch_top(i) + 2.0 + lay::BUTTON_H / 2.0));
         rect(right - self.px(lay::TOGGLE_W), cy - self.px(lay::TOGGLE_H / 2.0), right, cy + self.px(lay::TOGGLE_H / 2.0))
     }
 
@@ -774,7 +829,7 @@ impl Window {
         SWITCHES[i].tip()?;
         let res = self.res.as_ref()?;
         let p = Paint { g: &res.gfx, f: &res.fonts, s: self.scale };
-        Some(p.info_rect(SWITCHES[i].name(), self.menu_w() + p.px(lay::INSET), (p.px(Self::line_top(i) - 2.0), p.px(20.0))))
+        Some(p.info_rect(SWITCHES[i].name(), self.menu_w() + p.px(lay::INSET), (p.px(self.switch_top(i) - 2.0), p.px(20.0))))
     }
 
     /// 바로 위 줄의 종류 버튼과 같은 모양
@@ -784,9 +839,9 @@ impl Window {
         Some(kind_menu::beside(self.switch_rect(SHOTS), p.measure(FOLDER, &p.f.item).ceil() + p.px(lay::PAD) * 2.0, self.scale))
     }
 
-    /// 지금 화면에 있는 토글 줄 수
-    fn switches(&self) -> usize {
-        if self.page == Page::Settings { SWITCHES.len() } else { 0 }
+    /// 지금 화면에 있는 설정 줄
+    fn switches(&self) -> Range<usize> {
+        if self.page == Page::Settings { GROUPS[self.group].1.clone() } else { 0..0 }
     }
 
     fn hit(&self, at: (f32, f32)) -> Option<Hit> {
@@ -796,11 +851,12 @@ impl Window {
         }
         // 칸 사이 틈도 가까운 칸으로 침, 오갈 때 호버가 끊기지 않음
         let half = self.px(CELL_GAP) / 2.0;
-        if let Some(i) = (0..PAGES.len()).find(|&i| {
+        let cells = if self.page == Page::Settings { CELLS } else { PAGES.len() };
+        if let Some(i) = (0..cells).find(|&i| {
             let r = self.nav_rect(i as f32);
             inside(rect(r.left, r.top - half, r.right, r.bottom + half))
         }) {
-            return Some(Hit::Page(PAGES[i].0));
+            return Some(PAGES.get(i).map_or_else(|| Hit::Group(i - PAGES.len()), |page| Hit::Page(page.0)));
         }
         if !self.look.folded && inside(self.account_rect()) {
             return Some(Hit::Account);
@@ -824,18 +880,18 @@ impl Window {
                 return Some(Hit::Scroll);
             }
         }
-        if self.page == Page::Settings && self.look.switches[AUTO].1 == Some(true) {
+        if self.switches().contains(&AUTO) && self.look.switches[AUTO].1 == Some(true) {
             if let Some(part) = self.kinds.hit(at, self.switch_rect(AUTO), self.scale) {
                 return Some(Hit::Kinds(part));
             }
         }
-        if self.page == Page::Settings && self.folder_button().is_some_and(inside) {
+        if self.switches().contains(&SHOTS) && self.folder_button().is_some_and(inside) {
             return Some(Hit::Folder);
         }
-        if let Some(i) = (0..self.switches()).find(|&i| self.info_rect(i).is_some_and(|r| inside(popup::info_zone(r, self.scale)))) {
+        if let Some(i) = self.switches().find(|&i| self.info_rect(i).is_some_and(|r| inside(popup::info_zone(r, self.scale)))) {
             return Some(Hit::Info(i));
         }
-        if let Some(i) = (0..self.switches()).find(|&i| self.look.switches[i].1.is_some() && inside(popup::toggle_zone(self.switch_rect(i), self.scale))) {
+        if let Some(i) = self.switches().find(|&i| self.look.switches[i].1.is_some() && inside(popup::toggle_zone(self.switch_rect(i), self.scale))) {
             return Some(Hit::Switch(i));
         }
         if self.page != Page::Link {
@@ -953,8 +1009,10 @@ impl Window {
         let moving = self.searchable() && (self.filter.moving() || self.picks.moving()) || self.kinds.moving() || !self.menu.settled_to(1e-3);
         self.list.scroll.lay(self.span(), self.hover == Some(Hit::Scroll));
         self.list.step(dt);
-        self.nav.step(dt);
-        self.menu.step(dt);
+        for spring in [&mut self.nav, &mut self.menu, &mut self.line] {
+            spring.step(dt);
+        }
+        filter::fade(&mut self.groups, self.page == Page::Settings);
         self.kinds.step();
         if self.searchable() {
             let picked = self.picked().count();
@@ -1057,7 +1115,12 @@ impl Window {
     fn ink(&self, i: usize) -> f32 {
         let on = match PAGES.get(i) {
             Some(&(page, ..)) => self.page == page || self.lit(Hit::Page(page)),
-            None => PICKING.get() || self.lit(Hit::Account),
+            None if i == CELLS => PICKING.get() || self.lit(Hit::Account),
+            None => {
+                let group = i - PAGES.len();
+                // 접으면 글이 안 보여서 마우스를 올려도 다시 그릴 게 없음
+                self.page == Page::Settings && self.group == group || !self.look.folded && self.lit(Hit::Group(group))
+            }
         };
         on as u8 as f32
     }
@@ -1071,7 +1134,7 @@ impl Window {
         let (x, right) = (p.px(MENU_X), p.px(MENU_W - lay::INSET));
         // 접히는 동안 글은 줄바꿈이나 말줄임 없이 메뉴 끝에서 잘리며 흐려짐
         let open = alpha_step(self.menu.value);
-        let faded = |c: D2D1_COLOR_F| D2D1_COLOR_F { a: c.a * open, ..c };
+        let faded = |c| with_alpha(c, open);
         unsafe { g.dc.PushAxisAlignedClip(&rect(0.0, 0.0, self.menu_w(), g.size.1), D2D1_ANTIALIAS_MODE_ALIASED) };
         let drawn = self.draw_nav(p, (x, right), faded);
         unsafe { g.dc.PopAxisAlignedClip() };
@@ -1084,7 +1147,7 @@ impl Window {
         for (i, (_, icon, name)) in PAGES.into_iter().enumerate() {
             let r = self.nav_rect(i as f32);
             // 칸 사이가 좁아 호버에도 판을 깔면 고른 칸과 한 덩어리로 보임
-            let ink = D2D1_COLOR_F { a: SUB.a + (TEXT.a - SUB.a) * alpha_step(self.inks[i].value()), ..TEXT };
+            let ink = self.cell_ink(i);
             let size = p.px(CELL_ICON);
             g.fill_icon(icon, x + size / 2.0, (r.top + r.bottom) / 2.0, size, &g.brush(ink)?)?;
             let (left, band) = (x + size + p.px(lay::PAD), (r.top, r.bottom - r.top));
@@ -1093,18 +1156,47 @@ impl Window {
                 self.draw_day(p, band, &g.brush(faded(SUB))?, (left + p.measure(name, &f.item), right))?;
             }
         }
+        self.draw_groups(p, (x, right), &faded)?;
         // 계정 칸, 다른 칸과 떨어져 있어 호버에 판을 깖
         let r = self.account_rect();
         // 제목 줄 아래와 같은 선, 칸 위아래가 똑같이 비어 제목 줄과 높이가 같음
         let y = r.top - p.px(lay::PAD);
         unsafe { g.dc.FillRectangle(&rect(0.0, y - p.px(1.0), self.menu_w(), y), &g.brush(faded(white(FILL_HOVER)))?) };
-        let lit = alpha_step(self.inks[PAGES.len()].value());
+        let lit = alpha_step(self.inks[CELLS].value());
         unsafe { g.dc.FillRoundedRectangle(&rounded(r, p.px(lay::BUTTON_R)), &g.brush(faded(white(FILL_HOVER * lit)))?) };
         let (x, right, cy) = (r.left + p.px(ACCOUNT_INSET), p.px(MENU_W) - p.px(lay::PAD) - p.px(ACCOUNT_INSET), (r.top + r.bottom) / 2.0);
         // 아이콘 양옆 빈칸을 뺌
         g.fill_icon(Icon::UpDown, right - p.px(3.0), cy, p.px(14.0), &g.brush(faded(white(FAINT.a + (TEXT.a - FAINT.a) * lit)))?)?;
         let (name, ink) = if self.look.nickname.is_empty() { ("연동 전", SUB) } else { (self.look.nickname.as_str(), TEXT) };
         p.text_line(name, &f.item, (r.top, r.bottom - r.top), &g.brush(faded(ink))?, (x, right - p.px(14.0)))
+    }
+
+    fn cell_ink(&self, i: usize) -> D2D1_COLOR_F {
+        D2D1_COLOR_F { a: SUB.a + (TEXT.a - SUB.a) * alpha_step(self.inks[i].value()), ..TEXT }
+    }
+
+    /// 설정의 하위 칸, 글은 메뉴 글과 같은 세로선이고 선은 아이콘 가운데 아래로 이어짐
+    /// 메뉴를 접어도 선은 남아서 몇 번째 칸인지 보이고 눌러서 옮길 수 있음
+    fn draw_groups(&self, p: &Paint, (x, right): (f32, f32), faded: &impl Fn(D2D1_COLOR_F) -> D2D1_COLOR_F) -> Result<()> {
+        let (g, open) = (p.g, alpha_step(self.groups.value()));
+        if open == 0.0 {
+            return Ok(());
+        }
+        let cell = |at: f32| self.nav_rect(PAGES.len() as f32 + at);
+        let (size, w, lit) = (p.px(CELL_ICON), p.px(LINE_W), p.px(LINE_LIT));
+        let left = (x + (size - w) / 2.0).round();
+        let mark = |at: f32| cell(at).top + ((p.px(CELL) - lit) / 2.0).round();
+        let bar = |top: f32, bottom: f32| rrect(left, top, left + w, bottom, w / 2.0);
+        unsafe {
+            g.dc.FillRoundedRectangle(&bar(mark(0.0), mark(GROUPS.len() as f32 - 1.0) + lit), &g.brush(white(FILL_HOVER * open))?);
+            let at = mark(self.line.value);
+            g.dc.FillRoundedRectangle(&bar(at, at + lit), &g.brush(with_alpha(TEXT, open))?);
+        }
+        for (i, (name, _)) in GROUPS.iter().enumerate() {
+            let (r, ink) = (cell(i as f32), self.cell_ink(PAGES.len() + i));
+            p.text_line(name, &p.f.item, (r.top, r.bottom - r.top), &g.brush(with_alpha(faded(ink), open))?, (x + size + p.px(lay::PAD), right))?;
+        }
+        Ok(())
     }
 
     /// 달력에서 고른 날을 화면 이름 옆에 작게, 오늘이면 안 씀, 같은 띠 가운데라 이름과 높이 가운데가 맞음
@@ -1212,19 +1304,24 @@ impl Window {
         let text_b = g.brush(TEXT)?;
         let live = &mut *self.live.borrow_mut();
         // 펼친 메뉴엔 고른 이름이 보여서 제목은 메뉴 글이 사라지는 만큼만 나타남
-        let title = D2D1_COLOR_F { a: TEXT.a * alpha_step(1.0 - self.menu.value), ..TEXT };
-        let title_x = p.px(TITLE_X + (MENU_W + lay::INSET - TITLE_X) * self.menu.value);
-        let name = PAGES[self.page as usize].2;
-        p.text_line(name, &f.page, (0.0, p.px(BAR_H)), &g.brush(title)?, (title_x, p.px(W)))?;
-        if self.page == Page::Recent {
-            let sub = D2D1_COLOR_F { a: SUB.a * alpha_step(1.0 - self.menu.value), ..SUB };
-            self.draw_day(p, (0.0, p.px(BAR_H)), &g.brush(sub)?, (title_x + p.measure(name, &f.page), p.px(W)))?;
+        let shown = alpha_step(1.0 - self.menu.value);
+        if shown > 0.0 {
+            let title_x = p.px(TITLE_X + (MENU_W + lay::INSET - TITLE_X) * self.menu.value);
+            let (name, band, sub) = (PAGES[self.page as usize].2, (0.0, p.px(BAR_H)), with_alpha(SUB, shown));
+            p.text_line(name, &f.page, band, &g.brush(with_alpha(TEXT, shown))?, (title_x, p.px(W)))?;
+            let beside = || title_x + p.measure(name, &f.page);
+            match self.page {
+                Page::Recent => self.draw_day(p, band, &g.brush(sub)?, (beside(), p.px(W)))?,
+                Page::Settings => p.text_line(GROUPS[self.group].0, &f.small, band, &g.brush(sub)?, (beside() + p.px(lay::CHIP_GAP), p.px(W)))?,
+                Page::Link => {}
+            }
         }
-        for (i, switch) in SWITCHES.into_iter().take(self.switches()).enumerate() {
+        for i in self.switches() {
+            let switch = SWITCHES[i];
             let (note, on) = self.look.switches[i];
             let r = self.switch_rect(i);
             let line = &mut live.switches[i];
-            let top = Self::line_top(i);
+            let top = self.switch_top(i);
             let span = (x, r.left - p.px(12.0));
             p.text_line(switch.name(), &f.item_bold, (p.px(top - 2.0), p.px(20.0)), &text_b, span)?;
             if let Some(r) = self.info_rect(i) {
@@ -1265,9 +1362,10 @@ impl Window {
                 popup::draw_centered(g, &f.item, r, FOLDER, if lit { TEXT } else { SUB })?;
             }
         }
-        for (i, switch) in SWITCHES.into_iter().take(self.switches()).enumerate() {
-            if let (Some(tip), Some(r)) = (switch.tip(), self.info_rect(i)) {
-                p.draw_tip(tip, r, false, self.tips[i].value())?;
+        for i in self.switches() {
+            if let (Some(tip), Some(r)) = (SWITCHES[i].tip(), self.info_rect(i)) {
+                // 첫 줄은 위에 띄우면 제목 줄을 덮음
+                p.draw_tip(tip, r, i == self.switches().start, self.tips[i].value())?;
             }
         }
         if let Some(panel) = kinds {
@@ -1534,7 +1632,8 @@ fn press(a: &mut App, hit: Hit) -> Option<After> {
         // 누를 때 이미 캐럿을 둠
         Hit::Search => {}
         Hit::Info(_) | Hit::Scroll | Hit::Picks(pick_bar::Part::Body) => {}
-        Hit::Page(page) => a.client.go(page),
+        Hit::Page(page) => a.client.go(page, a.client.group),
+        Hit::Group(group) => a.client.go(Page::Settings, group),
         Hit::Account => {
             let (cell, mut r) = (a.client.account_rect(), RECT::default());
             let _ = unsafe { GetWindowRect(a.client.hwnd, &mut r) };
@@ -1796,8 +1895,7 @@ pub(crate) fn message(a: &mut App, msg: u32, wp: WPARAM, lp: LPARAM) -> (Option<
             key if w.searchable() && w.edit_key(key) => {}
             VK_UP | VK_DOWN if w.filter.open || w.kinds.open => {}
             key @ (VK_UP | VK_DOWN) if !w.typing => {
-                let next = (w.page as usize).wrapping_add_signed(if key == VK_DOWN { 1 } else { -1 });
-                pressed = PAGES.get(next).map(|page| Hit::Page(page.0));
+                pressed = w.beside(key == VK_DOWN);
             }
             VK_V if w.page == Page::Link && unsafe { GetKeyState(VK_CONTROL.0 as i32) } < 0 => {
                 // 누르고 있어도 한 번만
