@@ -221,6 +221,8 @@ pub(crate) mod lay {
     pub const FILTER_H: f32 = 302.0;
     /// 결과 줄 배지, 재킷 오른쪽 아래에 걸침 (배지 오른쪽은 재킷 오른쪽 + 6, 아래는 재킷 아래 + 4)
     pub const BADGE: f32 = 18.0;
+    /// 아랫줄 레이트 뒤에 붙는 배지 한 변
+    pub const RATE_BADGE: f32 = 16.0;
     pub const TEXT_FADE: f32 = 16.0; // 입력 칸 글이 가려진 쪽 가장자리를 흐리는 최대 폭
     /// 아이콘 상자, 256 단위 경로를 이 크기로 줄여 그림 (선 굵기 약 1.25)
     pub const ICON: f32 = 20.0;
@@ -7862,6 +7864,42 @@ pub(crate) fn draw_badge_at(g: &Gfx, (bitmaps, pad): &Badges, badge: varchive::B
     let side = unsafe { bmp.GetPixelSize() }.width as f32;
     let at = rect(right - side + pad, bottom - side + pad, right + pad, bottom + pad);
     unsafe { g.dc.DrawBitmap(bmp, Some(&at), alpha, D2D1_INTERPOLATION_MODE_LINEAR, None, None) };
+}
+
+/// 레이트에 붙는 배지와 글자 사이, 배지 그림 왼쪽이 조금 비어서 눈에는 더 벌어져 보임
+const RATE_GAP: f32 = 2.0;
+/// 배지는 오른쪽 위 끝만 뾰족하게 나와 있어서, 끝에 맞추면 화살표 앞이 뒤보다 벌어져 보임
+/// 숫자 높이에서 잰 평균 틈이 화살표 앞뒤로 같아지는 값, 3은 뾰족한 끝이 화살표에 붙어 보임
+const ARROW_PULL: f32 = 2.0;
+
+/// `이전 → 새` 레이트 한 줄, `marks`는 레이트마다 바로 뒤에 붙는 배지
+/// 배지가 끼어도 화살표 앞뒤가 같은 간격으로 보임, 배지 그림을 못 만들었으면 글만
+/// 줄 끝 x와 글자 기준선 y를 돌려줌
+pub(crate) fn draw_rates(g: &Gfx, font: &IDWriteTextFormat, (text, marks): (&str, [Option<varchive::Badge>; 2]), badges: Option<&Badges>, (x, top): (f32, f32), s: f32, (old_b, new_b, alpha): (&ID2D1Brush, &ID2D1Brush, f32)) -> Result<(f32, f32)> {
+    let (old, new) = text.rsplit_once(" → ").unwrap_or(("", text));
+    let arrow = if old.is_empty() { "" } else { " → " };
+    let (mut x, mut base) = (x, top);
+    for (part, brush, mark) in [(old, old_b, marks[0]), (arrow, old_b, None), (new, new_b, marks[1])] {
+        let l = g.layout(part, font, 4000.0, 4000.0)?;
+        let mut m = DWRITE_TEXT_METRICS::default();
+        if part == " → " && marks[0].is_some() && badges.is_some() {
+            x -= (ARROW_PULL * s).round();
+        }
+        unsafe {
+            g.dc.DrawTextLayout(gfx::pt(x, top), &l, brush, D2D1_DRAW_TEXT_OPTIONS_NONE);
+            l.GetMetrics(&mut m)?;
+            base = top + baseline(&l);
+            x += m.widthIncludingTrailingWhitespace;
+            if let (Some(mark), Some(badges)) = (mark, badges) {
+                let size = badges.0[0].GetPixelSize().width as f32 - badges.1 * 2.0;
+                x = (x + RATE_GAP * s).round() + size;
+                // 숫자 높이의 가운데
+                let middle = base - font.GetFontSize() * 0.727 / 2.0;
+                draw_badge_at(g, badges, mark, x, (middle + size / 2.0).round(), alpha);
+            }
+        }
+    }
+    Ok((x, base))
 }
 
 /// 결과 줄 배지: 재킷 오른쪽 아래에 걸쳐 18 (오른쪽은 재킷 + 6, 아래는 재킷 + 4)

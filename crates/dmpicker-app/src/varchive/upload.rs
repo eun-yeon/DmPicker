@@ -10,6 +10,7 @@ use dmpicker_engine::SongId;
 use dmpicker_search::{Diff, Mode, Song};
 use serde_json::{json, Value};
 
+use super::feat::{self, Before, Boards};
 use super::{button, Badge, Cache, Record, SongRecords};
 use crate::http::{FailureKind, RecordClient};
 
@@ -83,19 +84,33 @@ impl Entry {
         }
     }
 
+    /// 레이트는 그대로고 MAX COMBO만 새로 붙음
+    pub(crate) fn only_combo(&self) -> bool {
+        self.previous.as_ref().is_some_and(|old| old.rate() >= self.rate)
+    }
+
+    /// 알림 아랫줄, 레이트가 그대로면 같은 숫자 둘 대신 까닭을 말함
+    pub(crate) fn notice_text(&self) -> String {
+        match &self.previous {
+            Some(old) if old.rate() == self.rate => "기록이 같아서 맥콤만 등록됐어요".into(),
+            Some(old) if old.rate() > self.rate => "기존 기록보다 낮아 맥콤만 등록됐어요".into(),
+            _ => self.change_text(),
+        }
+    }
+
     /// 알림 제목과 목록 오른쪽 글
     pub(crate) fn news(&self) -> &'static str {
         match &self.previous {
-            Some(old) if old.rate() >= self.rate => "신규 맥콤",
+            Some(_) if self.only_combo() => "신규 맥콤",
             None if !self.replaces => "신규 기록",
             _ => "기록 갱신",
         }
     }
 
-    /// 재킷 배지, 전부터 있던 MAX COMBO는 새 소식이 아니라 안 붙임
-    pub(crate) fn badge(&self) -> Option<Badge> {
-        let had = self.previous.as_ref().is_some_and(|r| r.max_combo);
-        self.record().badge().filter(|&b| b == Badge::Perfect || !had)
+    /// 이전 레이트와 새 레이트에 붙는 배지
+    /// 서버에 남는 기록 그대로라, 이번 판이 아니어도 전에 한 MAX COMBO는 새 레이트에도 남음
+    pub(crate) fn marks(&self) -> [Option<Badge>; 2] {
+        [self.previous.as_ref().and_then(Record::badge), self.merged().badge()]
     }
 
     pub(crate) fn record(&self) -> Record {
@@ -290,14 +305,14 @@ pub(crate) fn single_body(entry: &Entry, songs: &[Song]) -> Result<String, Probl
     request_body(entry, &titles(songs))
 }
 
-/// 새로 받은 그 곡 기록과 등록 답, 보낼 만큼 좋지 않아서 안 보냈으면 답이 없음
-pub(crate) type Sent = (Option<SongRecords>, Option<Result<Outcome, Problem>>);
+/// 새로 받은 그 곡 기록과 등록 답과 등록 직전 기록, 보낼 만큼 좋지 않아서 안 보냈으면 답이 없음
+pub(crate) type Sent = (Option<SongRecords>, Option<Result<Outcome, Problem>>, Before);
 
 /// `better`는 사본보다 좋은지, 그 곡을 새로 못 받았을 때만 씀
 pub(crate) fn upload_one(account: &Account, token: &str, entry: &mut Entry, better: bool, body: String) -> Sent {
     match client(account) {
         Ok(client) => check_and_send(entry, account.user_no, better, |url| client.get(url, token).ok(), || submit(&client, account, body)),
-        Err(problem) => (None, better.then_some(Err(problem))),
+        Err(problem) => (None, better.then_some(Err(problem)), None),
     }
 }
 
@@ -311,9 +326,9 @@ fn check_and_send(
     post: impl FnOnce() -> Result<Outcome, Problem>,
 ) -> Sent {
     let Chart { song, mode, diff } = entry.chart;
-    let latest = (entry.judge == Judge::Standard)
-        .then(|| get(&format!("{}?title={song}", super::url(mode))))
-        .flatten()
+    let raw = (entry.judge == Judge::Standard).then(|| get(&format!("{}?title={song}", super::url(mode)))).flatten();
+    let before = raw.as_ref().and_then(|raw| feat::before(raw, entry.chart, user));
+    let latest = raw
         .and_then(|raw| super::parse_response(&raw, mode, 0))
         .filter(|(member, _)| member.no == user)
         .map(|(_, records)| records.song(song));
@@ -325,10 +340,10 @@ fn check_and_send(
         }
         None => better,
     };
-    (latest, better.then(post))
+    (latest, better.then(post), before)
 }
 
-/// `updated`는 서버가 갱신했다고 답한 칸마다 바로 부름
+/// `updated`는 서버가 갱신했다고 답한 칸마다 바로 부름, 등록 직전 기록은 보내기 전에 버튼마다 한 번만 받음
 #[allow(clippy::too_many_arguments)]
 pub fn upload(
     plan: &Plan,
@@ -336,7 +351,7 @@ pub fn upload(
     songs: &[Song],
     cache: &mut Cache,
     path: &Path,
-    mut updated: impl FnMut(&Entry),
+    mut updated: impl FnMut(&Entry, Before),
     progress: impl FnMut(usize, usize, Progress),
     cancel: &AtomicBool,
 ) -> Result<Report, Problem> {
@@ -346,13 +361,17 @@ pub fn upload(
     }
     let names = titles(songs);
     let post = client(account)?;
+    let token = cache.token.clone();
+    // 못 받아도 이룬 것만 안 나옴, 등록은 오래 안 기다림
+    let get = |url: &str| crate::http::varchive(url, &token, 5, cancel).ok();
+    let boards = Boards::fetch(account.user_no, |mode| plan.entries.iter().any(|e| e.chart.mode == mode), get);
     let mut report = send(
         plan,
         cache,
         |entry| {
             let reply = submit(&post, account, request_body(entry, &names)?)?;
             if matches!(reply, Outcome::Success(true)) {
-                updated(entry);
+                updated(entry, boards.before(entry.chart));
             }
             Ok(reply)
         },

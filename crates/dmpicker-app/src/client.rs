@@ -34,7 +34,7 @@ use crate::recent_filter::{self as filter, Filter, Flyout, Part};
 use crate::scroll::Span;
 use crate::side::{Band, List, RowLook, RowState, Search};
 use crate::swipe::Swipe;
-use crate::{auto_record, day, link, shots, side, sys, tray, varchive, After, App, APP_NAME};
+use crate::{auto_record, day, link, shots, side, sys, tier, tray, varchive, After, App, APP_NAME};
 
 const STYLE: WINDOW_STYLE = WINDOW_STYLE(WS_CAPTION.0 | WS_SYSMENU.0 | WS_MINIMIZEBOX.0);
 const EX_STYLE: WINDOW_EX_STYLE = WINDOW_EX_STYLE(WS_EX_APPWINDOW.0 | WS_EX_NOREDIRECTIONBITMAP.0);
@@ -244,6 +244,8 @@ struct Res {
     fonts: Fonts,
     badges: Option<Badges>,
     jackets: HashMap<SongId, Option<ID2D1Bitmap1>>,
+    /// 도는 티어 그림 (`tier::art`)
+    tiers: HashMap<usize, Option<ID2D1Bitmap1>>,
     scale: f32,
 }
 
@@ -302,6 +304,10 @@ pub(crate) struct Window {
     resting: bool,
     /// 판정 이름이 있는 줄이 보임
     judged: Cell<bool>,
+    /// 티어 그림이 도는 시계 (초), 승급이 여럿이어도 같이 돌게 하나만 둠, 빛 띠처럼 한 바퀴를 마치고 쉼
+    turn: f32,
+    /// 도는 티어 그림이 보임
+    turning: Cell<bool>,
     shown: bool,
     /// 제목 줄을 잡고 옮기는 중
     dragging: bool,
@@ -372,6 +378,8 @@ impl Window {
             band: 0.0,
             resting: false,
             judged: Cell::new(false),
+            turn: 0.0,
+            turning: Cell::new(false),
             shown: false,
             dragging: false,
             active: true,
@@ -389,7 +397,7 @@ impl Window {
         if self.scale != scale {
             let row = self.list.scroll.target / self.px(lay::ROW_H);
             self.scale = scale;
-            self.list.scroll.snap(row * self.px(lay::ROW_H));
+            self.list.scroll.snap((row * self.px(lay::ROW_H)).round());
             self.picks.snap(self.has_picks());
         }
         (self.px(W) as i32, self.px(H) as i32)
@@ -476,6 +484,7 @@ impl Window {
     /// 섞던 그림과 번지던 글도 옛 장치 것이라 같이 버림
     fn drop_res(&mut self) {
         self.judged.set(false);
+        self.turning.set(false);
         self.swap.reset();
         self.filter.beads.drop_path();
         self.live.get_mut().all().for_each(LiveText::unbind);
@@ -495,16 +504,17 @@ impl Window {
                 self.toggles[i].release();
             }
             self.filter.beads.lost_capture();
-            self.list.scroll.release(self.px(lay::ROW_H));
+            self.list.release(self.px(lay::ROW_H));
             let _ = unsafe { ReleaseCapture() };
         }
     }
 
     pub fn animating(&self) -> bool {
-        self.shown && (self.moving() || self.judged.get() && (!self.resting || self.band > 0.0) && !unsafe { IsIconic(self.hwnd) }.as_bool())
+        let passing = |seen: &Cell<bool>, at: f32| seen.get() && (!self.resting || at > 0.0);
+        self.shown && (self.moving() || (passing(&self.judged, self.band) || passing(&self.turning, self.turn)) && !unsafe { IsIconic(self.hwnd) }.as_bool())
     }
 
-    /// 판정 이름의 빛 띠 말고 움직이는 게 있음
+    /// 판정 이름의 빛 띠와 도는 티어 말고 움직이는 게 있음
     fn moving(&self) -> bool {
         self.dirty || self.searchable() && (self.filter.moving() || self.picks.moving()) || self.swap.animating() || self.list.moving()
             || [&self.nav, &self.menu, &self.line].iter().any(|s| !s.settled_to(1e-3))
@@ -517,30 +527,33 @@ impl Window {
     }
 
     /// 움직이는 동안 프레임마다 부름
-    /// 빛 띠만 지나갈 땐 두 번에 한 번, 그것도 글 위에 있을 때만 그림, 창 전체를 다시 그리는 값이 커서
+    /// 빛 띠나 티어만 움직일 땐 두 번에 한 번, 그것도 띠가 글 위에 있거나 티어 칸이 바뀔 때만 그림, 창 전체를 다시 그리는 값이 커서
     pub fn step(&mut self) {
         if !self.moving() {
             let dt = self.last.elapsed();
             if dt < Duration::from_millis(12) {
                 return;
             }
-            let was = self.band;
-            self.pass_band(dt.as_secs_f32());
-            if !live_text::band_seen(was / LIT_SECS) && !live_text::band_seen(self.band / LIT_SECS) {
+            let was = (self.band, self.turn);
+            self.pass(dt.as_secs_f32());
+            let lit = self.judged.get() && [was.0, self.band].into_iter().any(|t| live_text::band_seen(t / LIT_SECS));
+            if !lit && !(self.turning.get() && tier::frame(was.1) != tier::frame(self.turn)) {
                 self.last = Instant::now();
                 return;
             }
-            self.band = was;
+            (self.band, self.turn) = was;
         }
         self.paint();
     }
 
-    fn pass_band(&mut self, dt: f32) {
-        if !self.resting || self.band > 0.0 {
-            self.band += dt;
-        }
-        if self.band >= LIT_SECS {
-            self.band = if self.resting { 0.0 } else { self.band % LIT_SECS };
+    fn pass(&mut self, dt: f32) {
+        for (at, lap) in [(&mut self.band, LIT_SECS), (&mut self.turn, tier::LAP)] {
+            if !self.resting || *at > 0.0 {
+                *at += dt;
+            }
+            if *at >= lap {
+                *at = if self.resting { 0.0 } else { *at % lap };
+            }
         }
     }
 
@@ -976,7 +989,7 @@ impl Window {
     fn span(&self) -> Option<Span> {
         let (top, row_h) = (self.list_top(), self.px(lay::ROW_H));
         let area = rect(self.menu_w(), top, self.px(W), top + row_h * ROWS as f32);
-        self.searchable().then(|| Span::new(area, row_h * self.list.rows() as f32, self.scale))
+        self.searchable().then(|| Span::new(area, self.list.full(row_h), self.scale))
     }
 
     fn scroll_by(&mut self, delta: i32) -> bool {
@@ -1067,7 +1080,7 @@ impl Window {
                 self.follow(at);
             }
         }
-        self.pass_band(dt);
+        self.pass(dt);
         self.frame += 1;
         self.live.get_mut().all().for_each(|t| t.step(dt));
         for i in 0..self.inks.len() {
@@ -1093,15 +1106,15 @@ impl Window {
             let old = self.res.take();
             self.drop_res();
             let (w, h) = ((W * s).round() as u32, (H * s).round() as u32);
-            let (gfx, jackets) = match old {
+            let (gfx, jackets, tiers) = match old {
                 Some(mut r) => {
                     r.gfx.resize(w, h)?;
-                    (r.gfx, r.jackets)
+                    (r.gfx, r.jackets, r.tiers)
                 }
-                None => (Gfx::new(self.hwnd, w, h, gfx::TOAST_MAX_FPS, None)?, HashMap::new()),
+                None => (Gfx::new(self.hwnd, w, h, gfx::TOAST_MAX_FPS, None)?, HashMap::new(), HashMap::new()),
             };
-            let (fonts, badges) = (Fonts::new(&gfx, s)?.with_small_input(), popup::badge_bitmaps(&gfx, lay::BADGE, s));
-            self.res = Some(Res { gfx, fonts, badges, jackets, scale: s });
+            let (fonts, badges) = (Fonts::new(&gfx, s)?.with_small_input(), popup::badge_bitmaps(&gfx, lay::RATE_BADGE, s));
+            self.res = Some(Res { gfx, fonts, badges, jackets, tiers, scale: s });
         }
         let area = self.list_rect();
         if let Some(res) = &mut self.res {
@@ -1112,9 +1125,13 @@ impl Window {
             for song in songs {
                 res.jackets.entry(song).or_insert_with(|| popup::load_jacket(&res.gfx, &self.jacket_dir, song));
             }
+            for art in visible(&self.list, area, s).filter_map(|b| self.list.items[b.index].look.art()) {
+                res.tiers.entry(art).or_insert_with(|| tier::load(&res.gfx, art));
+            }
         }
         let Some(res) = &self.res else { return Ok(()) };
         self.judged.set(false);
+        self.turning.set(false);
         let p = Paint { g: &res.gfx, f: &res.fonts, s };
         self.picks.lay(&p)?;
         let (bar, picks) = (self.field(), self.picks.shape(self.wide_field(), s));
@@ -1459,7 +1476,6 @@ impl Window {
             };
             popup::draw_centered(g, &p.f.item, area, empty, SUB)?;
         }
-        let row_h = p.px(lay::ROW_H);
         // 이어서 고른 줄은 한 덩어리, 접히며 흐려지는 줄이 섞여도 남는 줄의 강조는 그대로
         let mut picks: Vec<(Band, f32)> = Vec::new();
         for b in visible(&self.list, area, p.s).filter(|b| self.list.items[b.index].picked) {
@@ -1481,8 +1497,14 @@ impl Window {
             self.judged.set(self.judged.get() || row.judge.is_some());
             // 재킷이 위 글과 같은 세로선에 오게 줄 강조 여백만큼 왼쪽에서 시작
             let look = (alpha_step(it.alpha()), self.band / LIT_SECS);
-            b.clipped(&g.dc, (area.left, area.right), row_h, || {
-                side::draw_row(p, (jacket, res.badges.as_ref()), area.left + p.px(lay::PAD), b.y, area.right - p.px(lay::INSET), row, look)
+            let emblem = row.art().and_then(|art| res.tiers.get(&art)?.as_ref()).map(|sheet| (sheet, tier::frame(self.turn)));
+            // 그림이 위아래로 가려졌으면 곡 줄이 보여도 안 돌림
+            let seen = b.y > area.top && b.y - p.px(lay::ROW_H) < area.bottom;
+            self.turning.set(self.turning.get() || seen && emblem.is_some());
+            let (left, right) = (area.left + p.px(lay::PAD), area.right - p.px(lay::INSET));
+            b.clipped(&g.dc, (area.left, area.right), || {
+                side::draw_row(p, (jacket, res.badges.as_ref()), left, b.y, right, row, look)?;
+                side::draw_feats(p, emblem, left, b.y, right, row, it.feats_alpha())
             })?;
         }
         Ok(())
@@ -1552,6 +1574,7 @@ fn row(done: &auto_record::Done, songs: &HashMap<SongId, &Song>) -> (usize, side
     let (level, floor) = of_chart.unwrap_or_default();
     let mut look = RowLook::of(&row, title, level, floor);
     look.judge = auto_record::glow(done.entry.judge);
+    look.feats = done.feats.clone();
     (done.id, row, look)
 }
 

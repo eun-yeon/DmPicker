@@ -23,6 +23,7 @@ use crate::http::FailureKind;
 use crate::shots::{self, Shot};
 use crate::toast::Art;
 use crate::upload::{self, Chart, Outcome, Problem};
+use crate::varchive::feat::{self, Before, Feats};
 use crate::varchive::SongRecords;
 use crate::{history, music, side, sys, varchive, App, Badge};
 
@@ -693,7 +694,7 @@ struct Sending {
 fn notice(entry: &upload::Entry, reply: &Reply) -> Option<(String, Badge)> {
     match reply {
         Ok(Outcome::Success(true)) => {
-            Some((format!("{}\n{}", entry.news(), entry.change_text()), Badge::Done))
+            Some((format!("{}\n{}", entry.news(), entry.notice_text()), Badge::Done))
         }
         Ok(Outcome::Success(false)) => None,
         Ok(Outcome::Skip(code)) => Some((format!("기록 등록 실패\n{}", side::refusal(*code)), Badge::Failed)),
@@ -742,11 +743,12 @@ pub struct Done {
     pub day: i32,
     pub entry: upload::Entry,
     pub failed: Option<String>,
+    pub feats: Feats,
 }
 
 impl Done {
     fn new(user: Option<u64>, at: u64, entry: upload::Entry, failed: Option<String>) -> Self {
-        Self { id: 0, user, at, day: sys::local_day(at).unwrap_or_default(), entry, failed }
+        Self { id: 0, user, at, day: sys::local_day(at).unwrap_or_default(), entry, failed, feats: Feats::default() }
     }
 
     /// 파일에 남은 그 기록, 전 기록은 파일에 레이트로만 남아 점수와 다를 수 있어서 안 견줌
@@ -757,7 +759,17 @@ impl Done {
 }
 
 fn saved(raw: &[u8]) -> Vec<Done> {
-    history::parse_all(raw).map(|s| Done::new(Some(s.user), s.at, s.entry, None)).collect()
+    history::parse_all(raw).map(|s| Done { feats: s.feats, ..Done::new(Some(s.user), s.at, s.entry, None) }).collect()
+}
+
+/// 이룬 것을 아직 안 센 등록
+#[derive(Clone)]
+struct Fresh {
+    user: u64,
+    /// `Done::id`
+    id: usize,
+    chart: Chart,
+    before: Before,
 }
 
 #[derive(Default)]
@@ -779,6 +791,9 @@ pub struct Jobs {
     old: Option<thread::JoinHandle<Vec<Done>>>,
     /// `done`이 바뀔 때마다 늘어남
     pub serial: usize,
+    fresh: Vec<Fresh>,
+    /// `fresh`로 이룬 것을 세는 중
+    looking: bool,
 }
 
 impl Jobs {
@@ -825,6 +840,34 @@ impl Jobs {
         self.clear_failed(user, entry);
         self.serial += 1;
         self.done.push_front(Done { id: self.serial, ..Done::new(user, at, entry.clone(), failed) });
+    }
+
+    /// 서버가 갱신한 기록, 등록 직전 기록을 모르면 이룬 것을 못 셈
+    pub fn registered(&mut self, user: u64, at: u64, entry: &upload::Entry, before: Before) {
+        self.log(Some(user), at, entry, None);
+        // 하드와 맥스는 조회 API가 안 줘서 못 셈
+        if entry.judge == Judge::Standard {
+            self.fresh.push(Fresh { user, id: self.serial, chart: entry.chart, before });
+        }
+    }
+
+    /// 센 것을 줄에 붙이고 저장할 것을 돌려줌
+    /// 세는 사이 또 등록했으면 받은 기록에 그게 섞였을 수 있어서 버리고 같이 다시 셈
+    fn achieved(&mut self, feats: Vec<(usize, Feats)>, busy: bool) -> Vec<(history::Key, Feats)> {
+        self.looking = false;
+        if busy || !self.fresh.iter().map(|f| f.id).eq(feats.iter().map(|(id, _)| *id)) {
+            return Vec::new();
+        }
+        self.fresh.clear();
+        let mut found = Vec::new();
+        for (id, feats) in feats.into_iter().filter(|(_, feats)| !feats.is_empty()) {
+            // 그사이 지운 줄은 뺌
+            let Some(done) = self.done.iter_mut().find(|d| d.id == id) else { continue };
+            done.feats = feats.clone();
+            found.extend(done.user.map(|user| ((user, done.at, done.entry.chart, done.entry.rate, done.entry.max_combo), feats)));
+        }
+        self.serial += usize::from(!found.is_empty());
+        found
     }
 
     /// 목록과 저장한 내역에서 지움, 파일에서 못 지우면 목록도 그대로
@@ -1067,13 +1110,47 @@ fn start_next(a: &mut App) {
         let sent = match account {
             Ok((account, body)) => upload::upload_one(&account, &token, &mut entry, better, body),
             // 원래 안 보낼 판이면 실패를 알릴 것도 없음
-            Err(problem) => (None, better.then_some(Err(problem))),
+            Err(problem) => (None, better.then_some(Err(problem)), None),
         };
         if matches!(sent.1, Some(Ok(Outcome::Success(true)))) {
-            log(user, &entry, &origin);
+            log(user, &entry, &origin, sent.2);
         }
         send((entry, sent));
     });
+}
+
+/// 보내던 게 다 끝나면 등록한 버튼의 기록을 한 번씩만 다시 받아서 이룬 것을 셈
+pub(crate) fn look_for_feats(a: &mut App) {
+    if a.auto.fresh.is_empty() || a.auto.looking || a.auto.sending.is_some() || a.side.model.busy() {
+        return;
+    }
+    // 그사이 다른 회원으로 바꿨으면 조회 토큰도 다른 회원 것
+    let user = a.popup.records.verified_member();
+    a.auto.fresh.retain(|f| Some(f.user) == user);
+    let Some(user) = user.filter(|_| !a.auto.fresh.is_empty()) else { return };
+    a.auto.looking = true;
+    let (token, songs, fresh, send) = (a.popup.records.token.clone(), a.popup.songs().to_vec(), a.auto.fresh.clone(), music::achiever(a));
+    thread::spawn(move || {
+        let done: Vec<_> = fresh.iter().map(|f| (f.chart, f.before)).collect();
+        let get = |url: &str| {
+            let get = || crate::http::varchive(url, &token, crate::http::RECORD_SECS, &AtomicBool::new(false)).ok();
+            // 여기서 못 받으면 다시 셀 때가 없어서 한 번 더
+            get().or_else(|| {
+                thread::sleep(Duration::from_secs(1));
+                get()
+            })
+        };
+        send(fresh.iter().map(|f| f.id).zip(feat::look(user, &done, &songs, get)).collect());
+    });
+}
+
+pub(crate) fn achieved(a: &mut App, feats: Vec<(usize, Feats)>) {
+    let busy = a.auto.sending.is_some() || a.side.model.busy();
+    let found = a.auto.achieved(feats, busy);
+    if !found.is_empty() {
+        let store = a.store.clone();
+        thread::spawn(move || history::achieve(&store, &found));
+    }
 }
 
 fn records_changed(a: &mut App) {
@@ -1129,7 +1206,7 @@ fn save_shot(a: &App, shot: Shot, entry: &upload::Entry, at: u64) {
 pub fn receive(a: &mut App) {
     // 먼저 시작한 조회나 성과 등록이 사본을 교체한 뒤에 한 칸만 반영
     if !a.popup.records.loading && !a.side.model.busy() {
-        if let Some((entry, (latest, reply))) = a.auto.sending.as_ref().and_then(|s| s.rx.try_recv().ok()) {
+        if let Some((entry, (latest, reply, _))) = a.auto.sending.as_ref().and_then(|s| s.rx.try_recv().ok()) {
             if let Some(Sending { item: Some(item), before, .. }) = a.auto.sending.take() {
                 let Chart { song, mode, .. } = entry.chart;
                 if latest.is_some_and(|latest| a.popup.records.replace_song(song, mode, &before, latest)) {
@@ -1155,6 +1232,7 @@ pub fn receive(a: &mut App) {
         }
     }
     start_next(a);
+    look_for_feats(a);
     let unsaved = a.auto.unsaved.load(Ordering::Relaxed);
     if a.auto.notices.is_empty() && !unsaved {
         return;
@@ -1173,7 +1251,8 @@ pub fn receive(a: &mut App) {
         let art = Art {
             jackets: a.popup.jacket_dir().to_owned(),
             song: entry.chart.song,
-            badge: entry.badge().filter(|_| sent),
+            // 레이트를 안 쓰는 글에는 붙일 자리가 없음
+            marks: if sent && !entry.only_combo() { entry.marks() } else { [None; 2] },
             judge: glow(entry.judge).filter(|_| sent),
         };
         a.toast.show_record(&text, badge, 5.0, art);

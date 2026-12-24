@@ -14,6 +14,7 @@ use crate::link;
 use crate::side::{Card, Command, Phase};
 use crate::toast::{self, Badge};
 use crate::upload::{self, Progress, Report};
+use crate::varchive::feat::{Before, Feats};
 use crate::varchive::Cache;
 use crate::{hand_over, history, request_records, save_settings, spawn_job, sys, After, App};
 
@@ -24,8 +25,10 @@ enum Event {
     Song(SongId, Table),
     Read(Box<music_data::Scan>, Result<(), Stop>),
     Sent(usize, usize, Progress),
-    /// 서버가 갱신한 칸 하나, 등록한 회원과 때
-    Registered(u64, u64, upload::Entry),
+    /// 서버가 갱신한 칸 하나, 등록한 회원과 때, 등록 직전 기록
+    Registered(u64, u64, upload::Entry, Before),
+    /// 등록한 줄 번호 (`auto_record::Done`)와 그 등록으로 이룬 것
+    Achieved(Vec<(usize, Feats)>),
     Uploaded(Box<Cache>, Result<Report, String>),
 }
 
@@ -102,15 +105,21 @@ fn run_reader(a: &mut App) {
 }
 
 /// 갱신된 기록을 내역에 남김, 자동 등록을 끄거나 계정을 바꿔도 안 빠지게 두 등록이 한 통로로 알림
-pub(crate) fn logger(a: &App) -> impl Fn(u64, &upload::Entry, &history::Origin) + Send + 'static {
+pub(crate) fn logger(a: &App) -> impl Fn(u64, &upload::Entry, &history::Origin, Before) + Send + 'static {
     let (store, send) = (a.store.clone(), sender(a));
-    move |user, entry, origin| {
+    move |user, entry, origin, before| {
         // 자동 등록이 답을 받는 사이 성과 등록 창이 등록을 시작할 수 있음, 파일과 목록의 차례와 날이 같게 묶음
         let _guard = history::LOCK.lock();
         let at = crate::varchive::now();
         history::append(&store, user, at, entry, origin);
-        send(Event::Registered(user, at, entry.clone()));
+        send(Event::Registered(user, at, entry.clone(), before));
     }
+}
+
+/// 이룬 것은 등록이 다 끝난 뒤 다른 스레드에서 세어 알림
+pub(crate) fn achiever(a: &App) -> impl Fn(Vec<(usize, Feats)>) + Send + 'static {
+    let send = sender(a);
+    move |feats| send(Event::Achieved(feats))
 }
 
 fn register(a: &mut App) {
@@ -128,8 +137,8 @@ fn register(a: &mut App) {
     spawn_job(a, move |cancel, _| {
         let progress = |done, total, sent| send(Event::Sent(done, total, sent));
         let result = upload::read_account(&file).map_err(str::to_owned).and_then(|account| {
-            let updated = |entry: &upload::Entry| {
-                log(account.user_no, entry, &history::Origin { source: "info", played: None, score: None });
+            let updated = |entry: &upload::Entry, before| {
+                log(account.user_no, entry, &history::Origin { source: "info", played: None, score: None }, before);
             };
             upload::upload(&plan, &account, &songs, &mut cache, &path, updated, progress, cancel).map_err(|e| crate::side::reason(&e))
         });
@@ -227,7 +236,8 @@ pub fn receive(a: &mut App) {
                 a.side.model.sent(done, total, sent);
                 a.side.render(&a.popup);
             }
-            Event::Registered(user, at, entry) => a.auto.log(Some(user), at, &entry, None),
+            Event::Registered(user, at, entry, before) => a.auto.registered(user, at, &entry, before),
+            Event::Achieved(feats) => crate::auto_record::achieved(a, feats),
             Event::Uploaded(cache, result) => {
                 a.popup.records.apply_upload(*cache);
                 a.auto.settle(&a.popup.records);
@@ -239,6 +249,7 @@ pub fn receive(a: &mut App) {
     if reading {
         read_progress(a);
     }
+    crate::auto_record::look_for_feats(a);
 }
 
 pub fn records_arrived(a: &mut App) {

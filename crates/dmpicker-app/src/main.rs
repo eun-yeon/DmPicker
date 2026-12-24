@@ -42,6 +42,7 @@ mod shots;
 mod side;
 mod swipe;
 mod sys;
+mod tier;
 mod toast;
 mod tray;
 mod update;

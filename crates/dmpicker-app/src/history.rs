@@ -1,6 +1,7 @@
 //! 이 앱으로 등록해 갱신된 기록, 파일 하나에 한 줄씩 덧붙임
 //! 통째로 다시 쓰면 쌓일수록 느려짐
 
+use std::collections::BTreeMap;
 use std::fs::OpenOptions;
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::Path;
@@ -12,6 +13,7 @@ use serde_json::{json, Value};
 
 use crate::sys;
 use crate::upload::{judge_code, Chart, Entry};
+use crate::varchive::feat::Feats;
 use crate::varchive::Record;
 
 const FILE: &str = "varchive-history.jsonl";
@@ -33,6 +35,22 @@ pub struct Saved {
     pub user: u64,
     pub at: u64,
     pub entry: Entry,
+    pub feats: Feats,
+}
+
+/// 이룬 것은 등록한 뒤에 알아서 따로 한 줄, 어느 기록의 것인지 가리는 값
+/// 밀린 기록까지 보내면 같은 채보가 1초 안에 두 번 올라가기도 해서 레이트와 맥스 콤보도 봄
+pub type Key = (u64, u64, Chart, u16, bool);
+
+impl Saved {
+    fn key(&self) -> Key {
+        (self.user, self.at, self.entry.chart, self.entry.rate, self.entry.max_combo)
+    }
+}
+
+enum Line {
+    Record(Saved),
+    Feats(Key, Feats),
 }
 
 fn line(user: u64, at: u64, entry: &Entry, origin: &Origin) -> String {
@@ -58,7 +76,14 @@ fn line(user: u64, at: u64, entry: &Entry, origin: &Origin) -> String {
     format!("{v}\n")
 }
 
-fn parse(raw: &[u8]) -> Option<Saved> {
+/// 이룬 것을 모르는 판은 `rate`가 없는 줄을 건너뛰어서 그 기록의 레이트는 `of`에 둠
+fn feats_line((user, at, chart, rate, max_combo): Key, feats: &Feats) -> String {
+    let Chart { song, mode, diff } = chart;
+    let v = json!({ "v": 1, "user": user, "at": at, "song": song, "mode": mode.label(), "diff": diff.label(), "feats": feats.json(), "of": [rate, max_combo] });
+    format!("{v}\n")
+}
+
+fn parse(raw: &[u8]) -> Option<Line> {
     let v: Value = serde_json::from_slice(raw).ok()?;
     if v["v"].as_u64()? != 1 {
         return None;
@@ -69,6 +94,11 @@ fn parse(raw: &[u8]) -> Option<Saved> {
         mode: Mode::ALL.into_iter().find(|m| v["mode"] == m.label())?,
         diff: Diff::ALL.into_iter().find(|d| v["diff"] == d.label())?,
     };
+    let (user, at) = (v["user"].as_u64()?, v["at"].as_u64()?);
+    if let Some(feats) = v.get("feats") {
+        let key = (user, at, chart, v["of"][0].as_u64()?.try_into().ok()?, v["of"][1].as_bool()?);
+        return Some(Line::Feats(key, Feats::parse(feats)?));
+    }
     let judge = match &v["judge"] {
         Value::Null => Judge::Standard,
         code => [Judge::Hard, Judge::Max].into_iter().find(|&j| judge_code(j).is_some_and(|c| code == c))?,
@@ -78,13 +108,26 @@ fn parse(raw: &[u8]) -> Option<Saved> {
         old => Some(Record::from_rate(rate(old)?, old["maxCombo"].as_bool()?)),
     };
     let entry = Entry { chart, judge, rate: rate(&v)?, max_combo: v["maxCombo"].as_bool()?, previous, replaces: v["replaces"].as_bool()? };
-    Some(Saved { user: v["user"].as_u64()?, at: v["at"].as_u64()?, entry })
+    Some(Line::Record(Saved { user, at, entry, feats: Feats::default() }))
 }
 
 /// 서버가 갱신했다고 답한 직후에 등록한 스레드가 부름, 창에 알리기 전에 앱이 꺼져도 남음
 pub fn append(store: &Path, user: u64, at: u64, entry: &Entry, origin: &Origin) {
     if let Err(e) = write(&store.join(FILE), &line(user, at, entry, origin)) {
         eprintln!("등록 내역 저장 실패 {e}");
+    }
+}
+
+/// 등록으로 이룬 것을 그 기록 뒤에 덧붙임, 그사이 지운 기록이면 안 남김
+pub fn achieve(store: &Path, feats: &[(Key, Feats)]) {
+    let _guard = LOCK.lock();
+    let kept: Vec<Key> = parse_all(&read(store)).map(|s| s.key()).collect();
+    let lines: String = feats.iter().filter(|(key, _)| kept.contains(key)).map(|(key, feats)| feats_line(*key, feats)).collect();
+    if lines.is_empty() {
+        return;
+    }
+    if let Err(e) = write(&store.join(FILE), &lines) {
+        eprintln!("달성 내역 저장 실패 {e}");
     }
 }
 
@@ -109,7 +152,16 @@ pub fn remove(store: &Path, mut gone: impl FnMut(&Saved) -> bool) -> io::Result<
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
         raw => raw?,
     };
-    let kept: Vec<&[u8]> = raw.split_inclusive(|&b| b == b'\n').filter(|line| !parse(line).is_some_and(|s| gone(&s))).collect();
+    let mut keys = Vec::new();
+    let kept: Vec<&[u8]> = raw.split_inclusive(|&b| b == b'\n').filter(|line| !match parse(line) {
+        Some(Line::Record(saved)) => {
+            let gone = gone(&saved);
+            keys.extend(gone.then(|| saved.key()));
+            gone
+        }
+        Some(Line::Feats(key, _)) => keys.contains(&key),
+        None => false,
+    }).collect();
     let kept = kept.concat();
     if kept.len() == raw.len() { Ok(()) } else { sys::save_file(&path, &kept) }
 }
@@ -121,5 +173,13 @@ pub fn read(store: &Path) -> Vec<u8> {
 
 /// 최근 것부터, 깨진 줄과 모르는 형식은 건너뜀
 pub fn parse_all(raw: &[u8]) -> impl Iterator<Item = Saved> + '_ {
-    raw.rsplit(|&b| b == b'\n').filter_map(parse)
+    // 이룬 것은 그 기록보다 뒤에 적혀서 거꾸로 읽으면 먼저 나옴
+    let mut feats = BTreeMap::new();
+    raw.rsplit(|&b| b == b'\n').filter_map(move |line| match parse(line)? {
+        Line::Record(saved) => Some(Saved { feats: feats.remove(&saved.key()).unwrap_or_default(), ..saved }),
+        Line::Feats(key, found) => {
+            feats.insert(key, found);
+            None
+        }
+    })
 }

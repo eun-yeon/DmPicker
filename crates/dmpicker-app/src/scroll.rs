@@ -212,12 +212,17 @@ impl Scroll {
 
     /// 놓으면 휠처럼 `row` 단위로 멈추는 자리까지 마저 감
     pub fn release(&mut self, row: f32) -> bool {
+        self.release_to((self.at.value / row).round() * row, self.span.full)
+    }
+
+    /// 놓으면 가장 가까운 칸 `whole`까지 마저 감, `full`은 벌어지고 접히던 줄까지 다 멈췄을 때 전체 높이
+    pub fn release_to(&mut self, whole: f32, full: f32) -> bool {
         let Some(held) = self.held.take() else { return false };
+        self.span.full = full;
         let (at, end) = (self.at.value, self.span.end());
         // 끄는 사이 다 들어가게 됐어도 맨 위로 보내야 첫 줄이 안 잘림
         if self.live || end == 0.0 {
             // 끝은 줄 단위가 아닐 수 있음
-            let whole = (at / row).round() * row;
             self.go(if held.at == 1.0 || (end - at).abs() < (whole - at).abs() { end } else { whole }, end);
             self.keep_bar();
         }

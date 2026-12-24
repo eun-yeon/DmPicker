@@ -19,7 +19,7 @@ use crate::anim::{open_scale, Ease, Spring, Tween, OPEN, OPEN_FADE, OPEN_KICK};
 use crate::beam::{self, Beam, Glow, Kind};
 use crate::gfx::{self, alpha_step, circle, rect, white, with_alpha, Gfx, BEARING, MARGIN, SUB, TEXT};
 use crate::live_text::{self, Align, LiveText, Pen, Shine, SWAP_LIT};
-use crate::popup::{self, badge_bitmaps, draw_badge_at, draw_jacket, glass_level, load_jacket, Badges, Crossfade, QUICK_EASE, QUICK_SECS};
+use crate::popup::{self, badge_bitmaps, draw_jacket, glass_level, load_jacket, Badges, Crossfade, QUICK_EASE, QUICK_SECS};
 use crate::scene::Scene;
 use crate::{sys, varchive};
 
@@ -211,26 +211,33 @@ impl BadgeMotion {
 pub struct Art {
     pub jackets: std::path::PathBuf,
     pub song: u32,
-    pub badge: Option<varchive::Badge>,
+    /// 아랫줄의 이전 레이트와 새 레이트에 붙는 배지
+    pub marks: [Option<varchive::Badge>; 2],
     pub judge: Option<Glow>,
+}
+
+impl Art {
+    fn marked(&self) -> bool {
+        self.marks != [None; 2]
+    }
 }
 
 /// 캡슐과 중심이 같은 둥근 재킷
 const JACKET: f32 = 44.0;
 const JACKET_X: f32 = 10.0;
 const JACKET_TEXT_X: f32 = 66.0;
-/// 재킷 오른쪽 아래에 걸치는 작은 표시의 가운데와 배율, 게임 배지의 한 변
+/// 재킷 오른쪽 아래에 걸치는 작은 표시의 가운데와 배율
 const MARK: (f32, f32) = (48.0, 48.0);
 const MARK_SCALE: f32 = 0.7;
-const MARK_BADGE: f32 = 26.0;
-/// 배지는 체크보다 커서 그만큼 올려 아래 끝을 맞춤
-const MARK_BADGE_UP: f32 = 3.0;
+/// 레이트 뒤에 붙는 배지 한 변
+const RATE_BADGE: f32 = 15.0;
 
 pub struct Toast {
     hwnd: HWND,
     art: Option<Art>,
-    /// 재킷과 게임 배지 그림, gfx와 같이 버림
-    pictures: Option<(ID2D1Bitmap1, Option<Badges>)>,
+    /// 재킷과 레이트에 붙는 배지 그림, gfx와 같이 버림
+    picture: Option<ID2D1Bitmap1>,
+    badges: Option<Badges>,
     glass: bool,        // 검색창의 유리 효과 설정 (`set_glass`)
     glass_ok: bool,     // 윈도우 11이라 켤 수 있음
     glass_paused: bool, // 띄울 때 읽은 `sys::glass_paused`
@@ -471,7 +478,8 @@ impl Toast {
         Ok(Self {
             hwnd,
             art: None,
-            pictures: None,
+            picture: None,
+            badges: None,
             glass: true,
             glass_ok: sys::glass_supported(),
             glass_paused: false,
@@ -555,8 +563,9 @@ impl Toast {
         let (line1, line2) = text.split_once('\n').map_or((text, None), |(a, b)| (a, Some(b)));
         // 줄 수, 곡, 재킷 없는 알림의 배지 유무가 바뀌면 제자리 바꾸기를 안 함, 글 자리가 달라지거나 다른 곡의 숫자로 굴러감
         let same_song = art.as_ref().map(|a| a.song) == self.art.as_ref().map(|a| a.song);
-        let same_lead = self.pictures.is_some() || (badge == Badge::None) == (self.motion.badge == Badge::None);
-        let moved = opening || !same_song || line2.is_some() != self.two || !same_lead;
+        let same_lead = self.picture.is_some() || (badge == Badge::None) == (self.motion.badge == Badge::None);
+        // 배지가 붙은 레이트는 글 자리가 달라서 숫자를 굴리지 않음
+        let moved = opening || !same_song || line2.is_some() != self.two || !same_lead || art.as_ref().is_some_and(Art::marked) || self.marked();
         // 진행 중인 일의 윗줄엔 빛 띠가 지나감
         let lit = matches!(badge, Badge::Progress(_));
         let bump = !opening && badge == Badge::None && text != self.text;
@@ -580,13 +589,14 @@ impl Toast {
         }
         if restyled {
             self.art = art;
-            self.pictures = None;
+            self.picture = None;
         }
         let judge = self.judge().map_or("", Glow::judge_name);
         self.tag.snap(judge, !judge.is_empty(), 0);
         if moved {
             self.lines[0].snap(line1, lit, 0);
-            self.lines[1].snap(line2.unwrap_or_default(), false, 0);
+            // 배지가 붙은 레이트는 조각을 나눠 따로 그림 (`draw_rates`)
+            self.lines[1].snap(if self.marked() { "" } else { line2.unwrap_or_default() }, false, 0);
         } else {
             self.lines[0].set(line1, lit, 0);
             self.lines[1].set(line2.unwrap_or_default(), false, 0);
@@ -642,9 +652,13 @@ impl Toast {
             Some(g) if opening => g.retune(self.hwnd),
             Some(_) => {}
         }
-        if let (Some(g), Some(art), None) = (&self.gfx, &self.art, &self.pictures) {
-            let badges = art.badge.and_then(|_| badge_bitmaps(g, MARK_BADGE, scale));
-            self.pictures = load_jacket(g, &art.jackets, art.song).map(|j| (j, badges));
+        if let (Some(g), Some(art)) = (&self.gfx, &self.art) {
+            if self.picture.is_none() {
+                self.picture = load_jacket(g, &art.jackets, art.song);
+            }
+            if self.badges.is_none() && art.marked() {
+                self.badges = badge_bitmaps(g, RATE_BADGE, scale);
+            }
         }
         let judge = self.judge();
         if let Some(s) = self.lights.as_ref().and_then(|l| l.shine.as_ref()) {
@@ -679,12 +693,17 @@ impl Toast {
         }
     }
 
+    fn marked(&self) -> bool {
+        self.art.as_ref().is_some_and(Art::marked)
+    }
+
     fn judge(&self) -> Option<Glow> {
         self.art.as_ref().and_then(|a| a.judge)
     }
 
     fn drop_gfx(&mut self) {
-        self.pictures = None;
+        self.picture = None;
+        self.badges = None;
         self.end_swap();
         self.lights = None;
         self.lines.iter_mut().chain([&mut self.tag]).for_each(LiveText::unbind);
@@ -842,7 +861,7 @@ impl Toast {
         // 내용은 같은 중심으로 캡슐 너비만큼 커짐 (늘 캡슐 안)
         let ride = windows_numerics::Matrix3x2 { M11: sx, M12: 0.0, M21: 0.0, M22: sx, M31: cx * (1.0 - sx), M32: cy * (1.0 - sx) };
         let (left, top, cw, ch) = (MARGIN * s, MARGIN * s, W * s, H * s);
-        let lead = match (&self.pictures, self.motion.badge) {
+        let lead = match (&self.picture, self.motion.badge) {
             (Some(_), _) => JACKET_TEXT_X,
             (None, Badge::None) => INSET,
             (None, _) => BADGE_TEXT_X,
@@ -883,30 +902,24 @@ impl Toast {
             let content = || -> Result<()> {
                 self.lines[0].draw(&pen1, at1)?;
                 self.lines[1].draw(&pen2, at2)?;
+                if let Some(art) = self.art.as_ref().filter(|a| a.marked()) {
+                    let ink = g.brush(SUB)?;
+                    popup::draw_rates(g, f2, (self.text.split('\n').nth(1).unwrap_or_default(), art.marks), self.badges.as_ref(), (at2.X, at2.Y), s, (&ink, &ink, 1.0))?;
+                }
                 if let Some(pen3) = &pen3 {
                     self.tag.draw(pen3, at3)?;
                 }
-                if let Some((jacket, badges)) = &self.pictures {
+                if let Some(jacket) = &self.picture {
                     let (jl, jt) = (left + JACKET_X * s, top + (H - JACKET) / 2.0 * s);
                     let slot = gfx::rounded(rect(jl, jt, jl + JACKET * s, jt + JACKET * s), JACKET / 2.0 * s);
                     draw_jacket(g, jacket, &slot, 1.0)?;
-                    let up = if badges.is_some() { MARK_BADGE_UP } else { 0.0 };
-                    let c = (left + MARK.0 * s, top + (MARK.1 - up) * s);
-                    let (_, _, shown, grow, hop, _) = self.motion.look();
-                    match (badges, self.art.as_ref().and_then(|a| a.badge)) {
-                        (Some(badges), Some(badge)) => {
-                            let local = windows_numerics::Matrix3x2 { M11: grow, M12: 0.0, M21: 0.0, M22: grow, M31: c.0 * (1.0 - grow), M32: c.1 * (1.0 - grow) + hop * s };
-                            dc.SetTransform(&local);
-                            let half = (MARK_BADGE * s).round() / 2.0;
-                            draw_badge_at(g, badges, badge, (c.0 + half).round(), (c.1 + half).round(), shown);
-                        }
-                        _ if self.motion.badge == Badge::None => {}
-                        _ => {
-                            // 재킷과 표시 사이를 판 색으로 띄움
-                            let r = ((BADGE / 2.0 + 1.0) * MARK_SCALE * grow + 2.0) * s;
-                            dc.FillEllipse(&circle(c.0, c.1 + hop * MARK_SCALE * s, r), &g.brush(with_alpha(gfx::TINT, shown))?);
-                            self.motion.draw(g, c, s * MARK_SCALE, &identity, arc_live)?;
-                        }
+                    if self.motion.badge != Badge::None {
+                        let c = (left + MARK.0 * s, top + MARK.1 * s);
+                        let (_, _, shown, grow, hop, _) = self.motion.look();
+                        // 재킷과 표시 사이를 판 색으로 띄움
+                        let r = ((BADGE / 2.0 + 1.0) * MARK_SCALE * grow + 2.0) * s;
+                        dc.FillEllipse(&circle(c.0, c.1 + hop * MARK_SCALE * s, r), &g.brush(with_alpha(gfx::TINT, shown))?);
+                        self.motion.draw(g, c, s * MARK_SCALE, &identity, arc_live)?;
                     }
                 } else if self.motion.badge != Badge::None {
                     self.motion.draw(g, (left + BADGE_X * s, top + ch / 2.0), s, &identity, arc_live)?;

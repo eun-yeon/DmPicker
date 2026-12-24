@@ -121,12 +121,12 @@ pub fn playlist(url: &str) -> Result<Vec<u8>, Failure> {
 
 // 모드당 약 0.8 MiB인 기록에 여유를 두고 요청마다 8 MiB·전체 30초로 제한
 const RECORD_BYTES: usize = 8_388_608;
-const RECORD_SECS: u64 = 30;
+pub(crate) const RECORD_SECS: u64 = 30;
 
 /// 조회 토큰이 다른 주소로 넘어가지 않게 이동 응답도 실패로 침
-pub fn varchive(url: &str, token: &str, cancel: &AtomicBool) -> Result<Vec<u8>, Failure> {
+pub fn varchive(url: &str, token: &str, secs: u64, cancel: &AtomicBool) -> Result<Vec<u8>, Failure> {
     let url = Url::parse(url)?;
-    let deadline = deadline(RECORD_SECS)?;
+    let deadline = deadline(secs)?;
     Session::for_url(&url, DEFAULT_RECEIVE_TIMEOUT_MS)?.records(&url, token, deadline, cancel)
 }
 

@@ -24,6 +24,7 @@ use crate::anim::{open_scale, Ease, Spring, Tween, OPEN, OPEN_FADE, OPEN_KICK};
 use crate::beam::{self, Beam, Glow};
 use crate::edit::Editor;
 use crate::gfx::{
+    FILL_HOVER,
     self, alpha_step, rect, rounded, white, Gfx, Plate, BEARING, DISABLED, FAINT, FILL_SELECTED, FILL_STRONG, FILL_TRACK, MARGIN, SUB,
     TEXT,
 };
@@ -36,8 +37,10 @@ use crate::record_filter;
 use crate::scroll::{Scroll, Span};
 use crate::swipe::Swipe;
 use crate::sys;
+use crate::tier;
 use crate::toast::{self, BadgeMotion};
 use crate::upload::{self, Chart, Entry, Plan, Problem, Progress};
+use crate::varchive::feat::Feats;
 use crate::varchive::{self, Badge, Cache};
 
 pub const TITLE: &str = "성과 등록";
@@ -183,10 +186,10 @@ impl Row {
         matches!(self, Self::Score { state: RowState::Pending, .. })
     }
 
-    pub fn badge(&self) -> Option<Badge> {
+    fn marks(&self) -> [Option<Badge>; 2] {
         match self {
-            Self::Score { entry, .. } => entry.badge(),
-            Self::Review(_) => None,
+            Self::Score { entry, .. } => entry.marks(),
+            Self::Review(_) => [None; 2],
         }
     }
 
@@ -1067,6 +1070,9 @@ struct SongInfo {
 
 type Names = HashMap<SongId, SongInfo>;
 
+/// 곡 줄 밑에 이룬 것 한 줄, 아랫줄 다음 줄처럼 이어짐
+const FEAT_H: f32 = 20.0;
+
 /// 줄 하나에 그릴 것, 모델에서 빠진 줄도 접히는 동안 마지막 모습 그대로
 #[derive(Clone, PartialEq, Eq)]
 pub(crate) struct RowLook {
@@ -1083,11 +1089,29 @@ pub(crate) struct RowLook {
     floor: String,
     chart: String,
     gain: String,
-    badge: Option<Badge>,
+    /// 이전 레이트와 새 레이트에 붙는 배지
+    marks: [Option<Badge>; 2],
     dim: bool,
+    /// 등록으로 이룬 것, 곡 밑에 한 줄씩이고 승급은 위에 한 줄
+    pub feats: Feats,
 }
 
 impl RowLook {
+    /// 승급한 티어의 그림
+    pub fn art(&self) -> Option<usize> {
+        tier::art(&self.feats.promotion.as_ref()?[1].name)
+    }
+
+    /// 승급 줄 높이 (줄 높이가 1)
+    fn above(&self) -> f32 {
+        self.feats.promotion.is_some() as u8 as f32
+    }
+
+    /// 이룬 것까지 다 편 높이 (줄 높이가 1)
+    fn height(&self) -> f32 {
+        1.0 + self.above() + self.feats.lines.len() as f32 * FEAT_H / lay::ROW_H
+    }
+
     fn new(row: &Row, names: &Names) -> Self {
         let Chart { song, mode, diff } = row.chart();
         let (title, level, floor) = names.get(&song).map_or_else(Default::default, |s| {
@@ -1114,8 +1138,9 @@ impl RowLook {
             floor: floor.map_or_else(String::new, |f| format!("{f:.1}층 · ")),
             chart: crate::catalog::chart_text(None, chart.diff, level),
             gain: row.gain(),
-            badge: row.badge(),
+            marks: row.marks(),
             dim: matches!(row, Row::Review(_) | Row::Score { state: RowState::Excluded, .. }),
+            feats: Feats::default(),
         }
     }
 }
@@ -1129,6 +1154,8 @@ pub(crate) struct Item {
     pub look: RowLook,
     /// 가운데 끼는 줄만 틈을 벌림
     grow: Spring,
+    /// 등록하고 조금 뒤에 온 이룬 것을 편 정도
+    open: Spring,
     fade: Tween,
     /// 0 올림 .. 1 뺌
     dim: Tween,
@@ -1144,7 +1171,8 @@ impl Item {
     }
 
     fn of(id: usize, row: Row, look: RowLook, enter: bool) -> Self {
-        let mut grow = Spring::new(1.0, popup::PANEL_SPRING.0, popup::PANEL_SPRING.1);
+        let open = Spring::new(1.0, popup::PANEL_SPRING.0, popup::PANEL_SPRING.1);
+        let mut grow = open;
         let mut fade = Tween::new(1.0);
         if enter {
             grow.snap(0.0);
@@ -1153,7 +1181,7 @@ impl Item {
             fade.go(1.0, motion::FADE_IN.0, motion::FADE_IN.1);
         }
         let dim = Tween::new(look.dim as u8 as f32);
-        Self { id, picked: false, row, look, grow, fade, dim, fold: None, next: None }
+        Self { id, picked: false, row, look, grow, open, fade, dim, fold: None, next: None }
     }
 
     fn reveal(&mut self) {
@@ -1162,17 +1190,30 @@ impl Item {
         }
     }
 
+    /// `enter`면 새로 생긴 이룬 것을 펴며 보임
+    fn relook(&mut self, look: RowLook, enter: bool) {
+        if enter && self.look.feats.is_empty() && !look.feats.is_empty() {
+            self.open.value = 0.0;
+        }
+        self.look = look;
+    }
+
     /// 접히며 빠지는 줄이 아님
     pub fn live(&self) -> bool {
         self.fold.is_none()
     }
 
     fn moving(&self) -> bool {
-        !self.grow.settled_to(1e-3) || !self.fade.done() || !self.dim.done() || self.fold.is_some()
+        !self.grow.settled_to(1e-3) || !self.open.settled_to(1e-3) || !self.fade.done() || !self.dim.done() || self.fold.is_some()
+    }
+
+    /// 이룬 것을 편 만큼까지
+    fn opened(&self) -> f32 {
+        1.0 + (self.look.height() - 1.0) * self.open.value.max(0.0)
     }
 
     fn height(&self) -> f32 {
-        self.grow.value.max(0.0) * self.fold.map_or(1.0, RowFold::height)
+        self.grow.value.max(0.0) * self.fold.map_or(1.0, RowFold::height) * self.opened()
     }
 
     /// 들어오며 또렷해지고 빠지며 흐려짐, 뺀 줄은 고를 수 없는 줄 글자만큼
@@ -1180,24 +1221,30 @@ impl Item {
         let dim = 1.0 - (1.0 - DISABLED.a) * self.dim.value();
         self.fade.value() * self.fold.map_or(1.0, |f| f.alpha) * dim
     }
+
+    pub fn feats_alpha(&self) -> f32 {
+        self.alpha() * self.open.value.clamp(0.0, 1.0)
+    }
 }
 
 pub(crate) struct Band {
     pub index: usize,
+    /// 곡 줄 위쪽
     pub y: f32,
     pub top: f32,
     pub bottom: f32,
+    /// 아직 덜 폄
+    cut: bool,
 }
 
 impl Band {
     /// 들어오고 빠지는 줄은 벌어진 틈까지만 보이게 잘라서 그림, `span`은 자를 가로 범위
-    pub fn clipped(&self, dc: &ID2D1DeviceContext, span: (f32, f32), row_h: f32, draw: impl FnOnce() -> WinResult<()>) -> WinResult<()> {
-        let cut = self.top > self.y || self.bottom < self.y + row_h;
-        if cut {
+    pub fn clipped(&self, dc: &ID2D1DeviceContext, span: (f32, f32), draw: impl FnOnce() -> WinResult<()>) -> WinResult<()> {
+        if self.cut {
             unsafe { dc.PushAxisAlignedClip(&rect(span.0, self.top, span.1, self.bottom), D2D1_ANTIALIAS_MODE_ALIASED) };
         }
         let drawn = draw();
-        if cut {
+        if self.cut {
             unsafe { dc.PopAxisAlignedClip() };
         }
         drawn
@@ -1208,12 +1255,14 @@ pub(crate) struct List {
     pub items: Vec<Item>,
     /// 줄이 모두 제 높이에 멈추면 스크롤 중에도 지나간 줄을 매 프레임 훑지 않음
     moving_rows: bool,
+    /// 이룬 것이 붙어 높이가 다른 줄이 있음
+    uneven: bool,
     reading: bool,
     /// 실제 줄에서 강조까지의 거리, 스크롤이 밀어낸 거리는 빼고 따라감
     hl: Option<Spring>,
     /// 마우스가 올라간 줄은 스크롤 중에도 같은 칸을 따라감
     hovered: Option<Chart>,
-    /// 목표만 줄 높이의 배수, 막대를 끄는 동안엔 목표도 줄 중간
+    /// 목표만 줄 위쪽 (`stops`), 막대를 끄는 동안엔 목표도 줄 중간
     pub scroll: Scroll,
 }
 
@@ -1222,6 +1271,7 @@ impl List {
         Self {
             items: Vec::new(),
             moving_rows: false,
+            uneven: false,
             reading: false,
             hl: None,
             hovered: None,
@@ -1370,30 +1420,37 @@ impl List {
         let fresh = rows.as_slice().iter().take_while(|(id, ..)| old.iter().all(|it| it.id != *id)).count();
         // 막대를 잡고 있으면 자리를 막대가 정해서 못 밀고 틈을 벌림
         let held = self.scroll.held();
+        let pushed = rows.as_slice()[..fresh].iter().map(|(.., look)| look.height()).sum::<f32>() * row_h;
         self.items.extend(rows.by_ref().take(fresh).map(|(id, row, look)| Item::of(id, row, look, enter && held)));
         // 내려 둔 자리 위에서 끼고 빠진 만큼 같은 스프링으로 밀어 줘서 보던 줄이 그대로 있음
         let (top, mut bottom) = (self.scroll.target, 0.0);
         for mut it in old {
             let at = rows.as_slice().iter().position(|(id, ..)| it.fold.is_none() && *id == it.id);
+            let (start, h) = (bottom, it.look.height() * row_h);
             if it.fold.is_none() {
-                bottom += row_h;
+                bottom += h;
             }
+            let over = bottom <= top + 0.5;
             let Some(at) = at else {
-                if it.fold.is_none() && bottom <= top {
-                    self.scroll.target -= row_h;
+                // 반쯤 올라간 줄은 올라간 만큼만, 남는 줄이 그 자리로 옴
+                if it.fold.is_none() {
+                    self.scroll.target -= (top - start).clamp(0.0, h);
                 }
                 it.fold = it.fold.or(enter.then(RowFold::new));
                 self.items.extend(it.fold.is_some().then_some(it));
                 continue;
             };
             for (id, row, look) in rows.by_ref().take(at) {
-                self.items.push(Item::of(id, row, look, enter));
-                if top > 0.0 && bottom <= top + row_h {
-                    self.scroll.target += row_h;
+                if top > 0.0 && start <= top + 0.5 {
+                    self.scroll.target += look.height() * row_h;
                 }
+                self.items.push(Item::of(id, row, look, enter));
             }
             if let Some((_, _, look)) = rows.next() {
-                it.look = look;
+                if over {
+                    self.scroll.target += look.height() * row_h - h;
+                }
+                it.relook(look, enter);
             }
             self.items.push(it);
         }
@@ -1405,7 +1462,7 @@ impl List {
         if self.scroll.target != top {
             self.scroll.tune(popup::PANEL_SPRING);
         }
-        let pushed = if held { 0.0 } else { fresh as f32 * row_h };
+        let pushed = if held { 0.0 } else { pushed };
         if top > 0.0 {
             self.scroll.value += pushed;
             self.scroll.target += pushed;
@@ -1413,6 +1470,8 @@ impl List {
             self.tune_push();
             self.scroll.value += pushed;
         }
+        self.scroll.target = self.scroll.target.round();
+        self.uneven = self.items.iter().any(|it| it.look.height() > 1.0);
         self.moving_rows = self.items.iter().any(Item::moving);
     }
 
@@ -1445,10 +1504,12 @@ impl List {
 
     fn step_rows(&mut self, dt: f32) {
         for it in &mut self.items {
-            if !it.grow.settled_to(1e-3) {
-                it.grow.step(dt);
-                if it.grow.settled_to(1e-3) {
-                    it.grow.snap(1.0);
+            for part in [&mut it.grow, &mut it.open] {
+                if !part.settled_to(1e-3) {
+                    part.step(dt);
+                    if part.settled_to(1e-3) {
+                        part.snap(1.0);
+                    }
                 }
             }
             if let Some(fold) = &mut it.fold {
@@ -1483,14 +1544,15 @@ impl List {
         self.bands_from(top, row_h, 0)
     }
 
-    /// 멈춘 줄은 높이가 다 같아서 `first`째 줄로 바로 건너뜀, 접히거나 늘어나는 줄이 있으면 처음부터 더함
+    /// 높이가 다 같으면 `first`째 줄로 바로 건너뜀, 접히거나 늘어나거나 높은 줄이 있으면 처음부터 더함
     fn bands_from(&self, top: f32, row_h: f32, first: usize) -> impl Iterator<Item = Band> + '_ {
-        let skip = if self.moving_rows { 0 } else { first };
+        let skip = if self.moving_rows || self.uneven { 0 } else { first };
         let mut y = top + skip as f32 * row_h;
         self.items.iter().enumerate().skip(skip).map(move |(index, it)| {
             let h = row_h * it.height();
-            let line = y + (it.grow.value - 1.0) * row_h;
-            let band = Band { index, y: line, top: y, bottom: y + h };
+            let above = it.look.above() * it.open.value.max(0.0);
+            let line = y + ((it.grow.value - 1.0) * it.opened() + above) * row_h;
+            let band = Band { index, y: line, top: y, bottom: y + h, cut: h < it.look.height() * row_h - 0.01 };
             y += h;
             band
         })
@@ -1512,7 +1574,38 @@ impl List {
     /// 접히고 벌어지던 줄까지 다 멈췄을 때 `y`에 오는 줄, 목록 밖이면 끝 줄
     pub fn nearest(&self, top: f32, row_h: f32, y: f32) -> Option<usize> {
         let mut live = (0..self.items.len()).filter(|&i| self.items[i].live());
-        live.clone().nth(((y - top) / row_h) as usize).or_else(|| live.next_back())
+        let mut bottom = top;
+        live.clone().find(|&i| {
+            bottom += self.items[i].look.height() * row_h;
+            y < bottom
+        }).or_else(|| live.next_back())
+    }
+
+    /// 휠이 멈추는 자리: 남는 줄마다 위쪽, 승급 줄이 붙었으면 그 밑 곡 줄에서도
+    fn stops(&self, row_h: f32) -> impl DoubleEndedIterator<Item = f32> + '_ {
+        let mut y = 0.0;
+        let tops: Vec<_> = self.items.iter().filter(|it| it.live()).flat_map(|it| {
+            let (top, above) = (y, it.look.above() * row_h);
+            y += it.look.height() * row_h;
+            [Some(top), (above > 0.0).then_some(top + above)]
+        }).flatten().collect();
+        tops.into_iter()
+    }
+
+    /// `from`에서 `steps`칸 굴린 자리 (위가 음수), 맨 아래는 칸 중간일 수 있어 반 줄이 안 되는 칸은 건너뜀
+    fn turned(&self, from: f32, steps: i32, row_h: f32) -> f32 {
+        let half = row_h / 2.0;
+        (0..steps.abs()).fold(from, |at, _| {
+            if steps < 0 { self.stops(row_h).rfind(|&s| s <= at - half).unwrap_or(0.0) } else { self.stops(row_h).find(|&s| s >= at + half).unwrap_or(f32::MAX) }
+        })
+    }
+
+    /// 잡은 막대를 놓으면 가까운 줄까지
+    pub fn release(&mut self, row_h: f32) -> bool {
+        let at = self.scroll.value;
+        // 딱 가운데면 내려간 쪽
+        let near = self.stops(row_h).rev().min_by(|a, b| (a - at).abs().total_cmp(&(b - at).abs()));
+        self.scroll.release_to(near.unwrap_or(0.0), self.settled(row_h))
     }
 
     fn hover_top(&self, row_h: f32) -> Option<f32> {
@@ -1539,29 +1632,54 @@ impl List {
     /// 막대 자리 `y`를 누름, 막대를 잡았으면 참이고 빈 곳이면 한 화면 넘김
     pub fn press(&mut self, y: f32, row_h: f32, page: usize) -> bool {
         let pages = self.scroll.press(y);
-        self.scroll.go(self.scroll.target + (pages * page as i32) as f32 * row_h, self.scroll_max(row_h, page));
+        let (at, view) = (self.scroll.target, page as f32 * row_h + 0.5);
+        let to = match pages {
+            0 => Some(at),
+            -1 => self.stops(row_h).find(|&s| s >= at - view),
+            _ => self.stops(row_h).rfind(|&s| s <= at + view),
+        };
+        self.scroll.go(to.unwrap_or(at), self.scroll_max(row_h, page));
         pages == 0
     }
 
     /// 휠 한 칸에 한 줄, 정밀 휠은 모아서, `end`까지, 목록이 움직이면 참
     pub fn wheel_by(&mut self, delta: i32, row_h: f32, end: f32) -> bool {
-        let (rows, was) = (self.scroll.steps(delta), self.scroll.target);
-        self.scroll.go(was + rows as f32 * row_h, end);
+        let (steps, was) = (self.scroll.steps(delta), self.scroll.target);
+        self.scroll.go(self.turned(was, steps, row_h), end);
         self.scroll.target != was
     }
 
     /// 구르던 목록을 `y`에 보이는 줄에서 세움, 굴러가 버리면 조금만 끌어도 옆줄까지 골라짐
     pub fn stop(&mut self, (top, y): (f32, f32), row_h: f32, end: f32) {
+        if self.scroll.settled() && !self.moving_rows {
+            return;
+        }
         let Some(i) = self.at(top - self.scroll.value, row_h, y) else { return };
-        let row = self.items[..i].iter().filter(|it| it.live()).count() as f32;
+        let above: f32 = self.items[..i].iter().filter(|it| it.live()).map(|it| it.look.height() * row_h).sum();
+        // 그 줄이 `y`에 걸치는 가장 덜 올린 자리와 가장 많이 올린 자리
+        let first = above - (y - top);
+        let last = first + self.items[i].look.height() * row_h;
+        // 승급 줄이 붙은 기록은 설 자리가 둘이라 가까운 쪽
+        let far = |s: f32| (s - self.scroll.value).abs();
+        let stop = self.stops(row_h).filter(|&s| s >= first && s < last).min_by(|a, b| far(*a).total_cmp(&far(*b)));
         // 남은 빠르기로 누른 줄이 지나갔다 돌아옴
         self.scroll.velocity = 0.0;
-        self.scroll.go((row - ((y - top) / row_h).floor()) * row_h, end);
+        self.scroll.go(stop.unwrap_or_else(|| self.scroll.value.clamp(first, last - 1.0)), end);
     }
 
     /// 한 번에 `page`줄이 보일 때 가장 많이 올린 자리
     pub fn scroll_max(&self, row_h: f32, page: usize) -> f32 {
-        self.rows().saturating_sub(page) as f32 * row_h
+        (self.full(row_h) - page as f32 * row_h).max(0.0).round()
+    }
+
+    /// 다 멈췄을 때 전체 높이
+    fn settled(&self, row_h: f32) -> f32 {
+        self.items.iter().filter(|it| it.live()).map(|it| it.look.height()).sum::<f32>() * row_h
+    }
+
+    /// 막대를 잡고 있으면 자리가 높이를 바로 따라가서, 벌어지고 접히는 대로 셈
+    pub fn full(&self, row_h: f32) -> f32 {
+        if self.scroll.held() { self.items.iter().map(Item::height).sum::<f32>() * row_h } else { self.settled(row_h) }
     }
 }
 
@@ -1766,7 +1884,7 @@ impl Res {
         });
         let fonts = Fonts::new(&gfx, scale)?;
         let shadow = gfx::Shadow::new(&gfx, scale)?;
-        let row_badges = popup::badge_bitmaps(&gfx, lay::BADGE, scale);
+        let row_badges = popup::badge_bitmaps(&gfx, lay::RATE_BADGE, scale);
         let cell_badges = popup::badge_bitmaps(&gfx, CELL_BADGE, scale);
         // 30 ms쯤 걸려서 가운데 창이 뜰 때 만들면 끊김, 창을 처음 준비할 때 같이 만듦
         let card_beams = gfx.scene().and_then(|sc| popup::bar_card_beams(sc, scale).inspect_err(|e| eprintln!("beams: {e:?}")).ok());
@@ -3226,7 +3344,7 @@ impl Window {
                 continue;
             }
             // 들어오며 흐려지는 줄은 각 글·배지의 원래 불투명도 계산을 유지
-            b.clipped(dc, (side.left, side.right), row_h, || if let Some((_, bmp)) = res.rows.get(&b.index).filter(|_| a == 1.0) {
+            b.clipped(dc, (side.left, side.right), || if let Some((_, bmp)) = res.rows.get(&b.index).filter(|_| a == 1.0) {
                 // 재킷은 소수점까지 따라오고 글은 DirectWrite처럼 정수 픽셀에 맞춤
                 let cut = popup::jacket_slot(p.s, 0.0, 0.0).rect.right + p.px(lay::JACKET_GAP) - BEARING;
                 let text_y = y.round();
@@ -3345,7 +3463,7 @@ impl Window {
             self.dragging = false;
             self.model.swipe = None;
             self.beads.lost_capture();
-            self.dirty |= self.list.scroll.release(self.px(lay::ROW_H));
+            self.dirty |= self.list.release(self.px(lay::ROW_H));
             return None;
         }
         if !self.shown || self.closing || self.kind == Kind::Preview {
@@ -3525,7 +3643,7 @@ impl Window {
     }
 
     fn release_scroll(&mut self) {
-        if self.list.scroll.release(self.px(lay::ROW_H)) {
+        if self.list.release(self.px(lay::ROW_H)) {
             self.dirty = true;
             unsafe {
                 let _ = ReleaseCapture();
@@ -3877,10 +3995,10 @@ fn cell_rect(r: D2D_RECT_F, s: f32, mode: usize, diff: usize) -> D2D_RECT_F {
     rect(x, y, x + px(CELL_W), y + px(lay::CHIP_H))
 }
 
-/// 줄에 쓸 재킷과 기록 배지
+/// 줄에 쓸 재킷과 레이트에 붙는 배지
 type Pictures<'a> = (Option<&'a ID2D1Bitmap1>, Option<&'a Badges>);
 
-/// 줄 하나: 재킷·배지, 모드·제목과 이전·새 레이트, 오른쪽 칸에 층수·난이도와 오른 만큼
+/// 줄 하나: 재킷, 모드·제목과 이전·새 레이트, 오른쪽 칸에 층수·난이도와 오른 만큼
 /// `left`는 줄 강조 왼쪽, `right`는 오른쪽 칸 오른쪽 끝, 불투명도와 판정 이름을 지나가는 빛 띠 자리
 pub(crate) fn draw_row(p: &Paint, (jacket, badges): Pictures, left: f32, y: f32, right: f32, look: &RowLook, (a, band): (f32, f32)) -> WinResult<()> {
     let g = p.g;
@@ -3888,9 +4006,6 @@ pub(crate) fn draw_row(p: &Paint, (jacket, badges): Pictures, left: f32, y: f32,
     match jacket {
         Some(bmp) => popup::draw_jacket(g, bmp, &slot, a)?,
         None => unsafe { g.dc.FillRoundedRectangle(&slot, &g.brush(white(alpha_step(FILL_TRACK * a)))?) },
-    }
-    if let (Some(b), Some(badge)) = (badges, look.badge) {
-        popup::draw_row_badge(g, b, badge, &slot, p.s, a);
     }
     let ink = |c: D2D1_COLOR_F| g.brush(white(alpha_step(c.a * a)));
     let (text_b, sub_b, faint_b) = (ink(TEXT)?, ink(SUB)?, ink(FAINT)?);
@@ -3900,28 +4015,74 @@ pub(crate) fn draw_row(p: &Paint, (jacket, badges): Pictures, left: f32, y: f32,
     // 층수나 못 올린 이유가 오른쪽 칸보다 길면 그만큼 글 자리를 줄임
     let end_w = p.px(lay::PLAYLIST_LEVEL_W).max((floor_w + chart_w).max(p.measure(&look.gain, &p.f.sub)).ceil());
     let text_r = right - end_w - p.px(8.0);
-    let (sub, tail) = if look.lit > 0 { ("", Some((look.sub.as_str(), look.lit))) } else { (look.sub.as_str(), None) };
+    let marked = look.marks != [None; 2];
+    let (sub, tail) = if marked {
+        ("", None)
+    } else if look.lit > 0 { ("", Some((look.sub.as_str(), look.lit))) } else { (look.sub.as_str(), None) };
     let gain = Some(look.gain.as_str()).filter(|g| !g.is_empty());
     let mode = look.mode.label();
     let (x, gap) = (slot.rect.right + p.px(lay::JACKET_GAP), p.px(lay::CHIP_GAP));
-    let bases = p.draw_row_text(left, y, text_r, (&look.title, p.measure(mode, &p.f.small) + gap), sub, tail, (&text_b, &sub_b))?;
-    // 모드와 층수와 판정, 옆의 큰 글 `beside`와 대문자 가운데 높이가 같음 (대문자 키는 글자 크기의 0.727)
-    let mark = |text: &str, x: f32, (base, beside): (f32, &IDWriteTextFormat), b: &ID2D1Brush| -> WinResult<()> {
-        let l = g.layout(text, &p.f.small, text_r, p.px(16.0))?;
-        unsafe {
-            let up = (beside.GetFontSize() - p.f.small.GetFontSize()) * 0.727 / 2.0;
-            g.dc.DrawTextLayout(gfx::pt(x, base - up - popup::baseline(&l)), &l, b, D2D1_DRAW_TEXT_OPTIONS_NONE);
-        }
-        Ok(())
-    };
-    mark(mode, x, (bases.0, &p.f.title), &sub_b)?;
+    let mut bases = p.draw_row_text(left, y, text_r, (&look.title, p.measure(mode, &p.f.small) + gap), sub, tail, (&text_b, &sub_b))?;
+    let mut end = x + p.measure(&look.sub, &p.f.sub);
+    if marked {
+        (end, bases.1) = popup::draw_rates(g, &p.f.sub, (&look.sub, look.marks), badges, (x, y + p.px(lay::SUB_Y)), p.s, (&sub_b, &text_b, a))?;
+    }
+    draw_mark(p, mode, x, (bases.0, &p.f.title), &sub_b)?;
     // 난이도는 기준선이 정수 픽셀에 붙음, 붙은 자리에서 빼야 반올림이 겹쳐 1픽셀 내려앉지 않음
-    mark(&look.floor, right - chart_w - floor_w, (bases.0.round(), &p.f.item_bold), &faint_b)?;
+    draw_mark(p, &look.floor, right - chart_w - floor_w, (bases.0.round(), &p.f.item_bold), &faint_b)?;
     if let Some(judge) = look.judge {
-        let (name, x) = (judge.judge_tag(), x + p.measure(&look.sub, &p.f.sub) + gap);
+        let (name, x) = (judge.judge_tag(), end + gap);
         let lit = live_text::band_brush(g, (x, p.measure(name, &p.f.small)), judge.judge_text(), band)?;
         unsafe { lit.SetOpacity(a) };
-        mark(name, x, (bases.1, &p.f.sub), &lit)?;
+        draw_mark(p, name, x, (bases.1, &p.f.sub), &lit)?;
     }
     p.draw_row_end(right, end_w, bases, &look.chart, gain, (&text_b, &faint_b))
+}
+
+/// 모드와 층수와 판정, 옆의 큰 글 `beside`와 대문자 가운데 높이가 같음 (대문자 키는 글자 크기의 0.727)
+fn draw_mark(p: &Paint, text: &str, x: f32, (base, beside): (f32, &IDWriteTextFormat), b: &ID2D1Brush) -> WinResult<()> {
+    let l = p.g.layout(text, &p.f.small, p.px(lay::W), p.px(16.0))?;
+    unsafe {
+        let up = (beside.GetFontSize() - p.f.small.GetFontSize()) * 0.727 / 2.0;
+        p.g.dc.DrawTextLayout(gfx::pt(x, base - up - popup::baseline(&l)), &l, b, D2D1_DRAW_TEXT_OPTIONS_NONE);
+    }
+    Ok(())
+}
+
+/// 위쪽이 `y`인 곡 줄에 붙는 줄들: 위에 승급 (`emblem`은 그 티어 그림과 지금 칸), 아래에 이룬 것
+pub(crate) fn draw_feats(p: &Paint, emblem: Option<(&ID2D1Bitmap1, usize)>, left: f32, y: f32, right: f32, look: &RowLook, a: f32) -> WinResult<()> {
+    let g = p.g;
+    let ink = |c: D2D1_COLOR_F| g.brush(white(alpha_step(c.a * a)));
+    let (text_b, sub_b, faint_b) = (ink(TEXT)?, ink(SUB)?, ink(FAINT)?);
+    let slot = popup::jacket_slot(p.s, left, y - p.px(lay::ROW_H));
+    let x = slot.rect.right + p.px(lay::JACKET_GAP);
+    if let Some([from, to]) = &look.feats.promotion {
+        let (r, size) = (slot.rect, p.px(tier::SIZE));
+        match emblem {
+            Some((sheet, frame)) => tier::draw(g, sheet, frame, ((r.left + r.right - size) / 2.0, (r.top + r.bottom - size) / 2.0), size, a),
+            None => {
+                unsafe { g.dc.FillRoundedRectangle(&slot, &g.brush(white(alpha_step(FILL_HOVER * a)))?) };
+                popup::draw_centered(g, &p.f.sub, r, "–", white(alpha_step(SUB.a * a)))?;
+            }
+        }
+        let y = (y - p.px(lay::ROW_H)).round();
+        let (mode, points) = (look.mode.label(), to.points_text());
+        let (title, sub) = (format!("{} → {}", from.name, to.name), format!("티어 점수 {} → {points}", from.points_text()));
+        let indent = p.measure(mode, &p.f.small) + p.px(lay::CHIP_GAP);
+        let bases = p.draw_row_text(left, y, right, (&title, indent), "", Some((&sub, points.len())), (&text_b, &sub_b))?;
+        draw_mark(p, mode, x, (bases.0, &p.f.title), &sub_b)?;
+    }
+    let mut top = y.round() + p.px(lay::SUB_Y);
+    for feat in &look.feats.lines {
+        top += p.px(FEAT_H);
+        let branch = "ㄴ ";
+        let line = |text: &str, x: f32, b: &ID2D1Brush| -> WinResult<()> {
+            let l = g.layout(text, &p.f.sub, (right - x).max(0.0), p.px(16.0))?;
+            unsafe { g.dc.DrawTextLayout(gfx::pt(x, top), &l, b, D2D1_DRAW_TEXT_OPTIONS_NONE) };
+            Ok(())
+        };
+        line(branch, x, &faint_b)?;
+        line(&feat.text(look.mode), x + p.measure(branch, &p.f.sub), &sub_b)?;
+    }
+    Ok(())
 }

@@ -1,5 +1,6 @@
 //! V-Archive 기록 사본과 조회
 
+pub mod feat;
 pub mod upload;
 
 use std::collections::BTreeMap;
@@ -439,7 +440,7 @@ impl Loader {
                 if !job.token.bytes().all(|b| b.is_ascii_graphic()) {
                     return Err(Some(401));
                 }
-                let got = crate::http::varchive(url, &job.token, &cancel);
+                let got = crate::http::varchive(url, &job.token, crate::http::RECORD_SECS, &cancel);
                 got.map_err(|e| e.status)
             });
             let _ = tx.send(reply);
