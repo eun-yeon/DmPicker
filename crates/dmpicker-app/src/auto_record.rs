@@ -913,8 +913,8 @@ impl Jobs {
 
     fn candidate(&self, item: &Entry, cache: &varchive::Cache) -> Option<upload::Entry> {
         let chart = chart(item.pattern)?;
-        let Record { score, rate, max_combo } = item.record;
-        if rate == 0 || !ready(item, cache) {
+        let Record { score, max_combo, .. } = item.record;
+        if !ready(item, cache) {
             return None;
         }
         let Some(code) = upload::judge_code(item.judge) else {

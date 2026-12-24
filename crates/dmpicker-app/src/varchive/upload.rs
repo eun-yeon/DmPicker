@@ -60,7 +60,8 @@ impl Entry {
         let rate = (score / 100) as u16;
         let max_combo = max_combo || score == 1_000_000;
         let entry = Self { chart, judge, rate, max_combo, previous: previous.cloned(), replaces: previous.is_some() };
-        previous.is_none_or(|old| entry.improves(old)).then_some(entry)
+        // 게임은 0.00%를 저장하지 않음
+        (rate > 0 && previous.is_none_or(|old| entry.improves(old))).then_some(entry)
     }
 
     /// 서버는 레이트와 MAX COMBO를 따로 견줘서, 레이트가 낮아도 새 MAX COMBO는 붙음
