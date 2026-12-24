@@ -1065,7 +1065,7 @@ pub fn sync(a: &mut App) {
     if account.is_none() {
         return;
     }
-    let Some(refs) = &a.refs else {
+    let Some(refs) = a.refs.as_ref().filter(|_| a.popup.auto_kinds.contains(&true)) else {
         a.auto.monitor = None;
         return;
     };
