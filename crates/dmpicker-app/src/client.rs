@@ -198,6 +198,8 @@ enum Hit {
     Page(Page),
     /// 설정의 하위 칸 (`GROUPS` 차례)
     Group(usize),
+    /// 하위 칸을 고르는 판이 사라지는 중, 뒤에 있는 게 안 눌리게 가림
+    Chooser,
     Account,
     Filter(Part),
     Picks(pick_bar::Part),
@@ -275,6 +277,10 @@ pub(crate) struct Window {
     nav: Spring,
     /// 설정의 하위 칸이 보이는 정도
     groups: Tween,
+    /// 접은 메뉴의 톱니에서 하위 칸을 고르는 판이 떠 있음
+    choosing: bool,
+    /// 그 판이 보이는 정도
+    chooser: Tween,
     /// 세로선의 밝은 부분이 있는 하위 칸
     line: Spring,
     /// 메뉴 칸마다 글이 밝은 정도, 고르거나 마우스를 올리면 1, 하위 칸까지 차례대로이고 맨 뒤는 계정 칸
@@ -344,6 +350,8 @@ impl Window {
             menu: Spring::new(1.0, popup::PANEL_SPRING.0, popup::PANEL_SPRING.1),
             nav: popup::SEL_SPRING,
             groups: Tween::new(0.0),
+            choosing: false,
+            chooser: Tween::new(0.0),
             line: popup::SEL_SPRING,
             inks: [Tween::new(0.0); CELLS + 1],
             swap: Crossfade::new(),
@@ -499,7 +507,7 @@ impl Window {
     /// 판정 이름의 빛 띠 말고 움직이는 게 있음
     fn moving(&self) -> bool {
         self.dirty || self.searchable() && (self.filter.moving() || self.picks.moving()) || self.swap.animating() || self.list.moving()
-            || [&self.nav, &self.menu, &self.line].iter().any(|s| !s.settled_to(1e-3)) || !self.groups.done()
+            || [&self.nav, &self.menu, &self.line].iter().any(|s| !s.settled_to(1e-3))
             || self.toggles.iter().any(|t| !t.done())
             || self.kinds.moving()
             || self.tips.iter().any(|t| !t.done())
@@ -578,18 +586,26 @@ impl Window {
     pub fn covered(&mut self) {
         self.set_picking(false);
         self.dim_frame();
-        self.close_menus();
+        self.close_menus(None);
         self.wake();
     }
 
-    fn close_menus(&mut self) {
-        self.filter.set_open(false);
-        self.kinds.set_open(false);
+    /// `but`이 들어 있거나 여닫는 메뉴는 그대로 둠
+    fn close_menus(&mut self, but: Option<Hit>) {
+        if !matches!(but, Some(Hit::Filter(_))) {
+            self.filter.set_open(false);
+        }
+        if !matches!(but, Some(Hit::Kinds(_))) {
+            self.kinds.set_open(false);
+        }
+        self.choosing &= matches!(but, Some(Hit::Group(_) | Hit::Page(Page::Settings)));
     }
 
     fn reset_menus(&mut self) {
         self.filter.reset();
         self.kinds.reset();
+        self.choosing = false;
+        self.chooser.snap(0.0);
         let on = self.has_picks();
         self.picks.snap(on);
         self.tips.iter_mut().for_each(|t| t.snap(0.0));
@@ -615,7 +631,17 @@ impl Window {
         unsafe { DefWindowProcW(self.hwnd, WM_NCACTIVATE, WPARAM(0), LPARAM(0)) };
     }
 
+    /// 메뉴 칸을 누름, 접은 메뉴의 톱니는 하위 칸을 고르는 판을 여닫음
+    fn press_page(&mut self, page: Page) {
+        if page == Page::Settings && self.look.folded {
+            self.choosing = !self.choosing;
+        } else {
+            self.go(page, self.group);
+        }
+    }
+
     fn go(&mut self, page: Page, group: usize) {
+        self.choosing = false;
         let from = (self.page, self.group);
         if from != (page, group) {
             self.trail.0.push(from);
@@ -653,24 +679,24 @@ impl Window {
         (self.page, self.group) = (page, group);
         self.nav.target = page as usize as f32;
         // 안 보이던 선은 고른 칸에서 바로 나타남
-        if self.groups.value() < 0.01 {
+        if self.groups_shown() == 0.0 {
             self.line.snap(group as f32);
         } else {
             self.line.target = group as f32;
         }
-        // 키로 옮기면 메뉴 위에 멈춘 커서 밑에 하위 칸이 생기거나 없어짐
-        if let Some(at) = self.cursor.filter(|at| at.0 < self.menu_w()) {
+        self.swap.swap();
+        // 키로 옮기면 멈춘 커서 밑에 하위 칸이 생기거나 없어지고, 판에서 고르면 그 판이 없어짐
+        if let Some(at) = self.cursor {
             self.point(at);
         }
-        self.swap.swap();
     }
 
     /// 검색바에 입력을 시작하거나 끝냄
     fn focus(&mut self, on: bool) {
         self.typing = on;
-        // 열린 달력이 찾은 결과를 가림
+        // 열린 메뉴가 찾은 결과를 가림
         if on {
-            self.filter.set_open(false);
+            self.close_menus(None);
         }
         self.caret_t0 = Instant::now();
         self.wake();
@@ -747,6 +773,15 @@ impl Window {
         // 제목 줄 선과의 틈도 목록 첫 줄처럼 8
         let top = self.px(BAR_H + lay::PAD) + (at * (h + self.px(CELL_GAP))).round();
         rect(pad, top, self.menu_w() - pad, top + h)
+    }
+
+    /// 하위 칸을 고르는 판이 조금이라도 보이면 그 자리, 첫 줄이 톱니와 같은 높이
+    fn chooser_rect(&self) -> Option<D2D_RECT_F> {
+        if self.chooser.done() && self.chooser.target() == 0.0 {
+            return None;
+        }
+        let (left, top) = (self.menu_w() + self.px(filter::GAP), self.nav_rect(Page::Settings as usize as f32).top - self.px(filter::EDGE));
+        Some(rect(left, top, left + self.px(filter::MENU_W), top + self.px(filter::EDGE + filter::STEP * GROUPS.len() as f32)))
     }
 
     fn account_rect(&self) -> D2D_RECT_F {
@@ -851,7 +886,7 @@ impl Window {
         }
         // 칸 사이 틈도 가까운 칸으로 침, 오갈 때 호버가 끊기지 않음
         let half = self.px(CELL_GAP) / 2.0;
-        let cells = if self.page == Page::Settings { CELLS } else { PAGES.len() };
+        let cells = if self.page == Page::Settings && !self.look.folded { CELLS } else { PAGES.len() };
         if let Some(i) = (0..cells).find(|&i| {
             let r = self.nav_rect(i as f32);
             inside(rect(r.left, r.top - half, r.right, r.bottom + half))
@@ -864,6 +899,9 @@ impl Window {
         // 아직 옛 화면이 더 진하게 보이는 동안엔 안 보이는 새 버튼을 누르게 하지 않음
         if !self.swap.fresh() {
             return None;
+        }
+        if let Some(menu) = self.chooser_rect().filter(|&r| inside(r)) {
+            return Some(if self.choosing { Hit::Group(filter::row_at(menu, at.1, GROUPS.len(), self.scale)) } else { Hit::Chooser });
         }
         if self.searchable() {
             if let Some(part) = self.filter.hit(at, self.full_field(), self.scale) {
@@ -972,7 +1010,7 @@ impl Window {
             return;
         }
         let Some(i) = self.list.at(top - self.list.scroll.value, row_h, at.1) else { return };
-        self.close_menus();
+        self.close_menus(None);
         let mut swipe = Swipe::new(self.list.items[i].id, !self.list.items[i].picked);
         swipe.down = Some(at.1);
         self.swipe = Some(swipe);
@@ -1006,13 +1044,17 @@ impl Window {
         let dt = Some((now - self.last).as_secs_f32()).filter(|&dt| dt < 0.1).unwrap_or(1.0 / gfx::TOAST_MAX_FPS as f32);
         self.last = now;
         // 가만히 있는 커서 밑으로 메뉴가 오거나, 왼쪽 메뉴를 접어 내용이 밀려날 수 있음, 이번에 멈춰도 멈춘 자리로 다시 봄
-        let moving = self.searchable() && (self.filter.moving() || self.picks.moving()) || self.kinds.moving() || !self.menu.settled_to(1e-3);
+        let moving = self.searchable() && (self.filter.moving() || self.picks.moving()) || self.kinds.moving()
+            || matches!(self.hover, Some(Hit::Group(_) | Hit::Chooser)) || !self.menu.settled_to(1e-3);
         self.list.scroll.lay(self.span(), self.hover == Some(Hit::Scroll));
         self.list.step(dt);
         for spring in [&mut self.nav, &mut self.menu, &mut self.line] {
             spring.step(dt);
         }
         filter::fade(&mut self.groups, self.page == Page::Settings);
+        filter::fade(&mut self.chooser, self.choosing);
+        // 다 나타나거나 사라진 모습까지 그림, 커서를 다시 본 뒤에 재면 그 사이 끝나서 옛 호버가 남을 수 있음
+        let fading = !self.groups.done() || !self.chooser.done();
         self.kinds.step();
         if self.searchable() {
             let picked = self.picked().count();
@@ -1035,7 +1077,7 @@ impl Window {
         for i in 0..self.tips.len() {
             filter::fade(&mut self.tips[i], self.page == Page::Settings && self.hover == Some(Hit::Info(i)));
         }
-        self.dirty = false;
+        self.dirty = fading;
         let fresh = self.res.is_none();
         if let Err(e) = self.draw() {
             eprintln!("client: {e:?}");
@@ -1091,7 +1133,12 @@ impl Window {
                     None => None,
                 };
                 let kinds = record_panel(&p, self.kinds.panel(self.switch_rect(AUTO), s), || self.kinds.draw(&p, self.over_kinds()))?;
-                let list = popup::record(dc, || self.draw_page(&p, rows.as_ref(), kinds.as_ref()))?;
+                let chooser = record_panel(&p, self.chooser_rect().map(|r| (r, self.chooser.value())), || self.draw_chooser(&p))?;
+                let list = popup::record(dc, || {
+                    self.draw_page(&p, rows.as_ref())?;
+                    [kinds, chooser].iter().flatten().for_each(|panel| show_panel(&p, panel));
+                    Ok(())
+                })?;
                 self.swap.compose(g, list)?
             };
             self.swap.last = parts;
@@ -1114,7 +1161,7 @@ impl Window {
     /// 메뉴 칸 `i`나 그다음 계정 칸이 향하는 밝기
     fn ink(&self, i: usize) -> f32 {
         let on = match PAGES.get(i) {
-            Some(&(page, ..)) => self.page == page || self.lit(Hit::Page(page)),
+            Some(&(page, ..)) => self.page == page || self.lit(Hit::Page(page)) || page == Page::Settings && self.choosing,
             None if i == CELLS => PICKING.get() || self.lit(Hit::Account),
             None => {
                 let group = i - PAGES.len();
@@ -1156,7 +1203,7 @@ impl Window {
                 self.draw_day(p, band, &g.brush(faded(SUB))?, (left + p.measure(name, &f.item), right))?;
             }
         }
-        self.draw_groups(p, (x, right), &faded)?;
+        self.draw_groups(p, (x, right))?;
         // 계정 칸, 다른 칸과 떨어져 있어 호버에 판을 깖
         let r = self.account_rect();
         // 제목 줄 아래와 같은 선, 칸 위아래가 똑같이 비어 제목 줄과 높이가 같음
@@ -1175,10 +1222,14 @@ impl Window {
         D2D1_COLOR_F { a: SUB.a + (TEXT.a - SUB.a) * alpha_step(self.inks[i].value()), ..TEXT }
     }
 
+    /// 메뉴를 접으면 하위 칸도 글과 같이 흐려짐
+    fn groups_shown(&self) -> f32 {
+        alpha_step(self.groups.value() * self.menu.value)
+    }
+
     /// 설정의 하위 칸, 글은 메뉴 글과 같은 세로선이고 선은 아이콘 가운데 아래로 이어짐
-    /// 메뉴를 접어도 선은 남아서 몇 번째 칸인지 보이고 눌러서 옮길 수 있음
-    fn draw_groups(&self, p: &Paint, (x, right): (f32, f32), faded: &impl Fn(D2D1_COLOR_F) -> D2D1_COLOR_F) -> Result<()> {
-        let (g, open) = (p.g, alpha_step(self.groups.value()));
+    fn draw_groups(&self, p: &Paint, (x, right): (f32, f32)) -> Result<()> {
+        let (g, open) = (p.g, self.groups_shown());
         if open == 0.0 {
             return Ok(());
         }
@@ -1194,7 +1245,16 @@ impl Window {
         }
         for (i, (name, _)) in GROUPS.iter().enumerate() {
             let (r, ink) = (cell(i as f32), self.cell_ink(PAGES.len() + i));
-            p.text_line(name, &p.f.item, (r.top, r.bottom - r.top), &g.brush(with_alpha(faded(ink), open))?, (x + size + p.px(lay::PAD), right))?;
+            p.text_line(name, &p.f.item, (r.top, r.bottom - r.top), &g.brush(with_alpha(ink, open))?, (x + size + p.px(lay::PAD), right))?;
+        }
+        Ok(())
+    }
+
+    /// 판 왼쪽 위가 (0, 0)
+    fn draw_chooser(&self, p: &Paint) -> Result<()> {
+        for (i, (name, _)) in GROUPS.iter().enumerate() {
+            let on = self.page == Page::Settings && self.group == i;
+            filter::draw_choice(p, filter::row_rect(filter::EDGE + filter::STEP * i as f32, filter::MENU_W, p.s), name, on, self.lit(Hit::Group(i)))?;
         }
         Ok(())
     }
@@ -1298,7 +1358,7 @@ impl Window {
     }
 
     /// 제목과 내용, 화면을 바꾸면 통째로 섞임, `recent`는 최근 등록 화면에서 먼저 기록한 그림
-    fn draw_page(&self, p: &Paint, recent: Option<&Layers>, kinds: Option<&Panel>) -> Result<()> {
+    fn draw_page(&self, p: &Paint, recent: Option<&Layers>) -> Result<()> {
         let (g, f) = (p.g, p.f);
         let x = self.menu_w() + p.px(lay::INSET);
         let text_b = g.brush(TEXT)?;
@@ -1307,13 +1367,10 @@ impl Window {
         let shown = alpha_step(1.0 - self.menu.value);
         if shown > 0.0 {
             let title_x = p.px(TITLE_X + (MENU_W + lay::INSET - TITLE_X) * self.menu.value);
-            let (name, band, sub) = (PAGES[self.page as usize].2, (0.0, p.px(BAR_H)), with_alpha(SUB, shown));
+            let (name, band) = (PAGES[self.page as usize].2, (0.0, p.px(BAR_H)));
             p.text_line(name, &f.page, band, &g.brush(with_alpha(TEXT, shown))?, (title_x, p.px(W)))?;
-            let beside = || title_x + p.measure(name, &f.page);
-            match self.page {
-                Page::Recent => self.draw_day(p, band, &g.brush(sub)?, (beside(), p.px(W)))?,
-                Page::Settings => p.text_line(GROUPS[self.group].0, &f.small, band, &g.brush(sub)?, (beside() + p.px(lay::CHIP_GAP), p.px(W)))?,
-                Page::Link => {}
+            if self.page == Page::Recent {
+                self.draw_day(p, band, &g.brush(with_alpha(SUB, shown))?, (title_x + p.measure(name, &f.page), p.px(W)))?;
             }
         }
         for i in self.switches() {
@@ -1367,9 +1424,6 @@ impl Window {
                 // 첫 줄은 위에 띄우면 제목 줄을 덮음
                 p.draw_tip(tip, r, i == self.switches().start, self.tips[i].value())?;
             }
-        }
-        if let Some(panel) = kinds {
-            show_panel(p, panel);
         }
         if self.page == Page::Link {
             let (r, top) = (self.my_page_button(), Self::line_top(0));
@@ -1631,8 +1685,8 @@ fn press(a: &mut App, hit: Hit) -> Option<After> {
         Hit::Back | Hit::Forward => a.client.retrace(hit == Hit::Back),
         // 누를 때 이미 캐럿을 둠
         Hit::Search => {}
-        Hit::Info(_) | Hit::Scroll | Hit::Picks(pick_bar::Part::Body) => {}
-        Hit::Page(page) => a.client.go(page, a.client.group),
+        Hit::Info(_) | Hit::Scroll | Hit::Picks(pick_bar::Part::Body) | Hit::Chooser => {}
+        Hit::Page(page) => a.client.press_page(page),
         Hit::Group(group) => a.client.go(Page::Settings, group),
         Hit::Account => {
             let (cell, mut r) = (a.client.account_rect(), RECT::default());
@@ -1716,7 +1770,7 @@ pub(crate) fn message(a: &mut App, msg: u32, wp: WPARAM, lp: LPARAM) -> (Option<
         WM_ACTIVATE => {
             w.active = (wp.0 & 0xFFFF) as u32 != WA_INACTIVE;
             if !w.active {
-                w.close_menus();
+                w.close_menus(None);
             }
             w.wake();
             return (None, None);
@@ -1804,9 +1858,7 @@ pub(crate) fn message(a: &mut App, msg: u32, wp: WPARAM, lp: LPARAM) -> (Option<
                 },
                 None => {}
             }
-            if !matches!(w.down, Some(Hit::Filter(_) | Hit::Kinds(_))) {
-                w.close_menus();
-            }
+            w.close_menus(w.down);
             // 목록을 내려 가며 더 고를 수 있게 스크롤 막대는 빼고 어디를 눌러도 고른 줄이 풀림
             // 검색바는 바로 넓어지면 긴 검색어가 커서 밑에서 밀려 글자가 골라지므로 뗄 때 풀림
             if !matches!(w.down, Some(Hit::Picks(_) | Hit::Scroll | Hit::Search)) {
@@ -1851,7 +1903,10 @@ pub(crate) fn message(a: &mut App, msg: u32, wp: WPARAM, lp: LPARAM) -> (Option<
                 }
                 return (Some(LRESULT(0)), None);
             }
-            let over_menu = matches!(w.hit(at), Some(Hit::Filter(part)) if part != Part::Button);
+            let over_menu = match w.hit(at) {
+                Some(Hit::Filter(part)) => part != Part::Button,
+                hit => matches!(hit, Some(Hit::Group(_) | Hit::Chooser)),
+            };
             if w.page == Page::Recent && side::inside(&w.list_rect(), at) && !over_menu {
                 w.scroll_by((wp.0 >> 16) as i16 as i32);
             }
@@ -1879,7 +1934,7 @@ pub(crate) fn message(a: &mut App, msg: u32, wp: WPARAM, lp: LPARAM) -> (Option<
             }
         }
         WM_KEYDOWN => match key(w, VIRTUAL_KEY(wp.0 as u16)) {
-            VK_ESCAPE if w.filter.back() || w.kinds.back() => {
+            VK_ESCAPE if w.filter.back() || w.kinds.back() || std::mem::take(&mut w.choosing) => {
                 w.release();
                 w.wake();
             }
@@ -1893,7 +1948,7 @@ pub(crate) fn message(a: &mut App, msg: u32, wp: WPARAM, lp: LPARAM) -> (Option<
             }
             VK_ESCAPE => w.hide(),
             key if w.searchable() && w.edit_key(key) => {}
-            VK_UP | VK_DOWN if w.filter.open || w.kinds.open => {}
+            VK_UP | VK_DOWN if w.filter.open || w.kinds.open || w.choosing => {}
             key @ (VK_UP | VK_DOWN) if !w.typing => {
                 pressed = w.beside(key == VK_DOWN);
             }

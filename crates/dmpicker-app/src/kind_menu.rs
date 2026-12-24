@@ -10,7 +10,7 @@ use crate::auto_record::Kind;
 use crate::gfx::{alpha_step, rect, white, DISABLED, FILL_HOVER, SUB, TEXT};
 use crate::icons::Icon;
 use crate::popup::{self, lay, Paint};
-use crate::recent_filter::{draw_check, fade, highlight, row_rect, EDGE, GAP, MENU_W, STEP};
+use crate::recent_filter::{draw_check, fade, highlight, row_at, row_rect, EDGE, GAP, MENU_W, STEP};
 use crate::side::inside;
 
 const COUNT: usize = Kind::ALL.len();
@@ -104,9 +104,7 @@ impl Menu {
     pub fn hit(&self, at: (f32, f32), toggle: D2D_RECT_F, s: f32) -> Option<Part> {
         let menu = self.menu(toggle, s);
         if self.open && inside(&menu, at) {
-            // 줄 사이도 가까운 줄로 침, 오갈 때 강조가 끊기지 않음
-            let row = (at.1 - menu.top - EDGE / 2.0 * s) / (STEP * s);
-            return Some(Part::Kind((row as usize).min(COUNT - 1)));
+            return Some(Part::Kind(row_at(menu, at.1, COUNT, s)));
         }
         inside(&self.button(toggle, s), at).then_some(Part::Button)
     }

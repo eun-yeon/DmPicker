@@ -433,15 +433,7 @@ impl Menu {
             }
         }
         for (i, (judge, name)) in JUDGES.into_iter().enumerate() {
-            let r = Self::judge(i, p.s);
-            if over == Some(Part::Judge(i)) {
-                highlight(p, r, FILL_HOVER)?;
-            }
-            p.text_line(name, &f.item, (r.top, r.bottom - r.top), &text, (r.left + p.px(lay::PAD), right(r)))?;
-            if self.filter.judge == judge {
-                let size = p.px(16.0);
-                g.fill_icon(Icon::Check, right(r) - size / 2.0, (r.top + r.bottom) / 2.0, size, &text)?;
-            }
+            draw_choice(p, Self::judge(i, p.s), name, self.filter.judge == judge, over == Some(Part::Judge(i)))?;
         }
         for more in Flyout::ALL {
             let (name, value) = match more {
@@ -509,6 +501,24 @@ impl Menu {
 pub fn row_rect(top: f32, width: f32, s: f32) -> D2D_RECT_F {
     let px = |v: f32| (v * s).round();
     rect(px(EDGE), px(top), px(width - EDGE), px(top) + px(ROW))
+}
+
+/// 줄만 `rows`개 있는 판에서 높이 `y`에 가까운 줄, 줄 사이도 쳐서 오갈 때 강조가 끊기지 않음
+pub fn row_at(menu: D2D_RECT_F, y: f32, rows: usize, s: f32) -> usize {
+    (((y - menu.top - EDGE / 2.0 * s) / (STEP * s)) as usize).min(rows - 1)
+}
+
+/// 하나만 고르는 메뉴 줄, 고른 줄에만 체크
+pub fn draw_choice(p: &Paint, r: D2D_RECT_F, name: &str, on: bool, lit: bool) -> Result<()> {
+    if lit {
+        highlight(p, r, FILL_HOVER)?;
+    }
+    let (left, right, size, ink) = (r.left + p.px(lay::PAD), r.right - p.px(lay::PAD), p.px(16.0), p.g.brush(TEXT)?);
+    p.text_line(name, &p.f.item, (r.top, r.bottom - r.top), &ink, (left, right))?;
+    if on {
+        p.g.fill_icon(Icon::Check, right - size / 2.0, (r.top + r.bottom) / 2.0, size, &ink)?;
+    }
+    Ok(())
 }
 
 /// 따로따로 켜고 끄는 메뉴 줄, `on`은 켜진 정도
