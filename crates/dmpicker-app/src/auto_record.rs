@@ -734,6 +734,8 @@ fn uncompared(item: &Entry) -> Option<upload::Entry> {
 
 /// 등록한 기록 하나, 못 보냈으면 그 이유
 pub struct Done {
+    /// 받은 차례 (`Jobs::serial`), 같은 채보의 줄도 이걸로 가림
+    pub id: usize,
     user: Option<u64>,
     /// 등록하거나 못 보낸 날 (`day`)
     pub day: i32,
@@ -741,9 +743,14 @@ pub struct Done {
     pub failed: Option<String>,
 }
 
+impl Done {
+    fn new(user: Option<u64>, at: u64, entry: upload::Entry, failed: Option<String>) -> Self {
+        Self { id: 0, user, day: sys::local_day(at).unwrap_or_default(), entry, failed }
+    }
+}
+
 fn saved(raw: &[u8]) -> Vec<Done> {
-    let done = |s: history::Saved| Done { user: Some(s.user), day: sys::local_day(s.at).unwrap_or_default(), entry: s.entry, failed: None };
-    history::parse_all(raw).map(done).collect()
+    history::parse_all(raw).map(|s| Done::new(Some(s.user), s.at, s.entry, None)).collect()
 }
 
 #[derive(Default)]
@@ -763,7 +770,7 @@ pub struct Jobs {
     done: VecDeque<Done>,
     /// 켜기 전까지 등록한 기록을 푸는 중, 창을 열 때 받음 (`take_history`)
     old: Option<thread::JoinHandle<Vec<Done>>>,
-    /// `done`이 바뀔 때마다 하나씩 늘어남
+    /// `done`이 바뀔 때마다 늘어남
     pub serial: usize,
 }
 
@@ -809,9 +816,8 @@ impl Jobs {
     /// 성과 등록 창은 자동 등록을 꺼도 쓸 수 있어서 회원을 따로 받음
     pub fn log(&mut self, user: Option<u64>, at: u64, entry: &upload::Entry, failed: Option<String>) {
         self.clear_failed(user, entry);
-        let day = sys::local_day(at).unwrap_or_default();
-        self.done.push_front(Done { user, day, entry: entry.clone(), failed });
         self.serial += 1;
+        self.done.push_front(Done { id: self.serial, ..Done::new(user, at, entry.clone(), failed) });
     }
 
     /// 파일은 바로 읽고 푸는 건 다른 스레드에 맡김, 그 뒤에 덧붙는 기록은 따로 알려서 (`music::logger`) 두 번 안 들어감
@@ -823,8 +829,10 @@ impl Jobs {
     /// 덜 풀렸으면 기다림, 창이 먼저 뜨면 빈 목록이 잠깐 보임
     pub fn take_history(&mut self) {
         if let Some(old) = self.old.take() {
-            self.done.extend(old.join().unwrap_or_default());
-            self.serial += 1;
+            for done in old.join().unwrap_or_default() {
+                self.serial += 1;
+                self.done.push_back(Done { id: self.serial, ..done });
+            }
         }
     }
 

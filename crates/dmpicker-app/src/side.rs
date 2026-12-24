@@ -1083,6 +1083,8 @@ impl RowLook {
 }
 
 pub(crate) struct Item {
+    /// 최근 등록의 줄 번호 (`auto_record::Done`), 성과 등록 창은 채보로 가려서 안 씀
+    id: usize,
     row: Row,
     pub look: RowLook,
     /// 가운데 끼는 줄만 틈을 벌림
@@ -1098,10 +1100,10 @@ pub(crate) struct Item {
 
 impl Item {
     fn new(row: &Row, names: &Names, enter: bool) -> Self {
-        Self::of(row.clone(), RowLook::new(row, names), enter)
+        Self::of(0, row.clone(), RowLook::new(row, names), enter)
     }
 
-    fn of(row: Row, look: RowLook, enter: bool) -> Self {
+    fn of(id: usize, row: Row, look: RowLook, enter: bool) -> Self {
         let mut grow = Spring::new(1.0, popup::PANEL_SPRING.0, popup::PANEL_SPRING.1);
         let mut fade = Tween::new(1.0);
         if enter {
@@ -1111,13 +1113,18 @@ impl Item {
             fade.go(1.0, motion::FADE_IN.0, motion::FADE_IN.1);
         }
         let dim = Tween::new(look.dim as u8 as f32);
-        Self { row, look, grow, fade, dim, fold: None, next: None }
+        Self { id, row, look, grow, fade, dim, fold: None, next: None }
     }
 
     fn reveal(&mut self) {
         if let Some(look) = self.next.take() {
             self.look = look;
         }
+    }
+
+    /// 접히며 빠지는 줄이 아님
+    fn live(&self) -> bool {
+        self.fold.is_none()
     }
 
     fn moving(&self) -> bool {
@@ -1315,16 +1322,19 @@ impl List {
         self.scroll.target = self.scroll.target.min(end);
     }
 
-    /// 남는 줄끼리는 차례가 안 바뀌는 목록 (최근 등록), 같은 채보가 여러 줄이라 줄 내용으로 짝지음
-    /// `enter`면 새 줄과 빠지는 줄이 확인할 때처럼 움직임
-    pub fn merge(&mut self, rows: Vec<(Row, RowLook)>, enter: bool, row_h: f32) {
+    /// 최근 것이 맨 위에 붙고 남는 줄끼리는 차례가 안 바뀌는 목록 (최근 등록)
+    /// `enter`면 위에 붙는 줄은 읽을 때처럼 목록을 밀며 들어오고, 끼거나 빠지는 줄은 확인할 때처럼 움직임
+    pub fn merge(&mut self, rows: Vec<(usize, Row, RowLook)>, enter: bool, row_h: f32) {
         let old = std::mem::take(&mut self.items);
         let mut rows = rows.into_iter();
+        let fresh = rows.as_slice().iter().take_while(|(id, ..)| old.iter().all(|it| it.id != *id)).count();
+        // 막대를 잡고 있으면 자리를 막대가 정해서 못 밀고 틈을 벌림
+        let held = self.scroll.held();
+        self.items.extend(rows.by_ref().take(fresh).map(|(id, row, look)| Item::of(id, row, look, enter && held)));
         // 내려 둔 자리 위에서 끼고 빠진 만큼 같은 스프링으로 밀어 줘서 보던 줄이 그대로 있음
         let (top, mut bottom) = (self.scroll.target, 0.0);
         for mut it in old {
-            // 앞에서 이미 짝지은 줄은 안 봄, 다시 보낸 기록이 맨 위로 가면 옛 자리는 접힘
-            let at = rows.as_slice().iter().position(|(row, _)| it.fold.is_none() && *row == it.row);
+            let at = rows.as_slice().iter().position(|(id, ..)| it.fold.is_none() && *id == it.id);
             if it.fold.is_none() {
                 bottom += row_h;
             }
@@ -1336,32 +1346,54 @@ impl List {
                 self.items.extend(it.fold.is_some().then_some(it));
                 continue;
             };
-            for (row, look) in rows.by_ref().take(at) {
-                self.items.push(Item::of(row, look, enter));
+            for (id, row, look) in rows.by_ref().take(at) {
+                self.items.push(Item::of(id, row, look, enter));
                 if top > 0.0 && bottom <= top + row_h {
                     self.scroll.target += row_h;
                 }
             }
-            if let Some((_, look)) = rows.next() {
+            if let Some((_, _, look)) = rows.next() {
                 it.look = look;
             }
             self.items.push(it);
         }
-        self.items.extend(rows.map(|(row, look)| Item::of(row, look, enter)));
+        self.items.extend(rows.map(|(id, row, look)| Item::of(id, row, look, enter)));
+        if held {
+            self.scroll.target = top;
+        }
         // 자리가 그대로면 굴리던 느낌도 그대로 둠
         if self.scroll.target != top {
             self.scroll.tune(popup::PANEL_SPRING);
         }
+        let pushed = if held { 0.0 } else { fresh as f32 * row_h };
+        if top > 0.0 {
+            self.scroll.value += pushed;
+            self.scroll.target += pushed;
+        } else if enter && pushed > 0.0 {
+            self.tune_push();
+            self.scroll.value += pushed;
+        }
         self.moving_rows = self.items.iter().any(Item::moving);
+    }
+
+    /// 끝에 줄이 붙어 목록이 밀리기 직전에 부름, 앞 줄이 멎었으면 휠처럼, 계속 밀리면 등록처럼 따라감
+    /// 다시 보낸 줄이 위로 옮겨 가면 접히는 줄과 같은 빠르기라야 그 아래 줄이 가만히 있음
+    fn tune_push(&mut self) {
+        let spring = if self.items.iter().any(|it| !it.live()) {
+            popup::PANEL_SPRING
+        } else if self.scroll.settled() {
+            popup::SCROLL_SPRING
+        } else {
+            motion::SCROLL
+        };
+        self.scroll.tune(spring);
     }
 
     fn follow_reading(&mut self, row_h: f32, page: usize, snap_end: bool) {
         // 읽는 중에는 접히는 줄이 없어서 전체 줄 수가 곧 높이
         let end = self.items.len().saturating_sub(page) as f32 * row_h;
-        // 다음 곡이 오기 전에 멎었으면 휠처럼, 계속 밀리면 등록처럼 따라감
         if self.scroll.target != end {
-            let spring = if self.scroll.settled() { popup::SCROLL_SPRING } else { motion::SCROLL };
-            self.scroll.tune(spring);
+            self.tune_push();
         }
         if snap_end {
             // 이어 읽기나 새 사본에서 보이던 줄이 하나도 안 남으면 앞줄을 훑지 않음

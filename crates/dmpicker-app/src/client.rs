@@ -1257,8 +1257,8 @@ fn visible(list: &List, area: D2D_RECT_F, s: f32) -> impl Iterator<Item = side::
     list.shown(area.top + (lay::PAD * s).round(), (lay::ROW_H * s).round(), (area.top, area.bottom))
 }
 
-/// 등록 기록 한 줄
-fn row(done: &auto_record::Done, songs: &HashMap<SongId, &Song>) -> (side::Row, RowLook) {
+/// 등록 기록 한 줄, 앞은 줄 번호
+fn row(done: &auto_record::Done, songs: &HashMap<SongId, &Song>) -> (usize, side::Row, RowLook) {
     let state = done.failed.clone().map_or(RowState::Pending, RowState::Failed);
     let row = side::Row::Score { entry: done.entry.clone(), state };
     let chart = done.entry.chart;
@@ -1269,7 +1269,7 @@ fn row(done: &auto_record::Done, songs: &HashMap<SongId, &Song>) -> (side::Row, 
     let (level, floor) = of_chart.unwrap_or_default();
     let mut look = RowLook::of(&row, title, level, floor);
     look.judge = auto_record::glow(done.entry.judge);
-    (row, look)
+    (done.id, row, look)
 }
 
 /// 보이는 동안 앱 상태를 따라감 (주기 타이머와 창에서 무언가 바꾼 뒤)
