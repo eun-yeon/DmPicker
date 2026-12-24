@@ -235,8 +235,7 @@ impl CellEdit {
             return None;
         }
         let record = crate::varchive::Record { score: text.parse().ok()?, max_combo: self.max_combo };
-        let rate = record.rate();
-        Some(Cell::Verified { score: u32::from(rate) * 100, max_combo: self.max_combo || rate == 10000 })
+        Some(Cell::Verified { score: u32::from(record.rate()) * 100, max_combo: self.max_combo })
     }
 }
 
