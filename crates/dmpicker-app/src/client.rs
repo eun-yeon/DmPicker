@@ -690,7 +690,10 @@ impl Window {
         self.end_search();
         self.release();
         self.pick_all(false);
+        // 톱니에서 뜬 판은 왼쪽 메뉴에 딸린 거라 바뀐 화면 위에서 마저 사라짐
+        let chooser = self.chooser;
         self.reset_menus();
+        self.chooser = chooser;
         (self.page, self.group) = (page, group);
         self.nav.target = page as usize as f32;
         // 안 보이던 선은 고른 칸에서 바로 나타남
@@ -699,8 +702,8 @@ impl Window {
         } else {
             self.line.target = group as f32;
         }
-        self.swap.swap();
-        // 키로 옮기면 멈춘 커서 밑에 하위 칸이 생기거나 없어지고, 판에서 고르면 그 판이 없어짐
+        self.swap.reset();
+        // 키로 옮기면 멈춘 커서 밑에 하위 칸이 생기거나 없어짐
         if let Some(at) = self.cursor {
             self.point(at);
         }
@@ -1376,7 +1379,7 @@ impl Window {
         Ok(())
     }
 
-    /// 제목과 내용, 화면을 바꾸면 통째로 섞임, `recent`는 최근 등록 화면에서 먼저 기록한 그림
+    /// 제목과 내용, `recent`는 최근 등록 화면에서 먼저 기록한 그림
     fn draw_page(&self, p: &Paint, recent: Option<&Layers>) -> Result<()> {
         let (g, f) = (p.g, p.f);
         let x = self.menu_w() + p.px(lay::INSET);
