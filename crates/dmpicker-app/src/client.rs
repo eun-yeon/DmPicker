@@ -1033,10 +1033,9 @@ impl Window {
         rect(right - self.px(lay::BUTTON_W), top, right, top + self.px(lay::BUTTON_H))
     }
 
-    /// 그 아래 연결 줄, 성과 등록 창의 연결 시트 그대로
+    /// 그 아래 연결 줄, 성과 등록 창의 연결 시트를 이 창의 줄 간격으로 씀
     fn sheet(&self) -> D2D_RECT_F {
-        let top = BAR_H + lay::LINE_H;
-        rect(self.menu_w(), self.px(top), self.px(W), self.px(top + link::HEIGHT))
+        rect(self.menu_w(), self.px(BAR_H + lay::ROW_H), self.px(W), self.px(H))
     }
 
     /// 화면의 `i`번째 줄 위쪽 (DIP)
@@ -1151,7 +1150,7 @@ impl Window {
         if inside(self.my_page_button()) {
             return Some(Hit::MyPage);
         }
-        self.look.link.hit(&self.sheet(), self.scale, at).map(Hit::Link)
+        self.look.link.hit((&self.sheet(), lay::ROW_H), self.scale, at).map(Hit::Link)
     }
 
     fn point(&mut self, at: (f32, f32)) {
@@ -1894,7 +1893,7 @@ impl Window {
             let l = g.layout("V-Archive 내 페이지로 이동", &f.sub, (span.1 - span.0).max(0.0), p.px(20.0))?;
             unsafe { g.dc.DrawTextLayout(gfx::pt(x - BEARING, p.px(top + 20.0)), &l, &g.brush(FAINT)?, D2D1_DRAW_TEXT_OPTIONS_NONE) };
             popup::draw_button(g, &f.item, r, "열기", self.lit(Hit::MyPage), p.s)?;
-            self.look.link.draw(p, &self.sheet(), (&mut live.link, self.frame), |b| self.lit(Hit::Link(b)))?;
+            self.look.link.draw(p, (&self.sheet(), lay::ROW_H), (&mut live.link, self.frame), |b| self.lit(Hit::Link(b)))?;
         }
         if self.tabbed() {
             self.draw_tabs(p, &mut live.played)?;

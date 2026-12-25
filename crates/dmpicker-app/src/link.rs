@@ -31,9 +31,13 @@ pub(crate) const PASTE: &str = "붙여넣기";
 const LABELS: [&str; 2] = ["조회 토큰", "계정 파일"];
 /// 줄마다 (연결 해제, 연결) 버튼
 const BUTTONS: [(Button, Button); 2] = [(Button::DropToken, Button::Paste), (Button::DropFile, Button::File)];
-/// 묶음 제목 위쪽 (시트 위 기준 DIP), 위아래 여백은 양옆과 같은 16, 묶음 사이는 필터 시트와 같은 54
-const ROWS: [f32; 2] = [lay::INSET, lay::INSET + lay::LINE_H];
-pub const HEIGHT: f32 = ROWS[1] + 2.0 + lay::BUTTON_H + lay::INSET;
+/// 성과 등록 창의 연결 시트 높이, 위아래 여백은 양옆과 같은 16이고 묶음 사이는 필터 시트와 같은 54
+pub const HEIGHT: f32 = lay::INSET + lay::LINE_H + 2.0 + lay::BUTTON_H + lay::INSET;
+
+/// 묶음 사이가 `step`일 때 묶음 제목의 위쪽 (시트 위 기준 DIP)
+fn rows(step: f32) -> [f32; 2] {
+    [lay::INSET, lay::INSET + step]
+}
 
 /// 시트에 보일 글과 연결 여부, 조회 토큰과 계정 파일 차례
 #[derive(Clone, Default, PartialEq, Eq, Debug)]
@@ -82,13 +86,13 @@ impl Look {
         }
     }
 
-    /// 버튼과 자리, `sheet`는 다 편 시트 자리
+    /// 버튼과 자리, `sheet`는 다 편 시트 자리와 묶음 사이 (DIP)
     /// 하나뿐인 버튼과 연결 해제는 설정의 내 곡 목록 줄과 같은 88, 두 글자인 변경은 52
-    pub fn buttons(&self, sheet: &D2D_RECT_F, s: f32) -> Vec<(Button, D2D_RECT_F)> {
+    pub fn buttons(&self, (sheet, step): (&D2D_RECT_F, f32), s: f32) -> Vec<(Button, D2D_RECT_F)> {
         let px = |v: f32| (v * s).round();
         let right = sheet.right - px(lay::INSET);
         let mut out = Vec::new();
-        for (i, top) in ROWS.into_iter().enumerate() {
+        for (i, top) in rows(step).into_iter().enumerate() {
             let top = sheet.top + px(top + 2.0);
             let bottom = top + px(lay::BUTTON_H);
             let mut right = right;
@@ -102,7 +106,7 @@ impl Look {
         out
     }
 
-    pub fn hit(&self, sheet: &D2D_RECT_F, s: f32, (x, y): (f32, f32)) -> Option<Button> {
+    pub fn hit(&self, sheet: (&D2D_RECT_F, f32), s: f32, (x, y): (f32, f32)) -> Option<Button> {
         self.buttons(sheet, s).into_iter().find(|(_, r)| x >= r.left && x < r.right && y >= r.top && y < r.bottom).map(|b| b.0)
     }
 
@@ -139,11 +143,11 @@ impl Look {
     }
 
     /// `live`는 설명 글줄과 그리는 창의 프레임 번호, 확인하는 동안 빛 띠가 지나감
-    pub fn draw(&self, p: &Paint, sheet: &D2D_RECT_F, (live, frame): (&mut [LiveText; 2], u64), lit: impl Fn(Button) -> bool) -> Result<()> {
+    pub fn draw(&self, p: &Paint, (sheet, step): (&D2D_RECT_F, f32), (live, frame): (&mut [LiveText; 2], u64), lit: impl Fn(Button) -> bool) -> Result<()> {
         let g = p.g;
-        let buttons = self.buttons(sheet, p.s);
+        let buttons = self.buttons((sheet, step), p.s);
         let x = sheet.left + p.px(lay::INSET) - BEARING;
-        for (i, (top, note)) in ROWS.into_iter().zip(live).enumerate() {
+        for (i, (top, note)) in rows(step).into_iter().zip(live).enumerate() {
             let first = self.row(i)[0];
             let right = buttons.iter().find(|b| b.0 == first).map_or(sheet.right, |b| b.1.left) - p.px(12.0);
             let width = (right - x).max(0.0);
