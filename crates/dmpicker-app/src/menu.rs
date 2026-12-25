@@ -4,6 +4,7 @@ use std::time::{Duration, Instant};
 
 use windows::core::{w, Result};
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
+use windows::Win32::Graphics::Direct2D::Common::D2D1_COLOR_F;
 use windows::Win32::Graphics::Dwm::{DwmSetWindowAttribute, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND};
 use windows::Win32::UI::Accessibility::NotifyWinEvent;
 use windows::Win32::UI::Input::KeyboardAndMouse::{VIRTUAL_KEY, VK_DOWN, VK_ESCAPE, VK_RETURN, VK_SPACE, VK_UP};
@@ -27,13 +28,14 @@ struct Style {
     gap: f32,
     /// 글과 아이콘의 양옆 여백
     inset: f32,
+    base: D2D1_COLOR_F,
     /// 바탕을 흰색으로 밝히는 정도
     fill: f32,
 }
 
-const TRAY: Style = Style { w: 224.0, edge: 6.0, gap: 0.0, inset: lay::INSET, fill: 0.0 };
+const TRAY: Style = Style { w: 224.0, edge: 6.0, gap: 0.0, inset: lay::INSET, base: TINT, fill: 0.0 };
 /// 폭은 계정 칸과 같고 글과 아이콘도 그 칸과 세로로 맞음, 줄 높이와 사이는 창 메뉴와 같음
-const SITES: Style = Style { w: 0.0, edge: 4.0, gap: 4.0, inset: client::ACCOUNT_INSET, fill: FILL_OVER };
+const SITES: Style = Style { w: 0.0, edge: 4.0, gap: 4.0, inset: client::ACCOUNT_INSET, base: gfx::CLIENT_TINT, fill: FILL_OVER };
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Pick {
@@ -224,7 +226,7 @@ impl Window {
         let d = gfx::Drawing::begin(&g.dc, &windows_numerics::Matrix3x2::identity());
         let (left, right) = (p.px(self.style.inset), g.size.0 - p.px(self.style.inset));
         unsafe {
-            g.dc.Clear(Some(&TINT));
+            g.dc.Clear(Some(&self.style.base));
             g.dc.FillRectangle(&rect(0.0, 0.0, g.size.0, g.size.1), &g.brush(white(self.style.fill))?);
             let mut first = 0;
             for group in &self.groups[..self.groups.len() - 1] {

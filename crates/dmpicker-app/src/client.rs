@@ -26,7 +26,7 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 use windows::Win32::UI::WindowsAndMessaging::*;
 
 use crate::anim::{Ease, Spring, Tween};
-use crate::gfx::{self, alpha_step, rect, rounded, rrect, white, with_alpha, Gfx, Retarget, BEARING, DISABLED, FAINT, FILL_FRAME, FILL_HOVER, FILL_SELECTED, FILL_TRACK, SUB, TEXT, TINT};
+use crate::gfx::{self, alpha_step, rect, rounded, rrect, white, with_alpha, Gfx, Retarget, BEARING, DISABLED, FAINT, FILL_FRAME, FILL_HOVER, FILL_SELECTED, FILL_TRACK, SUB, TEXT};
 use crate::icons::Icon;
 use crate::kind_menu;
 use crate::live_text::{self, Align, LiveText, Pen, LIT_SECS, SWAP};
@@ -1468,7 +1468,11 @@ impl Window {
                     r.gfx.resize(w, h)?;
                     (r.gfx, r.jackets, r.tiers)
                 }
-                None => (Gfx::new(self.hwnd, w, h, gfx::TOAST_MAX_FPS, None)?, HashMap::new(), HashMap::new()),
+                None => {
+                    let mut gfx = Gfx::new(self.hwnd, w, h, gfx::TOAST_MAX_FPS, None)?;
+                    gfx.base = gfx::CLIENT_TINT;
+                    (gfx, HashMap::new(), HashMap::new())
+                }
             };
             let (fonts, badges) = (Fonts::new(&gfx, s)?.with_small_input(), popup::badge_bitmaps(&gfx, lay::RATE_BADGE, s));
             let cross = cross(&gfx.factory)?;
@@ -1542,7 +1546,7 @@ impl Window {
             self.swap.last = parts;
             self.swap.retire();
             let d = gfx::Drawing::begin(dc, &windows_numerics::Matrix3x2::identity());
-            dc.Clear(Some(&TINT));
+            dc.Clear(Some(&g.base));
             // 제목 줄과 메뉴가 한 판, 내용은 그보다 어둡게 들어감
             let (bar, frame) = (self.px(BAR_H), g.brush(white(FILL_FRAME))?);
             dc.FillRectangle(&rect(0.0, 0.0, g.size.0, bar), &frame);
@@ -1726,7 +1730,7 @@ impl Window {
         let plate = |shape: &ID2D1Geometry, light: (f32, f32), at: &windows_numerics::Matrix3x2| -> Result<()> {
             unsafe {
                 // 흐린 그림은 빈 데가 투명해서 먼저 덮지 않으면 뒤 글이 또렷하게 겹침
-                dc.FillGeometry(shape, &g.brush(TINT)?, None);
+                dc.FillGeometry(shape, &g.brush(g.base)?, None);
                 dc.PushLayer(&D2D1_LAYER_PARAMETERS1 { contentBounds: area, ..gfx::layer(1.0, Some(shape)) }, None);
                 // 바가 줄어들어도 뒤에 비치는 줄은 제자리
                 dc.SetTransform(&still);

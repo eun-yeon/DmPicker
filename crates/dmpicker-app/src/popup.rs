@@ -7698,7 +7698,7 @@ impl Paint<'_> {
         let (g, dc) = (self.g, &self.g.dc);
         unsafe {
             let shape: ID2D1Geometry = g.factory.CreateRoundedRectangleGeometry(&rounded(r, self.px(radius)))?.cast()?;
-            dc.FillGeometry(&shape, &g.brush(TINT)?, None);
+            dc.FillGeometry(&shape, &g.brush(g.base)?, None);
             dc.FillGeometry(&shape, &g.brush(white(FILL_OVER))?, None);
             gfx::draw_rim(g, &shape, (r.top, r.bottom))
         }
@@ -8189,7 +8189,7 @@ pub(crate) fn draw_toggle(g: &Gfx, r: D2D_RECT_F, (at, tint, press): (f32, f32, 
         let mix = |a: f32, b: f32| a + (b - a) * tint;
         let off = if lit { FILL_STRONG } else { FILL_SELECTED };
         g.dc.FillRoundedRectangle(&rounded(r, h / 2.0), &g.brush(white(mix(off, TEXT.a)))?);
-        let knob = color(mix(1.0, TINT.r), mix(1.0, TINT.g), mix(1.0, TINT.b), mix(SUB.a, 1.0));
+        let knob = color(mix(1.0, g.base.r), mix(1.0, g.base.g), mix(1.0, g.base.b), mix(SUB.a, 1.0));
         let (cx, cy) = (r.left + pad + d / 2.0 + travel * at, (r.top + r.bottom) / 2.0);
         let (rx, ry) = (d / 2.0, d / 2.0 * press);
         g.dc.FillRoundedRectangle(&rrect(cx - rx, cy - ry, cx + rx, cy + ry, ry), &g.brush(knob)?);

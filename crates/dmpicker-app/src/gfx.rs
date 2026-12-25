@@ -40,6 +40,8 @@ pub const FILL_SELECTED: f32 = 0.14;
 pub const FILL_STRONG: f32 = 0.20;
 /// 판: 검색창과 알림 바탕, 이 색을 [`plate_alpha`]로 칠해 뒤의 게임이 살짝 비침
 pub const TINT: D2D1_COLOR_F = D2D1_COLOR_F { r: 0.090, g: 0.098, b: 0.114, a: 1.0 }; // #17191D
+/// 클라이언트 창 바탕, [`TINT`]를 넓은 창에 깔면 남색으로 보임
+pub const CLIENT_TINT: D2D1_COLOR_F = D2D1_COLOR_F { r: 0.0745, g: 0.0745, b: 0.0745, a: 1.0 }; // #131313
 /// 클라이언트 창의 제목 줄과 메뉴, 내용 바탕보다 이만큼 밝음
 /// 3 %는 어두운 쪽이 눌리는 모니터에서 내용과 거의 같은 색으로 보임
 pub const FILL_FRAME: f32 = 0.08;
@@ -92,6 +94,8 @@ pub struct Gfx {
     /// 창 크기 (px), swapchain은 칸을 위에서 아래로 쌓음
     /// 그린 화면, 빛 띠를 비출 글 모양 (`shine`), 유리 효과 마스크 (쓸 수 있을 때)
     pub size: (f32, f32),
+    /// 여러 창이 같이 쓰는 판과 토글을 그릴 바탕색, 클라이언트 창만 [`CLIENT_TINT`]
+    pub base: D2D1_COLOR_F,
     /// 글 모양 칸의 높이 (px), 창 위쪽 제목까지만, 0이면 칸 없음
     shine_height: u32,
     /// 유리 효과 마스크 칸이 있음
@@ -214,6 +218,7 @@ impl Gfx {
                 ui_fonts,
                 swapchain,
                 size: (width as f32, height as f32),
+                base: TINT,
                 shine_height: if cells > 1 { shine_height } else { 0 },
                 mask_cell: cells > 1 && glass,
                 background: Default::default(),
@@ -700,7 +705,7 @@ impl Plate {
 /// 판 바탕과 위가 밝은 1 px 테두리 선
 fn draw_plate(g: &Gfx, shape: &D2D1_ROUNDED_RECT, glass: f32, a: f32) -> Result<()> {
     unsafe {
-        g.dc.FillRoundedRectangle(shape, &g.brush(with_alpha(TINT, plate_alpha(glass) * a))?);
+        g.dc.FillRoundedRectangle(shape, &g.brush(with_alpha(g.base, plate_alpha(glass) * a))?);
         g.dc.DrawRoundedRectangle(shape, &g.rim_gradient(shape.rect.top, shape.rect.bottom, a)?, 1.0, None);
     }
     Ok(())
@@ -721,7 +726,7 @@ pub fn draw_in_plate(g: &Gfx, content: &ID2D1Image, plate: D2D_RECT_F, radius: f
 
 /// [`draw_plate`]를 아무 모양으로
 pub fn draw_blob(g: &Gfx, shape: &ID2D1Geometry, light: (f32, f32), glass: f32) -> Result<()> {
-    unsafe { g.dc.FillGeometry(shape, &g.brush(with_alpha(TINT, plate_alpha(glass)))?, None) };
+    unsafe { g.dc.FillGeometry(shape, &g.brush(with_alpha(g.base, plate_alpha(glass)))?, None) };
     draw_rim(g, shape, light)
 }
 
