@@ -100,7 +100,7 @@ enum Page {
 /// `Page` 차례 그대로, 하위 칸이 이어지는 설정은 맨 끝
 const PAGES: [(Page, Icon, &str); 4] = [
     (Page::Recent, Icon::History, "최근 등록"),
-    (Page::Played, Icon::Play, played::NAME),
+    (Page::Played, Icon::Played, played::NAME),
     (Page::Link, Icon::Upload, "V-Archive"),
     (Page::Settings, Icon::Settings, "설정"),
 ];
