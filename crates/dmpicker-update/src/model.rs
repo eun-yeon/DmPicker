@@ -348,14 +348,22 @@ pub struct PatternInfo {
     pub tags: BTreeMap<String, u8>,
 }
 
+/// 평면 채보를 볼 수 있는 곡의 페이지 이름과 거기 있는 채보
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FlatCharts {
+    pub slug: String,
+    pub charts: BTreeSet<(Mode, Difficulty)>,
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct Dynamic {
     pub patterns: BTreeMap<u32, BTreeMap<Mode, BTreeMap<Difficulty, Pattern>>>,
     pub pattern_info: BTreeMap<u32, Vec<PatternInfo>>,
+    pub flat_charts: BTreeMap<u32, FlatCharts>,
 }
 
 impl Dynamic {
-    /// 패턴 객체에 level이 없으면 레벨 미정, `patternInfo`는 없어도 됨
+    /// 패턴 객체에 level이 없으면 레벨 미정, `patternInfo`와 `ez2pattern`은 없어도 됨
     pub fn parse(bytes: &[u8], core: &Core) -> Result<Self> {
         let value = document(bytes, MAX_DYNAMIC_BYTES)?;
         let root = object(&value)?;
@@ -426,9 +434,11 @@ impl Dynamic {
                 pattern_info.insert(id, infos);
             }
         }
+        let flat_charts = root.get("ez2pattern").and_then(|v| flat_charts(v).ok()).unwrap_or_default();
         Ok(Self {
             patterns,
             pattern_info,
+            flat_charts,
         })
     }
 
@@ -453,6 +463,23 @@ impl Dynamic {
             })
             .collect()
     }
+}
+
+/// 선택 필드 `ez2pattern`, `dlcs`처럼 틀린 항목이 있으면 부르는 쪽이 전체를 버림
+fn flat_charts(value: &Value) -> Result<BTreeMap<u32, FlatCharts>> {
+    let mut songs = BTreeMap::new();
+    for (key, value) in object(value)? {
+        let obj = object(value)?;
+        let mut charts = BTreeSet::new();
+        for (mode, difficulties) in object(field(obj, "charts")?)? {
+            let mode = Mode::parse(mode)?;
+            for difficulty in array(difficulties, Difficulty::ALL.len())? {
+                charts.insert((mode, Difficulty::parse(string(difficulty)?)?));
+            }
+        }
+        songs.insert(id_key(key)?, FlatCharts { slug: string(field(obj, "slug")?)?.to_owned(), charts });
+    }
+    Ok(songs)
 }
 
 /// 크기 상한과 schema 1 확인, 모르는 필드는 읽지 않고 넘어감

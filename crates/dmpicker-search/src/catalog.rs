@@ -1,6 +1,6 @@
 //! 받은 곡 데이터(core·dynamic)로 만든 검색용 곡 목록
 
-pub use dmpicker_update::{Difficulty as Diff, Mode};
+pub use dmpicker_update::{Difficulty as Diff, FlatCharts, Mode};
 
 /// 패턴 하나의 특성 (이름, 0..=3)
 pub type PatternTags = Vec<(String, u8)>;
@@ -36,6 +36,7 @@ pub struct Song {
     pub floors: [[Option<f32>; 4]; 4],
     /// 패턴 특성 `[mode][diff]` (특성 이름, 0..=3), 평가가 없는 패턴은 None
     pub pattern_tags: [[Option<PatternTags>; 4]; 4],
+    pub flat_charts: Option<FlatCharts>,
 }
 
 impl Song {
@@ -52,6 +53,11 @@ impl Song {
     #[inline]
     pub fn pattern_tags(&self, mode: Mode, diff: Diff) -> Option<&[(String, u8)]> {
         self.pattern_tags[mode.index()][diff.index()].as_deref()
+    }
+
+    /// 평면 채보가 있으면 그 곡의 페이지 이름
+    pub fn flat_chart(&self, mode: Mode, diff: Diff) -> Option<&str> {
+        self.flat_charts.as_ref().filter(|f| f.charts.contains(&(mode, diff))).map(|f| f.slug.as_str())
     }
 }
 
@@ -143,6 +149,7 @@ impl Catalog {
                     levels,
                     floors,
                     pattern_tags,
+                    flat_charts: dynamic.flat_charts.get(&s.id).cloned(),
                 })
             })
             .collect::<Result<Vec<_>, String>>()?;

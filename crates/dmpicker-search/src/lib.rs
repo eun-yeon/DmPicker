@@ -73,7 +73,7 @@ mod level;
 mod normalize;
 mod search;
 
-pub use catalog::{Catalog, Diff, Mode, PatternTags, Song};
+pub use catalog::{Catalog, Diff, FlatCharts, Mode, PatternTags, Song};
 pub use filter::{BpmRange, Filter, FloorRange, Names, TagNames, TagRange};
 pub use level::LevelQuery;
 pub use normalize::normalize;
