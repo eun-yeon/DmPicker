@@ -265,7 +265,7 @@ pub(crate) fn open(a: &mut App, x: i32, y: i32) {
     let item = |text: &str, pick| Item { text: text.to_owned(), pick: Some(pick), on: None };
     let note = |text: String| Item { text, pick: None, on: None };
     let auto = auto_record::switch(a);
-    let mut info = vec![note(auto_record::summary(a))];
+    let mut info: Vec<_> = auto_record::summary(a).map(note).into_iter().collect();
     if auto.is_some() {
         info.insert(0, note(a.popup.member_label().to_owned()));
     }

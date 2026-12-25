@@ -1166,19 +1166,15 @@ pub fn switch(a: &App) -> Option<bool> {
     a.popup.toggle_status(crate::popup::Toggle::AutoRecord).1
 }
 
-/// 트레이 메뉴 줄: 연결이 없거나 못 보낸 기록이 있으면 그 안내, 아니면 마지막으로 등록한 때
-pub fn summary(a: &App) -> String {
+/// 트레이 메뉴 줄: 연결이 없거나 못 보낸 기록이 있으면 그 안내, 아니면 쓰고 있는 곡 데이터가 나온 때
+pub fn summary(a: &App) -> Option<String> {
     // 더 좋은 기록이 이미 올라간 건 다시 안 보냄
     let failed = a.auto.failed.iter().filter(|item| a.auto.candidate(item, &a.popup.records).is_some()).count();
     match switch(a) {
-        None => NEEDS_LINK.into(),
-        Some(true) if failed > 0 => format!("못 보낸 기록 {failed}개 · 다음에 다시 등록"),
-        _ => last_upload(a.popup.music_uploaded_at, varchive::now()),
+        None => Some(NEEDS_LINK.into()),
+        Some(true) if failed > 0 => Some(format!("못 보낸 기록 {failed}개 · 다음 기록 때 등록")),
+        _ => a.updates.data_at().map(|at| format!("패턴 업데이트 · {}", varchive::ago(at, varchive::now()))),
     }
-}
-
-fn last_upload(at: u64, now: u64) -> String {
-    if at == 0 { NO_UPLOADS.into() } else { format!("{}에 등록됨", varchive::ago(at, now)) }
 }
 
 pub fn sync(a: &mut App) {

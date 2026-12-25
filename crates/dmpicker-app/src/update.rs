@@ -670,6 +670,11 @@ impl Updater {
         }
     }
 
+    /// 쓰고 있는 곡 데이터가 나온 때, 받은 적 없으면 None
+    pub fn data_at(&self) -> Option<u64> {
+        published_at(&self.active.generation.as_ref()?.manifest.published_at)
+    }
+
     pub fn version_line(&self) -> VersionLine {
         let checking = self.asked || matches!(self.phase, Phase::Checking | Phase::Preparing);
         let state = match (&self.exe_status_text, self.exe_ok, self.data_ok) {
@@ -1316,7 +1321,7 @@ fn data_status(active: &Active) -> Option<String> {
 }
 
 fn success_text(published: &str, summary: &Summary) -> String {
-    let mut text = published_label(published).map_or_else(
+    let mut text = published_at(published).and_then(crate::sys::local_label).map_or_else(
         || CHECKED_TEXT.into(),
         |date| format!("곡 데이터 {date}"),
     );
@@ -1332,8 +1337,8 @@ fn success_text(published: &str, summary: &Summary) -> String {
     text
 }
 
-/// 발행 시각을 이 PC의 시간대로 바꾼 `M월 D일 HH:MM`
-fn published_label(published: &str) -> Option<String> {
+/// 발행 시각의 유닉스 초
+fn published_at(published: &str) -> Option<u64> {
     use windows::Win32::Foundation::{FILETIME, SYSTEMTIME};
     use windows::Win32::System::Time::SystemTimeToFileTime;
     let part = |range: std::ops::Range<usize>| published.get(range)?.parse::<u16>().ok();
@@ -1360,12 +1365,8 @@ fn published_label(published: &str) -> Option<String> {
         SystemTimeToFileTime(&utc, &mut stamp).ok()?;
     }
     let ticks = (u64::from(stamp.dwHighDateTime) << 32) | u64::from(stamp.dwLowDateTime);
-    let ticks = u64::try_from(i128::from(ticks) - i128::from(offset) * 10_000_000).ok()?;
-    let stamp = FILETIME {
-        dwLowDateTime: ticks as u32,
-        dwHighDateTime: (ticks >> 32) as u32,
-    };
-    crate::sys::filetime_label(&stamp)
+    // FILETIME은 1601년부터 100ns 단위
+    u64::try_from(i64::try_from(ticks / 10_000_000).ok()? - 11_644_473_600 - offset).ok()
 }
 
 /// 받은 세대가 있으면 실패 간격과 Retry-After 중 늦은 쪽까지 확인을 안 함
