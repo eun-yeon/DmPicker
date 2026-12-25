@@ -76,11 +76,13 @@ struct Entry {
     /// 읽은 때, 재시도해도 그대로라 친 때로 침
     at: u64,
     shot: Shot,
+    /// 한 번 보냈다 실패함
+    tried: bool,
 }
 
 impl Entry {
     fn new(kind: Kind, pattern: Pattern, judge: Judge, record: Record, source: &'static str) -> Self {
-        Self { kind, pattern, judge, record, source, at: 0, shot: Shot::default() }
+        Self { kind, pattern, judge, record, source, at: 0, shot: Shot::default(), tried: false }
     }
 }
 
@@ -905,6 +907,8 @@ pub struct Jobs {
     pending: VecDeque<Entry>,
     batch: VecDeque<Entry>,
     failed: Vec<Entry>,
+    /// 눌러서 다시 보내는 중, 또 실패하면 알림
+    asked: bool,
     sending: Option<Sending>,
     notices: VecDeque<(Instant, String, Badge, upload::Entry)>,
     /// 스크린샷을 저장하지 못함, 저장 스레드가 켬
@@ -944,11 +948,11 @@ impl Jobs {
 
     /// 사본이 바뀐 뒤 부름, 성과 등록 창 등 다른 길로 올라간 기록은 더 기다리지 않음
     pub fn settle(&mut self, cache: &varchive::Cache) {
-        for item in std::mem::take(&mut self.failed) {
-            if !ready(&item, cache) || self.candidate(&item, cache).is_some() {
-                self.failed.push(item);
-            }
-        }
+        let (mut failed, mut batch) = (std::mem::take(&mut self.failed), std::mem::take(&mut self.batch));
+        let waits = |item: &Entry| !ready(item, cache) || self.candidate(item, cache).is_some();
+        failed.retain(waits);
+        batch.retain(waits);
+        (self.failed, self.batch) = (failed, batch);
         // 자동 등록을 끄면 기다리던 기록은 버려도 줄은 남아서 줄도 따로 봄
         let (user, kept) = (cache.verified_member(), self.done.len());
         self.done.retain(|d| {
@@ -1097,6 +1101,36 @@ impl Jobs {
         self.pending.push_back(item);
     }
 
+    /// 더 좋은 기록이 이미 올라간 건 다시 안 보내서 빼고, 같은 채보는 하나로 셈
+    fn unsent(&self, cache: &varchive::Cache) -> (usize, bool) {
+        let sending = self.sending.as_ref().and_then(|s| s.item.as_ref());
+        let again: Vec<_> = self.batch.iter().chain(sending).filter(|item| item.tried).collect();
+        let mut charts: Vec<(Pattern, Judge)> = Vec::new();
+        for item in self.failed.iter().chain(again.iter().copied()) {
+            let key = (item.pattern, item.judge);
+            if !charts.contains(&key) && self.candidate(item, cache).is_some() {
+                charts.push(key);
+            }
+        }
+        (charts.len(), !again.is_empty())
+    }
+
+    /// 눌러서 보냈는데 서버에 이미 있음, 알림이 없으면 눌린 줄 모름
+    fn already(&mut self, item: &Entry, entry: &upload::Entry, at: Instant) {
+        if item.tried && self.asked {
+            let entry = upload::Entry { previous: Some(entry.merged()), ..entry.clone() };
+            self.notices.push_back((at, "기록 등록 완료\n이미 등록된 기록이에요".into(), Badge::Done, entry));
+        }
+    }
+
+    /// 못 보낸 기록을 새로 보낼 기록이 생길 때까지 안 기다리고 보냄, 보내던 중이면 그 뒤에
+    fn resend(&mut self) {
+        self.asked |= !self.failed.is_empty();
+        for item in std::mem::take(&mut self.failed).into_iter().rev() {
+            self.batch.push_front(item);
+        }
+    }
+
     /// 마지막 값은 사본보다 좋은지, 아니면 새로 받은 서버 기록보다 좋을 때만 보냄
     fn next(&mut self, cache: &varchive::Cache) -> Option<(Entry, upload::Entry, bool)> {
         let ready = |item: &Entry| ready(item, cache);
@@ -1109,6 +1143,7 @@ impl Jobs {
                 self.clear_uploaded(&item);
                 continue;
             }
+            self.asked = false;
             // 새로 보낼 기록이 있어야 실패한 기록도 한 번씩 다시 보냄
             let new = self.pending.remove(self.pending.iter().position(ready)?)?;
             let Some(entry) = self.candidate(&new, cache) else {
@@ -1136,26 +1171,42 @@ impl Jobs {
     }
 
     fn finish(&mut self, item: Entry, entry: &upload::Entry, at: Instant, reply: &Reply) {
-        if let Some((text, badge)) = notice(entry, reply) {
-            if reply.is_ok() || self.failed.is_empty() {
-                self.notices.push_back((at, text, badge, entry.clone()));
-            }
-        } else {
+        let Some((text, badge)) = notice(entry, reply) else {
             // 등록되고 답만 못 받은 기록은 다시 보내면 갱신이 아니라고 옴
             self.clear_failed(self.account, entry);
+            return self.already(&item, entry, at);
+        };
+        // 다시 보내다 또 실패한 건 이미 알렸음, 눌러서 보냈으면 처음 하나만 알림
+        // 서버의 거절은 다시 안 보내는 마지막 답이라 늘 알림
+        if reply.is_ok() || !item.tried || std::mem::take(&mut self.asked) {
+            self.notices.push_back((at, text, badge, entry.clone()));
         }
-        // 다시 보내도 같은 답이라 재전송은 안 하고 이유만 남김
-        if let Ok(Outcome::Skip(code)) = reply {
-            self.log(self.account, varchive::now(), entry, Some(side::refusal(*code).into()));
+        let why = Some(match reply {
+            // 갱신된 기록은 `music::logger`가 따로 알림, 그사이 자동 등록을 끄거나 계정을 바꿔도 안 빠짐
+            Ok(Outcome::Success(_)) => return,
+            Ok(Outcome::Skip(code)) => side::refusal(*code).into(),
+            Err(problem) => side::reason(problem),
+        });
+        if !item.tried {
+            self.log(self.account, varchive::now(), entry, why);
+        } else if let Some(line) = self.done.iter_mut().find(|d| {
+            d.failed.is_some() && d.failed != why && d.user == self.account
+                && (d.entry.chart, d.entry.judge, d.entry.rate, d.entry.max_combo) == (entry.chart, entry.judge, entry.rate, entry.max_combo)
+        }) {
+            // 줄을 다시 넣으면 오래된 줄이 방금 친 줄 위로 올라옴
+            line.failed = why;
+            self.serial += 1;
         }
-        // 갱신된 기록은 `music::logger`가 따로 알림, 그사이 자동 등록을 끄거나 계정을 바꿔도 안 빠짐
+        // 서버가 거절한 기록은 다시 보내도 같은 답이라 이유만 남김
         if let Err(problem) = reply {
-            self.log(self.account, varchive::now(), entry, Some(side::reason(problem)));
-            self.failed.push(item);
+            self.failed.push(Entry { tried: true, ..item });
             // 연결이 끊겼거나 서버가 다 거절하면 나머지도 같은 답이라 다음 기록 때로 미룸
+            // 방금 친 기록은 알림과 줄이 남게 한 번은 보냄
             // 다른 번호는 그 기록만의 문제일 수 있어서 계속 보냄, 멈추면 맨 앞에서 뒤를 늘 막음
             if matches!(problem, Problem::Network(FailureKind::Network | FailureKind::Timeout) | Problem::Response(401 | 429 | 502..=504)) {
-                self.failed.extend(self.batch.drain(..));
+                let (tried, new) = self.batch.drain(..).partition::<VecDeque<_>, _>(|item| item.tried);
+                self.failed.extend(tried);
+                self.batch = new;
             }
         }
     }
@@ -1166,13 +1217,21 @@ pub fn switch(a: &App) -> Option<bool> {
     a.popup.toggle_status(crate::popup::Toggle::AutoRecord).1
 }
 
-/// 트레이 메뉴 줄: 연결이 없거나 못 보낸 기록이 있으면 그 안내, 아니면 쓰고 있는 곡 데이터가 나온 때
+/// 못 보낸 기록 수와 지금 다시 보내는 중인지
+pub fn unsent(a: &App) -> (usize, bool) {
+    if switch(a) == Some(true) { a.auto.unsent(&a.popup.records) } else { (0, false) }
+}
+
+/// 트레이 메뉴에서 누름
+pub fn resend(a: &mut App) {
+    a.auto.resend();
+    go_on(a);
+}
+
+/// 트레이 메뉴 줄: 연결이 없으면 그 안내, 아니면 쓰고 있는 곡 데이터가 나온 때
 pub fn summary(a: &App) -> Option<String> {
-    // 더 좋은 기록이 이미 올라간 건 다시 안 보냄
-    let failed = a.auto.failed.iter().filter(|item| a.auto.candidate(item, &a.popup.records).is_some()).count();
     match switch(a) {
         None => Some(NEEDS_LINK.into()),
-        Some(true) if failed > 0 => Some(format!("못 보낸 기록 {failed}개 · 다음 기록 때 등록")),
         _ => a.updates.data_at().map(|at| format!("패턴 업데이트 · {}", varchive::ago(at, varchive::now()))),
     }
 }
@@ -1304,6 +1363,7 @@ fn received(a: &mut App, mut item: Entry, entry: upload::Entry, reply: Reply) {
         // 답이 늦는 사이 받은 조회에 이미 있으면 등록된 것
         if reply.is_err() && ready(&item, &a.popup.records) && a.auto.candidate(&item, &a.popup.records).is_none() {
             a.auto.clear_uploaded(&item);
+            a.auto.already(&item, &entry, Instant::now());
         } else {
             a.auto.finish(item, &entry, Instant::now(), &reply);
             // 보내는 사이에 끈 종류면 실패해도 다시 안 보냄
@@ -1351,8 +1411,9 @@ pub fn receive(a: &mut App) {
                 if latest.is_some_and(|latest| a.popup.records.replace_song(song, mode, &before, latest)) {
                     records_changed(a);
                 }
-                if let Some(reply) = reply {
-                    received(a, item, entry, reply);
+                match reply {
+                    Some(reply) => received(a, item, entry, reply),
+                    None => a.auto.already(&item, &entry, Instant::now()),
                 }
                 if a.popup.visible {
                     let _ = a.popup.render();

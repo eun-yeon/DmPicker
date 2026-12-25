@@ -3,17 +3,19 @@
 use std::time::{Duration, Instant};
 
 use windows::core::{w, Result};
-use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
+use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Direct2D::Common::D2D1_COLOR_F;
 use windows::Win32::Graphics::Dwm::{DwmSetWindowAttribute, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND};
+use windows::Win32::Graphics::Gdi::ScreenToClient;
 use windows::Win32::UI::Accessibility::NotifyWinEvent;
 use windows::Win32::UI::Input::KeyboardAndMouse::{VIRTUAL_KEY, VK_DOWN, VK_ESCAPE, VK_RETURN, VK_SPACE, VK_UP};
 use windows::Win32::UI::WindowsAndMessaging::*;
 
-use crate::gfx::{self, rect, rounded, white, Gfx, DISABLED, FAINT, FILL_HOVER, FILL_OVER, SUB, TEXT};
+use crate::gfx::{self, rect, rounded, white, Gfx, BEARING, DISABLED, FAINT, FILL_HOVER, FILL_OVER, SUB, TEXT};
 use crate::hotkey::Hotkey;
 use crate::icons::Icon;
-use crate::popup::{lay, Fonts, Paint, Toggle, WM_MOUSELEAVE};
+use crate::live_text::{self, Align, LiveText, Pen, SWAP};
+use crate::popup::{baseline, lay, Fonts, Paint, Toggle, WM_MOUSELEAVE};
 use crate::varchive::Private;
 use crate::{auto_record, client, sys, tray, After, App, APP_NAME};
 
@@ -40,6 +42,7 @@ const SITES: Style = Style { w: 0.0, edge: 4.0, gap: 4.0, inset: client::ACCOUNT
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Pick {
     Open,
+    Resend,
     AutoRecord,
     Autostart,
     ResetHotkey,
@@ -47,12 +50,21 @@ enum Pick {
     Site(client::Site),
 }
 
+#[derive(PartialEq)]
 struct Item {
     text: String,
     /// 고를 수 없는 안내 줄이면 None
     pick: Option<Pick>,
     /// 켜고 끄는 줄, V-Archive를 연결하지 않아 못 켜면 고를 수 없는 채로 보임
     on: Option<bool>,
+    /// 열어 둔 사이 글이 바뀌는 줄, 진행 중이면 참이고 빛 띠가 지나감
+    live: Option<bool>,
+}
+
+impl Item {
+    fn new(text: &str, pick: Option<Pick>) -> Self {
+        Self { text: text.to_owned(), pick, on: None, live: None }
+    }
 }
 
 struct Res {
@@ -70,6 +82,11 @@ pub(crate) struct Window {
     at: Option<usize>,
     /// 다른 데를 눌러 닫힌 때
     left: Option<Instant>,
+    /// 글이 바뀌는 줄, 안내일 때와 고를 수 있을 때 글꼴이 달라서 따로 둠
+    live: [LiveText; 2],
+    /// 그린 프레임 번호 (`LiveText::show`)와 마지막으로 움직인 때
+    frame: u64,
+    last: Instant,
 }
 
 impl Window {
@@ -78,7 +95,7 @@ impl Window {
         // 윈도우 10은 못 둥글려서 네모난 채로 뜸
         let corner = DWMWCP_ROUND;
         let _ = unsafe { DwmSetWindowAttribute(hwnd, DWMWA_WINDOW_CORNER_PREFERENCE, (&raw const corner).cast(), size_of_val(&corner) as u32) };
-        Ok(Self { hwnd, groups: Vec::new(), res: None, scale: 1.0, style: TRAY, at: None, left: None })
+        Ok(Self { hwnd, groups: Vec::new(), res: None, scale: 1.0, style: TRAY, at: None, left: None, live: [(); 2].map(|_| LiveText::new(SWAP).own_widths()), frame: 0, last: Instant::now() })
     }
 
     fn px(&self, v: f32) -> f32 {
@@ -120,8 +137,7 @@ impl Window {
         (self.px(self.style.w), groups + rows as f32 * self.px(ROW_H) + gaps as f32 * self.px(self.style.gap))
     }
 
-    fn row_at(&self, lp: LPARAM) -> Option<usize> {
-        let (x, y) = sys::mouse_at(lp);
+    fn row_at(&self, (x, y): (f32, f32)) -> Option<usize> {
         // 줄 사이는 반씩 나눔, 지나갈 때 강조가 꺼졌다 켜지지 않게
         let half = self.px(self.style.gap) / 2.0;
         let row = self.tops().iter().position(|&top| y >= top - half && y < top + self.px(ROW_H) + half)?;
@@ -140,6 +156,7 @@ impl Window {
         self.style = style;
         self.groups = groups;
         self.at = None;
+        self.live.iter_mut().for_each(LiveText::still);
         let (w, h) = self.size();
         let (w, h) = (w as i32, h as i32);
         // 줄 수가 달라졌을 때만 크기를 바꿈, 장치를 매번 새로 만들면 드라이버가 핸들을 조금씩 남김
@@ -151,6 +168,9 @@ impl Window {
         let (left, top) = sys::keep_inside(area, (left, top), (w, h));
         unsafe {
             let _ = SetWindowPos(self.hwnd, Some(HWND_TOPMOST), left, top, w, h, SWP_NOACTIVATE);
+            if let Some(r) = &self.res {
+                r.gfx.retune(self.hwnd);
+            }
             self.paint();
             if self.res.is_none() {
                 return; // 못 그림, 빈 창이 포커스를 가져가지 않게
@@ -164,6 +184,29 @@ impl Window {
         }
     }
 
+    /// `mouse`는 화면 좌표
+    fn update(&mut self, groups: Vec<Vec<Item>>, mut mouse: POINT) {
+        let could: Vec<_> = self.items().map(|item| item.pick.is_some()).collect();
+        if groups.iter().flatten().count() == could.len() {
+            if self.groups == groups {
+                return;
+            }
+            self.groups = groups;
+        } else {
+            // 줄이 늘거나 줄면 누르려던 줄이 밀려서 안내 줄만 바꾸고 나머지는 다음에 열 때 바뀜
+            let note = groups.into_iter().flatten().find(|item| item.live.is_some());
+            match self.groups.iter_mut().flatten().find(|item| item.live.is_some()).zip(note) {
+                Some((old, new)) if *old != new => *old = new,
+                _ => return,
+            }
+        }
+        let _ = unsafe { ScreenToClient(self.hwnd, &mut mouse) };
+        // 막 고를 수 있게 된 줄에 마우스가 이미 있으면 움직이지 않아도 강조됨
+        // 다른 줄까지 고르면 화살표로 고르던 줄 대신 마우스 밑의 줄이 Enter에 눌림
+        self.at = self.at.filter(|&i| self.picks(i).is_some()).or_else(|| self.row_at((mouse.x as f32, mouse.y as f32)).filter(|&i| !could[i]));
+        self.paint();
+    }
+
     pub fn hide(&mut self) {
         if unsafe { ShowWindow(self.hwnd, SW_HIDE) }.as_bool() {
             self.tell(EVENT_SYSTEM_MENUPOPUPEND);
@@ -174,6 +217,22 @@ impl Window {
     /// 안 알리면 펼쳐 둔 숨겨진 아이콘 칸에서 마우스가 나올 때 그 칸이 닫힘
     fn tell(&self, event: u32) {
         unsafe { NotifyWinEvent(event, self.hwnd, OBJID_WINDOW.0, CHILDID_SELF as i32) };
+    }
+
+    fn tray_open(&self) -> bool {
+        matches!(self.picks(0), Some(Pick::Open)) && unsafe { IsWindowVisible(self.hwnd) }.as_bool()
+    }
+
+    pub fn animating(&self) -> bool {
+        self.live.iter().any(|l| l.moving(self.frame)) && unsafe { IsWindowVisible(self.hwnd) }.as_bool()
+    }
+
+    /// 움직이는 동안 프레임마다 부름
+    pub fn tick(&mut self) {
+        let dt = Some(self.last.elapsed().as_secs_f32()).filter(|&dt| dt < 0.1).unwrap_or(1.0 / gfx::TOAST_MAX_FPS as f32);
+        self.last = Instant::now();
+        self.live.iter_mut().for_each(|l| l.step(dt));
+        self.paint();
     }
 
     /// 계정 칸에서 연 메뉴가 떠 있음
@@ -214,15 +273,22 @@ impl Window {
     }
 
     fn draw(&mut self) -> Result<()> {
+        // 장치를 못 만들어도 번호는 올라가야 움직임이 끝난 걸로 보고 되풀이하지 않음
+        self.frame += 1;
         if self.res.is_none() {
             let (w, h) = self.size();
             let gfx = Gfx::new(self.hwnd, w as u32, h as u32, gfx::TOAST_MAX_FPS, None)?;
             let fonts = Fonts::new(&gfx, self.scale)?;
             self.res = Some(Res { gfx, fonts });
+            self.live.iter_mut().for_each(LiveText::unbind);
         }
         let Some(Res { gfx: g, fonts: f }) = &self.res else { return Ok(()) };
         let p = Paint { g, f, s: self.scale };
         let (tops, row_h, line, edge) = (self.tops(), p.px(ROW_H), self.line(), p.px(self.style.edge));
+        // 전환 중에 닫은 글이 남아 있어도 계정 메뉴에선 준비하지 않음
+        for live in self.live.iter().filter(|_| self.items().any(|item| item.live.is_some())) {
+            unsafe { live.prepare(g)? };
+        }
         let d = gfx::Drawing::begin(&g.dc, &windows_numerics::Matrix3x2::identity());
         let (left, right) = (p.px(self.style.inset), g.size.0 - p.px(self.style.inset));
         unsafe {
@@ -234,10 +300,20 @@ impl Window {
                 let y = tops[first] - edge - line;
                 g.dc.FillRectangle(&rect(left, y, right, y + line), &g.brush(white(FILL_HOVER))?);
             }
-            for (i, (item, &top)) in self.items().zip(&tops).enumerate() {
+            for (i, (item, &top)) in self.groups.iter().flatten().zip(&tops).enumerate() {
                 if self.at == Some(i) {
                     let r = rect(edge, top, g.size.0 - edge, top + row_h);
                     g.dc.FillRoundedRectangle(&rounded(r, p.px(6.0)), &g.brush(white(FILL_HOVER))?);
+                }
+                if let Some(lit) = item.live {
+                    let picks = item.pick.is_some();
+                    for (live, (font, tone, on)) in self.live.iter_mut().zip([(&f.sub, FAINT, !picks), (&f.item, TEXT, picks)]) {
+                        live.show(if on { &item.text } else { "" }, on && lit, 0, self.frame);
+                        let pen = Pen { g, font, scale: p.s, tones: &[tone], width: right - left, align: Align::Left };
+                        let base = top + (row_h - live_text::line_height(g, font)?) / 2.0 + baseline(&g.layout("0", font, right - left, row_h)?);
+                        live.draw(&pen, gfx::pt(left - BEARING, live_text::top_of(g, font, base)?))?;
+                    }
+                    continue;
                 }
                 let (font, color) = match (item.pick, item.on) {
                     (Some(_), _) => (&f.item, TEXT),
@@ -261,30 +337,52 @@ impl Window {
     }
 }
 
-pub(crate) fn open(a: &mut App, x: i32, y: i32) {
-    let item = |text: &str, pick| Item { text: text.to_owned(), pick: Some(pick), on: None };
-    let note = |text: String| Item { text, pick: None, on: None };
+/// 닉네임, 그 아래 못 보낸 기록이나 안내
+fn info(a: &App) -> Vec<Item> {
+    let name = auto_record::switch(a).map(|_| Item::new(a.popup.member_label(), None));
+    let (count, sending) = auto_record::unsent(a);
+    let note = match count {
+        0 => auto_record::summary(a).map(|text| Item::new(&text, None)),
+        n if sending => Some(Item::new(&format!("못 보낸 기록 {n}개 보내는 중"), None)),
+        n => Some(Item::new(&format!("못 보낸 기록 {n}개 다시 보내기"), Some(Pick::Resend))),
+    };
+    name.into_iter().chain(note.map(|note| Item { live: Some(count > 0 && sending), ..note })).collect()
+}
+
+fn tray_groups(a: &App) -> Vec<Vec<Item>> {
+    let item = |text: &str, pick| Item::new(text, Some(pick));
     let auto = auto_record::switch(a);
-    let mut info: Vec<_> = auto_record::summary(a).map(note).into_iter().collect();
-    if auto.is_some() {
-        info.insert(0, note(a.popup.member_label().to_owned()));
-    }
     let mut settings = vec![
-        Item { text: Toggle::AutoRecord.text().0.into(), pick: auto.map(|_| Pick::AutoRecord), on: Some(auto == Some(true)) },
+        Item { on: Some(auto == Some(true)), ..Item::new(Toggle::AutoRecord.text().0, auto.map(|_| Pick::AutoRecord)) },
         Item { on: Some(tray::autostart_on()), ..item(tray::AUTOSTART, Pick::Autostart) },
     ];
     // 다른 프로그램이 단축키를 가져가면 빠져나올 길
     if a.popup.hotkey != Hotkey::DEFAULT {
         settings.push(item(&format!("단축키를 {}로 되돌리기", Hotkey::DEFAULT.label()), Pick::ResetHotkey));
     }
-    a.menu.show(x, y, (TRAY, None), vec![vec![item("클라이언트 열기", Pick::Open)], info, settings, vec![item("종료", Pick::Quit)]]);
+    vec![vec![item("클라이언트 열기", Pick::Open)], info(a), settings, vec![item("종료", Pick::Quit)]]
+}
+
+pub(crate) fn open(a: &mut App, x: i32, y: i32) {
+    let groups = tray_groups(a);
+    a.menu.show(x, y, (TRAY, None), groups);
     a.client.covered();
+}
+
+/// 열어 둔 사이 다 보냈거나 연결이 바뀌었으면 안내 줄도 따라 바뀜 (주기 타이머에서 부름)
+pub(crate) fn refresh(a: &mut App) {
+    if a.menu.tray_open() {
+        let groups = tray_groups(a);
+        let mut mouse = POINT::default();
+        let _ = unsafe { GetCursorPos(&mut mouse) };
+        a.menu.update(groups, mouse);
+    }
 }
 
 /// 폭이 `w`인 계정 칸에서 여는 메뉴, 왼쪽 아래가 `x`, `y`
 /// 좁은 화면에선 클라이언트 창이 모니터 배율보다 작아져서 그 창의 배율을 씀
 pub(crate) fn open_sites(a: &mut App, x: i32, y: i32, w: f32) {
-    let sites = client::Site::ALL.map(|site| Item { text: site.name().to_owned(), pick: Some(Pick::Site(site)), on: None });
+    let sites = client::Site::ALL.map(|site| Item::new(site.name(), Some(Pick::Site(site))));
     a.menu.show(x, y, (Style { w, ..SITES }, Some(a.client.scale)), vec![sites.into()]);
 }
 
@@ -302,12 +400,12 @@ pub(crate) fn message(a: &mut App, msg: u32, wp: WPARAM, lp: LPARAM) -> (Option<
         }
         WM_CLOSE => w.hide(),
         WM_MOUSEMOVE => {
-            let at = w.row_at(lp);
+            let at = w.row_at(sys::mouse_at(lp));
             w.select(at);
             sys::track_leave(w.hwnd);
         }
         WM_MOUSELEAVE => w.select(None),
-        WM_LBUTTONUP | WM_RBUTTONUP => chosen = w.row_at(lp),
+        WM_LBUTTONUP | WM_RBUTTONUP => chosen = w.row_at(sys::mouse_at(lp)),
         WM_KEYDOWN => match VIRTUAL_KEY(wp.0 as u16) {
             VK_ESCAPE => w.hide(),
             VK_UP => w.step(false),
@@ -321,6 +419,7 @@ pub(crate) fn message(a: &mut App, msg: u32, wp: WPARAM, lp: LPARAM) -> (Option<
         w.hide();
         match pick {
             Pick::Open => client::open(a),
+            Pick::Resend => auto_record::resend(a),
             Pick::AutoRecord => {
                 crate::flip(a, Toggle::AutoRecord);
                 client::sync(a);

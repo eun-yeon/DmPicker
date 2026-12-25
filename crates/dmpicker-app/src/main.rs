@@ -967,6 +967,7 @@ fn on_message(a: &mut App, hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> (Opt
         a.toast.tick();
         auto_record::receive(a);
         auto_record::receive_seen(a);
+        menu::refresh(a);
         ban_pick::sync(a);
         let expired = a.popup.expire_rejected(std::time::Instant::now());
         client::sync(a);
@@ -1194,7 +1195,7 @@ fn main() -> Result<()> {
         let timer = CreateWaitableTimerExW(None, windows::core::PCWSTR::null(), CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_ALL_ACCESS.0).ok();
         let mut frame_start = std::time::Instant::now();
         loop {
-            let animating = with_app(|a| a.popup.animating() || a.toast.animating() || a.side.animating() || a.client.animating() || a.ban_pick.animating()).unwrap_or(false);
+            let animating = with_app(|a| a.popup.animating() || a.toast.animating() || a.side.animating() || a.client.animating() || a.ban_pick.animating() || a.menu.animating()).unwrap_or(false);
             if animating {
                 while PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
                     if msg.message == WM_QUIT {
@@ -1230,6 +1231,9 @@ fn main() -> Result<()> {
                     }
                     if a.ban_pick.animating() {
                         a.ban_pick.frame();
+                    }
+                    if a.menu.animating() {
+                        a.menu.tick();
                     }
                     frame_wait(popup, frame_start.elapsed())
                 }).unwrap_or_default();
