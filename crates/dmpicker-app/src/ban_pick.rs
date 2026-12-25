@@ -200,18 +200,24 @@ impl Watch {
 }
 
 /// 감시가 도는 동안 바뀌는 것, 새로 시작하면 X가 덮은 곡을 다시 못 읽기도 해서 넘겨주기만 함
-#[derive(Clone, PartialEq)]
+#[derive(Clone)]
 struct Want {
     /// 층수를 띄울지
     show: bool,
     /// 최근 플레이에 남길지
     keep: bool,
+    refs: Arc<RefSet>,
     /// 재킷이 그대로인 갱신에도 바뀌고 옛 폴더는 지워짐
     jackets: PathBuf,
 }
 
+impl PartialEq for Want {
+    fn eq(&self, other: &Self) -> bool {
+        (self.show, self.keep, &self.jackets) == (other.show, other.keep, &other.jackets) && Arc::ptr_eq(&self.refs, &other.refs)
+    }
+}
+
 struct Monitor {
-    refs: Arc<RefSet>,
     want: Want,
     tell: Sender<Want>,
     stop: Arc<AtomicBool>,
@@ -219,20 +225,22 @@ struct Monitor {
 }
 
 impl Monitor {
-    fn start(hwnd: HWND, refs: Arc<RefSet>, want: Want) -> Self {
+    fn start(hwnd: HWND, want: Want) -> Self {
         let (send, rx) = sys::channel(hwnd.0 as isize, READY);
         let (tell, changes) = mpsc::channel::<Want>();
         let stop = Arc::new(AtomicBool::new(false));
-        let (shared, flag, mut now) = (refs.clone(), stop.clone(), want.clone());
+        let (flag, mut now) = (stop.clone(), want.clone());
         thread::spawn(move || {
-            let mut reader = Reader::with(shared.clone(), now.jackets.clone());
+            let mut reader = Reader::with(now.refs.clone(), now.jackets.clone());
             let mut watch = Watch::default();
             while !flag.load(Ordering::Acquire) {
                 let changed = changes.try_iter().last();
                 let again = changed.is_some();
                 if let Some(want) = changed {
-                    reader = Reader::with(shared.clone(), want.jackets.clone());
+                    reader = Reader::with(want.refs.clone(), want.jackets.clone());
                     watch.kept = Lineup::default();
+                    // 못 읽던 새 곡도 이제 읽힐 수 있어서 쉬지 않고 바로 다시 봄
+                    watch.tries = watch.tries.min(TRIES - 1);
                     // 층수만 켜고 끈 거면 최소화하기 전에 덜 읽은 판은 그대로 남겨야 함
                     watch.waiting.take_if(|_| !want.keep);
                     now = want;
@@ -249,7 +257,7 @@ impl Monitor {
                 thread::sleep(if !watch.live() { IDLE } else if watch.behind { BEHIND } else { LIVE });
             }
         });
-        Self { refs, want, tell, stop, rx }
+        Self { want, tell, stop, rx }
     }
 
     fn follow(&mut self, want: Want) {
@@ -507,19 +515,17 @@ impl Window {
 
     /// 켜고 끄거나 곡 데이터가 바뀐 걸 따라감 (주기 타이머에서 부름), `show`와 `keep`은 `Want`와 같음
     fn sync(&mut self, refs: Option<&Arc<RefSet>>, jackets: &Path, show: bool, keep: bool) {
-        let refs = refs.filter(|_| show || keep);
-        let same = self.monitor.as_ref().map(|m| Arc::as_ptr(&m.refs)) == refs.map(Arc::as_ptr);
-        if !same || !show {
+        let want = refs.filter(|_| show || keep).map(|refs| Want { show, keep, refs: refs.clone(), jackets: jackets.to_owned() });
+        if want.is_none() || !show {
             self.hide();
         }
         // 켜져 있는 동안엔 다음 밴픽에 다시 쓰게 남겨 둠
         if !show {
             self.gfx = None;
         }
-        let want = Want { show, keep, jackets: jackets.to_owned() };
-        match &mut self.monitor {
-            Some(m) if same => m.follow(want),
-            monitor => *monitor = refs.map(|refs| Monitor::start(self.hwnd, refs.clone(), want)),
+        match (&mut self.monitor, want) {
+            (Some(m), Some(want)) => m.follow(want),
+            (monitor, want) => *monitor = want.map(|want| Monitor::start(self.hwnd, want)),
         }
     }
 

@@ -618,8 +618,8 @@ struct Control {
     register: bool,
     /// 기록과 함께 화면도 찍는 종류
     shots: [AtomicBool; 3],
-    /// 새로 옮긴 재킷 폴더
-    moved: Mutex<Option<PathBuf>>,
+    /// 새 곡 데이터의 재킷 특징과 폴더
+    moved: Mutex<Option<(Arc<RefSet>, PathBuf)>>,
 }
 
 impl Control {
@@ -646,12 +646,15 @@ fn monitor(mut reader: Reader, control: &Control, mut emit: impl FnMut(Entry) ->
     let mut opened = None::<Instant>;
     let mut cover = Cover::default();
     loop {
-        thread::sleep(delay);
+        // `follow`가 깨움
+        thread::park_timeout(delay);
         if control.stop.load(Ordering::Acquire) {
             return Ok(());
         }
-        if let Some(jackets) = control.moved.lock().unwrap().take() {
-            reader = Reader::with(reader.refs, jackets);
+        if let Some((refs, jackets)) = control.moved.lock().unwrap().take() {
+            reader = Reader::with(refs, jackets);
+            // 못 읽던 새 곡도 이제 읽힐 수 있어서 다시 자주 봄
+            opened = opened.map(|_| Instant::now());
         }
         delay = Duration::from_secs(1);
         let Some(game) = capture::find_game_window() else {
@@ -754,6 +757,7 @@ struct Monitor {
     refs: Arc<RefSet>,
     jackets: PathBuf,
     control: Arc<Control>,
+    thread: thread::Thread,
     rx: Receiver<Entry>,
     /// 완료창에 뜬 곡과 그때
     seen: Receiver<(Pattern, u64)>,
@@ -766,7 +770,7 @@ impl Monitor {
         let (tell, seen) = mpsc::channel();
         let control = Arc::new(Control { register, ..Control::default() });
         let (shared, dir, flag) = (refs.clone(), jackets.clone(), control.clone());
-        thread::spawn(move || {
+        let handle = thread::spawn(move || {
             let _ = monitor(Reader::with(shared, dir), &flag, |entry| {
                 send(Entry { at: varchive::now(), ..entry });
                 Ok(())
@@ -774,15 +778,16 @@ impl Monitor {
                 let _ = tell.send((pattern, varchive::now()));
             });
         });
-        Self { refs, jackets, control, rx, seen }
+        Self { refs, jackets, control, thread: handle.thread().clone(), rx, seen }
     }
 
     /// 재킷이 그대로인 갱신은 `refs`를 이어 쓰지만 폴더는 세대마다 바뀌고 옛 폴더는 지워짐
-    /// 감시를 새로 시작하면 보던 판을 놓쳐서 폴더만 알려 줌
-    fn follow(&mut self, jackets: &Path) {
-        if self.jackets != jackets {
-            self.jackets = jackets.to_owned();
-            *self.control.moved.lock().unwrap() = Some(jackets.to_owned());
+    /// 감시를 새로 시작하면 보던 판을 놓쳐서 바뀐 것만 알려 줌
+    fn follow(&mut self, refs: &Arc<RefSet>, jackets: &Path) {
+        if !Arc::ptr_eq(&self.refs, refs) || self.jackets != jackets {
+            (self.refs, self.jackets) = (refs.clone(), jackets.to_owned());
+            *self.control.moved.lock().unwrap() = Some((refs.clone(), jackets.to_owned()));
+            self.thread.unpark();
         }
     }
 }
@@ -1190,7 +1195,7 @@ pub fn sync(a: &mut App) {
     let jackets = a.popup.jacket_dir();
     match &mut a.auto.monitor {
         // 등록을 켜면 처음부터 다시 봐야 이미 떠 있는 완료창도 등록함
-        Some(m) if Arc::ptr_eq(&m.refs, refs) && m.control.register == register => m.follow(jackets),
+        Some(m) if m.control.register == register => m.follow(refs, jackets),
         monitor => *monitor = Some(Monitor::start(a.popup.hwnd.0 as isize, refs.clone(), jackets.to_owned(), register)),
     }
     if let Some(m) = &a.auto.monitor {
