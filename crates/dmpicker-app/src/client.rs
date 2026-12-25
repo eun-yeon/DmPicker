@@ -375,14 +375,16 @@ pub(crate) struct Window {
     last: Instant,
 }
 
+/// dmpicker.rc의 1번
+const EXE_ICON: PCWSTR = PCWSTR(1 as _);
+
 impl Window {
     pub fn new(wndproc: WNDPROC) -> Result<Self> {
         // 이름에 Chrome이 없으면 방송 프로그램에서 검게 나옴 (`mirror`)
         let hwnd = sys::create_popup(w!("DmPickerClientChromeless"), CS_DBLCLKS, APP_NAME, EX_STYLE, wndproc)?;
         unsafe {
             SetWindowLongPtrW(hwnd, GWL_STYLE, STYLE.0 as isize);
-            // exe 아이콘 (dmpicker.rc의 1번)
-            let icon = LoadIconW(Some(GetModuleHandleW(None)?.into()), PCWSTR(1 as _)).unwrap_or_default();
+            let icon = LoadIconW(Some(GetModuleHandleW(None)?.into()), EXE_ICON).unwrap_or_default();
             for size in [ICON_SMALL, ICON_BIG] {
                 SendMessageW(hwnd, WM_SETICON, Some(WPARAM(size as usize)), Some(LPARAM(icon.0 as isize)));
             }
@@ -2551,6 +2553,23 @@ fn key(w: &mut Window, key: VIRTUAL_KEY) -> VIRTUAL_KEY {
 thread_local! {
     /// 계정 메뉴가 떠 있음, 앱을 빌린 중에도 봐야 해서 따로 둠
     static PICKING: Cell<bool> = const { Cell::new(false) };
+    /// 배율마다 만들어 둔 아이콘 ([`bar_icon`])
+    static BAR_ICONS: RefCell<Vec<(isize, HICON)>> = const { RefCell::new(Vec::new()) };
+}
+
+/// 배율이 `dpi`인 작업 표시줄에 딱 맞는 exe 아이콘, 창에 달아 둔 걸 그대로 쓰면 줄이느라 흐려짐
+/// 받아 간 쪽이 언제까지 쓰는지 몰라서 지우지 않고 다시 씀
+pub(crate) fn bar_icon(dpi: isize) -> Option<HICON> {
+    BAR_ICONS.with_borrow_mut(|made| {
+        if let Some(&(_, icon)) = made.iter().find(|(d, _)| *d == dpi) {
+            return Some(icon);
+        }
+        // 배율 100%에서 24픽셀
+        let side = dpi as i32 / 4;
+        let icon = unsafe { LoadImageW(Some(GetModuleHandleW(None).ok()?.into()), EXE_ICON, IMAGE_ICON, side, side, LR_DEFAULTCOLOR) }.ok()?;
+        made.push((dpi, HICON(icon.0)));
+        Some(HICON(icon.0))
+    })
 }
 
 /// 여기서 연 메뉴에 밀린 것뿐이라 창을 앞에 있는 모습으로 둠, 안 그러면 여닫을 때마다 그림자가 깜빡임

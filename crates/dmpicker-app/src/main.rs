@@ -829,6 +829,12 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
         // 윈도우가 그리는 제목 줄과 테두리를 없앰, 앱이 창을 띄우는 도중에도 와서 앱 상태 없이 답함
         return LRESULT(0);
     }
+    if msg == WM_GETICON && wp.0 == ICON_BIG as usize && lp.0 > 0 && hwnd == CLIENT.with(Cell::get) {
+        // 작업 표시줄이 그릴 배율을 적어 물어봄, 이것도 창을 띄우는 도중에 옴
+        if let Some(icon) = client::bar_icon(lp.0) {
+            return LRESULT(icon.0 as isize);
+        }
+    }
     if hwnd == CLIENT.with(Cell::get) && client::holds_frame(msg, wp) {
         return unsafe { DefWindowProcW(hwnd, msg, WPARAM(1), lp) };
     }
