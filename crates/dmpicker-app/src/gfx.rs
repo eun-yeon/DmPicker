@@ -523,6 +523,25 @@ impl Gfx {
         Ok(())
     }
 
+    /// `from`에서 `to`로 `t`만큼 넘어간 아이콘, 윤곽이 같은 선과 채움을 제자리에서 바꿀 때 씀
+    /// 덮어 그리면 양쪽에 있는 선이 넘어가는 동안 옅어져서 빈 레이어에 비율대로 더함
+    pub fn fill_between(&self, (from, to): (Icon, Icon), t: f32, (cx, cy): (f32, f32), size: f32, ink: D2D1_COLOR_F) -> Result<()> {
+        if t <= 0.0 || t >= 1.0 {
+            return self.fill_icon(if t <= 0.0 { from } else { to }, cx, cy, size, &self.brush(ink)?);
+        }
+        let half = size / 2.0;
+        let bounds = rect(cx - half, cy - half, cx + half, cy + half);
+        let put = |icon, a| self.fill_icon(icon, cx, cy, size, &self.brush(D2D1_COLOR_F { a, ..ink })?);
+        unsafe {
+            self.dc.PushLayer(&D2D1_LAYER_PARAMETERS1 { contentBounds: bounds, ..layer(ink.a, None) }, None);
+            self.dc.SetPrimitiveBlend(D2D1_PRIMITIVE_BLEND_ADD);
+            let drawn = put(from, 1.0 - t).and_then(|()| put(to, t));
+            self.dc.SetPrimitiveBlend(D2D1_PRIMITIVE_BLEND_SOURCE_OVER);
+            self.dc.PopLayer();
+            drawn
+        }
+    }
+
     /// UI 글자 형식, exe에 넣어 둔 글꼴로 그림
     pub fn ui_format(&self, size: f32, weight: DWRITE_FONT_WEIGHT) -> Result<IDWriteTextFormat> {
         self.format(UI_FAMILY, size, weight)

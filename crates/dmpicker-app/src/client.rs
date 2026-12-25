@@ -99,12 +99,12 @@ enum Page {
     Settings,
 }
 
-/// `Page` 차례 그대로, 하위 칸이 이어지는 설정은 맨 끝
-const PAGES: [(Page, Icon, &str); 4] = [
-    (Page::Recent, Icon::History, "최근 등록"),
-    (Page::Played, Icon::Played, played::NAME),
-    (Page::Link, Icon::Upload, "V-Archive"),
-    (Page::Settings, Icon::Settings, "설정"),
+/// `Page` 차례 그대로, 하위 칸이 이어지는 설정은 맨 끝, 아이콘은 평소와 고른 동안
+const PAGES: [(Page, (Icon, Icon), &str); 4] = [
+    (Page::Recent, (Icon::History, Icon::HistoryOn), "최근 등록"),
+    (Page::Played, (Icon::Played, Icon::PlayedOn), played::NAME),
+    (Page::Link, (Icon::Upload, Icon::UploadOn), "V-Archive"),
+    (Page::Settings, (Icon::Settings, Icon::SettingsOn), "설정"),
 ];
 
 /// 화면과 그때 고른 설정의 하위 칸, 최근 등록에서 열어 둔 곡의 채보
@@ -345,6 +345,8 @@ pub(crate) struct Window {
     line: Spring,
     /// 메뉴 칸마다 글이 밝은 정도, 고르거나 마우스를 올리면 1, 하위 칸까지 차례대로이고 맨 뒤는 계정 칸
     inks: [Tween; CELLS + 1],
+    /// 메뉴 칸마다 아이콘이 채워진 정도, 고른 칸만 1
+    fills: [Tween; PAGES.len()],
     swap: Crossfade,
     live: RefCell<Live>,
     /// 그린 프레임 번호 (`LiveText::show`)
@@ -419,6 +421,7 @@ impl Window {
             chooser: Tween::new(0.0),
             line: popup::SEL_SPRING,
             inks: [Tween::new(0.0); CELLS + 1],
+            fills: [Tween::new(0.0); PAGES.len()],
             swap: Crossfade::new(),
             live: RefCell::new(Live {
                 switches: std::array::from_fn(|_| LiveText::new(SWAP)),
@@ -519,6 +522,9 @@ impl Window {
                 for i in 0..self.inks.len() {
                     self.inks[i].snap(self.ink(i));
                 }
+                for (fill, page) in self.fills.iter_mut().zip(PAGES) {
+                    fill.snap((self.page == page.0) as u8 as f32);
+                }
                 // 닫힌 사이 바뀐 글이 옛 글부터 번지며 나오지 않게 이어 그리던 걸 끊음
                 self.frame += 1;
                 self.paint();
@@ -601,7 +607,6 @@ impl Window {
             || self.toggles.iter().any(|t| !t.done())
             || self.kinds.moving()
             || self.tips.iter().any(|t| !t.done())
-            || self.inks.iter().any(|t| !t.done())
             // 최소화한 동안엔 빛 띠를 안 그림, 되돌리면 (WM_SIZE) 이어짐
             || self.live.borrow_mut().all().any(|t| t.moving(self.frame)) && !unsafe { IsIconic(self.hwnd) }.as_bool()
     }
@@ -1466,10 +1471,15 @@ impl Window {
             // 느리게 출발해서 지나가는 칸은 거의 안 밝아짐, 바로 바꾸면 위아래로 오갈 때 깜빡여 보임
             self.inks[i].go(self.ink(i), popup::QUICK_SECS, Ease::STANDARD);
         }
+        for (fill, page) in self.fills.iter_mut().zip(PAGES) {
+            // 글 밝기와 같은 시간에 같은 모양으로 바뀜
+            fill.go((self.page == page.0) as u8 as f32, popup::QUICK_SECS, Ease::STANDARD);
+        }
         for i in 0..self.tips.len() {
             filter::fade(&mut self.tips[i], self.page == Page::Settings && self.hover == Some(Hit::Info(i)));
         }
-        self.dirty = fading;
+        // 밝기와 채움은 시계를 따라가서, 그리기가 밀린 사이 끝나도 끝 모습까지 한 번 더 그림
+        self.dirty = fading || self.inks.iter().chain(&self.fills).any(|t| !t.done());
         let fresh = self.res.is_none();
         if let Err(e) = self.draw() {
             eprintln!("client: {e:?}");
@@ -1615,12 +1625,12 @@ impl Window {
     fn draw_nav(&self, p: &Paint, (x, right): (f32, f32), faded: impl Fn(D2D1_COLOR_F) -> D2D1_COLOR_F) -> Result<()> {
         let (g, f) = (p.g, p.f);
         unsafe { g.dc.FillRoundedRectangle(&rounded(self.nav_rect(self.nav.value), p.px(lay::BUTTON_R)), &g.brush(white(FILL_SELECTED))?) };
-        for (i, (_, icon, name)) in PAGES.into_iter().enumerate() {
+        for (i, (_, icons, name)) in PAGES.into_iter().enumerate() {
             let r = self.nav_rect(i as f32);
             // 칸 사이가 좁아 호버에도 판을 깔면 고른 칸과 한 덩어리로 보임
             let ink = self.cell_ink(i);
             let size = p.px(CELL_ICON);
-            g.fill_icon(icon, x + size / 2.0, (r.top + r.bottom) / 2.0, size, &g.brush(ink)?)?;
+            g.fill_between(icons, alpha_step(self.fills[i].value()), (x + size / 2.0, (r.top + r.bottom) / 2.0), size, ink)?;
             let (left, band) = (x + size + p.px(lay::PAD), (r.top, r.bottom - r.top));
             p.text_line(name, &f.item, band, &g.brush(faded(ink))?, (left, right))?;
             if i == Page::Recent as usize {
