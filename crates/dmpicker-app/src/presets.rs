@@ -1,6 +1,6 @@
 //! 저장한 검색과 검색어가 쓰는 채보 설정
 
-use dmpicker_search::{Diff, Mode};
+use dmpicker_search::{Diff, LevelQuery, Mode};
 use serde_json::{json, Value};
 
 use crate::catalog::{chart_text, Catalog};
@@ -24,7 +24,8 @@ impl QueryPattern {
         match catalog.parse_filter(query) {
             Some(filter) if !filter.modes.is_empty() => Self::Hidden,
             Some(filter) => match filter.level {
-                Some(level) => Self::Level(level.diff),
+                Some(LevelQuery { diffs: &[diff], .. }) => Self::Level(diff),
+                Some(_) => Self::Mode,
                 None if filter.floor.is_some() || !filter.tags.is_empty() => Self::Mode,
                 _ => Self::Settings,
             },

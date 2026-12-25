@@ -472,7 +472,7 @@ impl Filter {
             for diff in Diff::ALL {
                 for &mode in modes {
                     if song.level(mode, diff).is_some()
-                        && self.level.is_none_or(|l| l.diff == diff && l.matches(song, mode))
+                        && self.level.is_none_or(|l| l.matches(song, mode, diff))
                         && self.floor.is_none_or(|f| f.matches(song, mode, diff))
                         && self.tags.iter().all(|t| t.matches(song.pattern_tags(mode, diff)))
                     {
