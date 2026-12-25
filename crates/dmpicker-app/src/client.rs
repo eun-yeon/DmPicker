@@ -39,6 +39,7 @@ use crate::scroll::{Scroll, Span};
 use crate::side::{Band, List, Row, RowLook, RowState, Search};
 use crate::song_page::{self, Sheet, SongPage, Songs};
 use crate::swipe::Swipe;
+use crate::update::VersionLine;
 use crate::upload::Chart;
 use crate::{auto_record, day, link, shots, side, sys, tier, tray, varchive, After, App, APP_NAME};
 
@@ -252,6 +253,8 @@ enum Hit {
     Info(usize),
     Kinds(kind_menu::Part),
     Folder,
+    /// 버전 줄의 버튼, 새 버전이 나왔으면 릴리즈 페이지
+    Version(bool),
     Link(link::Button),
 }
 
@@ -263,6 +266,7 @@ struct Look {
     switches: [(&'static str, Option<bool>); SWITCHES.len()],
     kinds: [bool; 3],
     link: link::Look,
+    version: VersionLine,
     /// 왼쪽 메뉴를 접음
     folded: bool,
 }
@@ -271,6 +275,7 @@ struct Look {
 struct Live {
     switches: [LiveText; SWITCHES.len()],
     link: [LiveText; 2],
+    version: LiveText,
     /// 필터 메뉴의 등록한 수
     count: LiveText,
     /// 고른 수
@@ -284,7 +289,7 @@ struct Live {
 impl Live {
     fn all(&mut self) -> impl Iterator<Item = &mut LiveText> {
         let rows = self.played.iter_mut().chain(self.agos.values_mut());
-        self.switches.iter_mut().chain(&mut self.link).chain([&mut self.count, &mut self.picked]).chain(rows)
+        self.switches.iter_mut().chain(&mut self.link).chain([&mut self.version, &mut self.count, &mut self.picked]).chain(rows)
     }
 }
 
@@ -419,6 +424,7 @@ impl Window {
             live: RefCell::new(Live {
                 switches: std::array::from_fn(|_| LiveText::new(SWAP)),
                 link: std::array::from_fn(|_| LiveText::new(SWAP)),
+                version: LiveText::new(SWAP).own_widths(),
                 count: LiveText::new(SWAP),
                 picked: LiveText::new(SWAP),
                 played: std::array::from_fn(|_| LiveText::new(SWAP)),
@@ -667,7 +673,12 @@ impl Window {
         if look.switches[AUTO].1 != Some(true) {
             self.kinds.set_open(false);
         }
+        let turned = self.look.version.newer != look.version.newer;
         self.look = look;
+        // 멈춘 커서 밑에서 업데이트 확인이 릴리즈 페이지로 바뀜
+        if turned {
+            self.look_again();
+        }
     }
 
     /// 트레이 메뉴가 위에 뜸, 앞에서 밀려난 알림은 띄우는 동안 와서 못 받음
@@ -1011,7 +1022,12 @@ impl Window {
 
     /// 마이페이지 줄의 버튼, 토큰을 복사하는 곳이라 연결 줄보다 위
     fn my_page_button(&self) -> D2D_RECT_F {
-        let (right, top) = (self.px(W - lay::INSET), self.px(Self::line_top(0) + 2.0));
+        self.button_at(Self::line_top(0))
+    }
+
+    /// 위쪽이 `top` (DIP)인 줄의 오른쪽 버튼
+    fn button_at(&self, top: f32) -> D2D_RECT_F {
+        let (right, top) = (self.px(W - lay::INSET), self.px(top + 2.0));
         rect(right - self.px(lay::BUTTON_W), top, right, top + self.px(lay::BUTTON_H))
     }
 
@@ -1029,6 +1045,11 @@ impl Window {
     /// 설정 줄 `i`의 위쪽 (DIP), 고른 하위 칸의 첫 줄부터 셈
     fn switch_top(&self, i: usize) -> f32 {
         Self::line_top(i.saturating_sub(self.switches().start))
+    }
+
+    /// 기타의 토글 바로 아래 줄, 다른 하위 칸이면 None
+    fn version_top(&self) -> Option<f32> {
+        (self.page == Page::Settings && self.group == GROUPS.len() - 1).then(|| self.switch_top(SWITCHES.len()))
     }
 
     fn switch_rect(&self, i: usize) -> D2D_RECT_F {
@@ -1112,6 +1133,9 @@ impl Window {
         }
         if self.switches().contains(&SHOTS) && self.folder_button().is_some_and(inside) {
             return Some(Hit::Folder);
+        }
+        if self.version_top().is_some_and(|top| inside(self.button_at(top))) {
+            return Some(Hit::Version(self.look.version.newer));
         }
         if let Some(i) = self.switches().find(|&i| self.info_rect(i).is_some_and(|r| inside(popup::info_zone(r, self.scale)))) {
             return Some(Hit::Info(i));
@@ -1800,20 +1824,22 @@ impl Window {
                 self.draw_day(p, band, &g.brush(with_alpha(SUB, shown))?, (title_x + p.measure(name, &f.page), p.px(W)))?;
             }
         }
+        // 이름과 그 아래 설명, `end`는 오른쪽 버튼이나 토글의 왼쪽 끝
+        let label = |name: &str, line: &mut LiveText, (note, lit): (&str, bool), top: f32, end: f32| -> Result<()> {
+            let span = (x, end - p.px(12.0));
+            p.text_line(name, &f.item_bold, (p.px(top - 2.0), p.px(20.0)), &text_b, span)?;
+            line.show(note, lit, 0, self.frame);
+            let pen = Pen { g, font: &f.sub, scale: p.s, tones: &[FAINT], width: span.1 - span.0, align: Align::Left };
+            unsafe { line.draw(&pen, gfx::pt(x - BEARING, p.px(top + 20.0))) }
+        };
         for i in self.switches() {
             let switch = SWITCHES[i];
             let (note, on) = self.look.switches[i];
             let r = self.switch_rect(i);
-            let line = &mut live.switches[i];
-            let top = self.switch_top(i);
-            let span = (x, r.left - p.px(12.0));
-            p.text_line(switch.name(), &f.item_bold, (p.px(top - 2.0), p.px(20.0)), &text_b, span)?;
+            label(switch.name(), &mut live.switches[i], (note, false), self.switch_top(i), r.left)?;
             if let Some(r) = self.info_rect(i) {
                 p.draw_info(r, self.hover == Some(Hit::Info(i)))?;
             }
-            line.show(note, false, 0, self.frame);
-            let pen = Pen { g, font: &f.sub, scale: p.s, tones: &[FAINT], width: span.1 - span.0, align: Align::Left };
-            unsafe { line.draw(&pen, gfx::pt(x - BEARING, p.px(top + 20.0)))? };
             // 스크린샷은 보는 앞에서 잠기고 풀려서 자동 등록 토글 색과 같이 섞어 바꿈
             let usable = if switch == Switch::Screenshots { alpha_step(self.toggles[AUTO].values().1) } else { on.is_some() as u8 as f32 };
             let live = || popup::draw_toggle(g, r, self.toggles[i].values(), self.lit(Hit::Switch(i)), p.s);
@@ -1845,6 +1871,13 @@ impl Window {
                 }
                 popup::draw_centered(g, &f.item, r, FOLDER, if lit { TEXT } else { SUB })?;
             }
+        }
+        if let Some(top) = self.version_top() {
+            let r = self.button_at(top);
+            let VersionLine { note, checking, newer } = &self.look.version;
+            label("버전", &mut live.version, (note, *checking), top, r.left)?;
+            let name = if *newer { "릴리즈 페이지" } else { "업데이트 확인" };
+            popup::draw_button(g, &f.item, r, name, self.lit(Hit::Version(*newer)), p.s)?;
         }
         for i in self.switches() {
             if let (Some(tip), Some(r)) = (SWITCHES[i].tip(), self.info_rect(i)) {
@@ -2288,6 +2321,7 @@ fn refresh(a: &mut App) {
         switches,
         kinds: popup.auto_kinds,
         link: link::Look::new(popup),
+        version: a.updates.version_line(),
         folded: popup.menu_folded,
     };
     a.client.update(look);
@@ -2491,6 +2525,11 @@ fn press(a: &mut App, hit: Hit) -> Option<After> {
             Ok(dir) => return Some(After::Open(dir.to_string_lossy().into_owned())),
             Err(e) => eprintln!("스크린샷 폴더를 만들지 못함 {e}"),
         },
+        Hit::Version(true) => return Some(After::Open(a.updates.release_url())),
+        Hit::Version(false) => {
+            a.updates.ask();
+            crate::start_update(a);
+        }
         Hit::Link(button) => return crate::press_link(a, button, a.client.hwnd),
     }
     None
@@ -2611,9 +2650,9 @@ pub(crate) fn message(a: &mut App, msg: u32, wp: WPARAM, lp: LPARAM) -> (Option<
             w.follow(sys::mouse_at(lp));
         }
         WM_LBUTTONDOWN | WM_LBUTTONDBLCLK | WM_LBUTTONUP if w.swipe.is_some() => {}
-        // 연결하면 붙여넣기 자리에 연결 해제가 와서 두 번 누르면 바로 풀림, 마이페이지와 폴더와 평면 채보는 두 번 열림
+        // 연결하면 붙여넣기 자리에 연결 해제가 와서 두 번 누르면 바로 풀림, 마이페이지와 폴더와 릴리즈 페이지와 평면 채보는 두 번 열림
         // 필터를 고르면 메뉴가 닫히고 그 뒤에 있던 줄이 옴
-        WM_LBUTTONDBLCLK if w.fleeting || matches!(w.hit(sys::mouse_at(lp)), Some(Hit::Row(_) | Hit::Link(_) | Hit::MyPage | Hit::Folder | Hit::Song(song_page::Part::Flat))) => {}
+        WM_LBUTTONDBLCLK if w.fleeting || matches!(w.hit(sys::mouse_at(lp)), Some(Hit::Row(_) | Hit::Link(_) | Hit::MyPage | Hit::Folder | Hit::Version(_) | Hit::Song(song_page::Part::Flat))) => {}
         WM_LBUTTONDOWN | WM_LBUTTONDBLCLK => {
             w.wake();
             w.down = w.hit(sys::mouse_at(lp)).filter(|&h| h != Hit::Account || !a.menu.just_left());

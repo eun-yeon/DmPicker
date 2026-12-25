@@ -645,6 +645,7 @@ fn sync_notices(a: &mut App) {
     }
 }
 
+/// 앱 시작의 첫 확인과 앱 창에서 누른 확인
 fn start_update(a: &mut App) {
     let busy = jobs_busy(a);
     let refs = a.refs.clone();

@@ -319,7 +319,7 @@ fn waiting(deadline: Option<i64>, now: i64) -> bool {
     deadline.is_some_and(|deadline| deadline > now && deadline.saturating_sub(now) <= DAY)
 }
 
-/// 앱 시작은 Retry-After만 지키고 성공·실패 간격은 무시
+/// 앱 시작과 직접 누른 확인은 Retry-After만 지키고 성공·실패 간격은 무시
 pub fn startup(state: &UpdateState, now: i64, jobs_busy: bool) -> CheckAction {
     start(state, now, jobs_busy, true, true)
 }

@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc};
 use std::thread::JoinHandle;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use dmpicker_engine::{features::FEATURE_VERSION, RefSet};
 use dmpicker_update as feed;
@@ -288,6 +288,8 @@ enum Phase {
 enum CheckOrigin {
     Startup,
     Search,
+    /// 앱 창의 업데이트 확인 버튼
+    Asked,
 }
 
 struct CheckRequest {
@@ -320,6 +322,8 @@ enum Event {
         state: UpdateState,
         result: Result<Option<Box<Ready>>, CheckFailure>,
         checked_data: bool,
+        /// 최신 버전을 알아냈는지, 안 물어봤거나 취소됐으면 None
+        exe: Option<bool>,
     },
     Applied {
         id: u64,
@@ -344,6 +348,15 @@ pub const OUTDATED_TEXT: &str = "새 곡 데이터를 읽으려면 새 버전이
 pub struct ExeNotice {
     pub schema: Option<u64>,
     pub text: String,
+}
+
+/// 앱 창의 버전 줄
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct VersionLine {
+    pub note: String,
+    pub checking: bool,
+    /// 새 버전이 나옴
+    pub newer: bool,
 }
 
 fn current_version() -> Option<Version> {
@@ -476,6 +489,13 @@ pub struct Updater {
     ready: Option<Ready>,
     initializing: bool,
     startup_pending: bool,
+    /// 앱 창에서 눌렀는데 아직 시작 못 했거나, 하던 확인의 답을 기다림
+    asked: bool,
+    /// 앱을 켠 뒤 마지막으로 최신 버전과 곡 데이터를 알아냈는지, 안 물어봤으면 None
+    exe_ok: Option<bool>,
+    data_ok: Option<bool>,
+    /// 한 번에 둘 다 알아낸 때
+    checked_at: Option<Instant>,
     origin: CheckOrigin,
     commands: mpsc::Sender<Command>,
     events: mpsc::Receiver<Event>,
@@ -505,6 +525,10 @@ impl Updater {
             ready: None,
             initializing: startup.active.has_data(),
             startup_pending: true,
+            asked: false,
+            exe_ok: None,
+            data_ok: None,
+            checked_at: None,
             origin: CheckOrigin::Startup,
             commands,
             events,
@@ -513,13 +537,27 @@ impl Updater {
         }
     }
 
-    /// 창과 트레이 준비 뒤 한 번, 초기 특징 계산 중이면 끝날 때까지 보류
+    /// 창과 트레이 준비 뒤 한 번과 앱 창에서 누른 뒤, 초기 특징 계산 중이면 끝날 때까지 보류
     pub fn started(&mut self, busy: bool, refs: Option<Arc<RefSet>>) {
-        if !self.startup_pending || self.initializing || busy || self.phase != Phase::Idle {
+        // 계속 누르는 사람이 있어서 방금 둘 다 알아냈으면 새로 안 물음
+        self.asked &= self.checked_at.is_none_or(|at| at.elapsed() >= Duration::from_secs(60));
+        if !(self.startup_pending || self.asked) || self.initializing || busy || self.phase != Phase::Idle {
             return;
         }
+        let origin = if self.startup_pending { CheckOrigin::Startup } else { CheckOrigin::Asked };
         self.startup_pending = false;
-        self.begin(CheckOrigin::Startup, false, refs);
+        let asked = std::mem::take(&mut self.asked);
+        self.begin(origin, false, refs);
+        if asked && self.phase == Phase::Idle {
+            // Retry-After가 안 지나 못 물어봄
+            self.exe_ok.get_or_insert(false);
+        }
+    }
+
+    /// 앱 창에서 업데이트 확인을 누름, `started`에서 시작
+    /// 이미 확인하는 중이면 둘 다 물어본 답이 왔을 때 끝남
+    pub fn ask(&mut self) {
+        self.asked = true;
     }
 
     /// 선곡 화면을 확인하고 검색창이 실제로 열렸을 때 확인 시작
@@ -541,7 +579,7 @@ impl Updater {
             return;
         }
         let action = match origin {
-            CheckOrigin::Startup => state::startup(&self.state, now(), busy),
+            CheckOrigin::Startup | CheckOrigin::Asked => state::startup(&self.state, now(), busy),
             CheckOrigin::Search => {
                 state::due(&self.state, now(), busy, self.active.generation.is_none())
             }
@@ -632,6 +670,23 @@ impl Updater {
         }
     }
 
+    pub fn version_line(&self) -> VersionLine {
+        let checking = self.asked || matches!(self.phase, Phase::Checking | Phase::Preparing);
+        let state = match (&self.exe_status_text, self.exe_ok, self.data_ok) {
+            (Some(newer), ..) => newer,
+            _ if checking => return VersionLine { note: "업데이트 확인 중".into(), checking, newer: false },
+            (None, Some(false), _) | (None, _, Some(false)) => "업데이트 확인 실패",
+            (None, Some(true), _) => "최신 버전",
+            (None, None, _) => "",
+        };
+        let dot = if state.is_empty() { "" } else { " · " };
+        VersionLine {
+            note: format!("{}{dot}{state}", env!("CARGO_PKG_VERSION")),
+            checking: false,
+            newer: self.exe_status_text.is_some(),
+        }
+    }
+
     /// 알림 기록은 이 스레드에서만 바꿈, worker가 돌려준 상태로 되돌리지 않음
     fn accept_state(&mut self, mut state: UpdateState) {
         state.notified_schema = self.state.notified_schema;
@@ -668,8 +723,15 @@ impl Updater {
                     state,
                     result,
                     checked_data,
+                    exe,
                 } if id == self.id => {
                     self.accept_state(state);
+                    self.exe_ok = exe.or(self.exe_ok);
+                    // 검색창을 닫아 멈췄으면 답이 아님
+                    let data = checked_data.then_some(&result).filter(|r| !r.as_ref().is_err_and(|e| e.cancelled)).map(Result::is_ok);
+                    self.data_ok = data.or(self.data_ok);
+                    self.asked &= exe.is_none() || data.is_none();
+                    self.checked_at = (exe == Some(true) && data == Some(true)).then(Instant::now);
                     match result {
                         Ok(Some(ready)) => {
                             self.ready = Some(*ready);
@@ -895,8 +957,14 @@ fn run_check(
         origin,
     } = request;
     let state_path = root.join(feed::state::STATE_FILE);
-    if wants_exe && !cancel.load(Ordering::Relaxed) {
-        check_exe_version(&exe_latest_url(), &mut state, cancel);
+    let last_exe_check = state.last_exe_check;
+    let exe = (wants_exe && !cancel.load(Ordering::Relaxed))
+        .then(|| check_exe_version(&exe_latest_url(), &mut state, cancel))
+        .flatten();
+    // 직접 눌렀다 실패한 건 자동 확인을 미루지 않음
+    let asked = origin == CheckOrigin::Asked;
+    if asked && exe == Some(false) {
+        state.last_exe_check = last_exe_check;
     }
     // 확인은 기한이 지나야 시작해서 아직 남은 기한은 이번 exe 응답이 준 것뿐, 지난 기한은 버림
     let exe_retry_after_until = state.retry_after_until.filter(|&t| t > now());
@@ -920,14 +988,20 @@ fn run_check(
     if wants_data {
         match &result {
             Ok(_) => state.record_success(now()),
-            Err(error) if !error.cancelled => state.record_failure(
-                now(),
-                CheckError {
-                    stage: error.stage.into(),
-                    http_status: error.status,
-                },
-                error.retry_after.as_deref(),
-            ),
+            Err(error) if !error.cancelled => {
+                let interval = (state.failure_count, state.next_eligible_at);
+                state.record_failure(
+                    now(),
+                    CheckError {
+                        stage: error.stage.into(),
+                        http_status: error.status,
+                    },
+                    error.retry_after.as_deref(),
+                );
+                if asked {
+                    (state.failure_count, state.next_eligible_at) = interval;
+                }
+            }
             Err(_) => {}
         }
         // 데이터 확인 결과가 exe 응답의 재시도 기한을 지우지 않게 함
@@ -941,6 +1015,7 @@ fn run_check(
         state,
         result: result.map(|ready| ready.map(Box::new)),
         checked_data: wants_data,
+        exe,
     }
 }
 
@@ -949,18 +1024,20 @@ fn exe_latest_url() -> String {
 }
 
 /// 실패도 확인 시각을 남겨 검색창을 열 때마다 재시도하지 않게 함
-fn check_exe_version(url: &str, state: &mut UpdateState, cancel: &AtomicBool) {
+/// 최신 버전을 알아냈는지 돌려줌, 취소되면 None
+fn check_exe_version(url: &str, state: &mut UpdateState, cancel: &AtomicBool) -> Option<bool> {
     let result = http::first_redirect(url, feed::MANIFEST_TIMEOUT_SECS, cancel);
     if result.as_ref().is_err_and(http::Failure::cancelled) {
-        return;
+        return None;
     }
     let checked_at = now();
+    let mut known = false;
     match result {
         Ok(location) => {
             if let (Ok(release), Some(current)) =
                 (feed::exe::parse_exe_location(&location), current_version())
             {
-                let _ = state.record_exe_available(release.tag(), current);
+                known = state.record_exe_available(release.tag(), current).is_ok();
             }
         }
         // 최신 릴리스가 없어지면 알던 새 버전 안내도 내림
@@ -973,6 +1050,7 @@ fn check_exe_version(url: &str, state: &mut UpdateState, cancel: &AtomicBool) {
         }
     }
     state.record_exe_check(checked_at);
+    Some(known)
 }
 
 struct Source {
@@ -1291,17 +1369,17 @@ fn published_label(published: &str) -> Option<String> {
 }
 
 /// 받은 세대가 있으면 실패 간격과 Retry-After 중 늦은 쪽까지 확인을 안 함
-/// 없으면 실패 간격 없이 다음 검색창 열기에서 다시 확인해서 시간을 안 붙임
+/// 받은 세대나 남은 기한이 없으면 다음 검색창 열기에서 다시 확인해서 시간을 안 붙임
 fn failure_text(state: &UpdateState, has_generation: bool) -> String {
-    if !has_generation {
-        return "곡 데이터 확인 실패".into();
-    }
     let seconds = state
         .next_eligible_at
         .max(state.retry_after_until)
         .unwrap_or_else(now)
         .saturating_sub(now())
         .max(0);
+    if !has_generation || seconds == 0 {
+        return "곡 데이터 확인 실패".into();
+    }
     let hours = seconds.saturating_add(3599) / 3600;
     format!("곡 데이터 확인 실패 · {hours}시간 뒤 다시 확인")
 }
