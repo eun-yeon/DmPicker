@@ -55,7 +55,8 @@ pub fn jacket_place(frame: Rect, i: usize) -> (Rect, Place) {
     (Rect::new(r.x, r.y, side, side), Place { width: side as usize, size: 240.0 * s, left: left - r.x as f32 })
 }
 
-/// 노란 테두리가 있는 곡, 구경하는 화면엔 없음
+/// 노란 테두리가 있는 곡
+/// 구경하러 들어가도 첫 곡에 0.2초쯤 떴다 사라져서 [`choosing`]일 때만 믿을 것
 /// 커서 그림이 가려도 테두리는 절반 넘게 남음
 pub fn picked(frame: Rect, edge: RgbView<'_>) -> Option<usize> {
     let yellow = |p: &&[u8]| p[0].min(p[1]) > 130 && p[2] < p[0].min(p[1]) / 2;
@@ -64,6 +65,21 @@ pub fn picked(frame: Rect, edge: RgbView<'_>) -> Option<usize> {
         let card = edge.sub(Rect::new(jacket.x - edge_rect(frame).x, 0, jacket.w, edge.height as i32));
         (0..card.height).flat_map(|y| card.row(y).chunks_exact(3)).filter(yellow).count() > card.width * card.height / 3
     })
+}
+
+/// 제외할 곡을 고르는 사람에게만 나오는 SELECT / OK 안내 줄의 위 끝과 바로 위의 판
+pub fn guide_rect(frame: Rect) -> Rect {
+    scaled(frame, 40, 978, 2480, 32)
+}
+
+/// 안내 줄이 있어서 내가 고르는 화면, 테두리보다 0.1초 넘게 먼저 나오고 구경할 땐 없음
+/// 줄은 뒤의 판을 0.22배로 어둡게 하고 대비를 낮춘 화면에서도 0.75배 밑임, 글과 색은 언어나 필터에 따라 달라서 안 봄
+/// 화면 밖이거나 대비를 높여서 둘 다 새까마면 알 수 없어서 있는 걸로 침
+pub fn choosing(guide: RgbView<'_>) -> bool {
+    let (w, h) = (guide.width as i32 / 8, guide.height as i32);
+    let tone = |i: i32, y: i32, h: i32| mean(guide.sub(Rect::new(i * w, y, w, h)));
+    // 커서나 배경 무늬가 걸친 조각이 있어도 됨
+    (0..8).filter(|&i| tone(i, h * 11 / 16, h * 5 / 16) <= tone(i, 0, h / 2) * 0.75).count() > 4
 }
 
 fn mean(v: RgbView<'_>) -> f32 {

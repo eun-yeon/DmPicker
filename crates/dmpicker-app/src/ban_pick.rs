@@ -50,7 +50,7 @@ enum News {
 #[derive(Clone, Copy, Default, PartialEq)]
 struct Turn {
     bans: [bool; 5],
-    /// 노란 테두리가 있는 곡, 구경할 땐 없음
+    /// 내가 고르는 화면에서 노란 테두리가 있는 곡
     picked: Option<usize>,
 }
 
@@ -109,7 +109,9 @@ impl Watch {
             let dark = |i: usize| bans[i] == Some(true);
             // 층수를 안 띄우면 테두리를 한 번 본 뒤엔 막 제외한 곡이 있을 때만 찍음
             let seek = show || self.turn.picked.is_none() || (0..5).any(|i| dark(i) && !self.crossed[i]);
-            let picked = seek.then(|| v.part(ban::edge_rect)).flatten().and_then(|f| ban::picked(v.area, f.view()));
+            // 구경하러 들어갈 때도 테두리가 잠깐 떠서, 처음 보였을 땐 내가 고르는 화면인지도 봄
+            let mine = || self.turn.picked.is_some() || v.part(ban::guide_rect).is_some_and(|f| ban::choosing(f.view()));
+            let picked = seek.then(|| v.part(ban::edge_rect)).flatten().and_then(|f| ban::picked(v.area, f.view())).filter(|_| mine());
             // 캐릭터 커서는 X를 다 가리기도 해서, 꼬리표가 어둡고 노란 테두리가 있어도 제외한 걸로 봄
             // 뒤늦게 나타나는 곡은 꼬리표만 어둡고 테두리는 없음
             let crosses = v.part(ban::cross_rect).map(|f| ban::crosses(v.area, f.view(), bans)).unwrap_or_default();
