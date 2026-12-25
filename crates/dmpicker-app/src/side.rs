@@ -1117,24 +1117,33 @@ impl RowLook {
     }
 
     pub fn of(row: &Row, title: String, level: Option<u8>, floor: Option<f32>) -> Self {
-        let chart = row.chart();
         let sub = row.rate_text();
         let lit = match row {
             Row::Score { .. } => sub.rsplit("→ ").next().map_or(0, str::len),
             Row::Review(_) => 0,
         };
         Self {
+            lit,
+            marks: row.marks(),
+            dim: matches!(row, Row::Review(_) | Row::Score { state: RowState::Excluded, .. }),
+            ..Self::plain(row.chart(), (title, sub), level, floor, row.gain())
+        }
+    }
+
+    /// 배지와 이룬 것이 없는 줄, `sub`는 제목 아래, `floor`는 난이도 앞, `end`는 난이도 아래
+    pub fn plain(chart: Chart, (title, sub): (String, String), level: Option<u8>, floor: Option<f32>, end: String) -> Self {
+        Self {
             song: chart.song,
             title,
             sub,
-            lit,
+            lit: 0,
             mode: chart.mode,
             judge: None,
             floor: floor.map_or_else(String::new, |f| format!("{f:.1}층 · ")),
             chart: crate::catalog::chart_text(None, chart.diff, level),
-            gain: row.gain(),
-            marks: row.marks(),
-            dim: matches!(row, Row::Review(_) | Row::Score { state: RowState::Excluded, .. }),
+            gain: end,
+            marks: [None; 2],
+            dim: false,
             feats: Feats::default(),
         }
     }
@@ -1191,6 +1200,10 @@ impl Item {
             self.open.value = 0.0;
         }
         self.look = look;
+    }
+
+    pub fn chart(&self) -> Chart {
+        self.row.chart()
     }
 
     /// 접히며 빠지는 줄이 아님
@@ -4059,17 +4072,19 @@ fn cell_rect(r: D2D_RECT_F, s: f32, mode: usize, diff: usize) -> D2D_RECT_F {
 }
 
 /// 줄에 쓸 재킷과 레이트에 붙는 배지
-type Pictures<'a> = (Option<&'a ID2D1Bitmap1>, Option<&'a Badges>);
+pub(crate) type Pictures<'a> = (Option<&'a ID2D1Bitmap1>, Option<&'a Badges>);
 
 /// 줄 하나: 재킷, 모드·제목과 이전·새 레이트, 오른쪽 칸에 층수·난이도와 오른 만큼
 /// `left`는 줄 강조 왼쪽, `right`는 오른쪽 칸 오른쪽 끝, 불투명도와 판정 이름을 지나가는 빛 띠 자리
-pub(crate) fn draw_row(p: &Paint, (jacket, badges): Pictures, left: f32, y: f32, right: f32, look: &RowLook, (a, band): (f32, f32)) -> WinResult<()> {
-    let g = p.g;
+pub(crate) fn draw_row(p: &Paint, pictures: Pictures, left: f32, y: f32, right: f32, look: &RowLook, light: (f32, f32)) -> WinResult<()> {
+    draw_row_live(p, pictures, (left, y, right), look, light, None)
+}
+
+/// `draw_row`와 같고, `end`가 있으면 오른쪽 아래 글을 거기에 그려서 숫자가 바뀔 때 구름 (프레임 번호와 같이)
+pub(crate) fn draw_row_live(p: &Paint, (jacket, badges): Pictures, (left, y, right): (f32, f32, f32), look: &RowLook, (a, band): (f32, f32), end: Option<(&mut LiveText, u64)>) -> WinResult<()> {
+    let (g, live) = (p.g, end);
     let slot = popup::jacket_slot(p.s, left, y);
-    match jacket {
-        Some(bmp) => popup::draw_jacket(g, bmp, &slot, a)?,
-        None => unsafe { g.dc.FillRoundedRectangle(&slot, &g.brush(white(alpha_step(FILL_TRACK * a)))?) },
-    }
+    popup::draw_cover(g, jacket, &slot, a)?;
     let ink = |c: D2D1_COLOR_F| g.brush(white(alpha_step(c.a * a)));
     let (text_b, sub_b, faint_b) = (ink(TEXT)?, ink(SUB)?, ink(FAINT)?);
     // 재킷은 소수점까지 따라오고, 글은 줄마다 따로 정수 픽셀에 맞춰져서 한 줄 안에서 어긋나지 않게 미리 맞춤
@@ -4099,7 +4114,13 @@ pub(crate) fn draw_row(p: &Paint, (jacket, badges): Pictures, left: f32, y: f32,
         unsafe { lit.SetOpacity(a) };
         draw_mark(p, name, x, (bases.1, &p.f.sub), &lit)?;
     }
-    p.draw_row_end(right, end_w, bases, &look.chart, gain, (&text_b, &faint_b))
+    p.draw_row_end(right, end_w, bases, &look.chart, gain.filter(|_| live.is_none()), (&text_b, &faint_b))?;
+    if let Some((live, frame)) = live {
+        live.show(&look.gain, false, 0, frame);
+        let pen = Pen { g, font: &p.f.sub, scale: p.s, tones: &[white(alpha_step(FAINT.a * a))], width: end_w, align: Align::Right };
+        unsafe { live.draw(&pen, gfx::pt(right - end_w, live_text::top_of(g, &p.f.sub, bases.1)?))? };
+    }
+    Ok(())
 }
 
 /// 모드와 층수와 판정, 옆의 큰 글 `beside`와 대문자 가운데 높이가 같음 (대문자 키는 글자 크기의 0.727)

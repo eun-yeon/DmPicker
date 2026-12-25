@@ -4,21 +4,22 @@ use std::collections::{BTreeMap, HashSet, VecDeque};
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::Receiver;
+use std::sync::mpsc::{self, Receiver};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
 use dmpicker_engine::capture::{self, CaptureMethod};
-use dmpicker_engine::proof::Place;
+use dmpicker_engine::proof::{Place, Shrink, COVERED};
 use dmpicker_engine::result::versus::{self, Judge};
-use dmpicker_engine::result::{self, Pattern, Record, Screen};
+use dmpicker_engine::result::{self, ban, Pattern, Record, Screen};
 use dmpicker_engine::{best, input, state, ListGeom, Rect, RefSet, Rgb, RgbView, SEL_ROW};
 use dmpicker_search::{Diff, Mode};
+use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_LBUTTON};
 use windows::Win32::UI::WindowsAndMessaging::WM_APP;
 
 use crate::beam::Glow;
-use crate::driver::{frame_method, Prover};
+use crate::driver::{frame_method, original, Prover};
 use crate::http::FailureKind;
 use crate::shots::{self, Shot};
 use crate::toast::Art;
@@ -89,6 +90,8 @@ struct Watch {
     /// 떠 있는 완료창의 곡과 그 기록을 적었는지
     shown: Option<Pattern>,
     written: bool,
+    /// 막 뜬 완료창의 곡, 알리면 비움
+    new: Option<Pattern>,
     /// 적기 전에 넘긴 곡, 돌아온 선곡 화면에서 봄
     missed: Option<Pattern>,
     /// 선곡 화면이나 프리 매치 결과에서 직전에 읽은 기록
@@ -115,6 +118,9 @@ impl Watch {
 
     fn result(&mut self, pattern: Pattern, record: Option<Record>) -> Option<Entry> {
         let last = self.shown.replace(pattern);
+        if last != Some(pattern) {
+            self.new = Some(pattern);
+        }
         if self.online {
             // 프리 매치는 판정 합계가 없어 같은 패턴과 기록이 두 장 연속으로 맞아야 함
             let previous = std::mem::replace(&mut self.seen, record);
@@ -126,6 +132,13 @@ impl Watch {
         let record = record?;
         self.written = true;
         Some(Entry::new(self.kind(), pattern, Judge::Standard, record, "result"))
+    }
+
+    /// 막 뜬 완료창의 곡, 등록을 안 하면 (`register`) 더 읽을 게 없어서 적은 걸로 침
+    fn news(&mut self, register: bool) -> Option<Pattern> {
+        let new = self.new.take()?;
+        self.written |= !register;
+        Some(new)
     }
 
     /// 완료창에서 벗어남, 선곡 화면에서 읽을 게 남았으면 참
@@ -158,13 +171,17 @@ impl Watch {
     }
 }
 
-struct Reader {
+pub(crate) struct Reader {
     refs: Arc<RefSet>,
     jackets: PathBuf,
     prover: Prover,
 }
 
 impl Reader {
+    pub fn with(refs: Arc<RefSet>, jackets: PathBuf) -> Self {
+        Self { refs, prover: Prover::strict(&jackets), jackets }
+    }
+
     fn vouch(&mut self, pattern: Pattern, place: Place, jacket: RgbView) -> Option<Pattern> {
         // PC가 멈칫해 답이 한 번 늦으면 그 뒤로 전부 거절함, 켜 두는 동안 계속 써야 해서 새로 띄움
         if self.prover.lost() {
@@ -191,6 +208,27 @@ impl Reader {
     fn check_header(&mut self, frame: &Rgb, pattern: Pattern) -> Option<Pattern> {
         let (rect, place) = result::jacket_place(frame.rect());
         self.vouch(pattern, place, frame.sub(rect))
+    }
+
+    /// 밴픽 화면의 `i`번째 곡
+    pub fn card(&mut self, frame: &Rgb, i: usize) -> Option<Pattern> {
+        let pattern = ban::song(frame, &self.refs, i)?;
+        let (rect, place) = ban::jacket_place(frame.rect(), i);
+        let jacket = frame.sub(rect);
+        self.vouch(pattern, place, jacket).or_else(|| {
+            // 커서를 재킷에 두고 고르기도 해서, 덮은 자리만 빼고 다시 견줌
+            let art = original(&self.jackets, pattern.song)?;
+            (Shrink::new(place).covered_likeness(jacket, art.view())? >= COVERED).then_some(pattern)
+        })
+    }
+
+    /// 완료창에 뜬 곡, 기록은 안 읽음
+    fn finished(&mut self, screen: Screen, frame: &Rgb) -> Option<Pattern> {
+        let pattern = match screen {
+            Screen::Match => result::match_played(frame, &self.refs)?.0,
+            _ => return self.played(frame),
+        };
+        self.check_header(frame, pattern)
     }
 
     fn round(&mut self, im: &Rgb) -> Option<versus::Round> {
@@ -224,46 +262,84 @@ impl Reader {
 pub(crate) struct View {
     game: capture::Hwnd,
     pub area: Rect,
-    /// 앞 창이 아닐 때 창에서 찍은 화면, 앞 창이면 None
-    frame: Option<Rgb>,
+    /// 창에서 찍은 조각과 그 자리, 화면에서 찍을 거면 None
+    shot: Option<(Rect, Rgb)>,
 }
 
 impl View {
-    /// 앞 창이 아니면 다른 창이 덮고 있을 수 있어 창을 통째로 찍고, 최소화했으면 못 봄
-    /// 통째로 찍으면 게임이 한 프레임 늦어서 플레이 중일 수 있는 앞 창에선 화면의 조각만 찍음
-    pub fn open(game: capture::Hwnd) -> Option<Self> {
+    /// 앞 창이 아니면 다른 창이 덮고 있을 수 있어 화면 대신 창에서 `first`를 찍어 두고, 최소화했으면 못 봄
+    /// 창에서 찍으면 게임이 한 프레임 늦어서 플레이 중일 수 있는 앞 창에선 화면의 조각만 찍음
+    pub fn open(game: capture::Hwnd, first: impl Fn(Rect) -> Rect) -> Option<Self> {
         if input::is_foreground(game) {
-            return Some(Self { game, area: capture::frame_rect_screen(game)?, frame: None });
+            return Some(Self { game, area: capture::frame_rect_screen(game)?, shot: None });
         }
-        let frame = capture::capture(game, CaptureMethod::PrintWindow).ok()?;
-        Some(Self { game, area: frame.rect(), frame: Some(frame) })
+        Self::beneath(game, first)
+    }
+
+    /// 앞 창이어도 덮은 게 비치지 않게 창에서 찍음
+    pub fn beneath(game: capture::Hwnd, first: impl Fn(Rect) -> Rect) -> Option<Self> {
+        let (area, image) = capture::capture_part(game, &first).ok()?;
+        Some(Self { game, area, shot: Some((first(area), image)) })
+    }
+
+    /// 조각을 찍는 동안 게임이 앞에 그대로 있었는지, 창에서 찍었으면 상관없음
+    pub fn steady(&self) -> bool {
+        self.shot.is_some() || input::is_foreground(self.game) && !input::is_held(self.game)
     }
 
     pub fn part(&self, cut: impl Fn(Rect) -> Rect) -> Option<Rgb> {
         let rect = cut(self.area);
-        match &self.frame {
-            Some(frame) => Some(frame.crop(rect)),
-            // 알림이 덮은 자리는 창에서 찍음, 안 그러면 다른 화면으로 넘어간 줄 알고 같은 판을 다시 읽음
-            None if toast::covers(rect) && frame_method() == CaptureMethod::PrintWindow => capture::capture(self.game, CaptureMethod::PrintWindow).ok().map(|f| f.crop(cut(f.rect()))),
+        match &self.shot {
+            Some((at, image)) if at.intersect(&rect) == Some(rect) => Some(image.crop(Rect::new(rect.x - at.x, rect.y - at.y, rect.w, rect.h))),
+            // 알림이 덮은 자리도 창에서 찍음, 안 그러면 다른 화면으로 넘어간 줄 알고 같은 판을 다시 읽음
+            shot if shot.is_some() || toast::covers(rect) && frame_method() == CaptureMethod::PrintWindow => capture::capture_part(self.game, cut).ok().map(|(_, image)| image),
             // 찍는 사이 다른 앱이 앞에 왔으면 그 앱을 찍은 것
-            None => capture::capture_screen_rect(rect).ok().filter(|_| input::is_foreground(self.game)),
+            _ => capture::capture_screen_rect(rect).ok().filter(|_| input::is_foreground(self.game)),
         }
     }
 
     /// 창이 모니터 밖으로 나가 있거나 알림이 덮어도 온전한 화면
     pub fn whole(self) -> Option<Rgb> {
-        self.frame.or_else(|| {
-            let method = frame_method();
-            let frame = capture::capture(self.game, method).ok()?;
-            (method == CaptureMethod::PrintWindow || input::is_foreground(self.game)).then_some(frame)
-        })
+        let method = match self.shot {
+            Some((at, image)) if at == self.area => return Some(image),
+            // 화면엔 덮은 창이 보일 수 있음
+            Some(_) => CaptureMethod::PrintWindow,
+            None => frame_method(),
+        };
+        let frame = capture::capture(self.game, method).ok()?;
+        (method == CaptureMethod::PrintWindow || input::is_foreground(self.game)).then_some(frame)
     }
+}
+
+/// 덮고 있던 창은 게임이 앞에 나온 뒤에도 0.15초쯤 흐려지며 남음, 그때 화면을 찍으면 보던 화면이 끝난 줄 앎
+#[derive(Clone, Copy, Default)]
+pub(crate) struct Cover {
+    /// 앞에 나온 게임을 처음 본 때
+    front: Option<Instant>,
+}
+
+impl Cover {
+    const CLEARING: Duration = Duration::from_millis(300);
+
+    /// 화면 대신 창에서 찍을지, 플레이 중이 아닌 걸 아는 화면을 보던 중이면 (`idle`) 막 앞에 나왔을 때도 참
+    pub fn over(&mut self, front: bool, idle: bool, now: Instant) -> bool {
+        if !front {
+            self.front = None;
+            return true;
+        }
+        now - *self.front.get_or_insert(now) < Self::CLEARING && idle
+    }
+}
+
+/// 제목 줄을 누르고 움직이기 전에 창에서 찍으면 끌기가 취소됨
+pub(crate) fn pressed() -> bool {
+    unsafe { GetAsyncKeyState(VK_LBUTTON.0.into()) < 0 }
 }
 
 /// `secs`초 뒤의 게임 화면, 사진 스레드에서만 부름
 fn shoot_in(secs: u64) -> Option<Rgb> {
     thread::sleep(Duration::from_secs(secs));
-    capture::find_game_window().and_then(View::open)?.whole()
+    View::open(capture::find_game_window()?, |area| area)?.whole()
 }
 
 /// 방금 읽은 완료창의 사진, MAX COMBO 배지는 점수보다 늦게 떠서 `later`로 잠깐 뒤에 다시 찍음
@@ -538,6 +614,8 @@ impl Versus {
 struct Control {
     stop: AtomicBool,
     visible: AtomicBool,
+    /// 등록할 기록을 찾음, 꺼져 있으면 앞에 있는 게임의 완료창에서 곡만 봄
+    register: bool,
     /// 기록과 함께 화면도 찍는 종류
     shots: [AtomicBool; 3],
     /// 새로 옮긴 재킷 폴더
@@ -550,20 +628,30 @@ impl Control {
     }
 }
 
-fn monitor(mut reader: Reader, control: &Control, mut emit: impl FnMut(Entry) -> io::Result<()>) -> io::Result<()> {
+/// 완료창의 곡을 못 읽었을 때 다시 볼 때까지, `shown`은 완료창이 떠 있던 시간
+/// 곡 데이터에 없는 곡은 끝까지 못 읽어서, 등록을 안 하면 (`register`) 창을 계속 통째로 찍지 않음
+fn again(register: bool, shown: Duration) -> Duration {
+    if register || shown < Duration::from_secs(2) { Duration::from_millis(200) } else { Duration::from_secs(2) }
+}
+
+/// `seen`은 완료창이 뜨면 바로, 기록을 읽기 전에 넘긴 판도 알림
+fn monitor(mut reader: Reader, control: &Control, mut emit: impl FnMut(Entry) -> io::Result<()>, mut seen: impl FnMut(Pattern)) -> io::Result<()> {
     const SOON: Duration = Duration::from_secs(5);
     let mut watch = Watch::default();
     let mut duel = Versus::default();
     let mut delay = Duration::ZERO;
     // 완료창을 본 뒤 잠깐은 자주 봄
     let (mut result_at, mut away_at) = (None::<Instant>, Instant::now());
+    // 떠 있는 완료창이 처음 보인 때
+    let mut opened = None::<Instant>;
+    let mut cover = Cover::default();
     loop {
         thread::sleep(delay);
         if control.stop.load(Ordering::Acquire) {
             return Ok(());
         }
         if let Some(jackets) = control.moved.lock().unwrap().take() {
-            reader = Reader { refs: reader.refs, prover: Prover::strict(&jackets), jackets };
+            reader = Reader::with(reader.refs, jackets);
         }
         delay = Duration::from_secs(1);
         let Some(game) = capture::find_game_window() else {
@@ -572,7 +660,20 @@ fn monitor(mut reader: Reader, control: &Control, mut emit: impl FnMut(Entry) ->
             duel = Versus::default();
             continue;
         };
-        let view = View::open(game);
+        let front = input::is_foreground(game);
+        let covered = cover.over(front, opened.is_some(), Instant::now());
+        if front && covered && pressed() {
+            delay = Duration::from_millis(100);
+            continue;
+        }
+        let view = match control.register || front {
+            // 창에서 찍을 때마다 게임이 한 프레임 늦어서, 라운드 판을 보던 중이면 판부터 찍음
+            true => {
+                let first = |area| duel.live.map_or_else(|| result::probe_rect(area), |x| versus::panel_rect(area, x));
+                if covered { View::beneath(game, first) } else { View::open(game, first) }
+            }
+            false => None,
+        };
         if let Some(soon) = view.as_ref().and_then(|v| duel.follow(&mut reader, v, Instant::now())) {
             if control.shoots(Kind::Versus) {
                 duel.snap(|| view?.whole());
@@ -594,12 +695,15 @@ fn monitor(mut reader: Reader, control: &Control, mut emit: impl FnMut(Entry) ->
         }
         watch.enter(screen);
         control.visible.store(screen != Screen::Other, Ordering::Relaxed);
+        opened = matches!(screen, Screen::Result | Screen::Match).then(|| opened.unwrap_or_else(Instant::now));
         match screen {
             Screen::Other => {
                 watch.away();
                 away_at = Instant::now();
-                if let Some(entry) = duel.observe(&mut reader, view, control, Instant::now(), shoot_in) {
-                    emit(entry)?;
+                if control.register {
+                    if let Some(entry) = duel.observe(&mut reader, view, control, Instant::now(), shoot_in) {
+                        emit(entry)?;
+                    }
                 }
                 let soon = result_at.is_some_and(|t| t.elapsed() < SOON);
                 delay = Duration::from_millis(if duel.waiting() { 150 } else if soon { 300 } else { 500 });
@@ -611,7 +715,7 @@ fn monitor(mut reader: Reader, control: &Control, mut emit: impl FnMut(Entry) ->
                 if watch.written {
                     continue;
                 }
-                delay = Duration::from_millis(200);
+                delay = again(control.register, opened.map_or(Duration::ZERO, |at| at.elapsed()));
             }
             Screen::List | Screen::Room => {
                 if !watch.passed() {
@@ -628,7 +732,15 @@ fn monitor(mut reader: Reader, control: &Control, mut emit: impl FnMut(Entry) ->
             watch.gap();
             continue;
         };
-        if let Some(mut entry) = reader.read(&mut watch, screen, &frame) {
+        let entry = if control.register {
+            reader.read(&mut watch, screen, &frame)
+        } else {
+            reader.finished(screen, &frame).and_then(|pattern| watch.result(pattern, None))
+        };
+        if let Some(pattern) = watch.news(control.register) {
+            seen(pattern);
+        }
+        if let Some(mut entry) = entry {
             // 선곡 화면에서 읽었으면 완료창은 이미 지나감
             if control.shoots(entry.kind) && matches!(screen, Screen::Result | Screen::Match) {
                 entry.shot = result_shot(frame, screen, entry.record, reader.refs.clone(), || shoot_in(1));
@@ -643,21 +755,26 @@ struct Monitor {
     jackets: PathBuf,
     control: Arc<Control>,
     rx: Receiver<Entry>,
+    /// 완료창에 뜬 곡과 그때
+    seen: Receiver<(Pattern, u64)>,
 }
 
 impl Monitor {
-    fn start(hwnd: isize, refs: Arc<RefSet>, jackets: PathBuf) -> Self {
+    fn start(hwnd: isize, refs: Arc<RefSet>, jackets: PathBuf, register: bool) -> Self {
         let (send, rx) = sys::channel(hwnd, READY);
-        let control = Arc::new(Control::default());
+        // 바로 안 알려도 돼서 창 메시지 없이 쌓아 두고 주기 타이머가 가져감
+        let (tell, seen) = mpsc::channel();
+        let control = Arc::new(Control { register, ..Control::default() });
         let (shared, dir, flag) = (refs.clone(), jackets.clone(), control.clone());
         thread::spawn(move || {
-            let reader = Reader { refs: shared, prover: Prover::strict(&dir), jackets: dir };
-            let _ = monitor(reader, &flag, |entry| {
+            let _ = monitor(Reader::with(shared, dir), &flag, |entry| {
                 send(Entry { at: varchive::now(), ..entry });
                 Ok(())
+            }, |pattern| {
+                let _ = tell.send((pattern, varchive::now()));
             });
         });
-        Self { refs, jackets, control, rx }
+        Self { refs, jackets, control, rx, seen }
     }
 
     /// 재킷이 그대로인 갱신은 `refs`를 이어 쓰지만 폴더는 세대마다 바뀌고 옛 폴더는 지워짐
@@ -1060,24 +1177,25 @@ fn last_upload(at: u64, now: u64) -> String {
 }
 
 pub fn sync(a: &mut App) {
+    // 감시를 새로 시작하면 아직 안 가져온 곡도 같이 버려짐
+    receive_seen(a);
     a.popup.sync_auto_record();
     let account = a.popup.account_no.filter(|_| switch(a) == Some(true));
     a.auto.connect(account);
-    if account.is_none() {
-        return;
-    }
-    let Some(refs) = a.refs.as_ref().filter(|_| a.popup.auto_kinds.contains(&true)) else {
+    let register = account.is_some() && a.popup.auto_kinds.contains(&true);
+    let Some(refs) = a.refs.as_ref().filter(|_| register || a.popup.played) else {
         a.auto.monitor = None;
         return;
     };
     let jackets = a.popup.jacket_dir();
     match &mut a.auto.monitor {
-        Some(m) if Arc::ptr_eq(&m.refs, refs) => m.follow(jackets),
-        monitor => *monitor = Some(Monitor::start(a.popup.hwnd.0 as isize, refs.clone(), jackets.to_owned())),
+        // 등록을 켜면 처음부터 다시 봐야 이미 떠 있는 완료창도 등록함
+        Some(m) if Arc::ptr_eq(&m.refs, refs) && m.control.register == register => m.follow(jackets),
+        monitor => *monitor = Some(Monitor::start(a.popup.hwnd.0 as isize, refs.clone(), jackets.to_owned(), register)),
     }
     if let Some(m) = &a.auto.monitor {
         for (shots, kind) in m.control.shots.iter().zip(a.popup.auto_kinds) {
-            shots.store(a.popup.screenshots && kind, Ordering::Relaxed);
+            shots.store(register && a.popup.screenshots && kind, Ordering::Relaxed);
         }
     }
 }
@@ -1212,6 +1330,15 @@ fn received(a: &mut App, mut item: Entry, entry: upload::Entry, reply: Reply) {
 fn save_shot(a: &App, shot: Shot, entry: &upload::Entry, at: u64) {
     let title = a.popup.song_name(entry.chart.song);
     shots::save(shot, entry, &title, sys::local_day(at).unwrap_or_default(), a.auto.unsaved.clone());
+}
+
+/// 완료창에 뜬 곡을 최근 플레이에 넣음 (주기 타이머에서 부름)
+pub fn receive_seen(a: &mut App) {
+    while let Some((pattern, at)) = a.auto.monitor.as_ref().and_then(|m| m.seen.try_recv().ok()) {
+        if let Some(chart) = chart(pattern).filter(|_| a.popup.played) {
+            a.played.seen(chart, at);
+        }
+    }
 }
 
 pub fn receive(a: &mut App) {

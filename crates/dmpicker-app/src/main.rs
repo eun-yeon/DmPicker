@@ -31,6 +31,7 @@ mod mirror;
 mod music;
 mod pace;
 mod pick_bar;
+mod played;
 mod playlist;
 mod popup;
 mod presets;
@@ -40,10 +41,12 @@ mod scene;
 mod scroll;
 mod shots;
 mod side;
+mod song_page;
 mod swipe;
 mod sys;
 mod tier;
 mod toast;
+mod traits;
 mod tray;
 mod update;
 mod varchive;
@@ -91,6 +94,7 @@ struct App {
     music: music::Jobs,
     auto: auto_record::Jobs,
     ban_pick: ban_pick::Window,
+    played: played::Played,
     client: client::Window,
     menu: menu::Window,
     choosing_file: bool,
@@ -337,6 +341,7 @@ fn apply_settings(p: &mut Popup, v: &serde_json::Value) {
     p.close_to_tray = v["close_to_tray"].as_bool().unwrap_or(true);
     p.screenshots = v["screenshots"].as_bool().unwrap_or(false);
     p.ban_pick = v["ban_pick"].as_bool().unwrap_or(false);
+    p.played = v["played"].as_bool().unwrap_or(false);
     if let Some(codes) = v["hidden_dlc"].as_array() {
         p.set_hidden_dlc(codes.iter().filter_map(|code| code.as_str().map(str::to_owned)).collect());
     }
@@ -352,7 +357,7 @@ fn settings_json(p: &Popup) -> serde_json::Value {
     let mut hidden_songs: Vec<_> = p.hidden_songs().iter().collect();
     hidden_songs.sort();
     serde_json::json!({ "mode": p.mode_choice.label(), "diff": p.diff_choice.label(), "hotkey": p.hotkey.label(), "keep_query": p.keep_query, "show_dlc": p.show_dlc, "glass": p.glass, "hidden_dlc": hidden_dlc, "hidden_songs": hidden_songs, "varchive_token": p.records.token,
-        "auto_record": p.auto_record, "auto_kinds": auto_kinds, "screenshots": p.screenshots, "ban_pick": p.ban_pick, "account_path": p.account_path, "music_count": p.music_count, "music_uploaded_at": p.music_uploaded_at, "music_tabs": p.music_tabs, "menu_folded": p.menu_folded, "broadcast": p.broadcast, "low_toast": p.low_toast, "close_to_tray": p.close_to_tray, "filter": p.record_filter.json(), "presets": p.presets_json() })
+        "auto_record": p.auto_record, "auto_kinds": auto_kinds, "screenshots": p.screenshots, "ban_pick": p.ban_pick, "played": p.played, "account_path": p.account_path, "music_count": p.music_count, "music_uploaded_at": p.music_uploaded_at, "music_tabs": p.music_tabs, "menu_folded": p.menu_folded, "broadcast": p.broadcast, "low_toast": p.low_toast, "close_to_tray": p.close_to_tray, "filter": p.record_filter.json(), "presets": p.presets_json() })
 }
 
 /// 게임만 앞에 있을 때는 늦게 온 답을 저장한 것이라, 곡을 치는 중에 뜰 수 있음
@@ -882,7 +887,7 @@ fn on_message(a: &mut App, hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> (Opt
         return (Some(LRESULT(0)), None);
     }
     if msg == ban_pick::READY {
-        a.ban_pick.receive(a.popup.songs());
+        a.ban_pick.receive(a.popup.songs(), |lineup, at, last| a.played.lineup(lineup, at, last));
         return (Some(LRESULT(0)), None);
     }
     if msg == WM_TIMER && hwnd == a.ban_pick.hwnd {
@@ -959,7 +964,8 @@ fn on_message(a: &mut App, hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> (Opt
         update_tick(a);
         a.toast.tick();
         auto_record::receive(a);
-        a.ban_pick.sync(a.refs.as_ref().filter(|_| a.popup.ban_pick));
+        auto_record::receive_seen(a);
+        ban_pick::sync(a);
         let expired = a.popup.expire_rejected(std::time::Instant::now());
         client::sync(a);
         if expired {
@@ -1118,6 +1124,7 @@ fn main() -> Result<()> {
             music: music::Jobs::default(),
             auto: auto_record::Jobs::default(),
             ban_pick: ban_pick::Window::new(Some(wndproc))?,
+            played: played::Played::default(),
             client: {
                 let client = client::Window::new(Some(wndproc))?;
                 CLIENT.with(|c| c.set(client.hwnd));

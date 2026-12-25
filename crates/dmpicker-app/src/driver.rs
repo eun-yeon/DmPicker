@@ -29,7 +29,7 @@ macro_rules! diagnostic {
 pub mod music_data;
 mod prover;
 
-pub(crate) use prover::Prover;
+pub(crate) use prover::{original, Prover};
 
 const ALIGN_SIM: f32 = 0.85;
 const GOOD_READ: f32 = 0.6;

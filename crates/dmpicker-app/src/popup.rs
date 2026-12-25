@@ -1882,6 +1882,8 @@ pub struct Popup {
     pub screenshots: bool,
     /// 밴픽 화면에 서열표 층수와, 고르는 곡의 패턴 특성을 표시 (`ban_pick`)
     pub ban_pick: bool,
+    /// 밴픽에 나온 곡과 끝까지 친 곡을 클라이언트 창에 쌓음 (`played`)
+    pub played: bool,
     filter_sheet: record_filter::FilterInput,
     filter_dirty: bool,
     /// 붙여넣은 글이 조회 토큰이 아니거나 고른 파일이 계정 파일이 아니었음, 시트를 닫거나 다른 버튼을 누르거나 잠시 지나면 원래 설명으로
@@ -2222,6 +2224,7 @@ impl Popup {
             close_to_tray: true,
             screenshots: false,
             ban_pick: false,
+            played: false,
             filter_sheet: record_filter::FilterInput::default(),
             filter_dirty: false,
             link_rejected: None,
@@ -3007,6 +3010,14 @@ impl Popup {
     /// 동명곡 구분에는 검색에서 숨긴 곡도 필요함
     pub(crate) fn songs(&self) -> &[Song] {
         &self.catalog.songs
+    }
+
+    pub(crate) fn song(&self, id: u32) -> Option<&Song> {
+        self.songs().iter().find(|s| s.id == id)
+    }
+
+    pub(crate) fn dlc_name<'a>(&'a self, song: &'a Song) -> &'a str {
+        self.catalog.dlc_name(song)
     }
 
     /// 지금 스크롤한 자리, 그리기·판정이 같이 씀
@@ -5232,16 +5243,12 @@ impl Popup {
 
     /// 곡 id의 이름, 곡 데이터에 없는 곡은 번호
     pub(crate) fn song_name(&self, id: u32) -> String {
-        match self.catalog.songs.iter().find(|s| s.id == id) {
-            Some(s) => s.name.clone(),
-            None => unknown_song(id),
-        }
+        self.song(id).map_or_else(|| unknown_song(id), |s| s.name.clone())
     }
 
     /// 고를 수 없는 줄 `Row::Unavailable(e)`의 곡, 곡 데이터에 없으면 None (아랫줄 없이 빈 재킷 자리)
     fn unavailable_song(&self, e: usize) -> Option<&Song> {
-        let title = self.playlist_data()?.entries.get(e)?.pattern.title;
-        self.catalog.songs.iter().find(|s| s.id == title)
+        self.song(self.playlist_data()?.entries.get(e)?.pattern.title)
     }
 
     /// 곡 아랫줄에서 작곡가 뒤에 붙는 꼬리, BPM 조건 검색 결과는 늘 BPM, 아니면 DLC 표시를 켰을 때만 DLC
@@ -6871,6 +6878,7 @@ impl Popup {
                 thumb: self.seg[SEG_SORT].ends(),
                 thumb_a: 1.0,
                 arrows: Some(&self.sort_arrow),
+                tails: &[],
             };
             draw_segment_set(g, f, fl.sort, &sort, lay::SEG_R, s)?;
 
@@ -6904,6 +6912,7 @@ impl Popup {
                 thumb: self.seg[SEG_PLAY].ends(),
                 thumb_a: on,
                 arrows: None,
+                tails: &[],
             };
             draw_segment_set(g, f, fl.play, &play, lay::SEG_R, s)?;
         }
@@ -7964,6 +7973,17 @@ pub(crate) fn draw_jacket(g: &Gfx, bmp: &ID2D1Bitmap1, slot: &D2D1_ROUNDED_RECT,
     Ok(())
 }
 
+/// 재킷, 못 읽었으면 그 자리에 옅은 채움
+pub(crate) fn draw_cover(g: &Gfx, jacket: Option<&ID2D1Bitmap1>, slot: &D2D1_ROUNDED_RECT, alpha: f32) -> Result<()> {
+    match jacket {
+        Some(bmp) => draw_jacket(g, bmp, slot, alpha),
+        None => {
+            unsafe { g.dc.FillRoundedRectangle(slot, &g.brush(white(alpha_step(FILL_TRACK * alpha)))?) };
+            Ok(())
+        }
+    }
+}
+
 /// 기록 배지 원본 [MAX COMBO, PERFECT], 처음 부를 때 한 번만 풂
 fn badge_sources() -> &'static Option<[image::RgbaImage; 2]> {
     static SOURCES: std::sync::OnceLock<Option<[image::RgbaImage; 2]>> = std::sync::OnceLock::new();
@@ -8195,17 +8215,24 @@ pub(crate) fn draw_segments(
     rad: f32,          // 트랙 모서리 (DIP)
     s: f32,
 ) -> Result<()> {
-    let seg = Segments { cells: labels.iter().map(|&l| (l, 1.0)).collect(), thumb, thumb_a: 1.0, arrows: None };
+    draw_segments_beside(g, f, r, labels, thumb, rad, s, &[])
+}
+
+/// 칸 글 뒤에 `tails` px씩 비워 둔 `draw_segments`, 거기 따로 그릴 것까지 한 덩어리로 칸 가운데에 옴
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn draw_segments_beside(g: &Gfx, f: &Fonts, r: D2D_RECT_F, labels: &[&str], thumb: (f32, f32), rad: f32, s: f32, tails: &[f32]) -> Result<()> {
+    let seg = Segments { cells: labels.iter().map(|&l| (l, 1.0)).collect(), thumb, thumb_a: 1.0, arrows: None, tails };
     draw_segment_set(g, f, r, &seg, rad, s)
 }
 
 /// 세그먼트 컨트롤 재료: 칸마다 (글, 쓸 수 있는 정도 0 흐림 .. 1), 움직이는 손잡이 양 끝 (칸 단위)과 불투명도
-/// `arrows`가 있으면 칸 글 오른쪽에 정렬 방향 화살표
+/// `arrows`가 있으면 칸 글 오른쪽에 정렬 방향 화살표, `tails`는 칸 글 뒤에 비워 둘 폭 (px)이고 없으면 0
 struct Segments<'a> {
     cells: Vec<(&'a str, f32)>,
     thumb: (f32, f32),
     thumb_a: f32,
     arrows: Option<&'a SortArrows>,
+    tails: &'a [f32],
 }
 
 /// 손잡이 양 끝 (칸 단위)이 칸 `i`를 덮는 정도 0 .. 1
@@ -8240,7 +8267,7 @@ fn draw_segment_set(g: &Gfx, f: &Fonts, r: D2D_RECT_F, seg: &Segments, rad: f32,
             let lit = SUB.a + (TEXT.a - SUB.a) * cover;
             let col = white(DISABLED.a + (lit - DISABLED.a) * on);
             let l = g.layout_centered(label, &f.item_bold, w, r.bottom - r.top)?;
-            let mut x = r.left + w * i as f32;
+            let mut x = r.left + w * i as f32 - seg.tails.get(i).map_or(0.0, |tail| tail / 2.0);
             // 화살표 11과 사이 3을 글과 한 덩어리로 칸 가운데에, 화살표가 나타나는 만큼 글이 비켜남
             if let Some(arrows) = seg.arrows.filter(|a| a.shown[i].value() > 0.0) {
                 let mut m = DWRITE_TEXT_METRICS::default();

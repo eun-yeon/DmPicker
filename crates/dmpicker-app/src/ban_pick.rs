@@ -1,30 +1,31 @@
 //! 밴픽 화면의 곡마다 별 옆에 붙이는 서열표 층수와, 안내 줄 아래에 뜨는 고르는 곡의 패턴 특성
 
-use std::cmp::Reverse;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::Receiver;
+use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::Arc;
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use dmpicker_engine::result::{ban, Pattern};
 use dmpicker_engine::{capture, input, Rect, RefSet, REF_H};
-use dmpicker_search::{Diff, PatternTags, Song};
+use dmpicker_search::Song;
 use windows::core::{w, Result};
 use windows::Win32::Foundation::HWND;
-use windows::Win32::Graphics::Direct2D::Common::{D2D1_COLOR_F, D2D_RECT_F};
-use windows::Win32::Graphics::Direct2D::{D2D1_ANTIALIAS_MODE_ALIASED, D2D1_DRAW_TEXT_OPTIONS_NONE};
+use windows::Win32::Graphics::Direct2D::Common::D2D1_COLOR_F;
+use windows::Win32::Graphics::Direct2D::D2D1_DRAW_TEXT_OPTIONS_NONE;
 use windows::Win32::Graphics::DirectWrite::{IDWriteTextFormat, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_PARAGRAPH_ALIGNMENT_CENTER};
-use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_LBUTTON};
+use windows::Win32::UI::Accessibility::{SetWinEventHook, UnhookWinEvent, HWINEVENTHOOK};
 use windows::Win32::UI::WindowsAndMessaging::*;
 use windows_numerics::Matrix3x2;
 
 use crate::anim::{Ease, Tween};
-use crate::auto_record::{chart, View};
-use crate::gfx::{self, alpha_step, color, rect, white, with_alpha, Drawing, Gfx};
+use crate::auto_record::{chart, pressed, Cover, Reader, View};
+use crate::gfx::{self, alpha_step, color, rect, with_alpha, Drawing, Gfx};
+use crate::played::Lineup;
 use crate::popup::{draw_right, QUICK_EASE, QUICK_SECS};
 use crate::recent_filter::fade;
-use crate::sys;
+use crate::{sys, traits, varchive, App};
 
 pub const READY: u32 = WM_APP + 13;
 
@@ -33,13 +34,17 @@ const TIMER_FOLLOW: usize = 1;
 const IDLE: Duration = Duration::from_millis(500);
 /// 곡을 읽는 중이거나 층수가 떠 있을 때
 const LIVE: Duration = Duration::from_millis(100);
-/// 새로 나온 곡이나 커서가 가린 곡은 못 읽음, 이만큼 본 뒤엔 읽은 곡만 띄우고 나머지는 이만큼에 한 번만 다시 봄
+/// 그때 게임이 뒤에 있으면 화면 대신 창에서 찍어 더 무거워서 덜 봄
+const BEHIND: Duration = Duration::from_millis(200);
+/// 새로 나온 곡이나 커서가 많이 가린 곡은 못 읽음, 이만큼 본 뒤엔 읽은 곡만 띄우고 나머지는 이만큼에 한 번만 다시 봄
 const TRIES: usize = 5;
 
 enum News {
     Up(Board),
     Turn(Turn),
     Down,
+    /// 최근 플레이에 남길 것 (`Played::lineup`), 다 읽힌 뒤엔 바뀔 때마다 보냄
+    Lineup { lineup: Lineup, at: u64, last: u64 },
 }
 
 #[derive(Clone, Copy, Default, PartialEq)]
@@ -57,41 +62,78 @@ struct Board {
 #[derive(Default)]
 struct Watch {
     area: Option<Rect>,
-    /// 제외한 곡은 재킷을 X가 덮어서 다시 못 읽음, 다른 창에 다녀와도 제외됐는지와 함께 남겨 둠
+    /// 원본 재킷과 다시 맞춰 본 곡만 둠, 곡 데이터에 없는 곡은 가장 닮은 곡으로 읽힘
+    /// 제외한 곡은 재킷을 X가 덮어서 다시 못 읽기도 함, 창을 최소화했다 펴도 제외됐는지와 함께 남겨 둠
     songs: [Option<Pattern>; 5],
     turn: Turn,
     tries: usize,
     up: bool,
+    /// 게임이 다른 창 뒤에 있거나, 층수를 띄운 채 막 앞으로 나옴
+    behind: bool,
+    cover: Cover,
+    /// 제외한 걸 확실히 본 곡, 게임에서 한 번 제외하면 못 바꿔서 밴픽이 끝날 때까지 그대로
+    crossed: [bool; 5],
+    /// 마지막으로 남긴 것과, 곡을 아는 밴픽을 마지막으로 본 때
+    kept: Lineup,
+    last: u64,
+    /// 아직 못 읽은 곡이 있어서 안 남긴 것과 마지막으로 본 때
+    waiting: Option<(Lineup, u64)>,
 }
 
 impl Watch {
-    fn look(&mut self, refs: &RefSet) -> Option<News> {
-        // 제목 줄을 누르고 움직이기 전엔 아직 잡은 걸로 안 나와서, 새로 띄우는 건 단추를 뗀 뒤에 함
-        let pressed = unsafe { GetAsyncKeyState(VK_LBUTTON.0.into()) } < 0;
-        let front = |&game: &capture::Hwnd| input::is_foreground(game);
-        if !self.up && pressed {
+    /// `show`는 `Want`와 같음
+    fn look(&mut self, reader: &mut Reader, show: bool) -> Option<News> {
+        let game = capture::find_game_window();
+        let front = game.is_some_and(input::is_foreground);
+        self.behind = self.cover.over(front, self.live(), Instant::now());
+        // 제목 줄을 누르고 움직이기 전엔 아직 잡은 걸로 안 나와서, 새로 띄우거나 창에서 찍는 건 단추를 뗀 뒤에 함
+        if front && (!self.up || self.behind) && pressed() {
             return None;
         }
-        // 창을 잡고 있는 동안엔 다른 창에 있을 때처럼 내려 둠
-        let view = || capture::find_game_window().filter(front).filter(|&game| !input::is_held(game)).and_then(View::open);
-        let now = view();
-        let area = now.as_ref().map(|v| v.area);
+        // 창을 잡고 있는 동안엔 최소화했을 때처럼 내려 둠
+        let open = |game| if self.behind { View::beneath(game, ban::area_rect) } else { View::open(game, ban::area_rect) };
+        self.see(game.filter(|&game| !input::is_held(game)).and_then(open), reader, show)
+    }
+
+    /// 곡을 읽는 중이거나 층수가 떠 있음
+    fn live(&self) -> bool {
+        self.up || self.tries > 0
+    }
+
+    fn see(&mut self, view: Option<View>, reader: &mut Reader, show: bool) -> Option<News> {
+        let area = view.as_ref().map(|v| v.area);
         let last = std::mem::replace(&mut self.area, area);
         let resized = area.zip(last).is_some_and(|(a, b)| (a.w, a.h) != (b.w, b.h));
-        let found = now.filter(|_| !resized).and_then(|v| {
+        let found = view.as_ref().filter(|_| !resized).and_then(|v| {
             let bans = v.part(ban::probe_rect).and_then(|f| ban::bans(v.area, f.view()))?;
-            Some((bans, v.part(ban::edge_rect).and_then(|f| ban::picked(v.area, f.view()))))
+            let dark = |i: usize| bans[i] == Some(true);
+            // 층수를 안 띄우면 테두리를 한 번 본 뒤엔 막 제외한 곡이 있을 때만 찍음
+            let seek = show || self.turn.picked.is_none() || (0..5).any(|i| dark(i) && !self.crossed[i]);
+            let picked = seek.then(|| v.part(ban::edge_rect)).flatten().and_then(|f| ban::picked(v.area, f.view()));
+            // 캐릭터 커서는 X를 다 가리기도 해서, 꼬리표가 어둡고 노란 테두리가 있어도 제외한 걸로 봄
+            // 뒤늦게 나타나는 곡은 꼬리표만 어둡고 테두리는 없음
+            let crosses = v.part(ban::cross_rect).map(|f| ban::crosses(v.area, f.view(), bans)).unwrap_or_default();
+            Some((bans, picked, std::array::from_fn(|i| crosses[i] || dark(i) && picked == Some(i))))
         });
-        let Some((bans, picked)) = found else {
-            // 다른 창에 있거나 막 돌아온 게 아니면 밴픽이 끝난 것, 찍는 사이에 넘어가기도 해서 다시 봄
-            let (songs, bans) = if last.is_some() && last == area && view().is_some() { Default::default() } else { (self.songs, self.turn.bans) };
+        let Some((bans, picked, crosses)) = found else {
+            // 찍는 사이에 다른 창으로 가면 그 창이 찍혀서 다음에 다시 봄
+            if !resized && view.as_ref().is_some_and(|v| !v.steady()) {
+                return None;
+            }
             let up = self.up;
-            *self = Self { area, songs, turn: Turn { bans, picked: None }, ..Self::default() };
+            *self = if area.is_some() && last == area {
+                // 안 보이다 막 돌아온 게 아니면 밴픽이 끝난 것
+                Self { area, last: self.last, waiting: self.waiting, cover: self.cover, ..Self::default() }
+            } else {
+                Self { turn: Turn { picked: None, ..self.turn }, tries: 0, up: false, ..*self }
+            };
             return up.then_some(News::Down);
         };
         let before = self.turn;
+        self.crossed = std::array::from_fn(|i| self.crossed[i] || crosses[i]);
         self.turn = Turn {
-            bans: std::array::from_fn(|i| bans[i].unwrap_or(before.bans[i])),
+            // 제외한 걸 확실히 본 곡은 커서가 꼬리표를 밝게 덮어도 그대로 둠
+            bans: std::array::from_fn(|i| self.crossed[i] || bans[i].unwrap_or(before.bans[i])),
             // 옮겨 가는 순간엔 어느 곡에도 안 보일 수 있어서 보던 곡을 그대로 둠
             picked: picked.or(before.picked),
         };
@@ -99,55 +141,122 @@ impl Watch {
             if self.tries >= TRIES && !(self.tries + 1).is_multiple_of(TRIES) {
                 // 통째로 찍을 때마다 게임이 한 프레임 늦음
                 self.tries += 1;
-            } else if let Some(frame) = view().and_then(View::whole) {
+            } else if let Some(frame) = view.filter(View::steady).and_then(View::whole) {
                 let old = self.songs;
-                let read: [_; 5] = std::array::from_fn(|i| old[i].filter(|_| self.tries > 0).or_else(|| ban::song(&frame, refs, i)));
-                // 하나라도 다른 곡이면 다녀온 사이 다음 밴픽으로 넘어간 것
-                let same = read.iter().zip(old).all(|(new, old)| new.zip(old).is_none_or(|(new, old)| new == old));
-                if same {
+                let read: [_; 5] = std::array::from_fn(|i| old[i].filter(|_| self.tries > 0).or_else(|| reader.card(&frame, i)));
+                // 막 돌아와서 앞에서 본 곡이 한 자리도 안 읽히면 어느 밴픽인지 몰라서 다음에 다시 봄
+                if self.tries == 0 && old != [None; 5] && read.iter().zip(old).all(|(new, old)| new.zip(old).is_none()) {
+                    return None;
+                }
+                // 하나라도 다른 곡이면 안 보이던 사이 다음 밴픽으로 넘어간 것
+                if read.iter().zip(old).all(|(new, old)| new.zip(old).is_none_or(|(new, old)| new == old)) {
                     self.songs = std::array::from_fn(|i| read[i].or(old[i]));
                 } else {
-                    (self.songs, self.turn.bans) = (read, bans.map(|banned| banned == Some(true)));
+                    (self.songs, self.turn.bans, self.crossed) = (read, std::array::from_fn(|i| crosses[i] || bans[i] == Some(true)), crosses);
                 }
                 self.tries += 1;
                 let ready = !self.missing() || self.tries >= TRIES;
                 // 커서가 가렸던 곡은 나중에 읽히는 대로 채움
                 if ready && (!self.up || self.songs != old) {
                     self.up = true;
-                    return Some(News::Up(Board { songs: self.songs, turn: self.turn }));
+                    return Some(self.board());
                 }
             }
         }
         (self.up && self.turn != before).then_some(News::Turn(self.turn))
     }
 
+    fn board(&self) -> News {
+        News::Up(Board { songs: self.songs, turn: self.turn })
+    }
+
     /// 제외한 곡은 못 읽어도 됨
     fn missing(&self) -> bool {
         self.songs.iter().zip(self.turn.bans).any(|(song, banned)| song.is_none() && !banned)
     }
+
+    /// 최근 플레이에 남길 것이 바뀌었으면 알림
+    /// 곡이 하나씩 나타나고 커서에 가리기도 해서, 다 읽히거나 밴픽이 끝날 때까지 기다렸다 한 번에 남김
+    fn record(&mut self) -> Option<News> {
+        let mut lineup = Lineup { songs: self.songs, bans: self.crossed, mine: self.turn.picked.is_some() };
+        if let Some((lineup, at)) = self.waiting.take_if(|(old, _)| !lineup.follows(old)) {
+            let last = std::mem::replace(&mut self.last, at);
+            return Some(News::Lineup { lineup, at, last });
+        }
+        // 한 곡도 모르면 어느 판인지 가릴 수 없고, 막 돌아왔으면 곡을 다시 봐야 같은 밴픽인지 앎
+        if self.songs == [None; 5] || self.tries == 0 {
+            return None;
+        }
+        let at = varchive::now();
+        lineup.mine |= self.waiting.take().is_some_and(|(old, _)| old.mine);
+        // 제외한 곡은 X가 덮어서 더 기다려도 못 읽기 쉬움
+        if lineup.songs.iter().zip(lineup.bans).any(|(song, banned)| song.is_none() && !banned) {
+            self.waiting = Some((lineup, at));
+            return None;
+        }
+        let last = std::mem::replace(&mut self.last, at);
+        (std::mem::replace(&mut self.kept, lineup) != lineup).then_some(News::Lineup { lineup, at, last })
+    }
+}
+
+/// 감시가 도는 동안 바뀌는 것, 새로 시작하면 X가 덮은 곡을 다시 못 읽기도 해서 넘겨주기만 함
+#[derive(Clone, PartialEq)]
+struct Want {
+    /// 층수를 띄울지
+    show: bool,
+    /// 최근 플레이에 남길지
+    keep: bool,
+    /// 재킷이 그대로인 갱신에도 바뀌고 옛 폴더는 지워짐
+    jackets: PathBuf,
 }
 
 struct Monitor {
     refs: Arc<RefSet>,
+    want: Want,
+    tell: Sender<Want>,
     stop: Arc<AtomicBool>,
     rx: Receiver<News>,
 }
 
 impl Monitor {
-    fn start(hwnd: HWND, refs: Arc<RefSet>) -> Self {
+    fn start(hwnd: HWND, refs: Arc<RefSet>, want: Want) -> Self {
         let (send, rx) = sys::channel(hwnd.0 as isize, READY);
+        let (tell, changes) = mpsc::channel::<Want>();
         let stop = Arc::new(AtomicBool::new(false));
-        let (shared, flag) = (refs.clone(), stop.clone());
+        let (shared, flag, mut now) = (refs.clone(), stop.clone(), want.clone());
         thread::spawn(move || {
+            let mut reader = Reader::with(shared.clone(), now.jackets.clone());
             let mut watch = Watch::default();
             while !flag.load(Ordering::Acquire) {
-                if let Some(news) = watch.look(&shared) {
+                let changed = changes.try_iter().last();
+                let again = changed.is_some();
+                if let Some(want) = changed {
+                    reader = Reader::with(shared.clone(), want.jackets.clone());
+                    watch.kept = Lineup::default();
+                    // 층수만 켜고 끈 거면 최소화하기 전에 덜 읽은 판은 그대로 남겨야 함
+                    watch.waiting.take_if(|_| !want.keep);
+                    now = want;
+                }
+                let news = watch.look(&mut reader, now.show);
+                // 밴픽 중에 켜면 떠 있는 밴픽부터 알림
+                let news = if again && watch.up { Some(watch.board()) } else { news };
+                if let Some(news) = news.filter(|_| now.show) {
                     send(news);
                 }
-                thread::sleep(if watch.up || watch.tries > 0 { LIVE } else { IDLE });
+                if let Some(news) = now.keep.then(|| watch.record()).flatten() {
+                    send(news);
+                }
+                thread::sleep(if !watch.live() { IDLE } else if watch.behind { BEHIND } else { LIVE });
             }
         });
-        Self { refs, stop, rx }
+        Self { refs, want, tell, stop, rx }
+    }
+
+    fn follow(&mut self, want: Want) {
+        if self.want != want {
+            self.want = want.clone();
+            let _ = self.tell.send(want);
+        }
     }
 }
 
@@ -158,14 +267,9 @@ impl Drop for Monitor {
 }
 
 const INK: D2D1_COLOR_F = color(0.835, 0.835, 0.827, 1.0);
-/// 게임의 별과 같은 색
-const HUES: [D2D1_COLOR_F; 3] = [color(0.937, 0.725, 0.067, 1.0), color(0.914, 0.369, 0.051, 1.0), color(0.898, 0.027, 0.3176, 1.0)];
-const SC_HUES: [D2D1_COLOR_F; 3] = [color(0.843, 0.020, 0.455, 1.0), color(0.749, 0.031, 0.855, 1.0), color(0.235, 0.400, 0.945, 1.0)];
 /// 곡이 놓인 게임의 검은 판과 같은 짙기
 /// 게임이 직접 그리는 커서가 뒤로 들어가서, 다 덮으면 마우스를 놓침
 const BAND: D2D1_COLOR_F = color(0.0, 0.0, 0.0, 0.787);
-/// 빈 칸, 더 어두우면 막대가 끊겨 듬성듬성해 보임
-const SLOT: f32 = 0.26;
 /// 제외한 곡을 게임이 어둡게 하는 만큼
 const BANNED: f32 = 0.5;
 
@@ -191,31 +295,28 @@ const BAR_H: f32 = 10.0;
 const BAR_GAP: f32 = 4.0;
 
 struct Tags {
-    /// 센 차례
-    list: PatternTags,
+    /// `traits::strongest`
+    list: Vec<(String, u8)>,
     hues: [D2D1_COLOR_F; 3],
 }
 
 /// 곡 하나에 붙이는 것
 struct Mark {
     floor: Option<String>,
-    tags: Option<Tags>,
+    tags: Tags,
     rise: Tween,
     light: Tween,
 }
 
 impl Mark {
-    /// 아직 못 읽었거나 층수도 특성도 없는 곡은 None
+    /// 아직 못 읽었거나 곡 데이터에 없는 곡은 None
     fn new(board: &Board, i: usize, songs: &[Song]) -> Option<Self> {
         let c = chart(board.songs[i]?)?;
         let song = songs.iter().find(|s| s.id == c.song)?;
         let floor = song.floor(c.mode, c.diff).map(|f| format!("{f:.1}층"));
-        let tags = song.pattern_tags(c.mode, c.diff).map(|tags| {
-            let mut list = tags.to_vec();
-            list.sort_by_key(|t| Reverse(t.1));
-            Tags { list, hues: if c.diff == Diff::SC { SC_HUES } else { HUES } }
-        });
-        (floor.is_some() || tags.is_some()).then(|| Self { floor, tags, rise: Tween::new(0.0), light: Tween::new(if board.turn.bans[i] { BANNED } else { 1.0 }) })
+        let list = traits::strongest(song.pattern_tags(c.mode, c.diff)).into_iter().map(|(name, level)| (name.to_owned(), level)).collect();
+        let tags = Tags { list, hues: traits::hues(c.diff) };
+        Some(Self { floor, tags, rise: Tween::new(0.0), light: Tween::new(if board.turn.bans[i] { BANNED } else { 1.0 }) })
     }
 }
 
@@ -265,8 +366,13 @@ impl Marks {
 
     /// 뒤늦게 읽은 곡을 채움, 떠 있던 곡은 하던 움직임을 이어 감
     fn fill(&mut self, board: &Board, songs: &[Song]) {
-        for (i, song) in self.songs.iter_mut().enumerate().filter(|(_, s)| s.is_none()) {
-            *song = Mark::new(board, i, songs);
+        for (i, song) in self.songs.iter_mut().enumerate() {
+            match (song, Mark::new(board, i, songs)) {
+                // 밴픽 중에 곡 데이터를 새로 받으면 값만 바뀜
+                (Some(mark), Some(new)) => (mark.floor, mark.tags) = (new.floor, new.tags),
+                (song, Some(new)) => *song = Some(new),
+                _ => {}
+            }
         }
         self.rise();
     }
@@ -295,7 +401,7 @@ impl Marks {
                 mark.light.go(if banned { BANNED } else { 1.0 }, QUICK_SECS, QUICK_EASE);
             }
         }
-        let told = turn.picked.filter(|&i| self.songs[i].as_ref().is_some_and(|m| m.tags.is_some()));
+        let told = turn.picked.filter(|&i| self.songs[i].is_some());
         self.told = told.unwrap_or(self.told);
         fade(&mut self.band, told.is_some());
         self.moving = true;
@@ -331,8 +437,9 @@ impl Marks {
             draw_right(g, &self.floor_font, row, self.edges[i], floor, with_alpha(INK, alpha_step(rise * light.value())))?;
         }
         let shown = alpha_step(self.band.value());
-        if let Some(tags) = self.songs[self.told].as_ref().and_then(|m| m.tags.as_ref()).filter(|_| shown > 0.0) {
-            self.fill_rect(rect(0.0, self.y(BAND_Y.0), g.size.0, self.y(BAND_Y.1)), with_alpha(BAND, shown))?;
+        if let Some(Mark { tags, .. }) = self.songs[self.told].as_ref().filter(|_| shown > 0.0) {
+            let band = rect(0.0, self.y(BAND_Y.0), g.size.0, self.y(BAND_Y.1));
+            unsafe { g.dc.FillRectangle(&band, &g.brush(with_alpha(BAND, shown))?) };
             self.draw_tags(tags, shown)?;
         }
         g.end_content();
@@ -342,11 +449,6 @@ impl Marks {
     fn paint(&self) -> Result<()> {
         self.draw()?;
         self.gfx.present()
-    }
-
-    fn fill_rect(&self, r: D2D_RECT_F, ink: D2D1_COLOR_F) -> Result<()> {
-        unsafe { self.gfx.dc.FillRectangle(&r, &self.gfx.brush(ink)?) };
-        Ok(())
     }
 
     /// 검은 줄의 가로세로 가운데에 한 줄로
@@ -361,30 +463,10 @@ impl Marks {
             let l = g.layout(name, &self.tag_font, step, self.px(TAG_H))?;
             unsafe {
                 l.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER)?;
-                g.dc.DrawTextLayout(gfx::pt(x - gfx::BEARING * self.scale, y), &l, &g.brush(with_alpha(INK, alpha))?, D2D1_DRAW_TEXT_OPTIONS_NONE);
+                g.dc.DrawTextLayout(gfx::pt(x - gfx::BEARING * self.scale, y), &l, &g.brush(with_alpha(traits::ink(INK, *level), alpha))?, D2D1_DRAW_TEXT_OPTIONS_NONE);
             }
-            self.draw_bar((x, y + self.px(BAR_Y), w), *level, tags.hues, alpha)?;
-        }
-        Ok(())
-    }
-
-    /// 게임의 RATE 꼬리표처럼 사이가 비스듬한 세 칸, 양 끝은 바깥으로 늘려 곧게 잘리게 함
-    fn draw_bar(&self, (x, y, w): (f32, f32, f32), level: u8, hues: [D2D1_COLOR_F; 3], alpha: f32) -> Result<()> {
-        let dc = &self.gfx.dc;
-        let (h, gap) = (self.px(BAR_H), self.px(BAR_GAP));
-        let step = (w - 2.0 * gap) / 3.0 - h / 6.0 + gap;
-        unsafe {
-            dc.PushAxisAlignedClip(&rect(x, y, x + w, y + h), D2D1_ANTIALIAS_MODE_ALIASED);
-            dc.SetTransform(&Matrix3x2 { M11: 1.0, M12: 0.0, M21: 0.5, M22: 1.0, M31: x, M32: y });
-        }
-        for (k, hue) in hues.into_iter().enumerate() {
-            let left = step * k as f32;
-            let r = rect(if k == 0 { -h } else { left }, 0.0, if k == 2 { w + h } else { left + step - gap }, h);
-            self.fill_rect(r, if k < level as usize { with_alpha(hue, alpha) } else { white(SLOT * alpha) })?;
-        }
-        unsafe {
-            dc.SetTransform(&Matrix3x2::identity());
-            dc.PopAxisAlignedClip();
+            let bar = y + self.px(BAR_Y);
+            traits::draw_bar(g, rect(x, bar, x + w, bar + self.px(BAR_H)), self.px(BAR_GAP), *level, tags.hues, alpha)?;
         }
         Ok(())
     }
@@ -398,29 +480,57 @@ pub struct Window {
     gfx: Option<Gfx>,
     /// `marks`를 맞춰 둔 게임 화면
     game: Rect,
+    /// 떠 있는 동안 앞 창이 바뀌는 걸 알려 줌
+    fronts: HWINEVENTHOOK,
 }
 
-fn game() -> Option<Rect> {
-    capture::find_game_window().and_then(capture::frame_rect_screen)
+/// 뒤에 있던 게임이 앞에 나오면 바로 위에 있던 층수가 밑에 깔림, 타이머를 기다리면 서너 프레임 안 보여서 바로 올림
+extern "system" fn fronted(_: HWINEVENTHOOK, _: u32, _: HWND, _: i32, _: i32, _: u32, _: u32) {
+    crate::with_app(|a| a.ban_pick.follow());
+}
+
+/// 감시를 지금 설정과 곡 데이터에 맞춤
+pub fn sync(a: &mut App) {
+    a.ban_pick.sync(a.refs.as_ref(), a.popup.jacket_dir(), a.popup.ban_pick, a.popup.played);
+}
+
+fn game() -> Option<(capture::Hwnd, Rect)> {
+    let game = capture::find_game_window()?;
+    Some((game, capture::frame_rect_screen(game)?))
 }
 
 impl Window {
     pub fn new(wndproc: WNDPROC) -> Result<Self> {
         let hwnd = sys::create_overlay(w!("DmPickerBanPick"), &format!("{} ban pick", crate::APP_NAME), wndproc)?;
-        Ok(Self { hwnd, monitor: None, marks: None, gfx: None, game: Rect::default() })
+        Ok(Self { hwnd, monitor: None, marks: None, gfx: None, game: Rect::default(), fronts: HWINEVENTHOOK::default() })
     }
 
-    /// 켜고 끄거나 곡 데이터가 바뀐 걸 따라감 (주기 타이머에서 부름)
-    pub fn sync(&mut self, refs: Option<&Arc<RefSet>>) {
-        if self.monitor.as_ref().map(|m| Arc::as_ptr(&m.refs)) != refs.map(Arc::as_ptr) {
+    /// 켜고 끄거나 곡 데이터가 바뀐 걸 따라감 (주기 타이머에서 부름), `show`와 `keep`은 `Want`와 같음
+    fn sync(&mut self, refs: Option<&Arc<RefSet>>, jackets: &Path, show: bool, keep: bool) {
+        let refs = refs.filter(|_| show || keep);
+        let same = self.monitor.as_ref().map(|m| Arc::as_ptr(&m.refs)) == refs.map(Arc::as_ptr);
+        if !same || !show {
             self.hide();
-            self.monitor = refs.map(|refs| Monitor::start(self.hwnd, refs.clone()));
+        }
+        // 켜져 있는 동안엔 다음 밴픽에 다시 쓰게 남겨 둠
+        if !show {
+            self.gfx = None;
+        }
+        let want = Want { show, keep, jackets: jackets.to_owned() };
+        match &mut self.monitor {
+            Some(m) if same => m.follow(want),
+            monitor => *monitor = refs.map(|refs| Monitor::start(self.hwnd, refs.clone(), want)),
         }
     }
 
-    pub fn receive(&mut self, songs: &[Song]) {
-        while let Some(news) = self.monitor.as_ref().and_then(|m| m.rx.try_recv().ok()) {
+    /// 최근 플레이에 남길 밴픽은 `record`에 넘김
+    pub fn receive(&mut self, songs: &[Song], mut record: impl FnMut(Lineup, u64, u64)) {
+        while let Some((news, show, keep)) = self.monitor.as_ref().and_then(|m| Some((m.rx.try_recv().ok()?, m.want.show, m.want.keep))) {
             match news {
+                // 끄기 전에 보낸 게 늦게 오기도 함
+                News::Up(_) if !show => {}
+                News::Lineup { .. } if !keep => {}
+                News::Lineup { lineup, at, last } => record(lineup, at, last),
                 News::Up(board) => self.show(board, songs),
                 News::Turn(turn) => {
                     if let Some(marks) = &mut self.marks {
@@ -443,7 +553,7 @@ impl Window {
         }
         // 덜 흐려졌으면 장치부터 돌려받음
         self.hide();
-        let Some(game) = game() else { return };
+        let Some((window, game)) = game() else { return };
         let marks = std::array::from_fn(|i| Mark::new(&board, i, songs));
         if marks.iter().all(Option::is_none) {
             return;
@@ -453,9 +563,11 @@ impl Window {
             Ok(mut marks) => {
                 marks.turn(board.turn);
                 (self.marks, self.game) = (Some(marks), game);
+                self.stack(window.raw(), input::is_foreground(window));
                 unsafe {
                     let _ = ShowWindow(self.hwnd, SW_SHOWNOACTIVATE);
                     SetTimer(Some(self.hwnd), TIMER_FOLLOW, 15, None);
+                    self.fronts = SetWinEventHook(EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_FOREGROUND, None, Some(fronted), 0, 0, WINEVENT_OUTOFCONTEXT);
                 }
             }
             Err(e) => self.fail(e),
@@ -467,6 +579,7 @@ impl Window {
         self.gfx = Some(marks.gfx);
         unsafe {
             let _ = KillTimer(Some(self.hwnd), TIMER_FOLLOW);
+            let _ = UnhookWinEvent(self.fronts);
             let _ = ShowWindow(self.hwnd, SW_HIDE);
         }
     }
@@ -479,13 +592,35 @@ impl Window {
         self.monitor = None;
     }
 
+    /// 게임이 앞이면 맨 위에, 아니면 게임 바로 위에 둬서 게임을 덮은 창은 안 가림
+    fn stack(&self, game: HWND, front: bool) {
+        let put = |after| unsafe {
+            let _ = SetWindowPos(self.hwnd, Some(after), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+        };
+        let pinned = |hwnd| unsafe { GetWindowLongPtrW(hwnd, GWL_EXSTYLE) } as u32 & WS_EX_TOPMOST.0 != 0;
+        let above = || unsafe { GetWindow(game, GW_HWNDPREV) }.ok();
+        // 맨 위로 고정한 게임은 앞에 나오면 고정된 층수보다도 위로 올라가서 바로 위에 끼움
+        if front && !pinned(game) {
+            if !pinned(self.hwnd) {
+                put(HWND_TOPMOST);
+            }
+        } else if above() != Some(self.hwnd) {
+            // 맨 위에 고정된 채로는 고정 안 된 창 사이에 못 들어감
+            put(if pinned(game) { HWND_TOPMOST } else { HWND_NOTOPMOST });
+            if let Some(hwnd) = above().filter(|&hwnd| hwnd != self.hwnd) {
+                put(hwnd);
+            }
+        }
+    }
+
     /// 게임 창이 옮겨지면 따라가고, 다 흐려졌으면 숨김
     /// 우리 앱의 창을 끄는 동안엔 프레임이 안 돌아서 숨기는 것도 타이머에서 봄
     pub fn follow(&mut self) {
         if self.marks.as_ref().is_some_and(Marks::gone) {
             return self.hide();
         }
-        let (Some(marks), Some(game)) = (&self.marks, game()) else { return };
+        let (Some(marks), Some((window, game))) = (&self.marks, game()) else { return };
+        self.stack(window.raw(), input::is_foreground(window));
         if (game.x, game.y) != (self.game.x, self.game.y) {
             self.game = game;
             unsafe {

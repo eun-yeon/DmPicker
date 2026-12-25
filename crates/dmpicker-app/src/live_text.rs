@@ -229,6 +229,25 @@ impl Number {
         i as f32 + if self.right { self.open.value - self.digits.len() as f32 } else { 0.0 }
     }
 
+    /// 숫자마다 폭이 다를 때 칸마다 양 끝 (px, 묶음 왼쪽 기준)과 묶음의 폭, `wide`는 숫자의 폭
+    /// 구르는 칸의 폭은 두 숫자 사이를 넘어간 만큼 따라감
+    fn own_places(&self, wide: impl Fn(u8) -> f32) -> (Vec<(f32, f32)>, f32) {
+        let count = self.digits.len();
+        let widths: Vec<_> = self.digits.iter().map(|d| {
+            let (over, under, turn) = d.faces();
+            wide(over) + (wide(under) - wide(over)) * turn
+        }).collect();
+        // 서 있는 끝에서 먼 칸부터 닫힘
+        let open = |i: usize| (self.open.value - if self.right { count - 1 - i } else { i } as f32).clamp(0.0, 1.0);
+        let total: f32 = widths.iter().enumerate().map(|(i, w)| w * open(i)).sum();
+        let mut x = if self.right { total - widths.iter().sum::<f32>() } else { 0.0 };
+        let places = widths.iter().map(|w| {
+            x += w;
+            (x - w, x)
+        }).collect();
+        (places, total)
+    }
+
     fn step(&mut self, dt: f32) {
         self.digits.iter_mut().for_each(|d| d.step(dt));
         self.open.step(dt);
@@ -326,11 +345,24 @@ pub struct LiveText {
     shone: bool,
     /// 마지막으로 그린 모습 (`face`)
     face: Cell<u64>,
+    /// 숫자 폭을 하나로 맞추지 않음 (`own_widths`)
+    own: bool,
 }
 
 impl LiveText {
     pub fn new(swap: Swap) -> Self {
-        LiveText { lines: Vec::new(), swap, frame: 0, drawn: Cell::new(0), pen: RefCell::new(None), soft: RefCell::new(Vec::new()), lit_at: Instant::now(), shone: false, face: Cell::new(0) }
+        LiveText { own: false, lines: Vec::new(), swap, frame: 0, drawn: Cell::new(0), pen: RefCell::new(None), soft: RefCell::new(Vec::new()), lit_at: Instant::now(), shone: false, face: Cell::new(0) }
+    }
+
+    /// 숫자도 글꼴의 본래 폭으로 그림, 멈춰 있으면 보통 글과 픽셀까지 같음
+    /// 폭이 다른 숫자로 바뀌면 숫자는 제자리에서 구르고 옆 글이 그만큼 이어서 비켜남
+    pub fn own_widths(self) -> Self {
+        LiveText { own: true, ..self }
+    }
+
+    /// `frame`번째 프레임에 그렸음
+    pub fn drawn_at(&self, frame: u64) -> bool {
+        self.drawn.get() == frame
     }
 
     /// 그리는 자리가 `frame`번째 프레임의 내용을 넘김, 바로 앞 프레임에도 그렸으면 움직이고 아니면 바로 바꿈
@@ -342,6 +374,11 @@ impl LiveText {
         } else {
             self.put(text, lit, tone, frame);
         }
+    }
+
+    /// 다음 `show`는 안 보이던 글처럼 움직이지 않고 바뀜
+    pub fn still(&mut self) {
+        self.drawn.set(0);
     }
 
     /// 움직이지 않고 바꿈, 안 보이던 사이 멈춰 있던 움직임도 끝냄
@@ -377,7 +414,7 @@ impl LiveText {
 
     /// `frame`번째 프레임에 그렸고 움직임이 남음, 안 보이는 줄은 빛 띠가 있어도 다시 그리지 않음
     pub fn moving(&self, frame: u64) -> bool {
-        self.drawn.get() == frame && self.animating()
+        self.drawn_at(frame) && self.animating()
     }
 
     /// 움직임 없이 바로 이 내용으로
@@ -550,6 +587,12 @@ pub unsafe fn line_height(g: &Gfx, font: &IDWriteTextFormat) -> Result<f32> {
     Ok(m.height)
 }
 
+/// 글자 기준선이 `base`에 오는 줄 자리의 위쪽 (px)
+/// 번지는 줄은 그림째로 놓여서 정수 자리가 아니면 또렷한 글보다 반 픽셀까지 어긋남
+pub unsafe fn top_of(g: &Gfx, font: &IDWriteTextFormat, base: f32) -> Result<f32> {
+    Ok(base.round() - crate::popup::baseline(&g.layout("0", font, WIDE, WIDE)?).round())
+}
+
 /// 숫자가 다 구른 뒤 한 줄의 폭 (px)
 pub unsafe fn width(g: &Gfx, font: &IDWriteTextFormat, text: &str) -> Result<f32> {
     advance(&g.layout_tabular(text, font, WIDE, WIDE)?)
@@ -571,15 +614,25 @@ struct Span {
     fits: bool,
 }
 
-unsafe fn measure(pen: &Pen, line: &Line) -> Result<Span> {
+/// 본래 폭이면 멈춘 글은 통째로 그려도 자리가 같음, 나눠 그리면 글자마다 자리가 따로 반올림됨
+fn whole(line: &Line, own: bool) -> bool {
+    own && !line.numbers().any(Number::moving)
+}
+
+unsafe fn measure(pen: &Pen, line: &Line, own: bool) -> Result<Span> {
     let box_h = pen.size() * 2.0;
     let cell = advance(&pen.g.layout_tabular("0", pen.font, WIDE, box_h)?)?;
     let mut widths = Vec::with_capacity(line.parts.len());
-    for part in &line.parts {
-        widths.push(match part {
-            Part::Text(s) => advance(&pen.g.layout(s, pen.font, WIDE, box_h)?)?,
-            Part::Number(n) => cell * n.open.value,
-        });
+    if whole(line, own) {
+        widths.push(advance(&pen.g.layout(&line.text, pen.font, WIDE, box_h)?)?);
+    } else {
+        for part in &line.parts {
+            widths.push(match part {
+                Part::Text(s) => advance(&pen.g.layout(s, pen.font, WIDE, box_h)?)?,
+                Part::Number(n) if own => n.own_places(digit_widths(pen)?).1,
+                Part::Number(n) => cell * n.open.value,
+            });
+        }
     }
     let total: f32 = widths.iter().sum();
     let fits = total <= pen.width;
@@ -591,17 +644,26 @@ unsafe fn measure(pen: &Pen, line: &Line) -> Result<Span> {
     Ok(Span { widths, cell, x, width: if fits { total } else { pen.width }, fits })
 }
 
+/// 숫자마다 글꼴의 본래 폭 (px)
+unsafe fn digit_widths(pen: &Pen) -> Result<impl Fn(u8) -> f32> {
+    let mut widths = [0.0; 10];
+    for (width, digit) in widths.iter_mut().zip(DIGITS) {
+        *width = advance(&pen.g.layout(digit, pen.font, WIDE, pen.size() * 2.0)?)?;
+    }
+    Ok(move |digit: u8| widths[digit as usize])
+}
+
 /// 그릴 글, 자리, 불투명도, 잘리지 않는 가로 범위 (px, None이면 안 자름)
 type Glyphs = (IDWriteTextLayout, Vector2, f32, Option<(f32, f32)>);
 
 /// 줄 하나를 `at` (자리 왼쪽 위)에 그림, 불투명도와 번짐은 부르는 쪽이 씌움
 /// 빛 띠가 있는 줄은 `band`가 있으면 그 자리의 띠를 씌우고, 없으면 흰 글로 그려 합성기가 비춤
-unsafe fn draw_line(pen: &Pen, line: &Line, at: Vector2, band: Option<f32>) -> Result<()> {
+unsafe fn draw_line(pen: &Pen, line: &Line, at: Vector2, band: Option<f32>, own: bool) -> Result<()> {
     let (g, dc) = (pen.g, &pen.g.dc);
     let tone = pen.tones.get(line.tone as usize).copied().unwrap_or(TEXT);
     let (box_h, pitch) = (pen.size() * 2.0, PITCH * pen.size());
     let y = at.Y + line.look.rise * pen.scale;
-    let span = measure(pen, line)?;
+    let span = measure(pen, line, own)?;
     let x0 = at.X + span.x;
     let lit = band.filter(|_| line.lit);
     // 흰 글은 가림막으로 비추고, 색이 있는 글 (판정)은 가림막으론 색이 안 나와서 띠 붓으로 바로 칠함
@@ -613,8 +675,12 @@ unsafe fn draw_line(pen: &Pen, line: &Line, at: Vector2, band: Option<f32>) -> R
     // 실패할 수 있는 준비는 그리기 전에 끝냄, 도중에 나가면 같이 쓰는 붓이 흐린 채로 남음
     let mut runs: Vec<Glyphs> = Vec::new();
     let mut rolls: Vec<Glyphs> = Vec::new();
+    let whole = whole(line, own);
+    if span.fits && whole {
+        runs.push((g.layout(&line.text, pen.font, WIDE, box_h)?, pt(x0, y), 1.0, None));
+    }
     if !span.fits {
-        let l = g.layout_tabular(&line.text, pen.font, pen.width, box_h)?;
+        let l = if own { g.layout(&line.text, pen.font, pen.width, box_h)? } else { g.layout_tabular(&line.text, pen.font, pen.width, box_h)? };
         l.SetTextAlignment(match pen.align {
             Align::Left => DWRITE_TEXT_ALIGNMENT_LEADING,
             Align::Center => DWRITE_TEXT_ALIGNMENT_CENTER,
@@ -623,18 +689,25 @@ unsafe fn draw_line(pen: &Pen, line: &Line, at: Vector2, band: Option<f32>) -> R
         runs.push((l, pt(x0, y), 1.0, None));
     }
     let mut x = x0;
-    for (part, w) in line.parts.iter().zip(&span.widths).filter(|_| span.fits) {
+    for (part, w) in line.parts.iter().zip(&span.widths).filter(|_| span.fits && !whole) {
         match part {
             Part::Text(s) => runs.push((g.layout(s, pen.font, WIDE, box_h)?, pt(x, y), 1.0, None)),
             Part::Number(n) => {
                 let clip = n.open.moving().then_some((x, x + w));
+                let wide = if own { Some(digit_widths(pen)?) } else { None };
+                let places = wide.as_ref().map(|wide| n.own_places(wide).0);
                 for (i, d) in n.digits.iter().enumerate() {
                     // 반쯤 잘린 숫자가 또렷하면 다른 글자로 보여서 폭보다 먼저 흐려지고 늦게 나타남
-                    let (dx, shown) = (x + span.cell * n.place(i), d.shown.value * d.shown.value);
+                    let shown = d.shown.value * d.shown.value;
                     let ((over, under, _), (over_y, under_y)) = (d.faces(), d.places(pitch));
                     for (digit, dy) in [(over, Some(over_y)), (under, under_y)] {
                         let Some(dy) = dy else { continue };
-                        let l = g.layout_tabular(DIGITS[digit as usize], pen.font, WIDE, box_h)?;
+                        let dx = x + match (&places, &wide) {
+                            // 칸의 폭이 바뀌어도 숫자는 세로로만 움직이게 서 있는 쪽 끝에 붙임
+                            (Some(places), Some(wide)) => if n.right { places[i].1 - wide(digit) } else { places[i].0 },
+                            _ => span.cell * n.place(i),
+                        };
+                        let l = if own { g.layout(DIGITS[digit as usize], pen.font, WIDE, box_h)? } else { g.layout_tabular(DIGITS[digit as usize], pen.font, WIDE, box_h)? };
                         if dy == 0.0 {
                             runs.push((l, pt(dx, y), shown, clip));
                             continue;
@@ -743,7 +816,7 @@ impl LiveText {
             soft.push(if line.look.blur <= 0.0 || line.look.alpha <= 0.0 {
                 None
             } else {
-                Some(crate::popup::soften(g, line.look.blur * spec.scale, || draw_line(&pen, line, pt(0.0, 0.0), self.band()))?)
+                Some(crate::popup::soften(g, line.look.blur * spec.scale, || draw_line(&pen, line, pt(0.0, 0.0), self.band(), self.own))?)
             });
         }
         Ok(())
@@ -782,7 +855,7 @@ impl LiveText {
         let (mut x, mut width, mut sum) = (0.0, 0.0, 0.0);
         for l in self.lines.iter().filter(|l| l.lit) {
             // 막 생긴 줄 하나뿐이면 아직 안 보여도 그 자리
-            let (span, a) = (measure(pen, l)?, l.look.alpha.max(1e-3));
+            let (span, a) = (measure(pen, l, self.own)?, l.look.alpha.max(1e-3));
             (x, width, sum) = (x + span.x * a, width + span.width * a, sum + a);
         }
         Ok((sum > 0.0).then(|| Lit { x: at.X + x / sum, width: width / sum, since: self.lit_at }))
@@ -801,7 +874,7 @@ impl LiveText {
             return Ok(());
         }
         if line.look == Look::SHOWN {
-            return draw_line(pen, line, at, band);
+            return draw_line(pen, line, at, band, self.own);
         }
         dc.PushLayer(&gfx::layer(line.look.alpha, None), None);
         let soft = self.soft.borrow();
@@ -814,7 +887,7 @@ impl LiveText {
                 dc.SetTransform(&xf);
                 Ok(())
             }
-            None => draw_line(pen, line, at, band),
+            None => draw_line(pen, line, at, band, self.own),
         };
         dc.PopLayer();
         drawn
