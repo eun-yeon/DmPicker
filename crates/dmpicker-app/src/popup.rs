@@ -128,7 +128,7 @@ const BEAD_GEAR: usize = 2;
 /// 버튼 사이 시차: 나올 땐 필터, 히스토리, 톱니 순으로 하나씩, 들어갈 땐 거꾸로
 pub(crate) const BEAD_STAGGER: Duration = Duration::from_millis(70);
 /// 버튼 나오기 스프링, 누른 버튼도 이걸로 돌아옴
-pub(crate) const BEAD_SPRING: (f32, f32) = (300.0, 17.0);
+const BEAD_SPRING: (f32, f32) = (300.0, 17.0);
 /// 마우스로 누르는 동안 버튼 배율
 const BEAD_PRESS: f32 = 1.08;
 /// 누를 때 부푸는 스프링 (0.2초·튐 0.2)
@@ -980,12 +980,16 @@ impl<const N: usize, T: Copy + PartialEq> Beads<N, T> {
 
     /// 녹여 붙인 바+버튼들 경로 (창 px), 모양이 지난 프레임과 같으면 그대로 씀
     pub(crate) fn geometry(&mut self, g: &Gfx, bar: D2D_RECT_F, s: f32) -> Result<ID2D1PathGeometry1> {
-        self.geometry_with(g, bar, None, s)
+        self.geometry_with(g, bar, None, true, s)
     }
 
-    /// `beside`는 바와 버튼 사이에 같이 녹여 붙일 모양
-    pub(crate) fn geometry_with(&mut self, g: &Gfx, bar: D2D_RECT_F, beside: Option<blob::Shape>, s: f32) -> Result<ID2D1PathGeometry1> {
+    /// `beside`는 바와 버튼 사이에 같이 녹여 붙일 모양, `joined`가 아니면 버튼은 뺌
+    pub(crate) fn geometry_with(&mut self, g: &Gfx, bar: D2D_RECT_F, beside: Option<blob::Shape>, joined: bool, s: f32) -> Result<ID2D1PathGeometry1> {
         let mut shapes = self.shapes(bar, s);
+        if !joined {
+            shapes.0.truncate(1);
+            shapes.1.clear();
+        }
         shapes.0.extend(beside);
         if let Some((last, path)) = &self.path {
             if *last == shapes {

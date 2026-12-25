@@ -310,8 +310,6 @@ pub(crate) struct Window {
     rise: Rise,
     /// 고른 날에 기록이 없어 검색바가 안 떠도 다른 날 기록이 있으면 필터 버튼은 있음, 지난 날을 여기서만 고름
     alone: bool,
-    /// 먼저 있던 필터 버튼에서 검색바 끝이 갈라진 정도
-    split: Spring,
     picks: pick_bar::Bar,
     /// 오른쪽 버튼으로 줄을 쓸고 있음
     swipe: Option<Swipe<usize, bool>>,
@@ -399,7 +397,6 @@ impl Window {
             filter: filter::Menu::new(popup::Place { right: W - lay::INSET, top: H - lay::INSET - FIELD_H, h: FIELD_H, icon: CELL_ICON }),
             rise: Rise::new(),
             alone: false,
-            split: Spring::new(1.0, popup::BEAD_SPRING.0, popup::BEAD_SPRING.1),
             picks: pick_bar::Bar::new(FIELD_H),
             swipe: None,
             find: Find::default(),
@@ -694,7 +691,6 @@ impl Window {
 
     fn reset_menus(&mut self) {
         self.filter.reset();
-        self.split.snap(1.0);
         self.rise.rest();
         self.played.rise.rest();
         self.kinds.reset();
@@ -952,7 +948,7 @@ impl Window {
         if self.on_plays() {
             return r;
         }
-        rect(r.left, r.top, r.right - self.filter.beads.bar_cut(self.scale) * self.split.value, r.bottom)
+        rect(r.left, r.top, r.right - self.filter.beads.bar_cut(self.scale), r.bottom)
     }
 
     /// 필터 버튼까지 덮는 검색바 자리
@@ -983,7 +979,7 @@ impl Window {
     }
 
     fn rising(&self) -> bool {
-        self.recent_shown() && (self.rise.moving() || !self.split.settled()) || self.on_plays() && self.played.rise.moving()
+        self.recent_shown() && self.rise.moving() || self.on_plays() && self.played.rise.moving()
     }
 
     /// 최근 등록에서 곡 화면을 안 연 상태
@@ -1429,10 +1425,8 @@ impl Window {
         if self.recent_shown() {
             self.rise.step(dt);
             if self.rise.past(popup::BEAD_STAGGER.as_secs_f32()) {
-                self.split.target = 1.0;
                 self.filter.beads.update(now, Some(true), false);
             }
-            self.split.run(dt);
             self.filter.beads.step_reveal(dt);
             let picked = self.picked().count();
             self.picks.step(dt, picked, picked == self.list.rows(), self.scale);
@@ -1508,8 +1502,11 @@ impl Window {
             self.played.lay(&p, self.frame)?;
         }
         let (bar, picks) = (self.field(), self.picks.shape(self.wide_field(), s));
+        // 먼저 있던 버튼은 제자리에 따로 그리고 바만 뜨고 사라짐, 한 모양이면 버튼까지 같이 커지고 흐려짐
+        // 사라지기 시작한 장은 여기선 아직 1이어도 그릴 땐 흐려져 있을 수 있음
+        let apart = self.alone && self.recent_shown() && (!self.rise.on || self.rise.alpha() < 1.0);
         let blob = if self.recent_shown() {
-            Some(self.filter.beads.geometry_with(p.g, bar, picks, s)?.cast()?)
+            Some(self.filter.beads.geometry_with(p.g, bar, picks, !apart, s)?.cast()?)
         } else if self.on_plays() {
             Some(unsafe { p.g.factory.CreateRoundedRectangleGeometry(&rounded(bar, (bar.bottom - bar.top) / 2.0))? }.cast()?)
         } else {
@@ -1525,7 +1522,7 @@ impl Window {
                 let _home = Retarget(dc, dc.GetTarget()?);
                 // 기록하는 중엔 또 기록할 수 없어서 줄부터 따로
                 let layers = match blob {
-                    Some(blob) => Some(self.layers(&p, res, blob)?),
+                    Some(blob) => Some(self.layers(&p, res, blob, apart)?),
                     None => None,
                 };
                 let matches = if self.on_matches() { Some(popup::record(dc, || self.draw_matches(&p, res))?.cast()?) } else { None };
@@ -1690,12 +1687,12 @@ impl Window {
         Ok(())
     }
 
-    unsafe fn layers(&self, p: &Paint, res: &Res, blob: ID2D1Geometry) -> Result<Layers> {
+    unsafe fn layers(&self, p: &Paint, res: &Res, blob: ID2D1Geometry, apart: bool) -> Result<Layers> {
         let dc = &p.g.dc;
         let over = if let Some(Hit::Filter(part)) = self.over() { Some(part) } else { None };
         let rows = popup::record(dc, || self.draw_rows(p, res))?.cast()?;
         if self.on_plays() {
-            return Ok(Layers { rows, blob, icon: Vec::new(), picks: None, panels: Default::default() });
+            return Ok(Layers { rows, blob, apart, icon: Vec::new(), picks: None, panels: Default::default() });
         }
         let bar = self.full_field();
         let live = &mut *self.live.borrow_mut();
@@ -1709,7 +1706,7 @@ impl Window {
         let menu = record_panel(p, self.filter.menu(bar, p.s), || self.filter.draw_menu(p, over, (&mut live.count, self.frame)))?;
         let [modes, dates] = Flyout::ALL.map(|f| record_panel(p, self.filter.beside(f, bar, p.s), || self.filter.draw_beside(f, p, over)));
         let icon = self.filter.beads.record_swap(p.g, 0, &self.filter.icon, over == Some(Part::Button) || self.filter.open, p.s)?;
-        Ok(Layers { rows, blob, icon, picks, panels: [menu, modes?, dates?] })
+        Ok(Layers { rows, blob, apart, icon, picks, panels: [menu, modes?, dates?] })
     }
 
     /// 강조할 칸, 다른 칸을 누르고 있으면 없음
@@ -1750,9 +1747,7 @@ impl Window {
         };
         let rise = self.rise();
         let alpha = rise.alpha();
-        let alone = self.alone && self.page == Page::Recent;
-        // 버튼이 남으면 그 위에 버튼까지 붙은 바를 겹쳐 띄우고 버튼 쪽으로 줄여서 버튼은 그대로 보임
-        if alone && alpha < 1.0 {
+        if l.apart {
             let (x, y, rx, ry) = self.filter.beads.shape(0, true, p.s);
             let circle = unsafe { g.factory.CreateEllipseGeometry(&gfx::ellipse(x, y, rx, ry))? }.cast()?;
             plate(&circle, (y - ry, y + ry), &still)?;
@@ -1761,13 +1756,16 @@ impl Window {
         if alpha == 0.0 {
             return Ok(());
         }
-        let at = rise.shrink((if alone { whole.right - half } else { (whole.left + whole.right) / 2.0 }, (whole.top + whole.bottom) / 2.0));
+        let right = if l.apart { self.wide_field().right } else { whole.right };
+        let at = rise.shrink(((whole.left + right) / 2.0, (whole.top + whole.bottom) / 2.0));
         if alpha < 1.0 {
             unsafe { dc.PushLayer(&D2D1_LAYER_PARAMETERS1 { contentBounds: area, ..gfx::layer(alpha, None) }, None) };
         }
         unsafe { dc.SetTransform(&at) };
         plate(&l.blob, (r.top, r.bottom), &at)?;
-        button()?;
+        if !l.apart {
+            button()?;
+        }
         g.fill_icon(Icon::Search, r.left + half, r.top + half, p.px(CELL_ICON), &g.brush(SUB)?)?;
         let caret = self.typing && self.active && popup::caret_on(self.caret_t0, Instant::now());
         let Find { search, text_scroll, .. } = self.find();
@@ -2190,6 +2188,8 @@ struct MatchLook {
 struct Layers {
     rows: ID2D1Image,
     blob: ID2D1Geometry,
+    /// 필터 버튼이 `blob`에서 빠져 있음
+    apart: bool,
     /// 바뀌는 중인 필터 버튼 아이콘
     icon: Vec<ID2D1Image>,
     /// 선택 막대의 내용
@@ -2354,9 +2354,9 @@ fn refresh(a: &mut App) {
                 c.swap.swap();
             }
         }
-        if c.rise.go(has, watched && !midnight) {
-            // 처음 생긴 버튼은 바에서 나오고, 먼저 있던 버튼은 그대로 있고 바가 물러남
-            if c.alone { c.split.snap(0.0) } else { c.filter.beads.reset() }
+        // 처음 생긴 버튼은 바에서 나오고, 먼저 있던 버튼은 그대로 있음
+        if c.rise.go(has, watched && !midnight) && !c.alone {
+            c.filter.beads.reset();
         }
         if !has {
             c.alone = any;
