@@ -18,16 +18,6 @@ const WM_TRAY: u32 = WM_APP + 10;
 const SHOW: u32 = 1;
 const RUN_KEY: PCWSTR = w!("Software\\Microsoft\\Windows\\CurrentVersion\\Run");
 
-/// 아이콘 그림, 배율별 크기 (16 = 100 %, 24 = 150 %), 파일만 바꾸면 됨
-/// 맞는 크기가 없으면 그보다 큰 것 중 가장 작은 걸 줄여 씀 (더 크면 48을 늘림)
-static ICONS: [(i32, &[u8]); 5] = [
-    (16, include_bytes!("../assets/tray/16.png")),
-    (20, include_bytes!("../assets/tray/20.png")),
-    (24, include_bytes!("../assets/tray/24.png")),
-    (32, include_bytes!("../assets/tray/32.png")),
-    (48, include_bytes!("../assets/tray/48.png")),
-];
-
 pub struct Tray {
     /// 아이콘 메시지를 받는 숨은 창 (탐색기가 다시 시작될 때 오는 방송도 받게 최상위 창)
     pub hwnd: HWND,
@@ -49,7 +39,7 @@ impl Tray {
     pub fn new(wndproc: WNDPROC) -> Result<Self> {
         let hwnd = sys::create_popup(CLASS, WNDCLASS_STYLES::default(), APP_NAME, WS_EX_TOOLWINDOW, wndproc)?;
         let taskbar_created = taskbar_created();
-        let tray = Self { hwnd, taskbar_created, icon: load_icon().unwrap_or_default() };
+        let tray = Self { hwnd, taskbar_created, icon: sys::exe_icon(unsafe { GetSystemMetricsForDpi(SM_CXSMICON, GetDpiForSystem()) }).unwrap_or_default() };
         tray.add();
         Ok(tray)
     }
@@ -100,15 +90,6 @@ impl Tray {
             _ => None,
         }
     }
-}
-
-/// 작업 표시줄 배율에 맞는 크기로 만든 아이콘
-fn load_icon() -> Option<HICON> {
-    let size = unsafe { GetSystemMetricsForDpi(SM_CXSMICON, GetDpiForSystem()) };
-    let (_, png) = ICONS.iter().find(|(s, _)| *s >= size).unwrap_or(&ICONS[ICONS.len() - 1]);
-    unsafe { CreateIconFromResourceEx(png, true, 0x0003_0000, size, size, LR_DEFAULTCOLOR) }
-        .inspect_err(|e| eprintln!("tray: icon {e:?}"))
-        .ok()
 }
 
 /// 시작 시 실행을 켜고 끄는 줄의 이름

@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 
 use dmpicker_engine::SongId;
 use dmpicker_search::{Mode, Song};
-use windows::core::{w, Interface, Result, BOOL, PCWSTR};
+use windows::core::{w, Interface, Result, BOOL};
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows::Win32::Graphics::Direct2D::Common::{
     D2D1_COLOR_F, D2D1_COMPOSITE_MODE_SOURCE_OVER, D2D1_FIGURE_BEGIN_FILLED, D2D1_FIGURE_END_CLOSED, D2D1_FILL_MODE_WINDING, D2D_RECT_F,
@@ -375,16 +375,13 @@ pub(crate) struct Window {
     last: Instant,
 }
 
-/// dmpicker.rc의 1번
-const EXE_ICON: PCWSTR = PCWSTR(1 as _);
-
 impl Window {
     pub fn new(wndproc: WNDPROC) -> Result<Self> {
         // 이름에 Chrome이 없으면 방송 프로그램에서 검게 나옴 (`mirror`)
         let hwnd = sys::create_popup(w!("DmPickerClientChromeless"), CS_DBLCLKS, APP_NAME, EX_STYLE, wndproc)?;
         unsafe {
             SetWindowLongPtrW(hwnd, GWL_STYLE, STYLE.0 as isize);
-            let icon = LoadIconW(Some(GetModuleHandleW(None)?.into()), EXE_ICON).unwrap_or_default();
+            let icon = LoadIconW(Some(GetModuleHandleW(None)?.into()), sys::EXE_ICON).unwrap_or_default();
             for size in [ICON_SMALL, ICON_BIG] {
                 SendMessageW(hwnd, WM_SETICON, Some(WPARAM(size as usize)), Some(LPARAM(icon.0 as isize)));
             }
@@ -2564,10 +2561,9 @@ pub(crate) fn bar_icon(dpi: isize) -> Option<HICON> {
             return Some(icon);
         }
         // 배율 100%에서 24픽셀
-        let side = dpi as i32 / 4;
-        let icon = unsafe { LoadImageW(Some(GetModuleHandleW(None).ok()?.into()), EXE_ICON, IMAGE_ICON, side, side, LR_DEFAULTCOLOR) }.ok()?;
-        made.push((dpi, HICON(icon.0)));
-        Some(HICON(icon.0))
+        let icon = sys::exe_icon(dpi as i32 / 4)?;
+        made.push((dpi, icon));
+        Some(icon)
     })
 }
 

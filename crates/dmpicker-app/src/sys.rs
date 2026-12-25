@@ -400,6 +400,17 @@ pub fn is_capture_tool(hwnd: HWND) -> bool {
     }
 }
 
+/// dmpicker.rc의 1번
+pub const EXE_ICON: PCWSTR = PCWSTR(1 as _);
+
+/// 한 변이 `side`픽셀인 exe 아이콘, 파일에 없는 크기면 다른 그림을 줄여 써서 흐려짐
+pub fn exe_icon(side: i32) -> Option<HICON> {
+    unsafe { LoadImageW(Some(GetModuleHandleW(None).ok()?.into()), EXE_ICON, IMAGE_ICON, side, side, LR_DEFAULTCOLOR) }
+        .inspect_err(|e| eprintln!("icon {side}: {e:?}"))
+        .ok()
+        .map(|icon| HICON(icon.0))
+}
+
 /// 프로세스의 실행 파일 경로 (소문자), 게임 프로세스에는 안 씀
 pub fn exe_path(pid: u32) -> Option<String> {
     use windows::core::PWSTR;
