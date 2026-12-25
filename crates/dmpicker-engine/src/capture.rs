@@ -179,7 +179,7 @@ fn with_dib(
     }
 }
 
-// 창 전체가 그려진 뒤 필요한 행과 열만 RGB로 옮김
+// 받은 그림에서 필요한 행과 열만 RGB로 옮김
 fn dib_region(px: &[u8], w: i32, h: i32, r: Rect) -> Result<Rgb, CaptureError> {
     if r.intersect(&Rect::new(0, 0, w, h)) != Some(r) {
         return Err(CaptureError::Empty);
@@ -189,13 +189,28 @@ fn dib_region(px: &[u8], w: i32, h: i32, r: Rect) -> Result<Rgb, CaptureError> {
     Ok(Rgb::from_bgra(r.w as usize, r.h as usize, stride, &px[start..]))
 }
 
-/// `PrintWindow(PW_CLIENTONLY | PW_RENDERFULLCONTENT)`로 게임 클라이언트 영역 캡처
+fn ready(hwnd: Hwnd) -> Result<(), CaptureError> {
+    if !hwnd.is_window() {
+        return Err(CaptureError::WindowGone);
+    }
+    if hwnd.is_minimized() {
+        return Err(CaptureError::Minimized);
+    }
+    Ok(())
+}
+
+/// 인식용 프레임의 `cut`만 `PrintWindow(PW_CLIENTONLY | PW_RENDERFULLCONTENT)`로 캡처, 앞의 값은 프레임의 크기
 /// 창 모드 / 테두리 없는 창이면 창이 가려져 있거나 포커스가 없어도 됨
-/// 창이 있는지·최소화됐는지는 [`capture`]에서 봄
-fn capture_window(hwnd: Hwnd) -> Result<Rgb, CaptureError> {
+/// 그림을 `cut`의 오른쪽 아래 끝까지만 받아서 통째로 받는 것보다 가벼움
+/// 왼쪽 위까지 줄이려고 DC의 원점을 옮기면 DirectX 창은 다른 자리가 찍힘
+pub fn capture_part(hwnd: Hwnd, cut: impl FnOnce(Rect) -> Rect) -> Result<(Rect, Rgb), CaptureError> {
+    ready(hwnd)?;
     let (w, h) = client_size(hwnd).ok_or(CaptureError::Empty)?;
-    let region = game_frame(Rect::new(0, 0, w as i32, h as i32));
-    with_dib(Some(hwnd.raw()), w as i32, h as i32, region, |_, mdc| {
+    let frame = game_frame(Rect::new(0, 0, w as i32, h as i32));
+    let area = Rect::new(0, 0, frame.w, frame.h);
+    let part = cut(area).intersect(&area).ok_or(CaptureError::Empty)?;
+    let region = Rect::new(frame.x + part.x, frame.y + part.y, part.w, part.h);
+    let image = with_dib(Some(hwnd.raw()), region.right(), region.bottom(), region, |_, mdc| {
         let flags = PRINT_WINDOW_FLAGS(PW_CLIENTONLY.0 | PW_RENDERFULLCONTENT);
         if unsafe { PrintWindow(hwnd.raw(), mdc, flags) }.as_bool() {
             Ok(())
@@ -205,7 +220,8 @@ fn capture_window(hwnd: Hwnd) -> Result<Rgb, CaptureError> {
                 windows::core::Error::from_thread(),
             ))
         }
-    })
+    })?;
+    Ok((area, image))
 }
 
 /// 가상 화면의 사각형을 GDI `BitBlt`로 캡처, 조각만 찍으면 PrintWindow와 달리 게임이 한 프레임 늦지 않음
@@ -232,14 +248,11 @@ pub enum CaptureMethod {
 /// 고른 방법으로 게임 클라이언트 영역을 캡처한 인식용 프레임
 /// 16:9보다 세로로 길면 가운데 16:9 띠만 사용, 좌표는 이 프레임 기준
 pub fn capture(hwnd: Hwnd, method: CaptureMethod) -> Result<Rgb, CaptureError> {
-    if !hwnd.is_window() {
-        return Err(CaptureError::WindowGone);
-    }
-    if hwnd.is_minimized() {
-        return Err(CaptureError::Minimized);
-    }
     match method {
-        CaptureMethod::PrintWindow => capture_window(hwnd),
-        CaptureMethod::ScreenBlt => capture_screen_rect(frame_rect_screen(hwnd).ok_or(CaptureError::Empty)?),
+        CaptureMethod::PrintWindow => capture_part(hwnd, |frame| frame).map(|(_, image)| image),
+        CaptureMethod::ScreenBlt => {
+            ready(hwnd)?;
+            capture_screen_rect(frame_rect_screen(hwnd).ok_or(CaptureError::Empty)?)
+        }
     }
 }

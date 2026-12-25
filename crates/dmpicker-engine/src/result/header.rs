@@ -9,7 +9,7 @@ use crate::img::{luma_feature, luma_shifts, Rect, Rgb, RgbView};
 use crate::panel::Difficulty;
 
 /// 견본 차례대로의 버튼 수
-const BUTTONS: [u8; 4] = [4, 5, 6, 8];
+pub(super) const BUTTONS: [u8; 4] = [4, 5, 6, 8];
 
 fn sheet() -> Rgb {
     Rgb::decode(include_bytes!("../../assets/result_header.png")).expect("header")
@@ -73,13 +73,19 @@ pub(super) fn band(frame: &Rgb, x: i32) -> Option<(u8, Difficulty)> {
 
 /// 재킷 아래나 라운드 판의 작은 띠, 견본 칸보다 사방 두 칸씩 크게 자른 버튼 숫자와 난이도 글자
 pub(super) fn small(digit: &Rgb, text: &Rgb) -> Option<(u8, Difficulty)> {
-    let read = |im: Rgb, size, samples, floor| {
-        only(around(im.view(), Rect::new(0, 0, im.width as i32 - 4, im.height as i32 - 4), size, samples), floor)
-    };
-    let [buttons, levels] = samples();
-    let mode = read(lift(digit, |p| p[0].min(p[1]).min(p[2])), (34, 44), buttons, 0.82)?;
-    let diff = read(lift(text, value), (60, 11), levels, 0.78)?;
-    Some((BUTTONS[mode], Difficulty::ALL[diff]))
+    Some((BUTTONS[small_digit(digit)?], Difficulty::ALL[small_text(text)?]))
+}
+
+pub(super) fn small_digit(im: &Rgb) -> Option<usize> {
+    inner(lift(im, |p| p[0].min(p[1]).min(p[2])), (34, 44), &samples()[0], 0.82)
+}
+
+pub(super) fn small_text(im: &Rgb) -> Option<usize> {
+    inner(lift(im, value), (60, 11), &samples()[1], 0.78)
+}
+
+fn inner(im: Rgb, size: (usize, usize), samples: &[Vec<f32>; 4], floor: f32) -> Option<usize> {
+    only(around(im.view(), Rect::new(0, 0, im.width as i32 - 4, im.height as i32 - 4), size, samples), floor)
 }
 
 /// 720p의 한 픽셀인 두 칸씩 사방으로 더 잘라 온 조각에서 자리마다 본 가장 닮은 값

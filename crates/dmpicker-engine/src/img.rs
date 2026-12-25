@@ -37,6 +37,11 @@ impl Rect {
         let y1 = self.bottom().min(o.bottom());
         (x1 > x0 && y1 > y0).then(|| Rect::new(x0, y0, x1 - x0, y1 - y0))
     }
+    /// 둘을 모두 감싸는 사각형
+    pub fn union(&self, o: &Rect) -> Rect {
+        let (x, y) = (self.x.min(o.x), self.y.min(o.y));
+        Rect::new(x, y, self.right().max(o.right()) - x, self.bottom().max(o.bottom()) - y)
+    }
 }
 
 /// packed RGB8 이미지 (행 우선, stride = `width * 3`)

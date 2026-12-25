@@ -191,10 +191,15 @@ pub fn room(frame: &Rgb, refs: &RefSet) -> Option<(Pattern, ListGeom, Option<Rec
 }
 
 pub fn match_result(frame: &Rgb, refs: &RefSet) -> Option<(Pattern, Option<Record>)> {
+    let (pattern, x) = match_played(frame, refs)?;
+    Some((pattern, column::record(frame, x)))
+}
+
+/// 프리 매치 결과에서 친 곡과 내 칸이 시작하는 자리
+pub fn match_played(frame: &Rgb, refs: &RefSet) -> Option<(Pattern, i32)> {
     // 작은 조각을 본 뒤 화면이 바뀔 수 있어 점수와 같은 장에서 내 칸을 찾음
     let x = my_column(frame.rect(), frame.sub(power_rect(frame.rect())))?;
-    let pattern = with_jacket(frame.sub(jacket_place(frame.rect()).0), refs, header::band(frame, x)?)?;
-    Some((pattern, column::record(frame, x)))
+    Some((with_jacket(frame.sub(jacket_place(frame.rect()).0), refs, header::band(frame, x)?)?, x))
 }
 
 pub fn selected(frame: &Rgb, refs: &RefSet) -> Option<(Pattern, ListGeom)> {

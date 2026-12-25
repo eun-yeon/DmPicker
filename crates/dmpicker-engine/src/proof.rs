@@ -13,7 +13,13 @@ use crate::Rect;
 /// 같은 곡으로 치는 최저 유사도
 pub const PROVEN: f32 = 0.80;
 
+/// 커서만큼 빼고 견줄 때 같은 곡으로 치는 최저 유사도
+/// 볼 데가 줄어서 그림이 거의 같은 두 곡은 덮인 자리에 따라 0.95 가까이 올라감
+pub const COVERED: f32 = 0.96;
+
 const N: usize = 32;
+/// 캐릭터 커서의 폭과 높이, 줄인 뒤의 칸 단위
+const CURSOR: (usize, usize) = (16, 20);
 /// 게임 원본 재킷의 한 변으로 본 크기, 실제 화면과 가장 잘 맞은 값
 const SOURCE: usize = 120;
 const ART: usize = 128;
@@ -83,13 +89,8 @@ impl Shrink {
 
     /// 128px 기준 재킷의 특징, 축소와 블러를 한 번에 해서 화면 크기와 시간이 거의 무관함
     pub fn looks(&self, art: RgbView) -> Option<Looks> {
-        if art.width != ART || art.height != ART {
-            return None;
-        }
         let mut all = Vec::with_capacity(self.xs.len() * self.ys.len());
-        for x in &self.xs {
-            let across = apply_horizontal(art, x);
-            let drawn: Vec<_> = self.ys.iter().map(|y| apply_vertical(&across, N * 3, y)).collect();
+        for drawn in self.drawn(art)?.chunks_exact(YS) {
             // 반 픽셀 안쪽에선 넓은 블러가 거의 그대로라 가운데 자리 것을 같이 씀
             let wide = self.wide(&drawn[YS / 2]);
             all.extend(drawn.iter().map(|px| feature(px, &wide)));
@@ -97,16 +98,81 @@ impl Shrink {
         Some(Looks(all))
     }
 
-    /// 화면 재킷과 기준 재킷의 유사도, 자리가 다르게 잘린 그림이면 None
-    pub fn likeness(&self, crop: RgbView, looks: &Looks) -> Option<f32> {
+    /// 기준 재킷을 자리마다 줄인 그림, 가로 자리 하나에 세로 자리 `YS`개씩
+    fn drawn(&self, art: RgbView) -> Option<Vec<Vec<f32>>> {
+        if art.width != ART || art.height != ART {
+            return None;
+        }
+        let across = self.xs.iter().map(|x| apply_horizontal(art, x));
+        Some(across.flat_map(|a| self.ys.iter().map(move |y| apply_vertical(&a, N * 3, y))).collect())
+    }
+
+    /// 화면 재킷을 줄인 그림, 자리가 다르게 잘렸으면 None
+    fn seen(&self, crop: RgbView) -> Option<Vec<f32>> {
         if crop.width != self.place.width || crop.height != self.place.width {
             return None;
         }
         let m = inset(crop.width) as i32;
         let side = crop.width as i32 - 2 * m;
-        let px = apply_rgb(crop.sub(Rect::new(m, m, side, side)), &self.crop, &self.crop);
+        Some(apply_rgb(crop.sub(Rect::new(m, m, side, side)), &self.crop, &self.crop))
+    }
+
+    /// 화면 재킷과 기준 재킷의 유사도, 자리가 다르게 잘린 그림이면 None
+    pub fn likeness(&self, crop: RgbView, looks: &Looks) -> Option<f32> {
+        let px = self.seen(crop)?;
         let seen = feature(&px, &self.wide(&px));
         looks.0.iter().map(|look| dot(&seen, look)).max_by(f32::total_cmp)
+    }
+
+    /// 커서가 재킷을 덮었을 때의 유사도, 기준과 가장 다른 커서만 한 자리를 빼고 견줌
+    /// `art`는 [`Shrink::looks`]와 같은 기준 재킷
+    pub fn covered_likeness(&self, crop: RgbView, art: RgbView) -> Option<f32> {
+        let (seen, drawn) = (self.seen(crop)?, self.drawn(art)?);
+        let mut open = vec![1.0; N * N];
+        // 처음엔 커서 색까지 섞여 평균이 틀어져 있어서, 한 번 빼고 난 뒤에 자리를 다시 찾음
+        for _ in 0..2 {
+            let (_, ours, theirs) = self.closest(&seen, &drawn, &open)?;
+            let hole = farthest(&ours, &theirs);
+            open = (0..N * N).map(|i| f32::from(!inside(hole, i))).collect();
+        }
+        Some(self.closest(&seen, &drawn, &open)?.0)
+    }
+
+    /// 열린 칸만 봤을 때 가장 닮은 자리의 유사도와 두 특징
+    fn closest(&self, seen: &[f32], drawn: &[Vec<f32>], open: &[f32]) -> Option<(f32, Vec<f32>, Vec<f32>)> {
+        let weight = apply_plane(open, N, N, &self.wide, &self.wide);
+        let ours = self.open_feature(seen, open, &weight);
+        let looks = drawn.iter().map(|px| self.open_feature(px, open, &weight));
+        let (like, theirs) = looks.map(|look| (open_dot(&ours, &look, open), look)).max_by(|a, b| a.0.total_cmp(&b.0))?;
+        Some((like, ours, theirs))
+    }
+
+    /// 열린 칸만으로 평균을 낸 [`feature`], 뺄 자리를 다시 찾을 땐 가린 칸도 견줘서 같은 잣대로 채워 둠
+    fn open_feature(&self, px: &[f32], open: &[f32], weight: &[f32]) -> Vec<f32> {
+        let mut all = vec![0.0; N * N * 4];
+        for c in 0..3 {
+            let plane: Vec<f32> = open.iter().enumerate().map(|(i, on)| px[i * 3 + c] * on).collect();
+            for (i, wide) in apply_plane(&plane, N, N, &self.wide, &self.wide).into_iter().enumerate() {
+                all[c * N * N + i] = px[i * 3 + c] - wide / weight[i].max(1e-3);
+            }
+        }
+        for i in 0..N * N {
+            all[3 * N * N + i] = 0.299 * all[i] + 0.587 * all[N * N + i] + 0.114 * all[2 * N * N + i];
+        }
+        let cells: Vec<usize> = KEPT.iter().copied().filter(|&i| open[i] > 0.0).collect();
+        let n = cells.len() as f32;
+        for plane in all.chunks_exact_mut(N * N) {
+            let mean = cells.iter().map(|&i| plane[i]).sum::<f32>() / n;
+            plane.iter_mut().for_each(|v| *v -= mean);
+            let deviation = (cells.iter().map(|&i| plane[i] * plane[i]).sum::<f32>() / n).sqrt() + 4.0;
+            plane.iter_mut().for_each(|v| *v /= deviation);
+        }
+        let (color, luma) = all.split_at_mut(3 * N * N);
+        for part in [color, luma] {
+            let length = (2.0 * part.chunks_exact(N * N).map(|p| cells.iter().map(|&i| p[i] * p[i]).sum::<f32>()).sum::<f32>()).sqrt() + 1e-6;
+            part.iter_mut().for_each(|v| *v /= length);
+        }
+        all
     }
 
     fn wide(&self, px: &[f32]) -> Vec<f32> {
@@ -118,6 +184,25 @@ impl Shrink {
         }
         out
     }
+}
+
+fn inside((x, y): (usize, usize), i: usize) -> bool {
+    (x..x + CURSOR.0).contains(&(i % N)) && (y..y + CURSOR.1).contains(&(i / N))
+}
+
+fn open_dot(a: &[f32], b: &[f32], open: &[f32]) -> f32 {
+    KEPT.iter().filter(|&&i| open[i] > 0.0).map(|&i| (0..4).map(|c| a[c * N * N + i] * b[c * N * N + i]).sum::<f32>()).sum()
+}
+
+/// 두 그림이 가장 다른, 커서만 한 자리의 왼쪽 위 칸
+fn farthest(a: &[f32], b: &[f32]) -> (usize, usize) {
+    let mut far = [0.0f32; N * N];
+    for &i in KEPT.iter() {
+        far[i] = (0..4).map(|c| (a[c * N * N + i] - b[c * N * N + i]).powi(2)).sum();
+    }
+    let sum = |at| (0..N * N).filter(|&i| inside(at, i)).map(|i| far[i]).sum::<f32>();
+    let spots = (0..=N - CURSOR.1).flat_map(|y| (0..=N - CURSOR.0).map(move |x| (x, y)));
+    spots.map(|at| (sum(at), at)).max_by(|a, b| a.0.total_cmp(&b.0)).unwrap().1
 }
 
 /// 화면 픽셀 `i`에 찍히는 기준 재킷 픽셀들의 비중
