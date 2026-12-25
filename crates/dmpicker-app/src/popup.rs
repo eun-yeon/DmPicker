@@ -58,7 +58,7 @@ pub(crate) const TIMER_SEARCH: usize = 4; // 입력이 멈추면 입력한 글�
 pub(crate) const SEARCH_DELAY_MS: u32 = 180;
 pub(crate) const WM_MOUSELEAVE: u32 = 0x02A3;
 /// 열기: 띄울 때 0에서 1로 (살짝 튐), 알림과 같음
-const OPEN_SPRING: Spring = Spring::new(0.0, OPEN.0, OPEN.1);
+pub(crate) const OPEN_SPRING: Spring = Spring::new(0.0, OPEN.0, OPEN.1);
 /// 선택 강조 위치: 임계 감쇠라 넘치지 않고 줄까지 미끄러짐
 pub(crate) const SEL_SPRING: Spring = Spring::new(0.0, 900.0, 60.0);
 /// 닫기: 흐려지는 동안 검색창 전체가 바 가운데 쪽으로 이만큼 줄어듦
@@ -126,9 +126,9 @@ const BEAD_FILTER: usize = 0;
 const BEAD_HISTORY: usize = 1;
 const BEAD_GEAR: usize = 2;
 /// 버튼 사이 시차: 나올 땐 필터, 히스토리, 톱니 순으로 하나씩, 들어갈 땐 거꾸로
-const BEAD_STAGGER: Duration = Duration::from_millis(70);
+pub(crate) const BEAD_STAGGER: Duration = Duration::from_millis(70);
 /// 버튼 나오기 스프링, 누른 버튼도 이걸로 돌아옴
-const BEAD_SPRING: (f32, f32) = (300.0, 17.0);
+pub(crate) const BEAD_SPRING: (f32, f32) = (300.0, 17.0);
 /// 마우스로 누르는 동안 버튼 배율
 const BEAD_PRESS: f32 = 1.08;
 /// 누를 때 부푸는 스프링 (0.2초·튐 0.2)
@@ -797,7 +797,7 @@ pub(crate) fn emerged(v: f32) -> f32 {
 
 /// 바 오른쪽 버튼 `N`개: 머무르면 바 끝에서 사슬처럼 짜내듯 하나씩 나오고 떠나면 거꾸로 들어감
 /// 바와 녹아 붙은 한 덩어리 (`geometry`), 누르면 부풀고 움직이는 동안 가로로 늘어남
-/// 검색창은 필터·히스토리·톱니, 성과 등록 창은 톱니 하나, 최근 등록은 늘 나와 있는 필터 하나 (`snap_out`)와 줄을 고를 때 나오는 선택 막대
+/// 검색창은 필터·히스토리·톱니, 성과 등록 창은 톱니 하나, 최근 등록은 한 번 나오면 안 들어가는 필터 하나와 줄을 고를 때 나오는 선택 막대
 /// `T`는 누를 때의 보기
 pub(crate) struct Beads<const N: usize, T> {
     pub place: Place,

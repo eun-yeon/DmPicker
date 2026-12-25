@@ -37,6 +37,7 @@ mod popup;
 mod presets;
 mod recent_filter;
 mod record_filter;
+mod rise;
 mod scene;
 mod scroll;
 mod shots;
