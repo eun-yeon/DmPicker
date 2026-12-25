@@ -40,7 +40,7 @@ pub const FILL_SELECTED: f32 = 0.14;
 pub const FILL_STRONG: f32 = 0.20;
 /// 판: 검색창과 알림 바탕, 이 색을 [`plate_alpha`]로 칠해 뒤의 게임이 살짝 비침
 pub const TINT: D2D1_COLOR_F = D2D1_COLOR_F { r: 0.090, g: 0.098, b: 0.114, a: 1.0 }; // #17191D
-/// 클라이언트 창 바탕, [`TINT`]를 넓은 창에 깔면 남색으로 보임
+/// 클라이언트 창과 트레이 메뉴 바탕, [`TINT`]를 넓은 창에 깔면 남색으로 보임
 pub const CLIENT_TINT: D2D1_COLOR_F = D2D1_COLOR_F { r: 0.0745, g: 0.0745, b: 0.0745, a: 1.0 }; // #131313
 /// 클라이언트 창의 제목 줄과 메뉴, 내용 바탕보다 이만큼 밝음
 /// 3 %는 어두운 쪽이 눌리는 모니터에서 내용과 거의 같은 색으로 보임

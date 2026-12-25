@@ -10,7 +10,7 @@ use windows::Win32::UI::Accessibility::NotifyWinEvent;
 use windows::Win32::UI::Input::KeyboardAndMouse::{VIRTUAL_KEY, VK_DOWN, VK_ESCAPE, VK_RETURN, VK_SPACE, VK_UP};
 use windows::Win32::UI::WindowsAndMessaging::*;
 
-use crate::gfx::{self, rect, rounded, white, Gfx, DISABLED, FAINT, FILL_HOVER, FILL_OVER, SUB, TEXT, TINT};
+use crate::gfx::{self, rect, rounded, white, Gfx, DISABLED, FAINT, FILL_HOVER, FILL_OVER, SUB, TEXT};
 use crate::hotkey::Hotkey;
 use crate::icons::Icon;
 use crate::popup::{lay, Fonts, Paint, Toggle, WM_MOUSELEAVE};
@@ -33,7 +33,7 @@ struct Style {
     fill: f32,
 }
 
-const TRAY: Style = Style { w: 224.0, edge: 6.0, gap: 0.0, inset: lay::INSET, base: TINT, fill: 0.0 };
+const TRAY: Style = Style { w: 224.0, edge: 6.0, gap: 0.0, inset: lay::INSET, base: gfx::CLIENT_TINT, fill: 0.0 };
 /// 폭은 계정 칸과 같고 글과 아이콘도 그 칸과 세로로 맞음, 줄 높이와 사이는 창 메뉴와 같음
 const SITES: Style = Style { w: 0.0, edge: 4.0, gap: 4.0, inset: client::ACCOUNT_INSET, base: gfx::CLIENT_TINT, fill: FILL_OVER };
 
