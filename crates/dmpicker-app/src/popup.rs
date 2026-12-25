@@ -1979,6 +1979,8 @@ pub struct Popup {
     shown_at: Instant,
     last: Instant,
     moving: bool, // 직전 프레임이 애니메이션 중이었음
+    /// 멈춘 뒤 한 장을 더 그렸음, 막 멈춘 장과 그다음 장은 가장자리가 조금 다름
+    rested: bool,
     caret_t0: Instant,
     text_scroll: f32, // 입력 칸을 가로로 민 거리 px, 캐럿이 보이게 (`render`)
     text_return: Option<(f32, f32)>, // 버튼이 들어가기 시작할 때의 (민 거리, 바 진행), 그동안 글이 바와 같이 돌아옴
@@ -2296,6 +2298,7 @@ impl Popup {
             shown_at: now,
             last: now,
             moving: false,
+            rested: true,
             caret_t0: now,
             text_scroll: 0.0,
             text_return: None,
@@ -2591,6 +2594,9 @@ impl Popup {
     fn rest_on_pixels(&mut self) {
         if self.open_s.settled() {
             self.open_s.snap(self.open_s.target);
+        }
+        if self.sel_y.settled() {
+            self.sel_y.snap(self.sel_y.target);
         }
         if self.panel_h.settled_to(PANEL_REST) {
             self.panel_h.snap(self.panel_h.target);
@@ -6117,8 +6123,8 @@ impl Popup {
             }
             WM_MOUSEMOVE => {
                 let (x, y) = sys::mouse_at(lp);
-                self.on_mouse_move(x, y);
-                Some((0, Action::None))
+                // 커서만 움직였으면 같은 그림이라 다시 안 그림
+                self.on_mouse_move(x, y).then_some((0, Action::None))
             }
             WM_MOUSELEAVE => {
                 self.tracking = false;
@@ -6382,20 +6388,28 @@ impl Popup {
     }
 
     /// 끄는 중이면 선택을 넓히고, 아니면 호버와 버튼들을 드러내는 영역, 줄 호버를 맞춤
-    fn on_mouse_move(&mut self, x: f32, y: f32) {
+    /// 그림이 달라질 수 있으면 true, 나머지 움직임은 [`Self::animating`]이 이어 그림
+    fn on_mouse_move(&mut self, x: f32, y: f32) -> bool {
         if self.dragging {
             self.complete_composition(); // 위치는 조합 글자가 없는 글 기준
             self.edit.move_to(self.text_index(x), true);
             self.input_changed();
-            return;
+            return true;
         }
         if self.scroller_mut().drag(y) {
             self.follow_scroll();
-            return;
+            return true;
         }
         if self.drag_row(y) {
-            return;
+            return true;
         }
+        let look = |p: &Self| (p.hover, p.in_zone, p.selected, p.scroll, p.exclude_focus);
+        let before = look(self);
+        self.point_at(x, y);
+        look(self) != before || self.animating() || !self.rested
+    }
+
+    fn point_at(&mut self, x: f32, y: f32) {
         self.beads.drag((x, y), self.scale);
         if !self.tracking {
             sys::track_leave(self.hwnd);
@@ -7542,6 +7556,7 @@ impl Popup {
         self.sheet_swap.retire();
         self.list_swap.retire();
         let seen = self.schema_card_visible();
+        self.rested = !self.moving;
         self.moving = self.animating();
         let presented = self.gfx.as_ref().unwrap().present();
         self.presented(seen, presented)
