@@ -551,7 +551,7 @@ impl Model {
     pub fn header(&self, hotkey: &str) -> Header {
         use Command::*;
         let n = self.order.len();
-        let upload_title = |uploaded: usize| format!("기록 {uploaded}개 등록 완료");
+        let upload_title = |uploaded: usize| if uploaded == 0 { "등록된 기록 없음".into() } else { format!("기록 {uploaded}개 등록 완료") };
         let total = if self.phase == Phase::Confirm { self.selected_count() } else { 0 };
         // 등록 뒤 새로 받는 동안에도 목록은 보이지만 다 받아야 올릴 수 있음
         let register = (total > 0 && self.records == Records::Ready).then_some(Upload);
@@ -4059,11 +4059,13 @@ fn moved(win: &Matrix3x2, r: D2D_RECT_F) -> D2D_RECT_F {
     rect(r.left * win.M11 + win.M31, r.top * win.M22 + win.M32, r.right * win.M11 + win.M31, r.bottom * win.M22 + win.M32)
 }
 
-fn head_badge(model: &Model) -> toast::Badge {
+/// 창 머리와 등록이 끝난 알림의 배지
+pub(crate) fn head_badge(model: &Model) -> toast::Badge {
     match &model.phase {
         Phase::Uploading { done, total } => toast::Badge::progress(*done, *total),
         Phase::Confirm if model.awaiting() => toast::Badge::Progress(0.0),
         Phase::Confirm if model.records == Records::Failed || model.stopped.is_some() => toast::Badge::Failed,
+        _ if model.outcome().is_some_and(|(_, skipped)| skipped > 0) => toast::Badge::Warning,
         _ => toast::Badge::Done,
     }
 }

@@ -209,8 +209,8 @@ fn upload_notice(model: &crate::side::Model, save_failed: bool) -> (String, Badg
     if save_failed {
         header.note = "받아 둔 기록은 저장하지 못했어요".into();
     }
-    let done = !save_failed && matches!(model.outcome(), Some((_, 0)));
-    let (badge, secs) = if done { (Badge::Done, 3.0) } else { (Badge::Failed, 4.0) };
+    let badge = if save_failed { Badge::Failed } else { crate::side::head_badge(model) };
+    let secs = if badge == Badge::Done { 3.0 } else { 4.0 };
     (header.notice(), badge, secs)
 }
 

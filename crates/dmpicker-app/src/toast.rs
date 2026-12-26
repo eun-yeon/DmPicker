@@ -27,11 +27,13 @@ use crate::{sys, varchive};
 
 /// 글 앞의 배지: 없음, 진행률 (0..1)만큼 차는 링, 끝난 결과
 /// 끝나면 링이 초록 원으로 튀며 체크가 그려지거나 (Done) 빨간 원에 X가 그려짐 (Failed)
+/// 끝까지 갔지만 빠진 게 있으면 주황 원에서 느낌표가 갸웃거림 (Warning)
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Badge {
     None,
     Progress(f32),
     Done,
+    Warning,
     Failed,
 }
 
@@ -41,7 +43,17 @@ impl Badge {
     }
 
     fn is_end(self) -> bool {
-        matches!(self, Badge::Done | Badge::Failed)
+        self.is_finish() || self == Badge::Failed
+    }
+
+    /// 하던 일이 끝까지 감, 진행 고리를 다 채운 뒤에 바뀜
+    fn is_finish(self) -> bool {
+        matches!(self, Badge::Done | Badge::Warning)
+    }
+
+    /// 끝 배지로 바뀌는 움직임이 멈추는 때 (ms)
+    fn morph_ms(self) -> f32 {
+        if self == Badge::Warning { SWAY_MS } else { MORPH_MS }
     }
 }
 
@@ -284,14 +296,14 @@ impl BadgeMotion {
             (Badge::Progress(p), _) if p <= 0.0 && snap => self.light.turn(),
             (Badge::Progress(p), true) if p <= 0.0 => self.light.turn_from(),
             (Badge::Progress(p), false) if p <= 0.0 => {}
-            (Badge::Progress(_) | Badge::Done, _) if snap => self.light.rest(),
-            (Badge::Progress(_) | Badge::Done, false) => self.light.land(),
+            (Badge::Progress(_) | Badge::Done | Badge::Warning, _) if snap => self.light.rest(),
+            (Badge::Progress(_) | Badge::Done | Badge::Warning, false) => self.light.land(),
             _ => {}
         }
         match badge {
             Badge::Progress(p) if snap => self.ring = Fill::new(p, now),
             Badge::Progress(p) => self.ring.follow(p, now),
-            Badge::Done if self.badge != badge => {
+            Badge::Done | Badge::Warning if self.badge != badge => {
                 self.end_at = if !snap && self.ring.value() < FULL { None } else { Some(now) };
                 self.ring.aim(1.0, SAID_SECS, now);
             }
@@ -307,7 +319,7 @@ impl BadgeMotion {
     /// 이미 본 결과를 다시 띄울 땐 바뀌는 움직임 없이 끝 모습
     pub fn rest(&mut self) {
         if let Some(at) = &mut self.end_at {
-            *at = at.checked_sub(std::time::Duration::from_millis(MORPH_MS as u64)).unwrap_or(*at);
+            *at = at.checked_sub(std::time::Duration::from_millis(self.badge.morph_ms() as u64)).unwrap_or(*at);
         }
     }
 
@@ -329,7 +341,7 @@ impl BadgeMotion {
 
     /// 끝났는데 고리가 아직 덜 참, 0.99에서 멈춘 고리도 끝까지
     pub fn filling(&self) -> bool {
-        self.badge == Badge::Done && self.end_at.is_none()
+        self.badge.is_finish() && self.end_at.is_none()
     }
 
     /// 짧은 빛이 돌거나 고리로 이어지는 중, 합성기가 그리지 않으면 프레임마다 그려야 함
@@ -339,7 +351,7 @@ impl BadgeMotion {
 
     /// 다시 그려야 하는 움직임, `arc_live`면 차오르는 고리는 합성기가 그림
     pub fn needs_draw(&self, arc_live: bool) -> bool {
-        let morphing = self.end_at.is_some_and(|t| t.elapsed().as_secs_f32() * 1000.0 < MORPH_MS);
+        let morphing = self.end_at.is_some_and(|t| t.elapsed().as_secs_f32() * 1000.0 < self.badge.morph_ms());
         morphing || (!arc_live && self.flowing())
     }
 
@@ -421,10 +433,25 @@ impl BadgeMotion {
                 }
             }
             if disc_a > 0.0 {
-                let disc = if self.badge == Badge::Failed { RED } else { GREEN };
+                let disc = match self.badge {
+                    Badge::Failed => RED,
+                    Badge::Warning => ORANGE,
+                    _ => GREEN,
+                };
                 dc.FillEllipse(&circle(c.0, c.1, (BADGE / 2.0 + 1.0) * s), &g.brush(with_alpha(disc, alpha_step(disc_a)))?);
             }
-            if check > 0.0 {
+            if let (Badge::Warning, Some(at)) = (self.badge, self.end_at) {
+                let (alpha, size, lean) = sway(at.elapsed().as_secs_f32() * 1000.0);
+                let (top, bottom, dot, wide, r) = BANG;
+                let on = |y: f32| gfx::pt(c.0, c.1 + y * s);
+                let turn = windows_numerics::Matrix3x2::rotation_around(lean, on(dot));
+                dc.SetTransform(&(windows_numerics::Matrix3x2::scale_around(size, size, on(0.0)) * turn * local * *ride));
+                let ink = g.brush(white(alpha))?;
+                let half = wide / 2.0 * s;
+                // 끝이 둥근 선으로 그으면 살짝 기울 때 끝이 뜯겨 보임
+                dc.FillRoundedRectangle(&gfx::rrect(c.0 - half, on(top).Y - half, c.0 + half, on(bottom).Y + half, half), &ink);
+                dc.FillEllipse(&circle(c.0, c.1 + dot * s, r * s), &ink);
+            } else if check > 0.0 {
                 // 글리프 길이의 앞 `check`만큼, 획 순서대로
                 let at = |(x, y): (f32, f32)| gfx::pt(c.0 + (x - BADGE / 2.0) * s, c.1 + (y - BADGE / 2.0) * s);
                 let strokes: Vec<Vec<windows_numerics::Vector2>> = if self.badge == Badge::Failed {
@@ -590,6 +617,10 @@ const BADGE_X: f32 = 32.0;
 const BADGE_TEXT_X: f32 = 56.0;
 /// 진행 링이 체크로 바뀌는 모션의 곡선과 시간
 pub(crate) const MORPH_MS: f32 = 900.0;
+/// 원이 찬 뒤 표시가 나오기 시작하는 때
+const MARK_FROM: f32 = 230.0;
+/// 느낌표가 갸웃거리다 멈추는 때, 거의 잦아든 뒤 다섯 번째로 똑바로 서는 순간
+const SWAY_MS: f32 = 1417.0;
 const EASE: Ease = Ease(0.25, 0.1, 0.25, 1.0);
 const SOFT: Ease = Ease(0.34, 1.35, 0.64, 1.0);
 const POP: Ease = Ease(0.34, 1.96, 0.94, 1.0);
@@ -598,8 +629,12 @@ const LAND: Ease = Ease(0.14, 2.56, 0.94, 1.0);
 const CHECK: [(f32, f32); 3] = [(8.0, 12.5), (10.8, 15.5), (16.4, 9.5)];
 /// 실패 때 같은 박스에 그리는 X, 한 획씩: 오른쪽 위에서 왼쪽 아래, 다음은 왼쪽 위에서 오른쪽 아래
 const CROSS: [[(f32, f32); 2]; 2] = [[(15.5, 8.5), (8.5, 15.5)], [(8.5, 8.5), (15.5, 15.5)]];
-/// 끝 배지 원: 차가운 초록과 빨강, 둘 다 캡슐과도 위의 흰 표시와도 3:1 이상
+/// 느낌표: 배지 가운데에서 잰 획 위끝, 아래끝, 점의 자리와 획 굵기, 점 반지름
+/// 획이 하나라 체크와 X의 굵기 2로는 가늘어 보임
+const BANG: (f32, f32, f32, f32, f32) = (-4.7, 0.45, 4.55, 2.2, 1.25);
+/// 끝 배지 원: 차가운 초록, 주황, 빨강, 모두 캡슐과도 위의 흰 표시와도 3:1 이상
 const GREEN: D2D1_COLOR_F = D2D1_COLOR_F { r: 0.075, g: 0.627, b: 0.396, a: 1.0 }; // #13A065
+const ORANGE: D2D1_COLOR_F = D2D1_COLOR_F { r: 0.89, g: 0.424, b: 0.039, a: 1.0 }; // #E36C0A
 const RED: D2D1_COLOR_F = D2D1_COLOR_F { r: 0.941, g: 0.267, b: 0.322, a: 1.0 }; // #F04452
 /// 진행 링 반지름 (DIP), 앱이 그리는 링과 합성기가 그리는 링이 같이 씀
 const RING_R: f32 = 10.75;
@@ -674,12 +709,25 @@ fn morph(t: f32) -> (f32, f32, f32, f32, f32, f32) {
         -3.0 * (1.0 - LAND.apply(((t - 250.0) / 300.0).clamp(0.0, 1.0)))
     };
     // 시작 전엔 안 그림, 길이 0인 획도 둥근 끝이 점으로 찍힘
-    let check = if t <= 230.0 { 0.0 } else { Ease::OUT.apply(((t - 230.0) / 600.0).min(1.0)) };
+    let check = if t <= MARK_FROM { 0.0 } else { Ease::OUT.apply(((t - MARK_FROM) / 600.0).min(1.0)) };
     let disc = SOFT.apply(at(350.0)).clamp(0.0, 1.0);
     (1.0 - EASE.apply(at(245.0)), 1.0 - EASE.apply(at(175.0)), disc, 1.0 + 0.09 * POP.apply(at(350.0)), hop, check)
 }
 
-/// 합성기에 올린 알림의 빛: 차오르는 진행 링의 호, 인식 중 테두리를 도는 빛, 결과 빛 (완료·실패)
+/// 모션이 `t` ms 지났을 때 느낌표의 (불투명도, 배율, 기운 각도 (도))
+/// 작게 나와 통통 커지고, 점을 축으로 좌우로 갸웃거리다 잦아듦
+fn sway(t: f32) -> (f32, f32, f32) {
+    let u = ((t - MARK_FROM) / 1000.0).max(0.0);
+    // 세기 340, 감쇠 18인 스프링이 0에서 1로 가는 자리
+    let (rub, wave) = (9.0, 16.093);
+    let grown = 1.0 - (-rub * u).exp() * ((wave * u).cos() + rub / wave * (wave * u).sin());
+    // 처음 0.12초는 서서히 기울기 시작함
+    let v = (u - 0.1).max(0.0);
+    let lean = 20.6 * (v * 2.3 * std::f32::consts::TAU).sin() * (-v / 0.27).exp() * smooth((v / 0.12).min(1.0));
+    (smooth((u / 0.08).min(1.0)), 0.5 + 0.5 * grown, lean)
+}
+
+/// 합성기에 올린 알림의 빛: 차오르는 진행 링의 호, 인식 중 테두리를 도는 빛, 결과 빛
 /// 호는 진행률이 바뀔 때마다 [`Fill`]과 같은 곡선으로 합성기가 그림, 그동안 앱은 안 그림
 struct Lights {
     arc: ShapeVisual,
@@ -692,7 +740,7 @@ struct Lights {
     size: f32,
     run: Beam,
     /// 결과 빛, [`Glow`] 순서
-    ends: [Beam; 4],
+    ends: [Beam; 5],
     /// 진행 중인 윗줄을 지나가는 빛 띠, 못 만들면 앱이 그림
     shine: Option<Shine>,
 }
@@ -745,7 +793,7 @@ impl Lights {
             filled: Cell::new(None),
             size,
             run: Beam::new(scene, Kind::Spin, w, h, beam::CAPSULE, s)?,
-            ends: [end(Glow::Done)?, end(Glow::Failed)?, end(Glow::Hard)?, end(Glow::Max)?],
+            ends: [end(Glow::Done)?, end(Glow::Warning)?, end(Glow::Failed)?, end(Glow::Hard)?, end(Glow::Max)?],
             shine: Shine::new(scene, window).inspect_err(|e| eprintln!("toast shine: {e:?}")).ok(),
         })
     }
@@ -1002,8 +1050,8 @@ impl Toast {
         // 진행 중인 일의 윗줄엔 빛 띠가 지나감
         let lit = matches!(badge, Badge::Progress(_));
         let bump = !opening && badge == Badge::None && text != self.text;
-        // 똑같은 실패가 또 오면 달라지는 게 없어서 X를 다시 그림
-        let again = self.shown && badge == Badge::Failed && badge == self.motion.badge && text == self.text;
+        // 똑같은 실패가 또 오면 달라지는 게 없어서 표시를 다시 그림
+        let again = self.shown && matches!(badge, Badge::Warning | Badge::Failed) && badge == self.motion.badge && text == self.text;
         let changed = again || fresh || badge != self.motion.badge;
         let restyled = art != self.art;
         // 진행 고리는 결과 배지로 이어지며 바뀌어서 안 섞음, 완료 뒤 고리를 마저 채우는 동안도 같음
@@ -1039,7 +1087,7 @@ impl Toast {
         let judge = self.judge().map_or("", Glow::judge_name);
         self.tag.snap(judge, !judge.is_empty(), 0);
         self.late = None;
-        let finishing = !moved && was_progress && badge == Badge::Done;
+        let finishing = !moved && was_progress && badge.is_finish();
         if !finishing {
             self.said = Instant::now();
         }
@@ -1131,7 +1179,7 @@ impl Toast {
             self.last = self.opened_at;
             if changed {
                 self.motion.end_at = self.motion.end_at.map(|_| self.opened_at);
-                if badge == Badge::Done {
+                if badge.is_finish() {
                     self.motion.ring.at = self.opened_at;
                 }
             }
@@ -1201,7 +1249,7 @@ impl Toast {
 
     /// 링이 차오르는 걸 합성기가 그리는 중 (끝 배지 모션 전까지)
     fn arc_live(&self) -> bool {
-        self.lights.is_some() && self.motion.end_at.is_none() && matches!(self.motion.badge, Badge::Progress(_) | Badge::Done)
+        self.lights.is_some() && self.motion.end_at.is_none() && (matches!(self.motion.badge, Badge::Progress(_)) || self.motion.badge.is_finish())
     }
 
     /// 앱이 다시 그려야 하는 움직임: 열고 닫기, 페이드 인, 끝 배지 모션, 달라진 글줄, 합성기 없이 차오르는 링
@@ -1488,7 +1536,11 @@ impl Toast {
         // 빛이 안 돼도 알림은 띄움
         if let Some(l) = &self.lights {
             // 결과 배지 모션이 시작되거나 이어진 결과의 판정이 다를 때 결과 빛을 한 번
-            let tone = if self.motion.badge == Badge::Failed { Glow::Failed } else { self.judge().unwrap_or(Glow::Done) };
+            let tone = match self.motion.badge {
+                Badge::Failed => Glow::Failed,
+                Badge::Warning => Glow::Warning,
+                _ => self.judge().unwrap_or(Glow::Done),
+            };
             let end = self.motion.end_at.map(|at| (at, tone));
             if end.is_some() && self.glowed != end {
                 self.glowed = end;

@@ -58,6 +58,7 @@ pub const SWEEP_REACH: f32 = 0.728;
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Glow {
     Done,
+    Warning,
     Failed,
     Hard,
     Max,
@@ -69,7 +70,7 @@ impl Glow {
         match self {
             Glow::Hard => "HARD JUDGEMENT",
             Glow::Max => "MAX JUDGEMENT",
-            Glow::Done | Glow::Failed => "",
+            Glow::Done | Glow::Warning | Glow::Failed => "",
         }
     }
 
@@ -364,7 +365,7 @@ impl Beam {
     }
 
     /// 돌던 빛을 결과 빛으로 끝냄: 달리던 빠르기에서 느려지며 결과 색으로 물들고 사라짐
-    /// 돌고 있지 않았거나 배지 색이 없는 판정이면 아무것도 안 하고 false
+    /// 돌고 있지 않았거나 물들일 색이 없는 결과면 아무것도 안 하고 false
     pub fn finish(&self, tone: Glow) -> Result<bool> {
         let Some(end) = FINISH.iter().find(|f| f.tone == tone).filter(|_| self.kind == Kind::Spin && self.state.get() == State::On) else {
             return Ok(false);
@@ -1492,6 +1493,7 @@ impl Glow {
     fn inks(self) -> ([f32; 3], [f32; 3]) {
         match self {
             Glow::Done => ([40.0, 196.0, 132.0], [176.0, 255.0, 222.0]),
+            Glow::Warning => ([238.0, 134.0, 40.0], [255.0, 218.0, 176.0]),
             Glow::Failed => ([240.0, 84.0, 98.0], [255.0, 196.0, 200.0]),
             Glow::Hard => ([240.0, 72.0, 122.0], [255.0, 194.0, 212.0]),
             Glow::Max => ([178.0, 92.0, 236.0], [234.0, 208.0, 255.0]),
