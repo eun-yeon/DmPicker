@@ -1068,6 +1068,11 @@ type Names = HashMap<SongId, SongInfo>;
 /// 곡 줄 밑에 이룬 것 한 줄, 아랫줄 다음 줄처럼 이어짐
 const FEAT_H: f32 = 20.0;
 
+/// 줄 높이가 `row_h`일 때 이룬 것 한 줄, 정수 px이 아니면 그 아래 줄들의 재킷이 반 px에 걸침
+fn feat_h(row_h: f32) -> f32 {
+    (FEAT_H * row_h / lay::ROW_H).round()
+}
+
 /// 줄 하나에 그릴 것, 모델에서 빠진 줄도 접히는 동안 마지막 모습 그대로
 #[derive(Clone, PartialEq, Eq)]
 pub(crate) struct RowLook {
@@ -1102,9 +1107,9 @@ impl RowLook {
         self.feats.promotion.is_some() as u8 as f32
     }
 
-    /// 이룬 것까지 다 편 높이 (줄 높이가 1)
-    fn height(&self) -> f32 {
-        1.0 + self.above() + self.feats.lines.len() as f32 * FEAT_H / lay::ROW_H
+    /// 이룬 것까지 다 편 높이 (`row_h`가 1)
+    fn height(&self, row_h: f32) -> f32 {
+        1.0 + self.above() + self.feats.lines.len() as f32 * feat_h(row_h) / row_h
     }
 
     fn new(row: &Row, names: &Names) -> Self {
@@ -1216,16 +1221,16 @@ impl Item {
     }
 
     /// 이룬 것을 편 만큼까지
-    fn opened(&self) -> f32 {
-        1.0 + (self.look.height() - 1.0) * self.open.value.max(0.0)
+    fn opened(&self, row_h: f32) -> f32 {
+        1.0 + (self.look.height(row_h) - 1.0) * self.open.value.max(0.0)
     }
 
-    fn unfolded(&self) -> f32 {
-        self.grow.value.max(0.0) * self.opened()
+    fn unfolded(&self, row_h: f32) -> f32 {
+        self.grow.value.max(0.0) * self.opened(row_h)
     }
 
-    fn height(&self) -> f32 {
-        self.unfolded() * self.fold.map_or(1.0, RowFold::height)
+    fn height(&self, row_h: f32) -> f32 {
+        self.unfolded(row_h) * self.fold.map_or(1.0, RowFold::height)
     }
 
     /// 들어오며 또렷해지고 빠지며 흐려짐, 뺀 줄은 고를 수 없는 줄 글자만큼
@@ -1439,13 +1444,13 @@ impl List {
         let fresh = rows.as_slice().iter().take_while(|(id, ..)| old.iter().all(|it| it.id != *id)).count();
         // 막대를 잡고 있으면 자리를 막대가 정해서 못 밀고 틈을 벌림
         let held = self.scroll.held();
-        let pushed = rows.as_slice()[..fresh].iter().map(|(.., look)| look.height()).sum::<f32>() * row_h;
+        let pushed = rows.as_slice()[..fresh].iter().map(|(.., look)| look.height(row_h)).sum::<f32>() * row_h;
         self.items.extend(rows.by_ref().take(fresh).map(|(id, row, look)| Item::of(id, row, look, enter && held)));
         // 내려 둔 자리 위에서 끼고 빠진 만큼 같은 스프링으로 밀어 줘서 보던 줄이 그대로 있음
         let (top, mut bottom) = (self.scroll.target, 0.0);
         for mut it in old {
             let at = rows.as_slice().iter().position(|(id, ..)| it.fold.is_none() && *id == it.id);
-            let (start, h) = (bottom, it.look.height() * row_h);
+            let (start, h) = (bottom, it.look.height(row_h) * row_h);
             if it.fold.is_none() {
                 bottom += h;
             }
@@ -1461,13 +1466,13 @@ impl List {
             };
             for (id, row, look) in rows.by_ref().take(at) {
                 if top > 0.0 && start <= top + 0.5 {
-                    self.scroll.target += look.height() * row_h;
+                    self.scroll.target += look.height(row_h) * row_h;
                 }
                 self.items.push(Item::of(id, row, look, enter));
             }
             if let Some((_, _, look)) = rows.next() {
                 if over {
-                    self.scroll.target += look.height() * row_h - h;
+                    self.scroll.target += look.height(row_h) * row_h - h;
                 }
                 it.relook(look, enter);
             }
@@ -1490,7 +1495,7 @@ impl List {
             self.scroll.value += pushed;
         }
         self.scroll.target = self.scroll.target.round();
-        self.uneven = self.items.iter().any(|it| it.look.height() > 1.0);
+        self.uneven = self.items.iter().any(|it| it.look.height(row_h) > 1.0);
         self.moving_rows = self.items.iter().any(Item::moving);
     }
 
@@ -1570,18 +1575,18 @@ impl List {
         // 같이 접히는 줄들의 접힌 정도와 남은 높이
         let mut block: Option<(f32, f32)> = None;
         self.items.iter().enumerate().skip(skip).map(move |(index, it)| {
-            let mut h = row_h * it.unfolded();
+            let mut h = row_h * it.unfolded(row_h);
             let fold = it.fold.map(RowFold::height);
             if block.map(|(f, _)| f) != fold {
-                block = fold.map(|f| (f, f * row_h * self.folding(index, f)));
+                block = fold.map(|f| (f, f * row_h * self.folding(index, f, row_h)));
             }
             if let Some((_, left)) = &mut block {
                 h = h.min(*left);
                 *left -= h;
             }
             let above = it.look.above() * it.open.value.max(0.0);
-            let line = y + ((it.grow.value - 1.0) * it.opened() + above) * row_h;
-            let band = Band { index, y: line, top: y, bottom: y + h, cut: h < it.look.height() * row_h - 0.01 };
+            let line = y + ((it.grow.value - 1.0) * it.opened(row_h) + above) * row_h;
+            let band = Band { index, y: line, top: y, bottom: y + h, cut: h < it.look.height(row_h) * row_h - 0.01 };
             y += h;
             band
         })
@@ -1589,8 +1594,8 @@ impl List {
 
     /// 같이 지운 이웃 줄은 한 덩어리로 아래쪽부터 접음, 줄마다 접으면 줄 수만큼 글자가 눌려 겹쳐 보임
     /// `index`부터 `fold`만큼 접힌 줄들의 접기 전 높이
-    fn folding(&self, index: usize, fold: f32) -> f32 {
-        self.items[index..].iter().take_while(|it| it.fold.is_some_and(|f| f.height() == fold)).map(Item::unfolded).sum()
+    fn folding(&self, index: usize, fold: f32, row_h: f32) -> f32 {
+        self.items[index..].iter().take_while(|it| it.fold.is_some_and(|f| f.height() == fold)).map(|it| it.unfolded(row_h)).sum()
     }
 
     /// `area` (위, 아래) 안에 조금이라도 보이는 줄, `top`은 맨 위로 올렸을 때 첫 줄 자리
@@ -1611,7 +1616,7 @@ impl List {
         let mut live = (0..self.items.len()).filter(|&i| self.items[i].live());
         let mut bottom = top;
         live.clone().find(|&i| {
-            bottom += self.items[i].look.height() * row_h;
+            bottom += self.items[i].look.height(row_h) * row_h;
             y < bottom
         }).or_else(|| live.next_back())
     }
@@ -1621,10 +1626,18 @@ impl List {
         let mut y = 0.0;
         let tops: Vec<_> = self.items.iter().filter(|it| it.live()).flat_map(|it| {
             let (top, above) = (y, it.look.above() * row_h);
-            y += it.look.height() * row_h;
+            y += it.look.height(row_h) * row_h;
             [Some(top), (above > 0.0).then_some(top + above)]
         }).flatten().collect();
         tops.into_iter()
+    }
+
+    /// 줄 높이가 `was`에서 `now`로 바뀌어도 서 있던 줄 그대로
+    /// 이룬 것 한 줄이 반올림돼서 비율로만 옮기면 1 px쯤 어긋남
+    pub fn rescale(&mut self, was: f32, now: f32) {
+        let at = self.scroll.target;
+        let stop = self.stops(was).position(|s| (s - at).abs() < 0.5).and_then(|i| self.stops(now).nth(i));
+        self.scroll.snap(stop.unwrap_or(at / was * now).round());
     }
 
     /// `from`에서 `steps`칸 굴린 자리 (위가 음수), 맨 아래는 칸 중간일 수 있어 반 줄이 안 되는 칸은 건너뜀
@@ -1690,10 +1703,10 @@ impl List {
             return;
         }
         let Some(i) = self.at(top - self.scroll.value, row_h, y) else { return };
-        let above: f32 = self.items[..i].iter().filter(|it| it.live()).map(|it| it.look.height() * row_h).sum();
+        let above: f32 = self.items[..i].iter().filter(|it| it.live()).map(|it| it.look.height(row_h) * row_h).sum();
         // 그 줄이 `y`에 걸치는 가장 덜 올린 자리와 가장 많이 올린 자리
         let first = above - (y - top);
-        let last = first + self.items[i].look.height() * row_h;
+        let last = first + self.items[i].look.height(row_h) * row_h;
         // 승급 줄이 붙은 기록은 설 자리가 둘이라 가까운 쪽
         let far = |s: f32| (s - self.scroll.value).abs();
         let stop = self.stops(row_h).filter(|&s| s >= first && s < last).min_by(|a, b| far(*a).total_cmp(&far(*b)));
@@ -1709,12 +1722,12 @@ impl List {
 
     /// 다 멈췄을 때 전체 높이
     fn settled(&self, row_h: f32) -> f32 {
-        self.items.iter().filter(|it| it.live()).map(|it| it.look.height()).sum::<f32>() * row_h
+        self.items.iter().filter(|it| it.live()).map(|it| it.look.height(row_h)).sum::<f32>() * row_h
     }
 
     /// 막대를 잡고 있으면 자리가 높이를 바로 따라가서, 벌어지고 접히는 대로 셈
     pub fn full(&self, row_h: f32) -> f32 {
-        if self.scroll.held() { self.items.iter().map(Item::height).sum::<f32>() * row_h } else { self.settled(row_h) }
+        if self.scroll.held() { self.items.iter().map(|it| it.height(row_h)).sum::<f32>() * row_h } else { self.settled(row_h) }
     }
 }
 
@@ -4135,7 +4148,7 @@ pub(crate) fn draw_feats(p: &Paint, emblem: Option<(&ID2D1Bitmap1, usize)>, left
     }
     let mut top = y.round() + p.px(lay::SUB_Y);
     for feat in &look.feats.lines {
-        top += p.px(FEAT_H);
+        top += feat_h(p.px(lay::ROW_H));
         let branch = "ㄴ ";
         let line = |text: &str, x: f32, b: &ID2D1Brush| -> WinResult<()> {
             let l = g.layout(text, &p.f.sub, (right - x).max(0.0), p.px(16.0))?;

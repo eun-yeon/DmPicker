@@ -7921,7 +7921,8 @@ impl Paint<'_> {
 pub(crate) fn jacket_slot(s: f32, left: f32, y: f32) -> D2D1_ROUNDED_RECT {
     let px = |v: f32| (v * s).round();
     let size = px(32.0);
-    let (x, top) = (left + px(8.0), y + (px(lay::ROW_H) - size) / 2.0);
+    // 반 px에 놓이면 재킷의 1 px 선이 위아래만 두 줄로 흐려짐
+    let (x, top) = (left + px(8.0), y + ((px(lay::ROW_H) - size) / 2.0).floor());
     rrect(x, top, x + size, top + size, px(6.0))
 }
 
@@ -8014,6 +8015,10 @@ pub(crate) fn wheel_steps(acc: &mut i32, delta: i32) -> i32 {
     steps
 }
 
+/// 재킷 안쪽 1 px 흰 선의 진하기, 검은 재킷이 판에 묻히지 않게 모든 재킷에 똑같이 둠
+/// 재킷에서 뽑은 색으로 그으면 뽑을 색이 없는 재킷이 있고, 묻히는 재킷에선 흰 선보다 안 보임
+const JACKET_LINE: f32 = 0.20;
+
 /// 재킷을 둥근 자리 `slot`에 줄여 채움, 불투명도 `alpha`
 pub(crate) fn draw_jacket(g: &Gfx, bmp: &ID2D1Bitmap1, slot: &D2D1_ROUNDED_RECT, alpha: f32) -> Result<()> {
     unsafe {
@@ -8025,6 +8030,8 @@ pub(crate) fn draw_jacket(g: &Gfx, bmp: &ID2D1Bitmap1, slot: &D2D1_ROUNDED_RECT,
         bb.SetInterpolationMode1(D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC);
         bb.SetOpacity(alpha);
         g.dc.FillRoundedRectangle(slot, &bb);
+        let line = rrect(r.left + 0.5, r.top + 0.5, r.right - 0.5, r.bottom - 0.5, slot.radiusX - 0.5);
+        g.dc.DrawRoundedRectangle(&line, &g.brush(white(alpha_step(JACKET_LINE * alpha)))?, 1.0, None);
     }
     Ok(())
 }

@@ -461,13 +461,13 @@ impl Window {
         let scale = sys::ui_scale(&area, false).min((fit * 4.0).floor() / 4.0);
         // 구르는 중이면 멈출 줄로, 지금 자리에서 끊으면 줄 중간에 섬
         if self.scale != scale {
-            let steps = [lay::ROW_H, lay::ROW_H, MATCH_STEP];
-            let was = steps.map(|step| self.px(step));
+            let was = (self.px(lay::ROW_H), self.px(MATCH_STEP));
             self.scale = scale;
-            let now = steps.map(|step| self.px(step));
-            for (i, scroll) in [&mut self.list.scroll, &mut self.played.list.scroll, &mut self.played.scroll].into_iter().enumerate() {
-                scroll.snap((scroll.target / was[i] * now[i]).round());
-            }
+            let now = (self.px(lay::ROW_H), self.px(MATCH_STEP));
+            self.list.rescale(was.0, now.0);
+            self.played.list.rescale(was.0, now.0);
+            let scroll = &mut self.played.scroll;
+            scroll.snap((scroll.target / was.1 * now.1).round());
             self.picks.snap(self.has_picks());
             // 이름 뒤에 쓰는 수의 폭도 다시 재서 바로 맞춤
             self.played.laid = 0;
