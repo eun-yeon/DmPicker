@@ -65,8 +65,6 @@ pub const WALL: D2D1_COLOR_F = D2D1_COLOR_F { r: 0.314, g: 0.314, b: 0.314, a: 0
 pub fn glass_rest(glass: f32) -> f32 {
     glass / (1.0 - WALL.a * (1.0 - glass))
 }
-/// 게임 위 창에서 눌리거나 호버한 버튼을 덮는 회색
-const PRESS: f32 = 0.19;
 
 /// 즐겨찾기: 켜진 별의 테두리·채움과 켤 때 튀는 점
 pub const FAVORITE: D2D1_COLOR_F = D2D1_COLOR_F { r: 1.0, g: 0.788, b: 0.290, a: 1.0 }; // #FFC94A
@@ -105,7 +103,7 @@ pub struct Gfx {
     /// 창 크기 (px), swapchain은 칸을 위에서 아래로 쌓음
     /// 그린 화면, 빛 띠를 비출 글 모양 (`shine`), 유리 효과 마스크 (쓸 수 있을 때)
     pub size: (f32, f32),
-    /// 게임 위에 뜨는 창, 판이 비쳐서 버튼 바탕과 커서를 다르게 그림
+    /// 게임 위에 뜨는 창, 판이 비쳐서 커서를 다르게 그림
     pub overlay: bool,
     /// 글 모양 칸의 높이 (px), 창 위쪽 제목까지만, 0이면 칸 없음
     shine_height: u32,
@@ -536,11 +534,6 @@ impl Gfx {
     /// 게임 위 판의 테두리 선, 긴 판은 아래 28 DIP에서만 바뀜
     pub fn plate_rim(&self, top: f32, bottom: f32, a: f32, s: f32) -> Result<ID2D1Brush> {
         self.line(&self.rim_stops, (bottom - 28.0 * s).max(top + (bottom - top) * 0.4), bottom, a)
-    }
-
-    /// 눌리거나 호버한 버튼 바탕, 게임 위 창에서 흰색을 얹으면 이미 비쳐 밝은 아래가 두 번 밝아짐
-    pub fn press_ink(&self, f: f32) -> D2D1_COLOR_F {
-        if self.overlay { color(PRESS, PRESS, PRESS, (f / PRESS).min(1.0)) } else { white(f) }
     }
 
     /// 커서 가운데 (`x`, `y`)에서 번지는 빛, `h`는 커서 높이 (px)

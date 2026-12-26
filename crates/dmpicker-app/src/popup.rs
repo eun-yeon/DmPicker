@@ -22,7 +22,7 @@ use crate::blob;
 use crate::catalog::{chart_text, Catalog, DlcPack, Song};
 use crate::edit::{clean_paste, Editor};
 use crate::gfx::{
-    self, alpha_step, circle, color, ellipse, record, rect, rounded, rrect, white, with_alpha, Drawing, Gfx, Retarget, BEARING, CARET, DISABLED,
+    self, alpha_step, circle, color, record, rect, rounded, rrect, white, with_alpha, Drawing, Gfx, Retarget, BEARING, CARET, DISABLED,
     FAINT, FAVORITE, FILL_HOVER, FILL_OVER, FILL_SELECTED, FILL_STRONG, FILL_TRACK, SUB, TEXT, TINT,
 };
 use crate::hotkey::Hotkey;
@@ -1224,19 +1224,14 @@ impl<const N: usize, T: Copy + PartialEq> Beads<N, T> {
         }
     }
 
-    /// 버튼 `k`의 바탕과 아이콘, 호버 (`hover`)면 옅게 채우고 열린 보기 (`open`)면 눌린 채
-    /// 아이콘은 누름만큼만 커지고 늘어나진 않음, 아이콘이 안 보이는 버튼은 안 그림
-    pub(crate) fn draw(&self, g: &Gfx, k: usize, icon: Icon, (hover, open): (bool, bool), s: f32) -> Result<()> {
+    /// 버튼 `k`의 아이콘, 마우스를 올리거나 열려 있으면 (`lit`) 밝게, 바탕까지 칠하면 유리가 가려짐
+    /// 누름만큼만 커지고 늘어나진 않음, 안 보이는 버튼은 안 그림
+    pub(crate) fn draw(&self, g: &Gfx, k: usize, icon: Icon, lit: bool, s: f32) -> Result<()> {
         let ia = self.icon_alpha.value() * self.shown(k);
         if ia <= 0.01 {
             return Ok(());
         }
-        let (bx, by, rx, ry) = self.shape(k, true, s);
-        let lit = hover || open;
-        if lit {
-            let hb = g.brush(g.press_ink(if open { FILL_SELECTED } else { FILL_HOVER } * ia))?;
-            unsafe { g.dc.FillEllipse(&ellipse(bx, by, rx, ry), &hb) };
-        }
+        let (bx, by, ..) = self.shape(k, true, s);
         let ink = with_alpha(if lit { TEXT } else { SUB }, ia);
         let size = (self.place.icon * s).round() * self.press[k].value;
         g.fill_between((icon, icon.filled()), alpha_step(self.fills[k].value()), (bx, by), size, ink)
@@ -4040,7 +4035,7 @@ impl Popup {
             self.finish_filter_input();
             self.link_rejected = None;
             // 시트 컨트롤 호버가 남으면 같은 컨트롤을 쓰는 결과 쪽 [필터 초기화]가 커서 없이 밝음
-            // 필터 버튼 호버는 남김, 버튼으로 닫는 동안 채움이 빠지면 안 됨
+            // 필터 버튼 호버는 남김, 버튼으로 닫는 동안 아이콘이 어두워지면 안 됨
             if matches!(self.hover, Hit::FilterControl(_)) {
                 self.hover = Hit::None;
             }
@@ -4860,7 +4855,7 @@ impl Popup {
         self.retarget_panel();
     }
 
-    /// 버튼이 눌린 채 보이는 보기, 히스토리에서 연 키워드·뽑은 기록 시트는 히스토리 안의 한 단계라 히스토리
+    /// 버튼이 열린 것으로 보이는 보기, 히스토리에서 연 키워드·뽑은 기록 시트는 히스토리 안의 한 단계라 히스토리
     /// 프리셋 시트는 늘 히스토리에서 엶
     fn bead_view(&self) -> View {
         if self.view == View::Exclude {
@@ -7583,15 +7578,15 @@ impl Popup {
             self.text_scroll = self.draw_input(bar, now)?;
 
             // 4) 필터·히스토리·톱니 버튼, 아이콘은 버튼마다 따로 나타남 (`Beads::shown`)
-            // 버튼은 그 보기가 열려 있으면 눌린 채 (`bead_view`), 아니면 호버할 때 밝아짐
-            let pressed = self.bead_view();
+            // 그 보기가 열려 있거나 (`bead_view`) 호버하면 밝아짐
+            let open = self.bead_view();
             let icons = [
                 (BEAD_FILTER, Hit::Filter, View::Filter, Icon::Filter),
                 (BEAD_HISTORY, Hit::History, View::History, Icon::History),
                 (BEAD_GEAR, Hit::Gear, View::Settings, Icon::Settings),
             ];
             for (k, hit, view, icon) in icons {
-                self.beads.draw(g, k, icon, (self.hover == hit, pressed == view), s)?;
+                self.beads.draw(g, k, icon, self.hover == hit || open == view, s)?;
             }
 
             // 5) 패널 내용 (움직이는 패널 모양으로 자름, 보기·카드·탭을 바꾸면 겹쳐 바꿈)

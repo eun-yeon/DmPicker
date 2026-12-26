@@ -1773,7 +1773,7 @@ impl Window {
         };
         let button = || -> Result<()> {
             if self.page == Page::Recent {
-                self.filter.beads.draw(g, 0, Icon::Filter, (self.lit(Hit::Filter(Part::Button)), self.filter.open), p.s)?;
+                self.filter.beads.draw(g, 0, Icon::Filter, self.lit(Hit::Filter(Part::Button)) || self.filter.open, p.s)?;
             }
             Ok(())
         };
