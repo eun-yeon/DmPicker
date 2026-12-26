@@ -187,6 +187,8 @@ pub struct Beam {
     ending: Cell<Option<(Instant, &'static Finish)>>,
     /// 앞서 미끄러진 각도 (도), 다시 돌 때 멈춘 자리에서 이어 가려고 더함
     slid: Cell<f32>,
+    /// 도는 각도 (도): 마지막으로 멈춘 값과, 돌고 있으면 그때부터 돌기 시작한 때
+    lap: Cell<(f32, Option<Instant>)>,
     /// 만든 크기 (px), 아래 층은 이 크기에서 늘려서 맞춤
     size: (f32, f32),
     /// 지금 판 크기 (px), 위 층 모양은 늘리지 않고 이 크기로 다시 잡음 (속성 `cw`·`ch`)
@@ -258,6 +260,7 @@ impl Beam {
             ends,
             ending: Cell::new(None),
             slid: Cell::new(0.0),
+            lap: Cell::new((0.0, None)),
             size: (w, h),
             now: Cell::new((w, h)),
             state: Cell::new(State::Off),
@@ -366,6 +369,7 @@ impl Beam {
         };
         // 멈춘 각도에 미끄러지는 각도를 더함, 도는 움직임은 멈춰도 지금 값이 남음
         self.props.StopAnimation(&HSTRING::from("angle"))?;
+        self.turn(false);
         let secs = end.secs();
         let (c, linear) = (&self.compositor, self.compositor.CreateLinearEasingFunction()?);
         let slide = c.CreateScalarKeyFrameAnimation()?;
@@ -394,6 +398,7 @@ impl Beam {
         self.slid.set((self.slid.get() + by) % 360.0);
         self.props.StopAnimation(&coast)?;
         self.props.InsertScalar(&coast, self.slid.get())?;
+        self.turn(true);
         for (obj, name, anim) in &self.motion {
             obj.StartAnimation(name, anim)?;
         }
@@ -430,6 +435,22 @@ impl Beam {
         Ok(e)
     }
 
+    /// [`Beam::beat`]의 지금 값, 앱이 띠를 직접 그릴 때 씀
+    pub fn beat_now(&self) -> f32 {
+        let coast = self.ending.get().map_or(0.0, |(at, end)| end.coast(at.elapsed().as_secs_f32()));
+        ((self.turned() + self.slid.get() + coast) / 360.0 + SPIN_PEAK).fract()
+    }
+
+    fn turned(&self) -> f32 {
+        let (from, since) = self.lap.get();
+        (from + since.map_or(0.0, |at| at.elapsed().as_secs_f32() / SPIN_SECS * 360.0)) % 360.0
+    }
+
+    /// 돌기 시작하거나 멈춘 때를 적어 둠
+    fn turn(&self, on: bool) {
+        self.lap.set((self.turned(), on.then(Instant::now)));
+    }
+
     fn fade_out_secs(&self) -> f32 {
         if matches!(self.kind, Kind::Flow | Kind::Touch) { CARD_FADE_OUT } else { FADE_OUT }
     }
@@ -457,6 +478,7 @@ impl Beam {
             return;
         }
         self.state.set(State::Off);
+        self.turn(false);
         if self.played.take().is_some() {
             for (name, _) in POSE {
                 let _ = self.props.StopAnimation(&HSTRING::from(name));
@@ -485,6 +507,7 @@ impl Beam {
 
     fn start(&self) -> Result<()> {
         if self.state.get() == State::Off {
+            self.turn(true);
             for (obj, name, anim) in &self.motion {
                 obj.StartAnimation(name, anim)?;
             }

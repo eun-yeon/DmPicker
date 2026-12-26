@@ -687,16 +687,19 @@ impl Toast {
         // 진행 고리는 결과 배지로 이어지며 바뀌어서 안 섞음, 완료 뒤 고리를 마저 채우는 동안도 같음
         let swap = self.shown && (fresh || !ringing) && (changed || restyled || moved);
         if swap {
-            // 합성기가 그리는 고리와 글의 빛은 기록한 그림에 없어서, 앱이 그린 한 장을 옛 그림으로 씀
+            // 합성기가 그리는 고리와 빛나는 글은 기록한 그림에 없어서, 앱이 그린 한 장을 옛 그림으로 씀
             if fresh || self.judge().is_some() {
                 let lights = self.lights.take();
+                let shone = lights.as_ref().is_some_and(|l| l.shine.is_some());
                 self.lines[0].set_shone(false);
                 self.tag.set_shone(false);
-                self.render();
-                let shone = lights.as_ref().is_some_and(|l| l.shine.is_some());
-                self.lights = lights;
+                if let Some(l) = lights.as_ref().filter(|_| fresh) {
+                    self.lines[0].set_band(l.run.beat_now());
+                }
+                self.render(false);
                 self.lines[0].set_shone(shone);
                 self.tag.set_shone(shone);
+                self.lights = lights;
             }
             self.swap.swap();
         }
@@ -819,7 +822,7 @@ impl Toast {
         // 연달아 들어온 진행률은 다음 프레임에 한 번만 그림
         // 글이 그대로고 링만 움직이면 합성기가 이미 새 목표를 받아서 안 그려도 됨
         if !progress {
-            self.render();
+            self.render(true);
         }
     }
 
@@ -930,7 +933,7 @@ impl Toast {
         // 링만 차오르는 동안엔 합성기가 그려서 앱은 안 그림
         // 멈춘 순간도 한 번 그림, 정수 px에 맞춘 캡슐로 끝나야 테두리가 선명함
         if self.needs_draw() || (was_moving && self.open.settled()) {
-            self.render();
+            self.render(true);
         }
     }
 
@@ -963,8 +966,9 @@ impl Toast {
     }
 
     /// 한 프레임 그림, 그래픽 장치가 사라졌으면 (`gfx::device_lost`) 버림, 다음 `show`가 새로 만듦
-    fn render(&mut self) {
-        let r = self.draw_frame();
+    /// `present`가 아니면 다음 알림과 섞을 그림만 남김, 화면에 내면 합성기가 그리던 고리와 한 프레임 겹쳐 보임
+    fn render(&mut self, present: bool) {
+        let r = self.draw_frame(present);
         if let Err(e) = r {
             eprintln!("toast render: {e:?}");
             if gfx::device_lost(&e) {
@@ -973,7 +977,7 @@ impl Toast {
         }
     }
 
-    fn draw_frame(&mut self) -> Result<()> {
+    fn draw_frame(&mut self, present: bool) -> Result<()> {
         let arc_live = self.arc_live();
         let (Some(g), Some([f1, f2]), Some(plate_fx)) = (&self.gfx, &self.fonts, &self.plate_fx) else { return Ok(()) };
         let glass = self.glass_mix();
@@ -1087,6 +1091,9 @@ impl Toast {
                 self.swap.compose(g, now)?
             };
             self.swap.last = parts;
+            if !present {
+                return Ok(());
+            }
             self.drawn_swap = level;
             self.swap.retire();
             let content = || {

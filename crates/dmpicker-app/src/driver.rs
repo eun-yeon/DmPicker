@@ -2596,8 +2596,10 @@ fn walk_span(
 enum Spots {
     /// 새로 알게 된 곡이 있어서 고치고 저장함
     Done(JobResult),
-    /// 새 곡이 없거나 볼 자리가 너무 많음, 목록 길이는 믿을 만함
+    /// 새 곡이 없음, 목록 길이는 믿을 만함
     Same,
+    /// 볼 자리가 너무 많아 다 안 봄, 화면 일부만 맞는 옛 목록일 수도 있음
+    Many,
     /// 화면이 저장 목록과 다름
     Lost,
 }
@@ -2628,8 +2630,11 @@ fn check_spots(
     let total = unknown.len() + plan.len();
     let worth = worth_spots(unknown.len() as f32 * SPOT_SECS + spans_secs(&plan, l.entries.len()), l.entries.len());
     diagnostic!("spots: {} unknown entries, {} spans for {} missing songs", unknown.len(), plan.len(), plan.iter().map(|s| s.songs.len()).sum::<usize>());
-    if total == 0 || !worth {
+    if total == 0 {
         return Ok(Spots::Same);
+    }
+    if !worth {
+        return Ok(Spots::Many);
     }
     progress(ScanStage::Checking(0, total));
     recheck(screen, ctx, &mut l, &unknown, true, prover, cancel, hands, |done| progress(ScanStage::Checking(done, total)))?;
@@ -2656,7 +2661,7 @@ fn check_spots(
         // 모르던 칸의 이름을 알고 나면 구간이 훨씬 길어질 수 있음
         if !worth_spots(spans_secs(&plan, n), n) {
             diagnostic!("spots: the places left take too long");
-            return Ok(Spots::Same);
+            return Ok(Spots::Many);
         }
         let at = Instant::now();
         let Some((new, hi, last, [before, after])) = walk_span(screen, ctx, &mut l, &span, &rest, rows.take(), prover, cancel, hands)? else { return Ok(Spots::Lost) };
@@ -2777,8 +2782,7 @@ fn scan_job(ctx: &Ctx, whole: bool, cancel: &AtomicBool, mut progress: impl FnMu
         locate(&m).0.is_some() || locate_with_extra(&m).is_some()
     };
     let mut sorted = false;
-    // 저장 목록이 지금 화면과 맞아서 길이를 믿을 만함
-    let mut sound = false;
+    let mut spots = None;
     // 온라인 방은 LOCKED 칸이 풀렸는지, 새로 생겼는지를 다 봐야 알아서 목록을 다 읽음
     if let Some(l) = saved.as_ref().filter(|l| !whole && l.kind == ScreenKind::FreestyleList) {
         // 한 번 잘못 읽었을 수 있어서 프레임을 하나 더 보고, 그래도 안 맞으면 다른 정렬일 수 있음
@@ -2805,7 +2809,7 @@ fn scan_job(ctx: &Ctx, whole: bool, cancel: &AtomicBool, mut progress: impl FnMu
                 Ok(Spots::Done(done)) => return done,
                 Ok(rest) => {
                     diagnostic!("scan: reading the whole list");
-                    sound = matches!(rest, Spots::Same);
+                    spots = Some(rest);
                 }
                 Err(stop) => return stop.into(),
             }
@@ -2829,7 +2833,12 @@ fn scan_job(ctx: &Ctx, whole: bool, cancel: &AtomicBool, mut progress: impl FnMu
     // 저장된 목록 길이, 처음이면 곡 데이터의 모든 곡과 RANDOM (ALL TRACK엔 가진 곡만 있어서 더 길게 잡힘)
     // 그리고 끝을 지나 더 읽는 구간
     // 화면과 안 맞는 목록은 길이도 못 믿음, 240곡 목록으로 807곡을 읽으면 셋 중 하나쯤에서 99 %에 멈춤
-    let known = saved.filter(|l| sound || !whole && l.kind == ScreenKind::OnlineList && fits(&frame, l));
+    let known = saved.filter(|l| match spots {
+        Some(Spots::Same) => true,
+        Some(Spots::Many) => fits(&frame, l),
+        Some(_) => false,
+        None => !whole && l.kind == ScreenKind::OnlineList && fits(&frame, l),
+    });
     let songs = known.map_or(ctx.titles.len() + 1, |l| l.entries.len());
     drop(frame); // 목록을 읽는 동안엔 안 씀
     let est = songs as i64 + PAST_END;

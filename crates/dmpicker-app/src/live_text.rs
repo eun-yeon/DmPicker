@@ -5,7 +5,7 @@
 
 use std::cell::{Cell, RefCell};
 use std::hash::{DefaultHasher, Hash, Hasher};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use windows::core::{Interface, Result, HSTRING};
 use windows::UI::Composition::{AnimationIterationBehavior, CompositionMappingMode, CompositionPropertySet, ContainerVisual, ScalarKeyFrameAnimation, SpriteVisual};
@@ -151,8 +151,9 @@ impl Digit {
         if digit != self.digit {
             let skip = lead && digit != 0 && self.digit != 0;
             let (over, under, turn) = self.faces();
-            // 0이 이미 걸쳐 보이면 이번엔 그대로 지나감
-            if self.skip_zero != skip && (!skip || (over != 0 && (turn == 0.0 || under != 0))) {
+            // 걸쳐 보이는 두 숫자가 달라지는 바퀴로는 구르는 도중에 안 갈아탐, 0으로 갈 땐 0이 있는 바퀴라야 함
+            let same = (turn == 0.0 || under == over + 1) && !(skip && over == 0);
+            if self.skip_zero != skip && (same || digit == 0) {
                 self.wheel = Glide::new(over as f32 + turn, ROLL_SECS);
                 self.skip_zero = skip;
             }
@@ -414,6 +415,11 @@ impl LiveText {
     /// 빛 띠를 합성기가 비추는지, 그린 화면이 바뀌면 쓰는 쪽이 다시 정함
     pub fn set_shone(&mut self, on: bool) {
         self.shone = on;
+    }
+
+    /// 빛 띠를 `at` (0..1) 자리에 둠
+    pub fn set_band(&mut self, at: f32) {
+        self.lit_at = Instant::now().checked_sub(Duration::from_secs_f32(at * LIT_SECS)).unwrap_or(self.lit_at);
     }
 
     /// 그린 화면을 버릴 때, 옛 배율의 글꼴·폭으로 번진 줄을 만들지 않게 같이 버림
