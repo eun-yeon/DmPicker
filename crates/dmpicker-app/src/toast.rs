@@ -397,17 +397,14 @@ fn morph(t: f32) -> (f32, f32, f32, f32, f32, f32) {
     (1.0 - EASE.apply(at(245.0)), 1.0 - EASE.apply(at(175.0)), disc, 1.0 + 0.09 * POP.apply(at(350.0)), hop, check)
 }
 
-/// 결과 빛을 보여 주는 초, 그 뒤 0.5초 동안 사라짐
-const GLOW_SECS: f32 = 2.3;
-
-/// 합성기에 올린 알림의 빛: 차오르는 진행 링의 호, 인식 중 테두리를 도는 빛, 결과 빛 (완료·실패)
+/// 합성기에 올린 알림의 빛: 차오르는 진행 링의 호, 인식 중 아래 테두리를 지나가는 빛, 결과 빛 (완료·실패)
 /// 호는 진행률이 바뀔 때마다 링 스프링과 같은 스프링으로 합성기가 그림, 그동안 앱은 안 그림
 struct Lights {
     arc: ShapeVisual,
     geo: CompositionEllipseGeometry,
     props: CompositionPropertySet,
     size: f32,
-    spin: Beam,
+    run: Beam,
     /// 결과 빛, [`Glow`] 순서
     ends: [Beam; 4],
     /// 진행 중인 윗줄을 지나가는 빛 띠, 못 만들면 앱이 그림
@@ -456,7 +453,7 @@ impl Lights {
             geo,
             props,
             size,
-            spin: Beam::new(scene, Kind::Spin, w, h, h / 2.0, s)?,
+            run: Beam::new(scene, Kind::Run, w, h, h / 2.0, s)?,
             ends: [end(Glow::Done)?, end(Glow::Failed)?, end(Glow::Hard)?, end(Glow::Max)?],
             shine: Shine::new(scene, window).inspect_err(|e| eprintln!("toast shine: {e:?}")).ok(),
         })
@@ -481,7 +478,7 @@ impl Lights {
         self.geo.StartAnimation(&HSTRING::from("TrimEnd"), &a)
     }
 
-    /// 새 메시지의 배지를 따라감: 진행 링, 인식 중 도는 빛, 끝 배지가 아니면 지난 결과 빛은 사라짐
+    /// 새 메시지의 배지를 따라감: 진행 링, 인식 중 지나가는 빛, 끝 배지가 아니면 지난 결과 빛은 사라짐
     fn follow(&self, badge: Badge, snap: bool, ring: &Spring) -> Result<()> {
         match badge {
             Badge::Progress(_) if snap => self.snap(ring.value)?,
@@ -491,21 +488,21 @@ impl Lights {
         if !badge.is_end() {
             self.ends.iter().try_for_each(Beam::fade_out)?;
         }
-        self.spin.set(matches!(badge, Badge::Progress(_)))
+        self.run.set(matches!(badge, Badge::Progress(_)))
     }
 
-    /// 결과 배지 모션이 시작될 때, 도는 빛과 다른 결과 빛은 사라지고 결과 빛을 한 번 보여 줌
+    /// 결과 배지 모션이 시작될 때, 지나가던 빛과 다른 결과 빛은 사라지고 결과 빛을 한 번 보여 줌
     fn ended(&self, tone: Glow) -> Result<()> {
-        self.spin.set(false)?;
+        self.run.set(false)?;
         for (i, b) in self.ends.iter().enumerate() {
-            if i == tone as usize { b.once(GLOW_SECS)? } else { b.fade_out()? }
+            if i == tone as usize { b.play()? } else { b.fade_out()? }
         }
         Ok(())
     }
 
     /// 캡슐 (`at`, 창 px)과 불투명도, 배지 가운데와 배율에 맞춰 놓음, `arc`는 호의 불투명도, None이면 앱이 그려서 [`Lights::hide_arc`]로 숨김
     fn place(&self, at: D2D_RECT_F, alpha: f32, badge: (f32, f32), scale: f32, arc: Option<f32>) -> Result<()> {
-        for b in self.ends.iter().chain([&self.spin]) {
+        for b in self.ends.iter().chain([&self.run]) {
             b.place(at, alpha)?;
         }
         if arc.is_some() {
@@ -522,14 +519,14 @@ impl Lights {
     }
 
     fn settle(&self) {
-        for b in self.ends.iter().chain([&self.spin]) {
+        for b in self.ends.iter().chain([&self.run]) {
             b.settle();
         }
     }
 
     /// 알림을 숨길 때 바로 다 숨김
     fn stop(&self) {
-        for b in self.ends.iter().chain([&self.spin]) {
+        for b in self.ends.iter().chain([&self.run]) {
             b.stop();
         }
         let _ = self.arc.SetIsVisible(false);
@@ -1052,7 +1049,9 @@ impl Toast {
                 Some(pen3) => self.tag.paint_shine(pen3, at3, &ride, alpha * level)?,
                 None => self.lines[0].paint_shine(&pen1, at1, &ride, alpha * level)?,
             };
-            if let Some(Err(e)) = self.lights.as_ref().and_then(|l| l.shine.as_ref()).map(|s| s.follow(lit, &ride)) {
+            // 빛나는 윗줄은 진행 글뿐, 끝나서 빠지는 동안에도 아래 테두리를 지나가는 빛과 같이 밝아짐
+            let follow = |l: &Lights| l.shine.as_ref().map(|s| s.follow(lit, &ride, pen3.is_none().then_some(&l.run)));
+            if let Some(Err(e)) = self.lights.as_ref().and_then(follow) {
                 eprintln!("toast shine: {e:?}");
             }
             // 유리 효과 마스크: 판과 같은 캡슐, 같은 페이드

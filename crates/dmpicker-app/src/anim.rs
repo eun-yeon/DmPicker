@@ -41,7 +41,8 @@ impl Spring {
         }
         // 4096 px 넘는 스크롤에선 남은 걸음이 f32 반올림에 묻혀 값은 멈추고 속도만 남음
         // 그대로 두면 `settled`가 끝내 참이 안 돼서 계속 그림, 멈추는 거리는 좌표 크기에 비례함
-        if self.value == before && (self.target - self.value).abs() < 0.01f32.max(self.target.abs() * 1e-5) {
+        // 작은 값까지 0.01로 묶으면 진행 고리처럼 0..1인 값이 짧은 프레임 하나에 목표로 튐
+        if self.value == before && (self.target - self.value).abs() < self.target.abs() * 1e-5 {
             self.snap(self.target);
         }
     }

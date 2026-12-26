@@ -903,8 +903,8 @@ pub struct Shine {
     props: CompositionPropertySet,
     stops: Vec<windows::UI::Composition::CompositionColorGradientStop>,
     pass: ScalarKeyFrameAnimation,
-    /// 띠가 지나가기 시작한 때, 멈췄으면 None
-    since: Cell<Option<Instant>>,
+    /// 띠가 지나가기 시작한 때와 다른 빛을 따라가는지, 멈췄으면 None
+    since: Cell<Option<(Instant, bool)>>,
 }
 
 impl Drop for Shine {
@@ -956,12 +956,22 @@ impl Shine {
 
     /// 방금 그린 글 자리 (`draw_shone`)를 따라감, `xf`는 그 글을 창에 놓은 변환
     /// 띠가 새로 생겼으면 처음부터 지나가고 None이면 숨김, 숨긴 동안엔 글 모양 칸을 안 지워도 됨
-    pub fn follow(&self, lit: Option<Lit>, xf: &Matrix3x2) -> Result<()> {
+    /// `lead`가 있으면 띠가 그 빛과 같은 자리로 지나감
+    pub fn follow(&self, lit: Option<Lit>, xf: &Matrix3x2, lead: Option<&beam::Beam>) -> Result<()> {
         let Some(Lit { x, width, since }) = lit else { return self.stop() };
         self.props.InsertScalar(&HSTRING::from("x"), x * xf.M11 + xf.M31)?;
         self.props.InsertScalar(&HSTRING::from("w"), width * xf.M11)?;
+        let since = (since, lead.is_some());
         if self.since.get() != Some(since) {
-            self.props.StartAnimation(&HSTRING::from("t"), &self.pass)?;
+            let t = HSTRING::from("t");
+            match lead {
+                Some(beam) => {
+                    let e = beam.lead(&format!("((lead - p.x) / p.w + {}) / {}", BAND / 2.0 - 1.0, BAND - 1.0))?;
+                    e.SetReferenceParameter(&HSTRING::from("p"), &self.props)?;
+                    self.props.StartAnimation(&t, &e)?;
+                }
+                None => self.props.StartAnimation(&t, &self.pass)?,
+            }
             self.visual.SetIsVisible(true)?;
             self.since.set(Some(since));
         }

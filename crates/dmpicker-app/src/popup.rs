@@ -17,7 +17,7 @@ use windows::Win32::UI::WindowsAndMessaging::*;
 use dmpicker_search::{Diff, Mode};
 
 use crate::anim::{open_scale, Ease, Spring, Tween, OPEN, OPEN_FADE, OPEN_KICK};
-use crate::beam::{Beam, Kind, SPIN_SECS};
+use crate::beam::{Beam, Kind};
 use crate::blob;
 use crate::catalog::{chart_text, Catalog, DlcPack, Song};
 use crate::edit::{clean_paste, Editor};
@@ -101,6 +101,8 @@ const ROW_FADE_SECS: f32 = 0.15;
 pub(crate) const SCROLL_SPRING: (f32, f32) = (600.0, 46.0);
 /// 보기·탭·카드를 바꿀 때 옛 내용에서 새 내용으로 섞이는 시간 (`Crossfade`)
 const SWAP_SECS: f32 = 0.25;
+/// 필터와 설정을 오갈 때, 둘 다 줄이 빽빽해서 오래 섞으면 글자가 겹쳐 보임
+const SWAP_DENSE_SECS: f32 = 0.12;
 /// 즐겨찾기 별 (`StarMotion`): 색과 채움은 켤 때도 끌 때도 이 시간에 바뀜, 눌림과 점 튀기는 켤 때만
 const STAR_FILL_SECS: f32 = 0.15;
 /// 눌림: 앞 30 %에 이 배율까지 줄었다 나머지에 돌아옴, 구간마다 넘쳤다 돌아옴
@@ -1254,6 +1256,10 @@ impl Crossfade {
     /// 옅은 내용부터 버린 합이 1/64 안일 때까지 버림
     /// 섞는 중에 연달아 바꿔도 몇 장만 남고, 남은 비율을 다시 나눠도 튐이 안 보임
     pub(crate) fn swap(&mut self) {
+        self.swap_in(SWAP_SECS);
+    }
+
+    fn swap_in(&mut self, secs: f32) {
         if !self.last.is_empty() {
             let mut old = std::mem::take(&mut self.last);
             old.sort_by(|a, b| a.1.total_cmp(&b.1));
@@ -1268,7 +1274,7 @@ impl Crossfade {
             self.old = old;
         }
         self.shown.snap(0.0);
-        self.shown.go(1.0, SWAP_SECS, Ease::DECEL);
+        self.shown.go(1.0, secs, Ease::DECEL);
     }
 
     /// 겹치지 않고 지금 내용만 바로 다 보임
@@ -2005,27 +2011,75 @@ pub struct Popup {
     beams: Option<Beams>,
 }
 
-/// 합성기에 올렸으면 빛 셋: 열 때 바를 한 바퀴 도는 빛, 목록 인식 카드 아래를 오가는 흰 빛,
-/// 무작위로 고르기 줄 아래를 오가는 여러 색 빛
+/// 합성기에 올렸으면 빛: 바와 시작 카드의 흰 빛, 무작위로 고르기 줄 아래를 오가는 여러 색 빛
 struct Beams {
-    open: Beam,
-    card: Beam,
+    bar: BarBeams,
     random: Beam,
 }
 
-impl Beams {
-    fn all(&self) -> [&Beam; 3] {
-        [&self.open, &self.card, &self.random]
-    }
+/// 열 때 바 아래에서 한 번 피어오르는 빛, 시작 카드에서 버튼까지 흘러가는 빛과 그 빛이 닿은 버튼
+/// 검색창과 성과 등록 카드가 같이 씀
+pub(crate) struct BarBeams {
+    open: Beam,
+    card: Beam,
+    button: Beam,
 }
 
-/// 열 때 바를 도는 빛과 시작 카드 가장자리 빛, 검색창과 성과 등록 카드가 같이 씀
-pub(crate) fn bar_card_beams(sc: &crate::scene::Scene, s: f32) -> Result<(Beam, Beam)> {
-    let px = |v: f32| v * s;
-    Ok((
-        Beam::new(sc, Kind::Spin, px(lay::W), px(lay::BAR_H), px(lay::BAR_R), s)?,
-        Beam::new(sc, Kind::Line { colorful: false }, px(lay::W), px(lay::CARD_H), px(lay::PANEL_R), s)?,
-    ))
+impl BarBeams {
+    pub(crate) fn new(sc: &crate::scene::Scene, s: f32) -> Result<Self> {
+        let px = |v: f32| v * s;
+        Ok(Self {
+            open: Beam::new(sc, Kind::Rise, px(lay::W), px(lay::BAR_H), px(lay::BAR_R), s)?,
+            card: Beam::new(sc, Kind::Flow, px(lay::W), px(lay::CARD_H), px(lay::PANEL_R), s)?,
+            button: Beam::new(sc, Kind::Touch, px(lay::CARD_BTN_W), px(lay::BUTTON_H), px(lay::BUTTON_R), s)?,
+        })
+    }
+
+    /// 창을 열 때 바에 한 번
+    pub(crate) fn play(&self) {
+        if let Err(e) = self.open.play() {
+            eprintln!("beams: {e:?}");
+        }
+    }
+
+    /// 바와 그 아래 판 (판 자리, 시작 카드의 버튼 자리)에 맞춤, 수는 불투명도, 판 빛은 시작 카드 (`lit`)일 때만 켬
+    /// 다른 내용으로 바뀌어 꺼지는 중에도 판을 따라가고 판이 없어지면 바로 끔
+    pub(crate) fn place(&self, (bar, a): (D2D_RECT_F, f32), panel: Option<(D2D_RECT_F, D2D_RECT_F, f32)>, lit: bool) -> Result<()> {
+        self.open.place(bar, a)?;
+        let Some((panel, button, a)) = panel else {
+            self.stop_card();
+            return Ok(());
+        };
+        // 카드와 버튼을 따로 재면 하나만 처음부터 돌아 박자가 어긋남, 다 사라졌으면 둘 다 처음부터
+        if self.card.gone() {
+            self.stop_card();
+        }
+        if lit || !self.card.gone() {
+            self.card.place(panel, a)?;
+            // 판이 접히면 버튼은 판에 잘리지만 빛은 안 잘려서, 판 끝이 버튼에 닿기 전에 줄임
+            let room = (panel.bottom - button.bottom) / ((button.bottom - button.top) / 2.0);
+            self.button.place(button, a * room.clamp(0.0, 1.0))?;
+        }
+        self.card.set(lit)?;
+        self.button.set(lit)
+    }
+
+    pub(crate) fn settle(&self) {
+        self.open.settle();
+        if self.card.gone() {
+            self.stop_card();
+        }
+    }
+
+    pub(crate) fn stop(&self) {
+        self.open.stop();
+        self.stop_card();
+    }
+
+    fn stop_card(&self) {
+        self.card.stop();
+        self.button.stop();
+    }
 }
 
 /// 찾은 곡과 패턴 (곡 id), 이름으로 찾은 곡은 모든 패턴이 맞고 패턴 조건은 나온 패턴만 맞음
@@ -2743,15 +2797,16 @@ impl Popup {
             let _ = SetFocus(Some(self.hwnd));
             SetTimer(Some(self.hwnd), TIMER_CARET, CARET_BLINK_MS, None);
         }
-        if let Some(Err(e)) = self.beams.as_ref().map(|b| b.open.once(SPIN_SECS)) {
-            eprintln!("beams: {e:?}");
+        if let Some(b) = &self.beams {
+            b.bar.play();
         }
     }
 
     /// 다 사라진 빛의 움직임을 멈춤 (주기 타이머에서 부름)
     pub fn settle(&self) {
-        for b in self.beams.iter().flat_map(Beams::all) {
-            b.settle();
+        if let Some(b) = &self.beams {
+            b.bar.settle();
+            b.random.settle();
         }
     }
 
@@ -2803,8 +2858,9 @@ impl Popup {
         self.closing = false;
         self.visible = false;
         self.reorder = None;
-        for b in self.beams.iter().flat_map(Beams::all) {
-            b.stop();
+        if let Some(b) = &self.beams {
+            b.bar.stop();
+            b.random.stop();
         }
         self.restore_queries();
         unsafe {
@@ -2835,11 +2891,9 @@ impl Popup {
         // 빛을 못 만들면 빛 없이 그대로
         let beams = g.scene().map(|sc| -> Result<Beams> {
             let px = |v: f32| v * s;
-            let (open, card) = bar_card_beams(sc, s)?;
             Ok(Beams {
-                open,
-                card,
-                random: Beam::new(sc, Kind::Line { colorful: true }, px(lay::W - 2.0 * lay::PAD), px(lay::ROW_H), px(lay::PANEL_R - lay::PAD), s)?,
+                bar: BarBeams::new(sc, s)?,
+                random: Beam::new(sc, Kind::Line, px(lay::W - 2.0 * lay::PAD), px(lay::ROW_H), px(lay::PANEL_R - lay::PAD), s)?,
             })
         });
         self.beams = beams.and_then(|b| b.inspect_err(|e| eprintln!("beams: {e:?}")).ok());
@@ -2923,7 +2977,8 @@ impl Popup {
         let card = if sheet == Sheet::Card { self.card() } else { self.card_now };
         if sheet != self.sheet || card != self.card_now {
             if self.sheet_geom().alpha >= 0.5 {
-                self.sheet_swap.swap();
+                let dense = [self.sheet, sheet].iter().all(|s| matches!(s, Sheet::Filter | Sheet::Settings));
+                self.sheet_swap.swap_in(if dense { SWAP_DENSE_SECS } else { SWAP_SECS });
             } else {
                 self.sheet_swap.reset();
             }
@@ -6664,7 +6719,7 @@ impl Popup {
         r
     }
 
-    /// 빛을 그린 자리에 맞춤: 바 (열 때 도는 빛), 카드·무작위 줄은 보이면 켜고 아니면 끔
+    /// 빛을 그린 자리에 맞춤, 카드·무작위 줄은 보이면 켜고 아니면 끔
     /// 닫힐 때 줄어드는 변환과 페이드도 같이
     fn place_beams(
         &self,
@@ -6672,20 +6727,18 @@ impl Popup {
         shrink: &windows_numerics::Matrix3x2,
         bar: D2D_RECT_F,
         open_t: f32,
-        card: Option<(D2D_RECT_F, f32)>,
+        panel: Option<(D2D_RECT_F, f32)>,
+        lit: bool,
         random: Option<(D2D_RECT_F, f32)>,
     ) -> Result<()> {
         if let Some(sc) = self.gfx.as_ref().and_then(Gfx::scene) {
             sc.set_transform(shrink)?;
         }
-        b.open.place(bar, open_t)?;
-        for (beam, want) in [(&b.card, card), (&b.random, random)] {
-            if let Some((at, a)) = want {
-                beam.place(at, open_t * a)?;
-            }
-            beam.set(want.is_some())?;
+        b.bar.place((bar, open_t), panel.map(|(at, a)| (at, self.card_button(), open_t * a)), lit)?;
+        if let Some((at, a)) = random {
+            b.random.place(at, open_t * a)?;
         }
-        Ok(())
+        b.random.set(random.is_some())
     }
 
     fn paint(&self) -> Paint<'_> {
@@ -7571,7 +7624,8 @@ impl Popup {
             // 목록 인식 카드 (첫 인식·다시 인식), 결과·히스토리에서 선택된 무작위로 고르기 줄 (바뀌면 새 내용과 같이 나타남)
             let content_a = panel_a * alpha_step(self.sheet_swap.shown.value());
             let scan_card = matches!(self.card(), Some(Card::Scan | Card::Stale));
-            let card = (self.sheet == Sheet::Card && scan_card && has_panel).then_some((panel, content_a));
+            let lit = self.sheet == Sheet::Card && scan_card;
+            let sheet = has_panel.then_some((panel, panel_a));
             let list_top = self.panel_top() + self.list_top(self.sheet);
             let list_bottom = (list_top + pitch * n_page as f32).min(panel.bottom);
             // 즐겨찾기에서 뽑을 곡이 없어 무작위 줄 자리에 필터 초기화가 보이면 빛도 없음
@@ -7585,7 +7639,7 @@ impl Popup {
                     (rect(panel.left + inset, y, panel.right - inset, y + pitch), content_a * list_a)
                 })
                 .filter(|(at, _)| at.top >= list_top - 0.5 && at.bottom <= list_bottom + 0.5);
-            if let Err(e) = self.place_beams(b, &shrink, bar, open_t, card, random) {
+            if let Err(e) = self.place_beams(b, &shrink, bar, open_t, sheet, lit, random) {
                 eprintln!("beams: {e:?}");
             }
         }

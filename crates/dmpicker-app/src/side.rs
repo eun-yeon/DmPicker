@@ -1634,10 +1634,13 @@ impl List {
 
     /// 줄 높이가 `was`에서 `now`로 바뀌어도 서 있던 줄 그대로
     /// 이룬 것 한 줄이 반올림돼서 비율로만 옮기면 1 px쯤 어긋남
-    pub fn rescale(&mut self, was: f32, now: f32) {
+    /// `page`는 한 번에 보이는 줄 수, 맨 아래는 줄 중간일 수 있어 따로 봄
+    pub fn rescale(&mut self, was: f32, now: f32, page: usize) {
         let at = self.scroll.target;
         let stop = self.stops(was).position(|s| (s - at).abs() < 0.5).and_then(|i| self.stops(now).nth(i));
-        self.scroll.snap(stop.unwrap_or(at / was * now).round());
+        let end = self.scroll_max(now, page);
+        let bottom = at > 0.0 && at >= self.scroll_max(was, page) - 0.5;
+        self.scroll.snap(if bottom { end } else { stop.unwrap_or(at / was * now).round().min(end) });
     }
 
     /// `from`에서 `steps`칸 굴린 자리 (위가 음수), 맨 아래는 칸 중간일 수 있어 반 줄이 안 되는 칸은 건너뜀
@@ -1910,8 +1913,7 @@ struct Res {
     rows: BTreeMap<usize, (RowLook, ID2D1Bitmap1)>,
     /// 등록 빛과 만든 판 크기 (px), 처음 켤 때 만들고 판 크기가 바뀌면 새로
     sweep: Option<(Beam, (f32, f32))>,
-    /// 바를 도는 빛과 시작 카드 가장자리 빛
-    card_beams: Option<(Beam, Beam)>,
+    card_beams: Option<popup::BarBeams>,
     /// 등록 중인 머리 줄 제목을 지나가는 빛 띠, 못 만들면 앱이 그림
     shine: Option<Shine>,
     /// 상세 판 게임 글자 그림 (가져온 차례, 점수·레이트·콤보), 내용 없는 조각은 None
@@ -1935,7 +1937,7 @@ impl Res {
         let row_badges = popup::badge_bitmaps(&gfx, lay::RATE_BADGE, scale);
         let cell_badges = popup::badge_bitmaps(&gfx, CELL_BADGE, scale);
         // 30 ms쯤 걸려서 가운데 창이 뜰 때 만들면 끊김, 창을 처음 준비할 때 같이 만듦
-        let card_beams = gfx.scene().and_then(|sc| popup::bar_card_beams(sc, scale).inspect_err(|e| eprintln!("beams: {e:?}")).ok());
+        let card_beams = gfx.scene().and_then(|sc| popup::BarBeams::new(sc, scale).inspect_err(|e| eprintln!("beams: {e:?}")).ok());
         Ok(Self { gfx, fonts, plate_fx, row_badges, cell_badges, jackets: HashMap::new(), rows: BTreeMap::new(), sweep: None, card_beams, shine, ink: None, size, scale })
     }
 
@@ -2195,9 +2197,8 @@ impl Window {
 
     /// 다 사라진 카드 빛의 움직임을 멈춤 (주기 타이머에서 부름)
     pub fn settle(&self) {
-        if let Some((open, line)) = self.res.as_ref().and_then(|r| r.card_beams.as_ref()) {
-            open.settle();
-            line.settle();
+        if let Some(b) = self.res.as_ref().and_then(|r| r.card_beams.as_ref()) {
+            b.settle();
         }
     }
 
@@ -2209,9 +2210,8 @@ impl Window {
         self.lit = None;
         self.mouse = None;
         self.stop_sweep();
-        if let Some((open, line)) = self.res.as_ref().and_then(|r| r.card_beams.as_ref()) {
-            open.stop();
-            line.stop();
+        if let Some(b) = self.res.as_ref().and_then(|r| r.card_beams.as_ref()) {
+            b.stop();
         }
         if let Some(shine) = self.res.as_ref().and_then(|r| r.shine.as_ref()) {
             let _ = shine.stop();
@@ -2502,14 +2502,9 @@ impl Window {
         if let Some(res) = self.res.as_mut() {
             // 새 상세 판은 게임 글자 차례를 0부터 다시 셈
             res.ink = None;
-            if let Some((open, line)) = &res.card_beams {
+            if let Some(b) = &res.card_beams {
                 // 작은 판은 다른 자리에 떠서 바에 남은 빛이 따라갈 판이 없음
-                if kind == Kind::Preview {
-                    open.stop();
-                    line.stop();
-                } else {
-                    let _ = open.once(beam::SPIN_SECS);
-                }
+                if kind == Kind::Preview { b.stop() } else { b.play() }
             }
         }
         if kind != Kind::Preview {
@@ -3123,15 +3118,11 @@ impl Window {
     /// `blob`이 있으면 첫 판 (바)은 그 모양 (`Beads::geometry`)
     unsafe fn compose(&self, res: &Res, drawn: &[(Plate, ID2D1Image)], blob: Option<&ID2D1Geometry>) -> WinResult<()> {
         let (win, alpha, content_a) = self.window_motion();
-        if let (true, Some((open, line))) = (self.kind != Kind::Preview, &res.card_beams) {
+        if let (true, Some(b), Some((bar, _))) = (self.kind != Kind::Preview, &res.card_beams, drawn.first()) {
             // 닫히는 동안에는 마지막 그림만 다시 합치므로 빛도 여기서 판을 따라 줄고 흐려짐
-            let bar = drawn.first().map_or(Ok(()), |(p, _)| open.place(moved(&win, p.rect), alpha));
-            // 가장자리 빛은 시작 카드에만, 꺼지는 중에도 카드 판을 따라감
-            let card = drawn.get(1).filter(|_| self.kind == Kind::Card);
-            let placed = bar
-                .and_then(|()| card.map_or(Ok(()), |(p, _)| line.place(moved(&win, p.rect), alpha * p.alpha)))
-                .and_then(|()| line.set(card.is_some() && self.card_lit));
-            if let Err(e) = placed {
+            let button = popup::card_button(self.card_rest().right - self.px(lay::INSET), self.card_rest().top, self.scale);
+            let panel = drawn.get(1).map(|(p, _)| (moved(&win, p.rect), moved(&win, button), alpha * p.alpha));
+            if let Err(e) = b.place((moved(&win, bar.rect), alpha), panel, self.card_lit) {
                 eprintln!("beams: {e:?}");
             }
         }
@@ -3189,7 +3180,7 @@ impl Window {
         } else {
             None
         };
-        if let Some(Err(e)) = res.shine.as_ref().map(|s| s.follow(lit, &xf)) {
+        if let Some(Err(e)) = res.shine.as_ref().map(|s| s.follow(lit, &xf, None)) {
             eprintln!("side shine: {e:?}");
         }
         g.paint_mask(&key, alpha, || {

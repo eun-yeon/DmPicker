@@ -464,8 +464,8 @@ impl Window {
             let was = (self.px(lay::ROW_H), self.px(MATCH_STEP));
             self.scale = scale;
             let now = (self.px(lay::ROW_H), self.px(MATCH_STEP));
-            self.list.rescale(was.0, now.0);
-            self.played.list.rescale(was.0, now.0);
+            self.list.rescale(was.0, now.0, ROWS);
+            self.played.list.rescale(was.0, now.0, ROWS - 1);
             let scroll = &mut self.played.scroll;
             scroll.snap((scroll.target / was.1 * now.1).round());
             self.picks.snap(self.has_picks());
