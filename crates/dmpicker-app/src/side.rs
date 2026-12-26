@@ -1791,7 +1791,7 @@ impl Detail {
     fn plate(&self, r: D2D_RECT_F, radius: f32) -> Plate {
         let (k, cy) = (self.scale.value(), (r.top + r.bottom) / 2.0);
         let xf = Matrix3x2 { M11: k, M12: 0.0, M21: 0.0, M22: k, M31: r.left * (1.0 - k), M32: cy * (1.0 - k) };
-        Plate { rect: r, radius, xf, alpha: self.alpha.value() }
+        Plate { rect: r, radius, xf, alpha: self.alpha.value(), sheet: true }
     }
 
     fn cell_at(&self, plate: &Plate, s: f32, at: (f32, f32), editing: Option<Chart>, badges: bool) -> Option<Command> {
@@ -1889,7 +1889,7 @@ impl HeadButton {
 struct Res {
     gfx: Gfx,
     fonts: Fonts,
-    shadow: gfx::Shadow,
+    plate_fx: gfx::PlateFx,
     row_badges: Option<Badges>,
     cell_badges: Option<Badges>,
     jackets: HashMap<SongId, Option<ID2D1Bitmap1>>,
@@ -1918,12 +1918,12 @@ impl Res {
             Shine::new(sc, (width, height as f32)).inspect_err(|e| eprintln!("side shine: {e:?}")).ok()
         });
         let fonts = Fonts::new(&gfx, scale)?;
-        let shadow = gfx::Shadow::new(&gfx, scale)?;
+        let plate_fx = gfx::PlateFx::new(&gfx, scale)?;
         let row_badges = popup::badge_bitmaps(&gfx, lay::RATE_BADGE, scale);
         let cell_badges = popup::badge_bitmaps(&gfx, CELL_BADGE, scale);
         // 30 ms쯤 걸려서 가운데 창이 뜰 때 만들면 끊김, 창을 처음 준비할 때 같이 만듦
         let card_beams = gfx.scene().and_then(|sc| popup::bar_card_beams(sc, scale).inspect_err(|e| eprintln!("beams: {e:?}")).ok());
-        Ok(Self { gfx, fonts, shadow, row_badges, cell_badges, jackets: HashMap::new(), rows: BTreeMap::new(), sweep: None, card_beams, shine, ink: None, size, scale })
+        Ok(Self { gfx, fonts, plate_fx, row_badges, cell_badges, jackets: HashMap::new(), rows: BTreeMap::new(), sweep: None, card_beams, shine, ink: None, size, scale })
     }
 
     /// 카드·작은 판·가운데 창 사이를 넘어갈 때, 새로 만들면 80 ms쯤 멈춰서 사라지던 알림까지 끊겨 보임
@@ -3056,20 +3056,20 @@ impl Window {
         let mut out = Vec::new();
         if self.kind != Kind::Preview {
             let bar = self.bar_now();
-            let img = popup::record(dc, || if self.kind == Kind::Card { self.draw_bar(&p, bar) } else { self.draw_search(&p, bar, now) })?.cast()?;
-            out.push((Plate { rect: bar, radius: (bar.bottom - bar.top) / 2.0, xf: identity, alpha: 1.0 }, img));
+            let img = gfx::record(dc, || if self.kind == Kind::Card { self.draw_bar(&p, bar) } else { self.draw_search(&p, bar, now) })?.cast()?;
+            out.push((Plate { rect: bar, radius: (bar.bottom - bar.top) / 2.0, xf: identity, alpha: 1.0, sheet: false }, img));
         }
         // 읽기를 시작하는 카드에만, 안내만 하는 카드와 설정 시트에는 없음 (꺼질 땐 옅어짐)
         self.card_lit = !self.settings && matches!(self.model.phase, Phase::Card(Card::Start | Card::Resume));
         let img = if self.settings {
-            popup::record(dc, || self.draw_link(&p))?
+            gfx::record(dc, || self.draw_link(&p))?
         } else if self.kind == Kind::Card {
-            popup::record(dc, || self.draw_card(&p))?
+            gfx::record(dc, || self.draw_card(&p))?
         } else {
-            let rows = popup::record(dc, || self.draw_rows(&p, res, visible))?;
+            let rows = gfx::record(dc, || self.draw_rows(&p, res, visible))?;
             let (rows, parts) = self.contents.compose(&res.gfx, rows)?;
             self.contents.last = parts;
-            popup::record(dc, || {
+            gfx::record(dc, || {
                 if self.kind == Kind::Panel {
                     self.draw_head(&p)?;
                 }
@@ -3079,10 +3079,10 @@ impl Window {
         let (img, parts) = self.sheet_swap.compose(&res.gfx, img)?;
         self.sheet_swap.last = parts;
         let alpha = if self.kind == Kind::Preview { 1.0 } else { self.card_shown.value() };
-        out.push((Plate { rect: self.side_rect(), radius, xf: identity, alpha }, img));
+        out.push((Plate { rect: self.side_rect(), radius, xf: identity, alpha, sheet: true }, img));
         if self.detail.alpha.value() > 0.0 && self.detail.shown.is_some() {
             let r = self.detail_rect(self.detail.top);
-            let img = popup::record(dc, || self.draw_detail(&p, res, r, now))?.cast()?;
+            let img = gfx::record(dc, || self.draw_detail(&p, res, r, now))?.cast()?;
             out.push((self.detail.plate(r, radius), img));
         }
         Ok(out)
@@ -3126,8 +3126,6 @@ impl Window {
         let dc = &g.dc;
         let glass = if self.glass && g.has_glass() { 1.0 } else { 0.0 };
         let plates: Vec<Plate> = drawn.iter().map(|(p, _)| *p).collect();
-        // 녹여 붙인 바는 둥근 판 목록에서 빼고 같은 마스크에 그 모양을 더함
-        let rest = if blob.is_some() { &plates[1..] } else { &plates[..] };
         let mut key = vec![glass, alpha, win.M11, win.M22, win.M31, win.M32];
         if blob.is_some() {
             key.extend(self.beads.key(self.scale));
@@ -3136,27 +3134,8 @@ impl Window {
             key.extend([p.rect.left, p.rect.top, p.rect.right, p.rect.bottom, p.radius, alpha_step(p.alpha),
                 p.xf.M11, p.xf.M12, p.xf.M21, p.xf.M22, p.xf.M31, p.xf.M32]);
         }
-        let prepare = || -> WinResult<ID2D1Image> {
-            let base = res.shadow.cast(g, rest, &win)?;
-            let Some(blob) = blob else { return base.cast() };
-            let _home = gfx::Retarget(dc, dc.GetTarget()?);
-            let mask = popup::record(dc, || {
-                dc.DrawImage(&base, None, None, D2D1_INTERPOLATION_MODE_LINEAR, D2D1_COMPOSITE_MODE_SOURCE_OVER);
-                dc.SetTransform(&win);
-                dc.FillGeometry(blob, &g.brush(white(1.0))?, None);
-                Ok(())
-            })?.cast()?;
-            res.shadow.set_input_image(&mask);
-            Ok(mask)
-        };
-        let paint = || -> WinResult<()> {
-            gfx::draw_plates(g, &res.shadow, rest, &win, glass)?;
-            if let (Some(blob), Some(bar)) = (blob, plates.first()) {
-                dc.SetTransform(&win);
-                gfx::draw_blob(g, blob, (bar.rect.top, bar.rect.bottom), glass)?;
-            }
-            Ok(())
-        };
+        let prepare = || res.plate_fx.cast(g, &plates, blob, &win);
+        let paint = || gfx::draw_plates(g, &res.plate_fx, &plates, blob, &win, glass);
         let (mask, background) = g.background(&key, prepare, paint)?;
         let identity = Matrix3x2::identity();
         let d = gfx::Drawing::begin(dc, &identity);
@@ -3200,10 +3179,8 @@ impl Window {
         if let Some(Err(e)) = res.shine.as_ref().map(|s| s.follow(lit, &xf)) {
             eprintln!("side shine: {e:?}");
         }
-        g.paint_mask(&key, || {
-            dc.PushLayer(&gfx::layer(alpha, None), None);
+        g.paint_mask(&key, alpha, || {
             dc.DrawImage(&mask, None, None, D2D1_INTERPOLATION_MODE_LINEAR, D2D1_COMPOSITE_MODE_SOURCE_OVER);
-            dc.PopLayer();
             Ok(())
         })?;
         d.end()?;

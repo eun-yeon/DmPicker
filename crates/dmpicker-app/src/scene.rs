@@ -199,9 +199,10 @@ impl Scene {
     pub fn set_glass(&self, glass: f32) -> Result<()> {
         let Some(gl) = &self.glass else { return Ok(()) };
         if gl.shown.get() != glass {
-            gl.shown.set(glass);
             gl.visual.SetOpacity(glass)?;
             gl.visual.SetIsVisible(glass > 0.0)?;
+            gl.shown.set(glass);
+            crate::mirror::set_glass(&self.front, glass);
         }
         Ok(())
     }

@@ -77,6 +77,17 @@ pub fn remove(front: &ContainerVisual) {
     });
 }
 
+/// 유리 효과가 꺼진 만큼은 창이 같은 색을 직접 깖 ([`gfx::PlateFx::draw`])
+/// 켜고 끄는 동안 반씩만 겹치면 옅어져서, 판 안쪽 진하기가 그대로이게 나머지를 채움
+pub fn set_glass(front: &ContainerVisual, glass: f32) {
+    let rest = glass / (1.0 - gfx::WALL.a * (1.0 - glass));
+    SCREEN.with_borrow(|s| {
+        for l in s.iter().flat_map(|s| &s.layers).filter(|l| l.front == *front) {
+            let _ = l.plate.SetOpacity(rest);
+        }
+    });
+}
+
 /// 게임을 켜거나 해상도를 바꾸면 창이 뜨기 전에 미리 맞춤
 /// 뜰 때 크기가 바뀌면 방송 프로그램에서 게임에 맞춰 둔 자리가 어긋남
 pub fn settle() {
@@ -130,14 +141,15 @@ impl Layer {
         let c = scene::compositor()?;
         let visual = c.CreateContainerVisual()?;
         let plate = c.CreateSpriteVisual()?;
-        // 뒤 화면 흐림은 화면에 보이는 창에서만 나옴, 대신 판을 꽉 채워야 뒤 글자와 안 겹침
+        // 뒤 화면 흐림은 화면에 보이는 창에서만 나옴, 대신 유리 효과가 꺼졌을 때와 같은 색을 깖
         if let Some(mask) = mask {
             let byte = |v: f32| (v * 255.0).round() as u8;
-            let t = gfx::TINT;
+            let t = gfx::WALL;
             let brush = c.CreateMaskBrush()?;
-            brush.SetSource(&c.CreateColorBrushWithColor(Color { A: 255, R: byte(t.r), G: byte(t.g), B: byte(t.b) })?)?;
+            brush.SetSource(&c.CreateColorBrushWithColor(Color { A: byte(t.a), R: byte(t.r), G: byte(t.g), B: byte(t.b) })?)?;
             brush.SetMask(mask)?;
             plate.SetBrush(&brush)?;
+            plate.SetOpacity(0.0)?;
         }
         let surface = c.CreateVisualSurface()?;
         surface.SetSourceVisual(front)?;

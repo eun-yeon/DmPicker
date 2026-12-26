@@ -30,7 +30,7 @@ pub const SUB: D2D1_COLOR_F = white(0.70);
 pub const FAINT: D2D1_COLOR_F = white(0.55);
 /// 4순위: 고를 수 없는 줄의 글자, 재킷도 이만큼 흐리게
 pub const DISABLED: D2D1_COLOR_F = white(0.32);
-/// 커서: 순백, 옆 글자보다 한 단계 밝게 (1.5 px 선은 더 흐려 보임)
+/// 커서: 순백, 옆 글자보다 한 단계 밝게 (얇은 선은 더 흐려 보임)
 pub const CARET: D2D1_COLOR_F = white(1.0);
 /// 채움 불투명도, 흐린 순으로 TRACK 세그먼트 컨트롤 트랙, HOVER 호버,
 /// SELECTED 고른 줄·평소 버튼, STRONG 호버한 버튼·세그먼트 손잡이
@@ -38,24 +38,30 @@ pub const FILL_TRACK: f32 = 0.06;
 pub const FILL_HOVER: f32 = 0.10;
 pub const FILL_SELECTED: f32 = 0.14;
 pub const FILL_STRONG: f32 = 0.20;
-/// 판: 검색창과 알림 바탕, 이 색을 [`plate_alpha`]로 칠해 뒤의 게임이 살짝 비침
-pub const TINT: D2D1_COLOR_F = D2D1_COLOR_F { r: 0.090, g: 0.098, b: 0.114, a: 1.0 }; // #17191D
-/// 클라이언트 창과 트레이 메뉴 바탕, [`TINT`]를 넓은 창에 깔면 남색으로 보임
-pub const CLIENT_TINT: D2D1_COLOR_F = D2D1_COLOR_F { r: 0.0745, g: 0.0745, b: 0.0745, a: 1.0 }; // #131313
+/// 클라이언트 창과 트레이 메뉴 바탕
+/// 무채색이 아니면 넓게 깔았을 때 남색으로 보임
+pub const TINT: D2D1_COLOR_F = D2D1_COLOR_F { r: 0.0745, g: 0.0745, b: 0.0745, a: 1.0 }; // #131313
 /// 클라이언트 창의 제목 줄과 메뉴, 내용 바탕보다 이만큼 밝음
 /// 3 %는 어두운 쪽이 눌리는 모니터에서 내용과 거의 같은 색으로 보임
 pub const FILL_FRAME: f32 = 0.08;
 /// 창 메뉴 위에 뜨는 메뉴와 달력, 그보다 한 단계 더 밝음
 pub const FILL_OVER: f32 = FILL_FRAME * 2.0;
-/// 유리 효과가 꺼졌을 때 판 진하기
-pub const PLATE_ALPHA: f32 = 0.92;
-/// 유리 효과일 때 판 진하기, 판 뒤는 흐린 게임 화면이라 더 비쳐도 글자가 읽힘
-pub const GLASS_ALPHA: f32 = 0.71;
-
-/// 판 진하기, `glass`는 유리 효과가 보이는 정도 (0 끔 .. 1 켬)
-pub fn plate_alpha(glass: f32) -> f32 {
-    PLATE_ALPHA + (GLASS_ALPHA - PLATE_ALPHA) * glass
-}
+/// 게임 위 판 (바와 알림): 위는 검고 높이의 이 비율부터 맑아져 아래 끝에서 [`CLEAR`]만큼 뒤가 비침
+const CLEAR_FROM: f32 = 0.45;
+const CLEAR_CURVE: f32 = 1.6;
+const CLEAR: f32 = 0.75;
+/// 맑아지는 구간의 최대 높이 (DIP), 비율로만 두면 바보다 높은 알림은 글 뒤까지 비침
+const CLEAR_H: f32 = 25.3;
+/// 목록 판은 아래까지 글이 있어서 전체가 고르게 이만큼 비침
+const SHEET_CLEAR: f32 = 0.34;
+/// 게임 위 판의 테두리 선 (자리, 흰색 진하기), 맑아지는 아래가 조금 더 밝음
+const RIM: [(f32, f32); 3] = [(0.0, 0.22), (0.45, 0.16), (1.0, 0.30)];
+/// 판 가장자리를 흐리는 표준편차 (DIP), 선 위에서 판이 절반이 되어 뒤 배경빛이 안쪽으로 스밈
+const EDGE_BLUR: f32 = 5.0;
+/// 뒤를 못 흐릴 때 (유리 효과 꺼짐, 방송용 창) 흐린 화면 대신 판 밑에 까는 색
+pub const WALL: D2D1_COLOR_F = D2D1_COLOR_F { r: 0.314, g: 0.314, b: 0.314, a: 0.86 };
+/// 게임 위 창에서 눌리거나 호버한 버튼을 덮는 회색
+const PRESS: f32 = 0.19;
 
 /// 즐겨찾기: 켜진 별의 테두리·채움과 켤 때 튀는 점
 pub const FAVORITE: D2D1_COLOR_F = D2D1_COLOR_F { r: 1.0, g: 0.788, b: 0.290, a: 1.0 }; // #FFC94A
@@ -94,8 +100,8 @@ pub struct Gfx {
     /// 창 크기 (px), swapchain은 칸을 위에서 아래로 쌓음
     /// 그린 화면, 빛 띠를 비출 글 모양 (`shine`), 유리 효과 마스크 (쓸 수 있을 때)
     pub size: (f32, f32),
-    /// 여러 창이 같이 쓰는 판과 토글을 그릴 바탕색, 클라이언트 창만 [`CLIENT_TINT`]
-    pub base: D2D1_COLOR_F,
+    /// 게임 위에 뜨는 창, 판이 비쳐서 버튼 바탕과 커서를 다르게 그림
+    pub overlay: bool,
     /// 글 모양 칸의 높이 (px), 창 위쪽 제목까지만, 0이면 칸 없음
     shine_height: u32,
     /// 유리 효과 마스크 칸이 있음
@@ -117,6 +123,11 @@ pub struct Gfx {
     max_fps: u32,
     // 애니메이션 중엔 프레임마다 객체를 새로 만드는 게 CPU를 제일 많이 써서 캐시함
     brushes: std::cell::RefCell<std::collections::HashMap<[u32; 4], ID2D1SolidColorBrush>>,
+    /// 게임 위 판의 색과 테두리 선 단계, 자리와 진하기만 바꿔 씀
+    clear_stops: ID2D1GradientStopCollection,
+    rim_stops: ID2D1GradientStopCollection,
+    /// 커서 둘레로 번지는 빛과 그 커서 높이 (px)
+    caret_glow: std::cell::RefCell<Option<(f32, ID2D1Bitmap1)>>,
     layouts: std::cell::RefCell<std::collections::HashMap<(usize, String, u32, u32), IDWriteTextLayout>>,
     icons: std::cell::RefCell<std::collections::HashMap<Icon, ID2D1PathGeometry1>>,
 }
@@ -211,14 +222,21 @@ impl Gfx {
             let ui_fonts = UI_COLLECTION.with(|c| {
                 c.get_or_init(|| load_ui_fonts(&dwrite).inspect_err(|e| eprintln!("ui font load failed: {e:?}")).ok()).clone()
             });
+            let clear: Vec<_> = (0..=12)
+                .map(|i| i as f32 / 12.0)
+                .map(|u| D2D1_GRADIENT_STOP { position: u, color: color(0.0, 0.0, 0.0, 1.0 - CLEAR * u.powf(CLEAR_CURVE)) })
+                .collect();
             let g = Self {
+                clear_stops: stop_list(&dc, &clear)?,
+                rim_stops: stop_list(&dc, &RIM.map(|(position, a)| D2D1_GRADIENT_STOP { position, color: white(a) }))?,
+                caret_glow: Default::default(),
                 factory,
                 dwrite,
                 dc,
                 ui_fonts,
                 swapchain,
                 size: (width as f32, height as f32),
-                base: TINT,
+                overlay: effects.is_some(),
                 shine_height: if cells > 1 { shine_height } else { 0 },
                 mask_cell: cells > 1 && glass,
                 background: Default::default(),
@@ -247,7 +265,7 @@ impl Gfx {
         }
     }
 
-    /// 판 뒤 흐림 층이 있음, 없으면 마스크를 안 그리고 판은 늘 `PLATE_ALPHA`
+    /// 판 뒤 흐림 층이 있음, 없으면 마스크를 안 그리고 판 밑엔 늘 [`WALL`]
     pub fn has_glass(&self) -> bool {
         self.scene().is_some_and(Scene::has_glass)
     }
@@ -323,10 +341,10 @@ impl Gfx {
         unsafe { self.dc.PopAxisAlignedClip() };
     }
 
-    /// 그리는 중에 마스크 자리를 `paint`로 다시 그림, `paint`는 창 좌표 px로 판 모양을 흰색으로 칠함
+    /// 그리는 중에 마스크 자리를 `paint`로 다시 그림, `paint`는 창 좌표 px로 판 모양을 흰색으로 칠하고 `a`는 그 불투명도
     /// 지금 버퍼에 같은 `key`로 그려 둔 적이 있으면 그대로 둠 (버퍼 내용은 다음 차례까지 남음)
-    /// 유리 효과를 꺼도 그림, 방송용 창은 이 모양대로 판을 채움 (`mirror`)
-    pub fn paint_mask(&self, key: &[f32], paint: impl FnOnce() -> Result<()>) -> Result<()> {
+    /// 유리 효과를 꺼도 그림, 다시 켜지는 첫 프레임부터 지금 모양이라야 함
+    pub fn paint_mask(&self, key: &[f32], a: f32, paint: impl FnOnce() -> Result<()>) -> Result<()> {
         if !self.has_glass() {
             return Ok(());
         }
@@ -336,7 +354,16 @@ impl Gfx {
         }
         // 다 그려지기 전엔 이 버퍼 마스크를 못 믿음, 실패하면 다음 차례에 다시 그림
         self.mask_keys.borrow_mut()[i].clear();
-        self.paint_cell(self.size.1 + self.shine_height as f32, self.size.1, &windows_numerics::Matrix3x2::identity(), paint)?;
+        self.paint_cell(self.size.1 + self.shine_height as f32, self.size.1, &windows_numerics::Matrix3x2::identity(), || {
+            // 다 보일 땐 창만 한 레이어를 안 엶
+            if a >= 1.0 {
+                return paint();
+            }
+            unsafe { self.dc.PushLayer(&layer(a, None), None) };
+            let r = paint();
+            unsafe { self.dc.PopLayer() };
+            r
+        })?;
         *self.mask_drawn.borrow_mut() = Some((i, key.to_vec()));
         Ok(())
     }
@@ -487,10 +514,43 @@ impl Gfx {
         Ok(b)
     }
 
-    /// 판 테두리 선의 빛: 위는 밝게, 옆은 흐리게, 아래는 은은하게 (검색창과 알림이 같음)
-    pub fn rim_gradient(&self, top: f32, bottom: f32, alpha: f32) -> Result<ID2D1LinearGradientBrush> {
-        let stops = [(0.0, 0.22), (0.3, 0.10), (1.0, 0.06)].map(|(position, a)| D2D1_GRADIENT_STOP { position, color: white(a * alpha) });
-        gradient(&self.dc, &stops, pt(0.0, top), pt(0.0, bottom))
+    fn line(&self, stops: &ID2D1GradientStopCollection, top: f32, bottom: f32, a: f32) -> Result<ID2D1Brush> {
+        let ends = D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES { startPoint: pt(0.0, top), endPoint: pt(0.0, bottom) };
+        let look = D2D1_BRUSH_PROPERTIES { opacity: a, transform: windows_numerics::Matrix3x2::identity() };
+        Ok(unsafe { self.dc.CreateLinearGradientBrush(&ends, Some(&look), stops)? }.into())
+    }
+
+    /// 게임 위 판의 색, `sheet`면 고르게 비치는 목록 판
+    pub fn plate_ink(&self, sheet: bool, top: f32, bottom: f32, a: f32, s: f32) -> Result<ID2D1Brush> {
+        if sheet {
+            return Ok(self.brush(color(0.0, 0.0, 0.0, (1.0 - SHEET_CLEAR) * a))?.into());
+        }
+        self.line(&self.clear_stops, (bottom - CLEAR_H * s).max(top + (bottom - top) * CLEAR_FROM), bottom, a)
+    }
+
+    /// 게임 위 판의 테두리 선, 긴 판은 아래 28 DIP에서만 바뀜
+    pub fn plate_rim(&self, top: f32, bottom: f32, a: f32, s: f32) -> Result<ID2D1Brush> {
+        self.line(&self.rim_stops, (bottom - 28.0 * s).max(top + (bottom - top) * 0.4), bottom, a)
+    }
+
+    /// 눌리거나 호버한 버튼 바탕, 게임 위 창에서 흰색을 얹으면 이미 비쳐 밝은 아래가 두 번 밝아짐
+    pub fn press_ink(&self, f: f32) -> D2D1_COLOR_F {
+        if self.overlay { color(PRESS, PRESS, PRESS, (f / PRESS).min(1.0)) } else { white(f) }
+    }
+
+    /// 커서 가운데 (`x`, `y`)에서 번지는 빛, `h`는 커서 높이 (px)
+    /// 높이마다 색이 달라 그라데이션으로는 안 되고, 크기가 바뀔 때만 다시 만듦
+    pub fn draw_caret_glow(&self, x: f32, y: f32, h: f32) -> Result<()> {
+        let (w, t) = ((h * 1.3) as usize | 1, (h * 2.0) as usize | 1);
+        let mut cache = self.caret_glow.borrow_mut();
+        let glow = match cache.as_ref().filter(|(made, _)| *made == h) {
+            Some((_, glow)) => glow.clone(),
+            None => cache.insert((h, self.bitmap_from_bgra(w as u32, t as u32, &caret_glow(w, t, h))?)).1.clone(),
+        };
+        let (left, top) = ((x - w as f32 / 2.0).round(), (y - t as f32 / 2.0).round());
+        let at = rect(left, top, left + w as f32, top + t as f32);
+        unsafe { self.dc.DrawBitmap(&glow, Some(&at), 1.0, D2D1_INTERPOLATION_MODE_NEAREST_NEIGHBOR, None, None) };
+        Ok(())
     }
 
     /// 아이콘을 가운데 (`cx`, `cy`)에 한 변 `size`인 상자로 채움, 경로는 처음 한 번만 만듦
@@ -628,80 +688,106 @@ const SHADOW_DROP: f32 = 6.0;
 /// 판 둘레 창 여백 (DIP): 그림자와 열 때 넘치는 자리 (검색창과 알림이 같음)
 pub const MARGIN: f32 = 32.0;
 
-/// 판 그림자 효과, 입력은 판 모양을 흰색으로 채운 마스크
-/// 출력은 입력과 같은 좌표라 변환 없이 판보다 먼저 그림
-pub struct Shadow {
+/// 게임 위 판의 그림자와 바탕, 입력은 판 모양 (`PlateFx::feed`)
+/// 출력은 입력과 같은 좌표라 변환 없이 그림
+pub struct PlateFx {
+    /// 판 안쪽을 뺀 그림자, 판이 비쳐서 그대로 두면 뒤가 탁해짐
     shadow: ID2D1Effect,
-    xf: ID2D1Effect,
-    /// 판 안쪽을 뺀 그림자, 유리 효과일 때 판 뒤 흐린 화면이 그림자에 탁해지지 않게
-    cut: ID2D1Effect,
-    /// 유리 효과가 켜지고 꺼지는 동안 두 그림자를 섞음
-    blend: ID2D1Effect,
+    /// 뒤를 못 흐릴 때 까는 [`WALL`], 유리 효과가 켜지고 꺼지는 동안엔 그 비율만큼
+    wall: ID2D1Effect,
+    wall_color: ID2D1Effect,
+    wall_shown: std::cell::Cell<f32>,
+    /// 가장자리로 갈수록 옅어지는 판
+    plate: ID2D1Effect,
+    blur: ID2D1Effect,
+    edge: ID2D1Effect,
+    scale: f32,
 }
 
-impl Shadow {
+impl PlateFx {
     pub fn new(g: &Gfx, scale: f32) -> Result<Self> {
-        let shadow = g.effect(&CLSID_D2D1Shadow)?;
-        set_f32(&shadow, D2D1_SHADOW_PROP_BLUR_STANDARD_DEVIATION.0 as u32, SHADOW_BLUR * scale)?;
-        set_floats(&shadow, D2D1_SHADOW_PROP_COLOR.0 as u32, &[0.0, 0.0, 0.0, SHADOW_ALPHA])?;
-        let xf = g.effect(&CLSID_D2D12DAffineTransform)?;
-        set_floats(&xf, D2D1_2DAFFINETRANSFORM_PROP_TRANSFORM_MATRIX.0 as u32, &[1.0, 0.0, 0.0, 1.0, 0.0, SHADOW_DROP * scale])?;
-        set_input_effect(&xf, 0, &shadow)?;
-        let cut = g.effect(&CLSID_D2D1Composite)?;
-        set_u32(&cut, D2D1_COMPOSITE_PROP_MODE.0 as u32, D2D1_COMPOSITE_MODE_DESTINATION_OUT.0 as u32)?;
-        set_input_effect(&cut, 0, &xf)?;
-        let blend = g.effect(&CLSID_D2D1CrossFade)?;
-        set_input_effect(&blend, 0, &cut)?;
-        set_input_effect(&blend, 1, &xf)?;
-        Ok(Self { shadow, xf, cut, blend })
+        let blur = g.effect(&CLSID_D2D1Shadow)?;
+        set_f32(&blur, D2D1_SHADOW_PROP_BLUR_STANDARD_DEVIATION.0 as u32, SHADOW_BLUR * scale)?;
+        set_floats(&blur, D2D1_SHADOW_PROP_COLOR.0 as u32, &[0.0, 0.0, 0.0, SHADOW_ALPHA])?;
+        let drop = g.effect(&CLSID_D2D12DAffineTransform)?;
+        set_floats(&drop, D2D1_2DAFFINETRANSFORM_PROP_TRANSFORM_MATRIX.0 as u32, &[1.0, 0.0, 0.0, 1.0, 0.0, SHADOW_DROP * scale])?;
+        set_input_effect(&drop, 0, &blur)?;
+        let shadow = g.effect(&CLSID_D2D1Composite)?;
+        set_u32(&shadow, D2D1_COMPOSITE_PROP_MODE.0 as u32, D2D1_COMPOSITE_MODE_DESTINATION_OUT.0 as u32)?;
+        set_input_effect(&shadow, 0, &drop)?;
+        let wall_color = g.effect(&CLSID_D2D1Flood)?;
+        let wall = g.effect(&CLSID_D2D1AlphaMask)?;
+        set_input_effect(&wall, 0, &wall_color)?;
+        let edge = g.effect(&CLSID_D2D1GaussianBlur)?;
+        set_f32(&edge, D2D1_GAUSSIANBLUR_PROP_STANDARD_DEVIATION.0 as u32, EDGE_BLUR * scale)?;
+        let plate = g.effect(&CLSID_D2D1AlphaMask)?;
+        set_input_effect(&plate, 1, &edge)?;
+        Ok(Self { shadow, wall, wall_color, wall_shown: std::cell::Cell::new(f32::NAN), plate, blur, edge, scale })
     }
 
-    /// 모양을 효과 출력으로 받음 (검색창의 모양 마스크)
-    pub fn set_input_effect(&self, shape: &ID2D1Effect) -> Result<()> {
-        set_input_effect(&self.shadow, 0, shape)?;
-        set_input_effect(&self.cut, 1, shape)
+    /// `mask`는 판 불투명도만큼 흰 모양, `tone`은 판 색으로 칠한 모양
+    /// `whole`은 다 보일 때 모양, 흐려지는 `mask`로 가장자리를 재면 불투명도가 두 번 곱해짐
+    pub fn feed(&self, mask: &ID2D1Image, whole: &ID2D1Image, tone: &ID2D1Image) {
+        set_input_image(&self.blur, 0, mask);
+        set_input_image(&self.shadow, 1, mask);
+        set_input_image(&self.wall, 1, mask);
+        set_input_image(&self.edge, 0, whole);
+        set_input_image(&self.plate, 0, tone);
     }
 
-    /// 모양을 이미지로 받음 (알림 캡슐을 채운 커맨드 리스트)
-    pub fn set_input_image(&self, shape: &ID2D1Image) {
-        set_input_image(&self.shadow, 0, shape);
-        set_input_image(&self.cut, 1, shape);
-    }
-
-    /// 판 안쪽을 `glass` (0 끔 .. 1 켬)만큼 뺀 그림자
-    pub fn output(&self, glass: f32) -> Result<ID2D1Image> {
-        unsafe {
-            if glass <= 0.0 {
-                return self.xf.GetOutput();
+    /// 판 모양을 기록해 넣고 유리 효과 마스크로 쓸 그림을 돌려줌, `xf`는 판 전체를 움직이는 변환
+    /// 그리기 전에 따로 기록함, `blob`이 있으면 첫 판은 그 모양
+    pub fn cast(&self, g: &Gfx, plates: &[Plate], blob: Option<&ID2D1Geometry>, xf: &windows_numerics::Matrix3x2) -> Result<ID2D1Image> {
+        let dc = &g.dc;
+        let _home = Retarget(dc, unsafe { dc.GetTarget()? });
+        let paint = |ink: &dyn Fn(&Plate) -> Result<ID2D1Brush>| -> Result<ID2D1Image> {
+            unsafe {
+                record(dc, || {
+                    for (i, p) in plates.iter().enumerate().filter(|(_, p)| alpha_step(p.alpha) > 0.0) {
+                        dc.SetTransform(&(p.xf * *xf));
+                        match blob.filter(|_| i == 0) {
+                            Some(blob) => dc.FillGeometry(blob, &ink(p)?, None),
+                            None => dc.FillRoundedRectangle(&p.shape(), &ink(p)?),
+                        }
+                    }
+                    Ok(())
+                })?
+                .cast()
             }
-            if glass >= 1.0 {
-                return self.cut.GetOutput();
-            }
-            set_f32(&self.blend, D2D1_CROSSFADE_PROP_WEIGHT.0 as u32, glass)?;
-            self.blend.GetOutput()
+        };
+        let mask = paint(&|p| Ok(g.brush(white(alpha_step(p.alpha)))?.into()))?;
+        let fading = plates.iter().map(|p| alpha_step(p.alpha)).any(|a| a > 0.0 && a < 1.0);
+        let whole = if fading { paint(&|_| Ok(g.brush(white(1.0))?.into()))? } else { mask.clone() };
+        let tone = paint(&|p| g.plate_ink(p.sheet, p.rect.top, p.rect.bottom, alpha_step(p.alpha), self.scale))?;
+        self.feed(&mask, &whole, &tone);
+        Ok(mask)
+    }
+
+    /// 그림자와 바탕, 그리기 (BeginDraw) 안에서 단위 변환으로 부름, `glass`는 유리 효과가 보이는 정도 (0 끔 .. 1 켬)
+    pub fn draw(&self, dc: &ID2D1DeviceContext, glass: f32) -> Result<()> {
+        let wall = 1.0 - glass;
+        if self.wall_shown.get() != wall {
+            // 미리 곱한 알파
+            let a = WALL.a * wall;
+            set_floats(&self.wall_color, D2D1_FLOOD_PROP_COLOR.0 as u32, &[WALL.r * a, WALL.g * a, WALL.b * a, a])?;
+            self.wall_shown.set(wall);
         }
-    }
-
-    /// 판 모양을 판 불투명도만큼 흰색으로 채워 그림자 입력으로 넣고, 유리 효과 마스크로도 쓰게 돌려줌
-    /// 모양이 프레임마다 바뀌어서 그리기 전에 따로 기록함, `xf`는 판 전체를 움직이는 변환
-    pub fn cast(&self, g: &Gfx, plates: &[Plate], xf: &windows_numerics::Matrix3x2) -> Result<ID2D1CommandList> {
-        unsafe {
-            let dc = &g.dc;
-            let target = dc.GetTarget()?;
-            let _home = Retarget(dc, target);
-            let mask = dc.CreateCommandList()?;
-            dc.SetTarget(&mask);
-            let d = Drawing::begin(dc, xf);
-            for p in plates {
-                dc.SetTransform(&(p.xf * *xf));
-                dc.FillRoundedRectangle(&p.shape(), &g.brush(white(alpha_step(p.alpha)))?);
-            }
-            d.end()?;
-            mask.Close()?;
-            self.set_input_image(&mask.cast()?);
-            Ok(mask)
+        for fx in [Some(&self.shadow), Some(&self.wall).filter(|_| wall > 0.0), Some(&self.plate)].into_iter().flatten() {
+            unsafe { dc.DrawImage(&fx.GetOutput()?, None, None, D2D1_INTERPOLATION_MODE_LINEAR, D2D1_COMPOSITE_MODE_SOURCE_OVER) };
         }
+        Ok(())
     }
+}
+
+/// `draw`가 그리는 것을 단위 변환으로 기록함, 그릴 땐 지금 변환으로 그 자리에 다시 그림
+pub unsafe fn record(dc: &ID2D1DeviceContext, draw: impl FnOnce() -> Result<()>) -> Result<ID2D1CommandList> {
+    let list = dc.CreateCommandList()?;
+    dc.SetTarget(&list);
+    let d = Drawing::begin(dc, &windows_numerics::Matrix3x2::identity());
+    draw()?;
+    d.end()?;
+    list.Close()?;
+    Ok(list)
 }
 
 /// 판 한 장: 바깥 테두리 자리, 모서리, 판을 따로 움직이는 변환, 불투명도
@@ -711,6 +797,8 @@ pub struct Plate {
     pub radius: f32,
     pub xf: windows_numerics::Matrix3x2,
     pub alpha: f32,
+    /// 고르게 비치는 목록 판, 아니면 아래로 맑아지는 바와 알림
+    pub sheet: bool,
 }
 
 impl Plate {
@@ -719,15 +807,6 @@ impl Plate {
         let r = self.rect;
         rrect(r.left + 0.5, r.top + 0.5, r.right - 0.5, r.bottom - 0.5, (self.radius - 0.5).max(0.0))
     }
-}
-
-/// 판 바탕과 위가 밝은 1 px 테두리 선
-fn draw_plate(g: &Gfx, shape: &D2D1_ROUNDED_RECT, glass: f32, a: f32) -> Result<()> {
-    unsafe {
-        g.dc.FillRoundedRectangle(shape, &g.brush(with_alpha(g.base, plate_alpha(glass) * a))?);
-        g.dc.DrawRoundedRectangle(shape, &g.rim_gradient(shape.rect.top, shape.rect.bottom, a)?, 1.0, None);
-    }
-    Ok(())
 }
 
 /// 둥근 판의 내용은 이걸로 그림, 스크롤되거나 펼쳐지며 잘린 글자가 테두리 선을 안 덮게 1 px 안쪽에서 자름
@@ -743,42 +822,38 @@ pub fn draw_in_plate(g: &Gfx, content: &ID2D1Image, plate: D2D_RECT_F, radius: f
     Ok(())
 }
 
-/// [`draw_plate`]를 아무 모양으로
-pub fn draw_blob(g: &Gfx, shape: &ID2D1Geometry, light: (f32, f32), glass: f32) -> Result<()> {
-    unsafe { g.dc.FillGeometry(shape, &g.brush(with_alpha(g.base, plate_alpha(glass)))?, None) };
-    draw_rim(g, shape, light)
-}
-
-/// 아무 모양의 테두리 선, 2 px 선을 모양 안으로 잘라 안쪽 1 px 띠만
-/// `top`과 `bottom`은 테두리 빛이 흐르는 범위
+/// 클라이언트 창과 메뉴의 테두리 선: 위는 밝게, 옆은 흐리게, 아래는 은은하게
+/// 아무 모양이나 됨, `top`과 `bottom`은 테두리 빛이 흐르는 범위
 pub fn draw_rim(g: &Gfx, shape: &ID2D1Geometry, (top, bottom): (f32, f32)) -> Result<()> {
-    unsafe {
-        g.dc.PushLayer(&layer(1.0, Some(shape)), None);
-        g.dc.DrawGeometry(shape, &g.rim_gradient(top, bottom, 1.0)?, 2.0, None);
-        g.dc.PopLayer();
-    }
+    let stops = [(0.0, 0.22), (0.3, 0.10), (1.0, 0.06)].map(|(position, a)| D2D1_GRADIENT_STOP { position, color: white(a) });
+    draw_line(g, shape, &gradient(&g.dc, &stops, pt(0.0, top), pt(0.0, bottom))?.into());
     Ok(())
 }
 
-/// 그림자 위에 판들 ([`draw_plate`]), 그리기 (BeginDraw) 안에서 부름
-/// 그림자는 [`Shadow::cast`]로 미리 넣어 둔 모양
-pub fn draw_plates(g: &Gfx, shadow: &Shadow, plates: &[Plate], xf: &windows_numerics::Matrix3x2, glass: f32) -> Result<()> {
+/// 2 px 선을 모양 안으로 잘라 안쪽 1 px 띠만
+pub fn draw_line(g: &Gfx, shape: &ID2D1Geometry, ink: &ID2D1Brush) {
+    unsafe {
+        g.dc.PushLayer(&layer(1.0, Some(shape)), None);
+        g.dc.DrawGeometry(shape, ink, 2.0, None);
+        g.dc.PopLayer();
+    }
+}
+
+/// 게임 위 판들: 그림자, 바탕, 테두리 선, 그리기 (BeginDraw) 안에서 단위 변환으로 부름
+/// 모양은 같은 `plates`, `blob`, `xf`로 [`PlateFx::cast`]에 미리 넣어 둠
+pub fn draw_plates(g: &Gfx, fx: &PlateFx, plates: &[Plate], blob: Option<&ID2D1Geometry>, xf: &windows_numerics::Matrix3x2, glass: f32) -> Result<()> {
     let dc = &g.dc;
     unsafe {
-        let mut was = windows_numerics::Matrix3x2::identity();
-        dc.GetTransform(&mut was);
-        // 그림자 출력은 이미 창 좌표
-        dc.SetTransform(&windows_numerics::Matrix3x2::identity());
-        dc.DrawImage(&shadow.output(glass)?, None, None, D2D1_INTERPOLATION_MODE_LINEAR, D2D1_COMPOSITE_MODE_SOURCE_OVER);
-        for p in plates {
-            let a = alpha_step(p.alpha);
-            if a <= 0.0 {
-                continue;
-            }
+        fx.draw(dc, glass)?;
+        for (i, p) in plates.iter().enumerate().filter(|(_, p)| alpha_step(p.alpha) > 0.0) {
             dc.SetTransform(&(p.xf * *xf));
-            draw_plate(g, &p.shape(), glass, a)?;
+            let ink = g.plate_rim(p.rect.top, p.rect.bottom, alpha_step(p.alpha), fx.scale)?;
+            match blob.filter(|_| i == 0) {
+                Some(blob) => draw_line(g, blob, &ink),
+                None => dc.DrawRoundedRectangle(&p.shape(), &ink, 1.0, None),
+            }
         }
-        dc.SetTransform(&was);
+        dc.SetTransform(&windows_numerics::Matrix3x2::identity());
     }
     Ok(())
 }
@@ -853,6 +928,48 @@ fn load_ui_fonts(dwrite: &IDWriteFactory) -> Result<IDWriteFontCollection> {
     }
 }
 
+/// 커서 빛 한 장 (BGRA, 알파 곱한 값): 위에서 아래로 색이 바뀌는 선을 좁게 한 번 넓게 한 번 흐려 더한 모양
+fn caret_glow(w: usize, t: usize, h: f32) -> Vec<u8> {
+    // 커서 높이를 1로 본 -0.10부터 1.06까지 고르게 나눈 색, 빛이 커서 위아래로 조금 넘침
+    const HUES: [[f32; 3]; 9] = [
+        [0.088, 0.011, 0.082], [0.098, 0.056, 0.020], [0.133, 0.114, 0.0], [0.170, 0.164, 0.049], [0.160, 0.171, 0.111],
+        [0.102, 0.141, 0.123], [0.032, 0.087, 0.096], [0.0, 0.038, 0.087], [0.0, 0.007, 0.107],
+    ];
+    // (표준편차, 진하기)
+    const BLURS: [(f32, f32); 2] = [(0.11, 0.25), (0.20, 0.75)];
+    const N: usize = 59;
+    let line: Vec<(f32, [f32; 3])> = (0..N)
+        .map(|i| {
+            let u = i as f32 / (N - 1) as f32;
+            let k = (u * 8.0).min(7.999);
+            let (a, b, f) = (HUES[k as usize], HUES[k as usize + 1], k.fract());
+            (-0.10 + 1.16 * u, std::array::from_fn(|c| a[c] + (b[c] - a[c]) * f))
+        })
+        .collect();
+    let bell = |d: f32, q: f32| (-d * d / (2.0 * q * q)).exp();
+    let mut px = Vec::with_capacity(w * t * 4);
+    for y in 0..t {
+        let v = (y as f32 + 0.5 - t as f32 / 2.0) / h + 0.5;
+        let rows = BLURS.map(|(q, a)| {
+            let mut sum = [0.0; 3];
+            for (at, c) in &line {
+                let k = a * bell(v - at, q) / (q * q);
+                (0..3).for_each(|i| sum[i] += c[i] * k);
+            }
+            sum
+        });
+        for x in 0..w {
+            let d = (x as f32 + 0.5 - w as f32 / 2.0) / h;
+            // 네모로 잘린 자국이 안 남게 끝은 0으로 보냄
+            let edge = ((0.65 - d.abs()) / 0.12).clamp(0.0, 1.0) * ((1.0 - (v - 0.5).abs()) / 0.12).clamp(0.0, 1.0);
+            let c: [f32; 3] = std::array::from_fn(|i| (rows[0][i] * bell(d, BLURS[0].0) + rows[1][i] * bell(d, BLURS[1].0)) * edge);
+            let a = c.iter().fold(0.0f32, |m, v| m.max(*v));
+            px.extend([c[2], c[1], c[0], a].map(|v| v.round() as u8));
+        }
+    }
+    px
+}
+
 /// 96 dpi BGRA 비트맵 속성
 pub fn bitmap_props(alpha: D2D1_ALPHA_MODE, options: D2D1_BITMAP_OPTIONS) -> D2D1_BITMAP_PROPERTIES1 {
     D2D1_BITMAP_PROPERTIES1 {
@@ -866,11 +983,12 @@ pub fn bitmap_props(alpha: D2D1_ALPHA_MODE, options: D2D1_BITMAP_OPTIONS) -> D2D
 
 /// `from`에서 `to`로 가는 선형 그라데이션
 pub fn gradient(dc: &ID2D1DeviceContext, stops: &[D2D1_GRADIENT_STOP], from: windows_numerics::Vector2, to: windows_numerics::Vector2) -> Result<ID2D1LinearGradientBrush> {
-    unsafe {
-        let rt: &ID2D1RenderTarget = dc;
-        let coll = rt.CreateGradientStopCollection(stops, D2D1_GAMMA_2_2, D2D1_EXTEND_MODE_CLAMP)?;
-        dc.CreateLinearGradientBrush(&D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES { startPoint: from, endPoint: to }, None, &coll)
-    }
+    unsafe { dc.CreateLinearGradientBrush(&D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES { startPoint: from, endPoint: to }, None, &stop_list(dc, stops)?) }
+}
+
+fn stop_list(dc: &ID2D1DeviceContext, stops: &[D2D1_GRADIENT_STOP]) -> Result<ID2D1GradientStopCollection> {
+    let rt: &ID2D1RenderTarget = dc;
+    unsafe { rt.CreateGradientStopCollection(stops, D2D1_GAMMA_2_2, D2D1_EXTEND_MODE_CLAMP) }
 }
 
 /// 안을 통째로 `opacity`만큼 흐리고, `mask`가 있으면 그 모양으로 자르는 레이어

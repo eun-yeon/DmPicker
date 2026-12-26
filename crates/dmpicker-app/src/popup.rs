@@ -22,7 +22,7 @@ use crate::blob;
 use crate::catalog::{chart_text, Catalog, DlcPack, Song};
 use crate::edit::{clean_paste, Editor};
 use crate::gfx::{
-    self, alpha_step, circle, color, ellipse, rect, rounded, rrect, white, with_alpha, Drawing, Gfx, Retarget, BEARING, CARET, DISABLED,
+    self, alpha_step, circle, color, ellipse, record, rect, rounded, rrect, white, with_alpha, Drawing, Gfx, Retarget, BEARING, CARET, DISABLED,
     FAINT, FAVORITE, FILL_HOVER, FILL_OVER, FILL_SELECTED, FILL_STRONG, FILL_TRACK, SUB, TEXT, TINT,
 };
 use crate::hotkey::Hotkey;
@@ -121,12 +121,15 @@ const ICON_SWAP_REST: f32 = 1e-3;
 /// 채보 칸 나타나고 사라지기 (`cond_shown`), 칸 오른쪽 가운데 기준으로 이 배율까지 줄며 번지고 흐려짐
 const COND_FADE_MIN: f32 = 0.9;
 
-/// 바 오른쪽 버튼 순서 (`bead_circle`), 나올 땐 앞 번호부터
+/// 바 오른쪽 버튼 순서 (`Beads::circle`), 나올 땐 앞 번호부터
 const BEAD_FILTER: usize = 0;
 const BEAD_HISTORY: usize = 1;
 const BEAD_GEAR: usize = 2;
 /// 버튼 사이 시차: 나올 땐 필터, 히스토리, 톱니 순으로 하나씩, 들어갈 땐 거꾸로
 pub(crate) const BEAD_STAGGER: Duration = Duration::from_millis(70);
+/// 커서가 들어오고 나간 뒤 버튼이 움직이기까지
+const BEAD_HOVER: Duration = Duration::from_millis(100);
+const BEAD_LEAVE: Duration = Duration::from_millis(400);
 /// 버튼 나오기 스프링, 누른 버튼도 이걸로 돌아옴
 const BEAD_SPRING: (f32, f32) = (300.0, 17.0);
 /// 마우스로 누르는 동안 버튼 배율
@@ -278,13 +281,10 @@ impl Fonts {
 }
 
 struct Effects {
-    sheets: ID2D1Effect, // 합성: 녹아 붙는 바+버튼들 (입력 0) + 선명한 패널 (입력 1)
-    shadow: gfx::Shadow, // 모양 아래 그림자
-    plate: ID2D1Effect,  // 모양 안을 칠한 판
-    flood: ID2D1Effect,  // 판 색, 진하기는 유리 효과를 따라감
-    flood_glass: std::cell::Cell<f32>, // 판 색에 넣은 유리 효과 정도
+    plate_fx: gfx::PlateFx, // 모양 아래 그림자와 판
+    erode: ID2D1Effect,
+    ring: ID2D1Effect,
     rim_light: ID2D1Effect,
-    _keep: Vec<ID2D1Effect>,
 }
 
 pub enum Action {
@@ -954,12 +954,23 @@ impl<const N: usize, T: Copy + PartialEq> Beads<N, T> {
     }
 
     pub(crate) fn moving(&self) -> bool {
+        self.waiting() || self.gliding()
+    }
+
+    /// 나오거나 들어갈 때를 기다리는 중 ([`Beads::update`]), 아직 움직이진 않음
+    fn waiting(&self) -> bool {
+        self.hover_since.is_some() || self.leave_since.is_some()
+    }
+
+    fn due(&self, now: Instant) -> bool {
+        self.hover_since.is_some_and(|t| now - t >= BEAD_HOVER) || self.leave_since.is_some_and(|t| now - t >= BEAD_LEAVE)
+    }
+
+    fn gliding(&self) -> bool {
         self.reveal.iter().any(|r| !r.settled())
             || self.follow.iter().any(Option::is_some)
             || self.press.iter().chain(&self.stretch).chain([&self.nudge]).any(|s| !s.settled_to(BEAD_REST))
             || !self.icon_alpha.done()
-            || self.hover_since.is_some()
-            || self.leave_since.is_some()
     }
 
     /// 모양 마스크에 녹여 붙일 바와 지금 그리는 버튼들, 1배 넘게 부푼 버튼은 녹이지 않고 그대로 합침 (px)
@@ -1089,13 +1100,13 @@ impl<const N: usize, T: Copy + PartialEq> Beads<N, T> {
         }
         let mut want = self.out;
         if let Some(t) = self.hover_since {
-            if now - t >= Duration::from_millis(100) {
+            if now - t >= BEAD_HOVER {
                 want = true;
                 self.hover_since = None;
             }
         }
         if let Some(t) = self.leave_since {
-            if now - t >= Duration::from_millis(400) {
+            if now - t >= BEAD_LEAVE {
                 want = false;
                 self.leave_since = None;
             }
@@ -1210,7 +1221,7 @@ impl<const N: usize, T: Copy + PartialEq> Beads<N, T> {
         let (bx, by, rx, ry) = self.shape(k, true, s);
         let lit = hover || open;
         if lit {
-            let hb = g.brush(white(if open { FILL_SELECTED } else { FILL_HOVER } * ia))?;
+            let hb = g.brush(g.press_ink(if open { FILL_SELECTED } else { FILL_HOVER } * ia))?;
             unsafe { g.dc.FillEllipse(&ellipse(bx, by, rx, ry), &hb) };
         }
         if let Some(icon) = icon {
@@ -1308,26 +1319,19 @@ impl Crossfade {
         let (mut out, mut sum): (ID2D1Image, f32) = (parts[0].0.cast()?, parts[0].1);
         for (l, a) in &parts[1..] {
             sum += a;
-            let mix = g.effect(&CLSID_D2D1CrossFade)?;
-            // 무게 x 입력 0 + (1 - 무게) x 입력 1
-            gfx::set_input_image(&mix, 0, &l.cast()?);
-            gfx::set_input_image(&mix, 1, &out);
-            gfx::set_f32(&mix, D2D1_CROSSFADE_PROP_WEIGHT.0 as u32, a / sum)?;
-            out = mix.GetOutput()?;
+            out = cross_fade(g, &l.cast()?, &out, a / sum)?;
         }
         Ok((out, parts))
     }
 }
 
-/// `draw`가 그리는 것을 단위 변환으로 기록함, 그릴 땐 지금 변환으로 그 자리에 다시 그림
-pub(crate) unsafe fn record(dc: &ID2D1DeviceContext, draw: impl FnOnce() -> Result<()>) -> Result<ID2D1CommandList> {
-    let list = dc.CreateCommandList()?;
-    dc.SetTarget(&list);
-    let d = Drawing::begin(dc, &IDENTITY);
-    draw()?;
-    d.end()?;
-    list.Close()?;
-    Ok(list)
+/// `over`를 `w`만큼, `under`를 나머지만큼 섞음, 같은 자리의 불투명도도 비율대로라 도중에 옅어지지 않음
+unsafe fn cross_fade(g: &Gfx, over: &ID2D1Image, under: &ID2D1Image, w: f32) -> Result<ID2D1Image> {
+    let mix = g.effect(&CLSID_D2D1CrossFade)?;
+    gfx::set_input_image(&mix, 0, over);
+    gfx::set_input_image(&mix, 1, under);
+    gfx::set_f32(&mix, D2D1_CROSSFADE_PROP_WEIGHT.0 as u32, w)?;
+    mix.GetOutput()
 }
 
 /// 목록 `rows`를 `area` 위아래 끝에서 `top`, `bottom` px에 걸쳐 흐리게 잘라 그림
@@ -2455,11 +2459,21 @@ impl Popup {
         with_preedit(&self.edit, &self.preedit)
     }
 
+    /// 지난 프레임까지 움직였으면 한 장 더 그림, 안 그러면 쉰 시간이 다음 움직임의 첫 걸음에 들어감
     pub fn animating(&self) -> bool {
+        self.visible && (self.moving || self.beads.waiting() || self.in_motion())
+    }
+
+    /// 버튼이 나오거나 들어갈 때를 기다리기만 함, 지난 프레임이 그대로라 안 그려도 됨
+    pub fn idling(&self) -> bool {
+        !self.moving && self.beads.waiting() && !self.beads.due(Instant::now()) && !self.in_motion()
+    }
+
+    fn in_motion(&self) -> bool {
         self.visible
             && (!self.open_s.settled()
                 || self.shown_at.elapsed().as_secs_f32() < OPEN_FADE
-                || self.beads.moving()
+                || self.beads.gliding()
                 || self.sort_arrow.moving()
                 || self.cond_shown.moving()
                 || self.lead_swap.moving()
@@ -2805,34 +2819,18 @@ impl Popup {
         let s = self.scale;
         self.fonts = Some(Fonts::new(g, s)?);
 
-        // 모양 마스크: 바+버튼들은 프레임마다 녹여 붙인 경로 (`Beads::geometry`), 패널은 따로 선명하게
-        let sheets = g.effect(&CLSID_D2D1Composite)?;
-
-        // 그림자: 모양 마스크를 알림과 같은 그림자로 (`gfx::Shadow`)
-        let shadow = gfx::Shadow::new(g, s)?;
-        shadow.set_input_effect(&sheets)?;
-
-        // 판: 모양 안을 알림과 같은 색으로 칠함, 뒤의 게임은 창 합성으로 비침
-        let flood = g.effect(&CLSID_D2D1Flood)?;
-        set_plate(&flood, 0.0)?;
-        let plate = g.effect(&CLSID_D2D1AlphaMask)?;
-        gfx::set_input_effect(&plate, 0, &flood)?;
-        gfx::set_input_effect(&plate, 1, &sheets)?;
-
-        // 테두리 선 = 마스크 - 물리 1 px 깎은 마스크, 빛은 프레임마다 입힘
+        // 테두리 선 = 모양 - 물리 1 px 깎은 모양
         let erode = g.effect(&CLSID_D2D1Morphology)?;
         gfx::set_u32(&erode, D2D1_MORPHOLOGY_PROP_MODE.0 as u32, D2D1_MORPHOLOGY_MODE_ERODE.0 as u32)?;
         gfx::set_u32(&erode, D2D1_MORPHOLOGY_PROP_WIDTH.0 as u32, 3)?;
         gfx::set_u32(&erode, D2D1_MORPHOLOGY_PROP_HEIGHT.0 as u32, 3)?;
-        gfx::set_input_effect(&erode, 0, &sheets)?;
         let ring = g.effect(&CLSID_D2D1Composite)?;
         gfx::set_u32(&ring, D2D1_COMPOSITE_PROP_MODE.0 as u32, D2D1_COMPOSITE_MODE_DESTINATION_OUT.0 as u32)?;
-        gfx::set_input_effect(&ring, 0, &sheets)?;
         gfx::set_input_effect(&ring, 1, &erode)?;
         let rim_light = g.effect(&CLSID_D2D1AlphaMask)?;
         gfx::set_input_effect(&rim_light, 1, &ring)?;
 
-        self.fx = Some(Effects { sheets, shadow, plate, flood, flood_glass: std::cell::Cell::new(0.0), rim_light, _keep: vec![erode, ring] });
+        self.fx = Some(Effects { plate_fx: gfx::PlateFx::new(g, s)?, erode, ring, rim_light });
 
         // 빛을 못 만들면 빛 없이 그대로
         let beams = g.scene().map(|sc| -> Result<Beams> {
@@ -2881,11 +2879,6 @@ impl Popup {
         let (sx, sy) = open_scale(self.open_s.value);
         let (cx, cy) = (m + w / 2.0, m + h / 2.0);
         rect(cx - w * sx / 2.0, cy - h * sy / 2.0, cx + w * sx / 2.0, cy + h * sy / 2.0)
-    }
-
-    /// 버튼 `k`의 최종 (고정) 위치, 톱니가 오른쪽 끝이고 그 왼쪽으로 히스토리, 필터
-    fn bead_circle(&self, k: usize) -> (f32, f32, f32) {
-        self.beads.circle(k, self.scale)
     }
 
     fn panel_top(&self) -> f32 {
@@ -6417,7 +6410,7 @@ impl Popup {
         let look = |p: &Self| (p.hover, p.in_zone, p.selected, p.scroll, p.exclude_focus);
         let before = look(self);
         self.point_at(x, y);
-        look(self) != before || self.animating() || !self.rested
+        look(self) != before || self.in_motion() || !self.rested
     }
 
     fn point_at(&mut self, x: f32, y: f32) {
@@ -6661,6 +6654,9 @@ impl Popup {
     /// 다음 열기의 `prepare`가 새로 만듦
     pub fn render(&mut self) -> Result<()> {
         let r = self.draw_frame();
+        if r.is_err() {
+            self.moving = false; // 끝난 움직임을 계속 다시 그리지 않음
+        }
         if r.as_ref().is_err_and(gfx::device_lost) {
             self.hide_now();
             self.drop_gfx();
@@ -6823,13 +6819,41 @@ impl Popup {
                     draw_toggle(g, r, m.values(), self.hover == Hit::Toggle(toggle) || self.kb_focus == Some(FOCUS_KEEP + toggle as usize), s)?;
                 }
             }
-            for (i, toggle) in Toggle::ALL.into_iter().enumerate() {
-                if let (Some(tip), Some(r)) = (toggle.tip(), infos[i]) {
-                    self.paint().draw_tip(tip, r, self.tips_below[i], self.tips[i].value())?;
-                }
-            }
         }
         self.settings_scroll_s.draw(g)
+    }
+
+    /// 떠 있는 안내 판을 얹은 설정 시트, 판이 비쳐서 그 자리의 글은 빼고 그림
+    /// 뜨는 동안엔 판이 없는 시트와 비율대로 섞음, 따로 흐려 겹치면 잠깐 뒤가 더 비쳐 깜빡여 보임
+    unsafe fn draw_tips(&self, mut sheet: ID2D1CommandList) -> Result<ID2D1CommandList> {
+        let (p, sl) = (self.paint(), self.settings_layout());
+        let (g, dc) = (p.g, &p.g.dc);
+        let draw = |image: &ID2D1Image| dc.DrawImage(image, None, None, D2D1_INTERPOLATION_MODE_LINEAR, D2D1_COMPOSITE_MODE_SOURCE_OVER);
+        for (i, toggle) in Toggle::ALL.into_iter().enumerate() {
+            let shown = alpha_step(self.tips[i].value());
+            let (Some(tip), Some(icon)) = (toggle.tip().filter(|_| shown > 0.0), self.info_rect(toggle, &sl)) else { continue };
+            let r = p.tip_rect(tip, icon, self.tips_below[i]);
+            let all: ID2D1Geometry = g.factory.CreateRectangleGeometry(&rect(0.0, 0.0, g.size.0, g.size.1))?.cast()?;
+            let hole: ID2D1Geometry = g.factory.CreateRoundedRectangleGeometry(&rounded(r, self.px(lay::BUTTON_R)))?.cast()?;
+            let around: ID2D1Geometry = g.factory.CreateGeometryGroup(D2D1_FILL_MODE_ALTERNATE, &[Some(all), Some(hole)])?.cast()?;
+            let page: ID2D1Image = sheet.cast()?;
+            let tipped = record(dc, || {
+                dc.PushLayer(&gfx::layer(1.0, Some(&around)), None);
+                draw(&page);
+                dc.PopLayer();
+                p.draw_tip_plate(tip, r)
+            })?;
+            sheet = if shown < 1.0 {
+                let mix = cross_fade(g, &tipped.cast()?, &page, shown)?;
+                record(dc, || {
+                    draw(&mix);
+                    Ok(())
+                })?
+            } else {
+                tipped
+            };
+        }
+        Ok(sheet)
     }
 
     /// 필터 시트 (다 편 시트 자리), `l0`·`r0`은 패널 안쪽 16 정렬선
@@ -7162,7 +7186,6 @@ impl Popup {
         let has_panel = panel_a > 0.0 && panel.bottom - panel.top >= 1.0;
         // 둥근 사각형은 반지름이 높이 절반을 넘으면 모양이 정해지지 않음
         let pr = self.px(lay::PANEL_R).min((panel.bottom - panel.top) / 2.0).min((panel.right - panel.left) / 2.0);
-        let (gx, _gy, gr) = self.bead_circle(BEAD_GEAR);
         // 열 땐 따로 페이드 인, 닫을 땐 그 순간의 불투명도에서 흐려짐
         let fade = 1.0 - self.close.value();
         let open_t = Ease::OUT.apply((self.shown_at.elapsed().as_secs_f32() / OPEN_FADE).min(1.0)) * fade;
@@ -7177,55 +7200,49 @@ impl Popup {
             let target = dc.GetTarget()?;
             let _home = Retarget(dc, target.clone()); // 마스크와 빛은 다른 데 기록함, 끝나면 창으로 되돌림
 
-            let mut key = vec![bar.left, bar.top, bar.right, bar.bottom, gx, gr, open_t, k, glass];
+            let mut key = vec![bar.left, bar.top, bar.right, bar.bottom, open_t, k, glass];
             key.extend(self.beads.key(s));
             key.extend([panel.left, panel.top, panel.right, panel.bottom, panel_a, pr]);
             let prepare = || -> Result<ID2D1Image> {
-                // 1) 모양 마스크: 바 + 버튼들은 액체처럼 늘어나며 떨어지고 (`blob`), 패널은 선명함
+                // 모양 마스크: 바 + 버튼들은 액체처럼 늘어나며 떨어지고 (`blob`), 패널은 선명함
                 // 누름으로 1배 넘게 부푼 버튼도 같은 경로 안, 녹이지 않아서 이웃 쪽으로 안 당겨짐
-                let mask_b = g.brush(white(1.0))?;
-                let cl = dc.CreateCommandList()?;
-                dc.SetTarget(&cl);
-                let d = Drawing::begin(dc, &shrink);
-                dc.FillGeometry(&blob, &mask_b, None);
-                d.end()?;
-                cl.Close()?;
-                gfx::set_input_image(&fx.sheets, 0, &cl.cast()?);
-                let pl = dc.CreateCommandList()?;
-                dc.SetTarget(&pl);
-                let d = Drawing::begin(dc, &shrink);
-                if has_panel {
-                    dc.FillRoundedRectangle(&rounded(panel, pr), &g.brush(white(panel_a))?);
-                }
-                d.end()?;
-                pl.Close()?;
-                gfx::set_input_image(&fx.sheets, 1, &pl.cast()?);
+                let shape = |bar_ink: &ID2D1Brush, panel_ink: &ID2D1Brush| -> Result<ID2D1Image> {
+                    record(dc, || {
+                        dc.SetTransform(&shrink);
+                        dc.FillGeometry(&blob, bar_ink, None);
+                        if has_panel {
+                            dc.FillRoundedRectangle(&rounded(panel, pr), panel_ink);
+                        }
+                        Ok(())
+                    })?
+                    .cast()
+                };
+                let full: ID2D1Brush = g.brush(white(1.0))?.into();
+                let mask = shape(&full, &g.brush(white(panel_a))?.into())?;
+                // 다 보일 때 모양, 가장자리와 테두리는 이걸로 재야 나타나는 동안 불투명도가 두 번 안 곱해짐
+                let whole = if has_panel && panel_a < 1.0 { shape(&full, &full)? } else { mask.clone() };
+                let tone = shape(&g.plate_ink(false, bar.top, bar.bottom, 1.0, s)?, &g.plate_ink(true, panel.top, panel.bottom, panel_a, s)?)?;
+                fx.plate_fx.feed(&mask, &whole, &tone);
+                gfx::set_input_image(&fx.erode, 0, &whole);
+                gfx::set_input_image(&fx.ring, 0, &whole);
 
-                // 2) 테두리 선의 빛: 바와 패널에 알림과 같은 그라데이션 하나씩 (`Gfx::rim_gradient`)
-                let light = dc.CreateCommandList()?;
-                dc.SetTarget(&light);
-                let d = Drawing::begin(dc, &shrink);
-                let pad = self.px(4.0);
-                let split = (bar.bottom + panel.top) / 2.0;
-                let lb = g.rim_gradient(bar.top, bar.bottom, 1.0)?;
-                dc.FillRectangle(&rect(bar.left - pad, bar.top - pad, gx + gr + pad, split), &lb);
-                if has_panel {
-                    let pb = g.rim_gradient(panel.top, panel.bottom, panel_a)?;
-                    dc.FillRectangle(&rect(panel.left - pad, split, panel.right + pad, panel.bottom + pad), &pb);
-                }
-                d.end()?;
-                light.Close()?;
+                // 테두리 선의 빛: 바와 패널에 알림과 같은 그라데이션 하나씩 (`Gfx::plate_rim`)
+                let light = record(dc, || {
+                    dc.SetTransform(&shrink);
+                    let (pad, all) = (self.px(4.0), blob.GetBounds(None)?);
+                    let split = (bar.bottom + panel.top) / 2.0;
+                    dc.FillRectangle(&rect(all.left - pad, all.top - pad, all.right + pad, split), &g.plate_rim(bar.top, bar.bottom, 1.0, s)?);
+                    if has_panel {
+                        dc.FillRectangle(&rect(panel.left - pad, split, panel.right + pad, panel.bottom + pad), &g.plate_rim(panel.top, panel.bottom, panel_a, s)?);
+                    }
+                    Ok(())
+                })?;
                 gfx::set_input_image(&fx.rim_light, 0, &light.cast()?);
-                if fx.flood_glass.get() != glass {
-                    set_plate(&fx.flood, glass)?;
-                    fx.flood_glass.set(glass);
-                }
-                fx.sheets.GetOutput()
+                Ok(mask)
             };
             let paint = || -> Result<()> {
-                for img in [fx.shadow.output(glass)?, fx.plate.GetOutput()?, fx.rim_light.GetOutput()?] {
-                    dc.DrawImage(&img, None, None, D2D1_INTERPOLATION_MODE_LINEAR, D2D1_COMPOSITE_MODE_SOURCE_OVER);
-                }
+                fx.plate_fx.draw(dc, glass)?;
+                dc.DrawImage(&fx.rim_light.GetOutput()?, None, None, D2D1_INTERPOLATION_MODE_LINEAR, D2D1_COMPOSITE_MODE_SOURCE_OVER);
                 Ok(())
             };
             let (mask_image, background) = g.background(&key, prepare, paint)?;
@@ -7416,7 +7433,7 @@ impl Popup {
                 Ok(())
             };
 
-            // 3) 패널 내용 기록: 바꾸는 중이면 옛 그림과 섞어서 7)에서 그리고, 다음 프레임에 보기·카드·탭이 바뀌면 이게 옛 그림이 됨 (`Crossfade`)
+            // 1) 패널 내용 기록: 바꾸는 중이면 옛 그림과 섞어서 5)에서 그리고, 다음 프레임에 보기·카드·탭이 바뀌면 이게 옛 그림이 됨 (`Crossfade`)
             // 히스토리·검색 제외 줄 목록은 탭만 바뀔 때 혼자 섞으려고 먼저 따로 기록
             if has_panel {
                 let list = match self.sheet {
@@ -7429,24 +7446,34 @@ impl Popup {
                     let top = self.panel_top();
                     rect(self.px(lay::MARGIN), top, self.px(lay::MARGIN + lay::W), top + self.settings_height())
                 });
-                sheet_drawn = Some(self.sheet_swap.compose(g, record(dc, || {
+                let page = |draw: &dyn Fn() -> Result<()>| record(dc, || {
                     if let Some(c) = &cut {
                         dc.PushAxisAlignedClip(c, D2D1_ANTIALIAS_MODE_ALIASED);
                     }
-                    let drawn = draw_sheet(list.as_ref().map(|(l, _)| l));
+                    let drawn = draw();
                     if cut.is_some() {
                         dc.PopAxisAlignedClip();
                     }
                     drawn
-                })?)?);
+                });
+                let mut sheet = page(&|| draw_sheet(list.as_ref().map(|(l, _)| l)))?;
+                if self.sheet == Sheet::Settings && self.tips.iter().any(|t| alpha_step(t.value()) > 0.0) {
+                    let tipped = self.draw_tips(sheet)?;
+                    // 줄어드는 시트에선 안내 판도 같이 잘림
+                    sheet = page(&|| {
+                        dc.DrawImage(&tipped, None, None, D2D1_INTERPOLATION_MODE_LINEAR, D2D1_COMPOSITE_MODE_SOURCE_OVER);
+                        Ok(())
+                    })?;
+                }
+                sheet_drawn = Some(self.sheet_swap.compose(g, sheet)?);
                 list_drawn = list;
             }
 
-            // 바 왼쪽 아이콘과 채보 칸이 바뀌는 동안엔 번지게 그릴 그림을 미리 기록, 다 바뀌면 5)에서 바로 그림
+            // 바 왼쪽 아이콘과 채보 칸이 바뀌는 동안엔 번지게 그릴 그림을 미리 기록, 다 바뀌면 3)에서 바로 그림
             let cy = (bar.top + bar.bottom) / 2.0;
             let lead_x = bar.left + self.px(lay::LEAD_X);
             let lead_drawn = self.lead_swap.record(g, (lead_x, cy), icon_box, SUB, s)?;
-            // 필터 버튼 아이콘도 같은 식, 다 바뀌면 6)에서 바로 그림
+            // 필터 버튼 아이콘도 같은 식, 다 바뀌면 4)에서 바로 그림
             // 버튼은 그 보기가 열려 있으면 눌린 채 (`bead_view`), 아니면 호버할 때 밝아짐
             let pressed = self.bead_view();
             let filter_lit = self.hover == Hit::Filter || pressed == View::Filter;
@@ -7465,7 +7492,7 @@ impl Popup {
                 None
             };
 
-            // 4) 합성: 모양이 멈추면 그림자와 판, 테두리만 한 장으로 재사용
+            // 2) 합성: 모양이 멈추면 그림자와 판, 테두리만 한 장으로 재사용
             dc.SetTarget(&target);
             let d = Drawing::begin(dc, &IDENTITY);
             let background = background.filter(|_| open_t == 1.0);
@@ -7482,7 +7509,7 @@ impl Popup {
                 dc.PushLayer(&gfx::layer(content_alpha(fade), None), None);
             }
 
-            // 5) 검색 바 내용
+            // 3) 검색 바 내용
             // 입력 칸 앞 아이콘 (`lead_icon`)
             if self.lead_swap.moving() {
                 lead_drawn.iter().for_each(|img| dc.DrawImage(img, None, None, D2D1_INTERPOLATION_MODE_LINEAR, D2D1_COMPOSITE_MODE_SOURCE_OVER));
@@ -7491,7 +7518,7 @@ impl Popup {
             }
 
             // 곡 이동 때 고를 채보 "4B · HD", 보여주기만 함 (설정은 톱니 버튼이나 Tab으로 엶)
-            // 보이는 때와 글은 `shows_cond`·`cond_label`, 나타나고 사라지는 동안엔 3)에서 기록한 그림
+            // 보이는 때와 글은 `shows_cond`·`cond_label`, 나타나고 사라지는 동안엔 1)에서 기록한 그림
             if let Some(img) = &cond_drawn {
                 dc.DrawImage(img, None, None, D2D1_INTERPOLATION_MODE_LINEAR, D2D1_COMPOSITE_MODE_SOURCE_OVER);
             } else if cond_v >= 1.0 {
@@ -7504,7 +7531,7 @@ impl Popup {
             }
             self.text_scroll = self.draw_input(bar, now)?;
 
-            // 6) 필터·히스토리·톱니 버튼, 아이콘은 버튼마다 따로 나타남 (`Beads::shown`)
+            // 4) 필터·히스토리·톱니 버튼, 아이콘은 버튼마다 따로 나타남 (`Beads::shown`)
             let icons = [
                 (BEAD_FILTER, Hit::Filter, View::Filter, self.filter_swap.icon()),
                 (BEAD_HISTORY, Hit::History, View::History, Icon::History),
@@ -7517,7 +7544,7 @@ impl Popup {
                 }
             }
 
-            // 7) 패널 내용 (움직이는 패널 모양으로 자름, 보기·카드·탭을 바꾸면 겹쳐 바꿈)
+            // 5) 패널 내용 (움직이는 패널 모양으로 자름, 보기·카드·탭을 바꾸면 겹쳐 바꿈)
             if let Some((drawn, _)) = &sheet_drawn {
                 gfx::draw_in_plate(g, drawn, panel, pr, panel_a)?;
             }
@@ -7530,11 +7557,9 @@ impl Popup {
             }
             g.end_content();
 
-            // 8) 유리 효과 마스크: 판과 같은 모양·불투명도, 모양 마스크는 닫을 때 줄어드는 변환까지 들어간 창 좌표
-            g.paint_mask(&key, || {
-                dc.PushLayer(&gfx::layer(open_t, None), None);
+            // 6) 유리 효과 마스크: 판과 같은 모양·불투명도, 모양 마스크는 닫을 때 줄어드는 변환까지 들어간 창 좌표
+            g.paint_mask(&key, open_t, || {
                 dc.DrawImage(&mask_image, None, None, D2D1_INTERPOLATION_MODE_LINEAR, D2D1_COMPOSITE_MODE_SOURCE_OVER);
-                dc.PopLayer();
                 Ok(())
             })?;
             d.end()?;
@@ -7570,7 +7595,7 @@ impl Popup {
         self.list_swap.retire();
         let seen = self.schema_card_visible();
         self.rested = !self.moving;
-        self.moving = self.animating();
+        self.moving = self.in_motion();
         let presented = self.gfx.as_ref().unwrap().present();
         self.presented(seen, presented)
     }
@@ -7682,23 +7707,38 @@ impl Paint<'_> {
         if alpha == 0.0 {
             return Ok(());
         }
-        let (pad, h, gap) = (self.px(lay::PAD), self.px(TIP_H), self.px(lay::CHIP_GAP));
-        let top = if below { icon.bottom + gap } else { icon.top - gap - h };
-        let r = rect(icon.left - pad, top, icon.left + self.measure(tip, &self.f.sub).ceil() + pad, top + h);
+        let r = self.tip_rect(tip, icon, below);
         unsafe {
             self.g.dc.PushLayer(&gfx::layer(alpha, None), None);
-            self.draw_over(r, lay::BUTTON_R)?;
-            self.text_line(tip, &self.f.sub, (top, h), &self.g.brush(TEXT)?, (icon.left, r.right))?;
+            let drawn = self.draw_tip_plate(tip, r);
             self.g.dc.PopLayer();
+            drawn
         }
-        Ok(())
     }
 
+    /// 다 뜬 안내 판, `r`은 `tip_rect`
+    fn draw_tip_plate(&self, tip: &str, r: D2D_RECT_F) -> Result<()> {
+        self.draw_over(r, lay::BUTTON_R)?;
+        self.text_line(tip, &self.f.sub, (r.top, r.bottom - r.top), &self.g.brush(TEXT)?, (r.left + self.px(lay::PAD), r.right))
+    }
+
+    fn tip_rect(&self, tip: &str, icon: D2D_RECT_F, below: bool) -> D2D_RECT_F {
+        let (pad, h, gap) = (self.px(lay::PAD), self.px(TIP_H), self.px(lay::CHIP_GAP));
+        let top = if below { icon.bottom + gap } else { icon.top - gap - h };
+        rect(icon.left - pad, top, icon.left + self.measure(tip, &self.f.sub).ceil() + pad, top + h)
+    }
+
+    /// 판 위에 뜨는 작은 판, 게임 위 창에서는 같은 유리 판이라 밑의 글을 비워 둬야 함 (`draw_tips`)
     pub fn draw_over(&self, r: D2D_RECT_F, radius: f32) -> Result<()> {
         let (g, dc) = (self.g, &self.g.dc);
         unsafe {
             let shape: ID2D1Geometry = g.factory.CreateRoundedRectangleGeometry(&rounded(r, self.px(radius)))?.cast()?;
-            dc.FillGeometry(&shape, &g.brush(g.base)?, None);
+            if g.overlay {
+                dc.FillGeometry(&shape, &g.plate_ink(false, r.top, r.bottom, 1.0, self.s)?, None);
+                gfx::draw_line(g, &shape, &g.plate_rim(r.top, r.bottom, 1.0, self.s)?);
+                return Ok(());
+            }
+            dc.FillGeometry(&shape, &g.brush(TINT)?, None);
             dc.FillGeometry(&shape, &g.brush(white(FILL_OVER))?, None);
             gfx::draw_rim(g, &shape, (r.top, r.bottom))
         }
@@ -7769,15 +7809,17 @@ impl Paint<'_> {
         let bar_h = bar.bottom - bar.top;
         let cy = (bar.top + bar.bottom) / 2.0;
         unsafe {
-            // 선택과 캐럿 높이는 글자 크기를 따라감, 검색 바 글자 18에서 11과 10
+            // 선택과 캐럿 높이는 글자 크기를 따라감
             let half = |v: f32| (v * f.input.GetFontSize() / 18.0).round();
+            // 게임 위 창만 커서가 길고 빛이 번짐, 안내 글은 그만큼 더 띄움
+            let (caret_h, hint_x) = if g.overlay { (half(12.0), 6.0) } else { (half(10.0), 2.0) };
             let tw = w.max(10.0);
             let q = with_preedit(edit, preedit);
             if q.is_empty() {
                 let l = g.layout(hint, &f.placeholder, tw, bar_h)?;
                 l.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER)?;
                 // 커서가 첫 글자를 파고들지 않게 살짝 오른쪽에
-                dc.DrawTextLayout(gfx::pt(tx + self.px(2.0), bar.top), &l, &g.brush(FAINT)?, D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT);
+                dc.DrawTextLayout(gfx::pt(tx + self.px(hint_x), bar.top), &l, &g.brush(FAINT)?, D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT);
             }
             let l = g.layout_fresh(&q, &f.input, 100_000.0, bar_h)?;
             l.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER)?;
@@ -7791,6 +7833,16 @@ impl Paint<'_> {
             let end = text_x(&l, &q, q.len());
             let text_scroll = fit(caret_x, end, tw - self.px(3.0));
             let ox = tx - text_scroll;
+            let selection = edit.selection().filter(|_| preedit.is_empty());
+            let line = (caret && preedit.is_empty() && selection.is_none()).then(|| {
+                let x = ox + caret_x + self.px(1.0);
+                // 둥근 끝은 픽셀에 안 맞으면 흐려 보임
+                let (x, w) = if g.overlay { (x.round(), (1.7 * self.s).round().max(1.0)) } else { (x, (1.5 * self.s).round()) };
+                rect(x, cy - caret_h, x + w, cy + caret_h)
+            });
+            if let Some(r) = line.filter(|_| g.overlay) {
+                g.draw_caret_glow((r.left + r.right) / 2.0, cy, caret_h * 2.0)?;
+            }
             let field = rect(tx - self.px(2.0), bar.top, tx + tw, bar.bottom);
             dc.PushAxisAlignedClip(&field, D2D1_ANTIALIAS_MODE_ALIASED);
             // 글이 가려진 쪽 가장자리는 잘린 끝 대신 흐리게, 캐럿은 빼고
@@ -7807,7 +7859,6 @@ impl Paint<'_> {
             } else {
                 None
             };
-            let selection = edit.selection().filter(|_| preedit.is_empty());
             if let Some((a, b)) = selection {
                 let (x0, x1) = (ox + text_x(&l, &q, a), ox + text_x(&l, &q, b));
                 dc.FillRoundedRectangle(&rrect(x0, cy - half(11.0), x1, cy + half(11.0), self.px(3.0)), &g.brush(white(FILL_STRONG))?);
@@ -7816,9 +7867,10 @@ impl Paint<'_> {
             if edge_brush.is_some() {
                 dc.PopLayer();
             }
-            if caret && preedit.is_empty() && selection.is_none() {
-                let cx = ox + caret_x + self.px(1.0);
-                dc.FillRectangle(&rect(cx, cy - half(10.0), cx + (1.5 * self.s).round(), cy + half(10.0)), &g.brush(CARET)?);
+            match line {
+                Some(r) if g.overlay => dc.FillRoundedRectangle(&rounded(r, (r.right - r.left) / 2.0), &g.brush(CARET)?),
+                Some(r) => dc.FillRectangle(&r, &g.brush(CARET)?),
+                None => (),
             }
             dc.PopAxisAlignedClip();
             Ok(text_scroll)
@@ -8109,11 +8161,6 @@ pub(crate) fn glass_level(gfx: Option<&Gfx>, fade: &Tween) -> f32 {
     }
 }
 
-/// 판 색 (Flood), premultiplied라 진하기를 미리 곱함
-fn set_plate(flood: &ID2D1Effect, glass: f32) -> Result<()> {
-    gfx::set_floats(flood, D2D1_FLOOD_PROP_COLOR.0 as u32, &[TINT.r, TINT.g, TINT.b, 1.0].map(|c| c * gfx::plate_alpha(glass)))
-}
-
 /// 안내 아이콘이 작아서 둘레까지 침
 pub(crate) fn info_zone(r: D2D_RECT_F, s: f32) -> D2D_RECT_F {
     let around = (5.0 * s).round();
@@ -8177,7 +8224,7 @@ fn fill_button(g: &Gfx, shape: &D2D1_ROUNDED_RECT, lit: bool) -> Result<()> {
     Ok(())
 }
 
-/// 토글: 꺼지면 옅은 트랙에 흐린 노브, 켜지면 밝은 트랙에 판 색 노브 (호버·포커스면 꺼진 트랙만 조금 밝게)
+/// 토글: 꺼지면 옅은 트랙에 흐린 노브, 켜지면 밝은 트랙에 짙은 노브 (호버·포커스면 꺼진 트랙만 조금 밝게)
 /// `(at, tint, press)`는 (자리 0 끔 .. 1 켬, 넘칠 수 있음, 켬 색 비율, 노브 세로 배율)
 /// 눌린 노브는 높이 절반을 반지름으로 둬서 타원이 아니라 캡슐
 pub(crate) fn draw_toggle(g: &Gfx, r: D2D_RECT_F, (at, tint, press): (f32, f32, f32), lit: bool, s: f32) -> Result<()> {
@@ -8189,7 +8236,7 @@ pub(crate) fn draw_toggle(g: &Gfx, r: D2D_RECT_F, (at, tint, press): (f32, f32, 
         let mix = |a: f32, b: f32| a + (b - a) * tint;
         let off = if lit { FILL_STRONG } else { FILL_SELECTED };
         g.dc.FillRoundedRectangle(&rounded(r, h / 2.0), &g.brush(white(mix(off, TEXT.a)))?);
-        let knob = color(mix(1.0, g.base.r), mix(1.0, g.base.g), mix(1.0, g.base.b), mix(SUB.a, 1.0));
+        let knob = color(mix(1.0, TINT.r), mix(1.0, TINT.g), mix(1.0, TINT.b), mix(SUB.a, 1.0));
         let (cx, cy) = (r.left + pad + d / 2.0 + travel * at, (r.top + r.bottom) / 2.0);
         let (rx, ry) = (d / 2.0, d / 2.0 * press);
         g.dc.FillRoundedRectangle(&rrect(cx - rx, cy - ry, cx + rx, cy + ry, ry), &g.brush(knob)?);

@@ -130,40 +130,53 @@ impl BadgeMotion {
         };
         unsafe {
             dc.SetTransform(&(local * *ride));
-            let (stroke, r) = (RING_STROKE * s, (BADGE - RING_STROKE) / 2.0 * s);
             if track_a > 0.0 {
-                dc.DrawEllipse(&circle(c.0, c.1, r), &g.brush(white(alpha_step(TRACK * track_a)))?, stroke, None);
+                dc.DrawEllipse(&circle(c.0, c.1, RING_R * s), &g.brush(white(alpha_step(TRACK * track_a)))?, TRACK_STROKE * s, None);
             }
-            let round = g.factory.CreateStrokeStyle(
-                &D2D1_STROKE_STYLE_PROPERTIES1 {
-                    startCap: D2D1_CAP_STYLE_ROUND,
-                    endCap: D2D1_CAP_STYLE_ROUND,
-                    lineJoin: D2D1_LINE_JOIN_ROUND,
-                    ..Default::default()
-                },
-                None,
-            )?;
+            let round = || {
+                g.factory.CreateStrokeStyle(
+                    &D2D1_STROKE_STYLE_PROPERTIES1 {
+                        startCap: D2D1_CAP_STYLE_ROUND,
+                        endCap: D2D1_CAP_STYLE_ROUND,
+                        lineJoin: D2D1_LINE_JOIN_ROUND,
+                        ..Default::default()
+                    },
+                    None,
+                )
+            };
             let fill = self.ring.value.clamp(0.0, 1.0);
             if ring_a > 0.0 && fill > 0.002 && !arc_live {
-                let ring_b = g.brush(white(alpha_step(RING * ring_a)))?;
-                if fill > 0.998 {
-                    dc.DrawEllipse(&circle(c.0, c.1, r), &ring_b, stroke, None);
-                } else {
-                    // 12시 방향부터 시계 방향
-                    let a = fill * std::f32::consts::TAU;
-                    let path = g.factory.CreatePathGeometry()?;
-                    let sink = path.Open()?;
-                    sink.BeginFigure(gfx::pt(c.0, c.1 - r), D2D1_FIGURE_BEGIN_HOLLOW);
-                    sink.AddArc(&D2D1_ARC_SEGMENT {
-                        point: gfx::pt(c.0 + r * a.sin(), c.1 - r * a.cos()),
-                        size: D2D_SIZE_F { width: r, height: r },
-                        rotationAngle: 0.0,
-                        sweepDirection: D2D1_SWEEP_DIRECTION_CLOCKWISE,
-                        arcSize: if fill > 0.5 { D2D1_ARC_SIZE_LARGE } else { D2D1_ARC_SIZE_SMALL },
-                    });
-                    sink.EndFigure(D2D1_FIGURE_END_OPEN);
-                    sink.Close()?;
-                    dc.DrawGeometry(&path, &ring_b, stroke, &round);
+                let round = round()?;
+                // 같은 반지름이 이어지는 겹은 한 경로로 그림
+                let mut last: Option<(f32, ID2D1PathGeometry1)> = None;
+                for (rgb, out, width, a) in RING {
+                    let r = (RING_R + out) * s;
+                    let ink = g.brush(gfx::color(rgb[0] / 255.0, rgb[1] / 255.0, rgb[2] / 255.0, a * alpha_step(ring_a)))?;
+                    if fill > 0.998 {
+                        dc.DrawEllipse(&circle(c.0, c.1, r), &ink, width * s, None);
+                        continue;
+                    }
+                    let path = match &last {
+                        Some((at, path)) if *at == r => path.clone(),
+                        _ => {
+                            // 12시 방향부터 시계 방향
+                            let a = fill * std::f32::consts::TAU;
+                            let path = g.factory.CreatePathGeometry()?;
+                            let sink = path.Open()?;
+                            sink.BeginFigure(gfx::pt(c.0, c.1 - r), D2D1_FIGURE_BEGIN_HOLLOW);
+                            sink.AddArc(&D2D1_ARC_SEGMENT {
+                                point: gfx::pt(c.0 + r * a.sin(), c.1 - r * a.cos()),
+                                size: D2D_SIZE_F { width: r, height: r },
+                                rotationAngle: 0.0,
+                                sweepDirection: D2D1_SWEEP_DIRECTION_CLOCKWISE,
+                                arcSize: if fill > 0.5 { D2D1_ARC_SIZE_LARGE } else { D2D1_ARC_SIZE_SMALL },
+                            });
+                            sink.EndFigure(D2D1_FIGURE_END_OPEN);
+                            sink.Close()?;
+                            last.insert((r, path)).1.clone()
+                        }
+                    };
+                    dc.DrawGeometry(&path, &ink, width * s, &round);
                 }
             }
             if disc_a > 0.0 {
@@ -200,7 +213,7 @@ impl BadgeMotion {
                     sink.EndFigure(D2D1_FIGURE_END_OPEN);
                 }
                 sink.Close()?;
-                dc.DrawGeometry(&path, &g.brush(white(1.0))?, 2.0 * s, &round);
+                dc.DrawGeometry(&path, &g.brush(white(1.0))?, 2.0 * s, &round()?);
             }
             dc.SetTransform(ride);
         }
@@ -231,6 +244,8 @@ const JACKET_TEXT_X: f32 = 66.0;
 /// 재킷 오른쪽 아래에 걸치는 작은 표시의 가운데와 배율
 const MARK: (f32, f32) = (48.0, 48.0);
 const MARK_SCALE: f32 = 0.7;
+/// 재킷과 아래로 걸친 표시가 다 들어가는 높이, 열릴 땐 캡슐이 더 납작해서 내용을 여기에 맞춰 줄임
+const ART_H: f32 = 54.0;
 /// 레이트 뒤에 붙는 배지 한 변
 const RATE_BADGE: f32 = 15.0;
 
@@ -248,7 +263,7 @@ pub struct Toast {
     drawn_swap: f32,    // 마지막으로 그린 섞인 비율 (`swap`), 다르면 다시 그림
     gfx: Option<Gfx>,
     fonts: Option<[IDWriteTextFormat; 2]>, // 윗줄·아랫줄 글자, gfx와 같이 만들고 버림
-    shadow: Option<gfx::Shadow>,           // 캡슐 그림자, gfx와 같이 만들고 버림
+    plate_fx: Option<gfx::PlateFx>,        // 캡슐 그림자와 판, gfx와 같이 만들고 버림
     /// 다 열려 멈춘 캡슐과 그림자를 그려 둔 그림, 숫자가 구르는 동안 글만 다시 그림 (자리와 유리 효과 정도가 같을 때만 씀)
     still: Option<([f32; 5], ID2D1Bitmap1)>,
     /// 합성기에 올렸으면 진행 링의 호와 빛 (gfx와 같이 만들고 버림)
@@ -339,11 +354,31 @@ const CROSS: [[(f32, f32); 2]; 2] = [[(15.5, 8.5), (8.5, 15.5)], [(8.5, 8.5), (1
 /// 끝 배지 원: 차가운 초록과 빨강, 둘 다 캡슐과도 위의 흰 표시와도 3:1 이상
 const GREEN: D2D1_COLOR_F = D2D1_COLOR_F { r: 0.075, g: 0.627, b: 0.396, a: 1.0 }; // #13A065
 const RED: D2D1_COLOR_F = D2D1_COLOR_F { r: 0.941, g: 0.267, b: 0.322, a: 1.0 }; // #F04452
-/// 진행 링과 트랙, 글처럼 이 불투명도의 흰색
-const RING: f32 = 0.85;
+/// 진행 링 반지름 (DIP), 앱이 그리는 링과 합성기가 그리는 링이 같이 씀
+const RING_R: f32 = 10.75;
+/// 링 밑에 깔리는 트랙의 굵기 (DIP)와 진하기
+const TRACK_STROKE: f32 = 2.5;
 const TRACK: f32 = 0.14;
-/// 진행 링 굵기 (DIP), 합성기가 그리는 호와 트랙이 같이 씀
-const RING_STROKE: f32 = 2.5;
+/// 번지는 진행 링 (색, 바깥으로 비킨 거리, 굵기, 진하기), 거리와 굵기는 DIP, 앞에 있는 게 아래에 깔림
+/// 흐림 효과는 프레임마다 비싸서 굵기를 줄여 가며 겹침, 바깥으로 주황 안쪽으로 파랑이 샘
+const RING: [([f32; 3], f32, f32, f32); 16] = [
+    ([226.0, 224.0, 230.0], 0.0, 15.0, 0.022),
+    ([226.0, 224.0, 230.0], 0.0, 11.5, 0.028),
+    ([226.0, 224.0, 230.0], 0.0, 8.5, 0.036),
+    ([226.0, 224.0, 230.0], 0.0, 6.2, 0.045),
+    ([255.0, 140.0, 62.0], 0.55, 4.3, 0.10),
+    ([72.0, 150.0, 255.0], -0.55, 4.3, 0.12),
+    ([255.0, 150.0, 76.0], 0.52, 3.6, 0.17),
+    ([80.0, 160.0, 255.0], -0.52, 3.6, 0.19),
+    ([255.0, 164.0, 98.0], 0.48, 3.0, 0.26),
+    ([98.0, 172.0, 255.0], -0.48, 3.0, 0.28),
+    ([255.0, 184.0, 130.0], 0.42, 2.5, 0.36),
+    ([130.0, 190.0, 255.0], -0.42, 2.5, 0.38),
+    ([255.0, 255.0, 255.0], 0.0, 2.7, 0.24),
+    ([255.0, 255.0, 255.0], 0.0, 2.2, 0.40),
+    ([255.0, 255.0, 255.0], 0.0, 1.7, 0.62),
+    ([255.0, 255.0, 255.0], 0.0, 1.2, 0.85),
+];
 /// 진행 링이 다 찬 것으로 보는 채움, 완료면 여기서 체크로 바뀜
 const FULL: f32 = 0.995;
 
@@ -383,19 +418,26 @@ impl Lights {
     /// `window`는 창 크기 (px)
     fn new(scene: &Scene, s: f32, window: (f32, f32)) -> Result<Self> {
         let c = &scene.compositor;
-        let size = (BADGE + 4.0) * s;
+        // 가장 넓은 번짐까지 들어가는 크기
+        let size = (BADGE + 20.0) * s;
+        let center = Vector2 { X: size / 2.0, Y: size / 2.0 };
         let geo = c.CreateEllipseGeometry()?;
-        let r = (BADGE - RING_STROKE) / 2.0 * s;
-        geo.SetCenter(Vector2 { X: size / 2.0, Y: size / 2.0 })?;
-        geo.SetRadius(Vector2 { X: r, Y: r })?;
-        let shape = c.CreateSpriteShapeWithGeometry(&geo)?;
-        shape.SetStrokeBrush(&c.CreateColorBrushWithColor(beam::rgb([255.0; 3], RING))?)?;
-        shape.SetStrokeThickness(RING_STROKE * s)?;
-        shape.SetStrokeStartCap(CompositionStrokeCap::Round)?;
-        shape.SetStrokeEndCap(CompositionStrokeCap::Round)?;
+        geo.SetCenter(center)?;
+        geo.SetRadius(Vector2 { X: RING_R * s, Y: RING_R * s })?;
         let arc = c.CreateShapeVisual()?;
         arc.SetSize(Vector2 { X: size, Y: size })?;
-        arc.Shapes()?.Append(&shape)?;
+        for (rgb, out, width, a) in RING {
+            // 한 도형을 같이 써서 길이를 한 번만 움직임, 반지름은 배율로 맞추고 굵기는 그만큼 되돌림
+            let k = (RING_R + out) / RING_R;
+            let shape = c.CreateSpriteShapeWithGeometry(&geo)?;
+            shape.SetCenterPoint(center)?;
+            shape.SetScale(Vector2 { X: k, Y: k })?;
+            shape.SetStrokeBrush(&c.CreateColorBrushWithColor(beam::rgb(rgb, a))?)?;
+            shape.SetStrokeThickness(width * s / k)?;
+            shape.SetStrokeStartCap(CompositionStrokeCap::Round)?;
+            shape.SetStrokeEndCap(CompositionStrokeCap::Round)?;
+            arc.Shapes()?.Append(&shape)?;
+        }
         // 타원 둘레가 12시에서 시계 방향으로 시작해서 안 돌림, 가운데는 배율 기준
         arc.SetCenterPoint(Vector3 { X: size / 2.0, Y: size / 2.0, Z: 0.0 })?;
         let props = c.CreatePropertySet()?;
@@ -513,7 +555,7 @@ impl Toast {
             drawn_swap: 1.0,
             gfx: None,
             fonts: None,
-            shadow: None,
+            plate_fx: None,
             still: None,
             lights: None,
             glowed: None,
@@ -673,9 +715,9 @@ impl Toast {
                     let f = |size: f32| g.ui_format(size * scale, DWRITE_FONT_WEIGHT_MEDIUM).ok();
                     Some([f(14.0)?, f(11.0)?])
                 });
-                self.shadow = self.gfx.as_ref().and_then(|g| gfx::Shadow::new(g, scale).ok());
-                if self.fonts.is_none() || self.shadow.is_none() {
-                    self.drop_gfx(); // 글꼴·그림자를 못 만들면 다음 알림에서 처음부터 다시
+                self.plate_fx = self.gfx.as_ref().and_then(|g| gfx::PlateFx::new(g, scale).ok());
+                if self.fonts.is_none() || self.plate_fx.is_none() {
+                    self.drop_gfx(); // 글꼴이나 판을 못 만들면 다음 알림에서 처음부터 다시
                 }
                 // 빛을 못 만들면 링은 앱이 그리고 빛은 없음
                 let scene = self.gfx.as_ref().and_then(|g| g.scene());
@@ -744,7 +786,7 @@ impl Toast {
         self.lines.iter_mut().chain([&mut self.tag]).for_each(LiveText::unbind);
         self.gfx = None;
         self.fonts = None;
-        self.shadow = None;
+        self.plate_fx = None;
         self.still = None;
         // 자원이 없으면 `glass_mix`가 0, 옛 값이 남으면 `needs_draw`가 끝없이 참
         self.drawn_glass = 0.0;
@@ -869,7 +911,7 @@ impl Toast {
 
     fn draw_frame(&mut self) -> Result<()> {
         let arc_live = self.arc_live();
-        let (Some(g), Some([f1, f2]), Some(shadow)) = (&self.gfx, &self.fonts, &self.shadow) else { return Ok(()) };
+        let (Some(g), Some([f1, f2]), Some(plate_fx)) = (&self.gfx, &self.fonts, &self.plate_fx) else { return Ok(()) };
         let glass = self.glass_mix();
         let s = self.scale;
         // 멈추면 딱 맞는 크기로, 조금 모자란 채 두면 숫자가 구를 때마다 글자 자리가 미세하게 달라짐
@@ -886,7 +928,7 @@ impl Toast {
         }
         let [l, t, r, b] = edge;
         let identity = windows_numerics::Matrix3x2::identity();
-        let plates = [gfx::Plate { rect: rect(l, t, r, b), radius: (b - t) / 2.0, xf: identity, alpha: 1.0 }];
+        let plates = [gfx::Plate { rect: rect(l, t, r, b), radius: (b - t) / 2.0, xf: identity, alpha: 1.0, sheet: false }];
         let shape = plates[0].shape();
         let alpha = if self.open.target > 0.0 {
             let t = Ease::OUT.apply((self.opened_at.elapsed().as_secs_f32() / OPEN_FADE).min(1.0));
@@ -894,8 +936,11 @@ impl Toast {
         } else {
             o.clamp(0.0, 1.0)
         };
-        // 내용은 같은 중심으로 캡슐 너비만큼 커짐 (늘 캡슐 안)
-        let ride = windows_numerics::Matrix3x2 { M11: sx, M12: 0.0, M21: 0.0, M22: sx, M31: cx * (1.0 - sx), M32: cy * (1.0 - sx) };
+        // 내용은 같은 중심으로 캡슐 너비만큼 커짐
+        // 재킷 알림이 더 줄어드는 만큼은 내용을 기록할 때 넣음, 겹쳐 바뀌는 앞 알림까지 같이 줄면 튐
+        let k = if self.picture.is_some() { sx.min(sy * H / ART_H) } else { sx };
+        let scaled = |k: f32| windows_numerics::Matrix3x2 { M11: k, M12: 0.0, M21: 0.0, M22: k, M31: cx * (1.0 - k), M32: cy * (1.0 - k) };
+        let (page_xf, fit, ride) = (scaled(sx), scaled(k / sx), scaled(k));
         let (left, top, cw, ch) = (MARGIN * s, MARGIN * s, W * s, H * s);
         let lead = match (&self.picture, self.motion.badge) {
             (Some(_), _) => JACKET_TEXT_X,
@@ -929,13 +974,14 @@ impl Toast {
             let still = [l, t, r, b, glass];
             let resting = self.open.settled() && alpha >= 1.0 && self.glass_fade.done();
             if !resting || self.still.as_ref().is_none_or(|(key, _)| *key != still) {
-                shadow.cast(g, &plates, &identity)?;
+                plate_fx.cast(g, &plates, None, &identity)?;
                 if resting {
-                    self.still = g.cache_bitmap(g.size, || gfx::draw_plates(g, shadow, &plates, &identity, glass))?
+                    self.still = g.cache_bitmap(g.size, || gfx::draw_plates(g, plate_fx, &plates, None, &identity, glass))?
                         .map(|bmp| (still, bmp));
                 }
             }
             let content = || -> Result<()> {
+                dc.SetTransform(&fit);
                 self.lines[0].draw(&pen1, at1)?;
                 self.lines[1].draw(&pen2, at2)?;
                 if let Some(art) = self.art.as_ref().filter(|a| a.marked()) {
@@ -948,17 +994,24 @@ impl Toast {
                 if let Some(jacket) = &self.picture {
                     let (jl, jt) = (left + JACKET_X * s, top + (H - JACKET) / 2.0 * s);
                     let slot = gfx::rounded(rect(jl, jt, jl + JACKET * s, jt + JACKET * s), JACKET / 2.0 * s);
-                    draw_jacket(g, jacket, &slot, 1.0)?;
-                    if self.motion.badge != Badge::None {
+                    if self.motion.badge == Badge::None {
+                        draw_jacket(g, jacket, &slot, 1.0)?;
+                    } else {
                         let c = (left + MARK.0 * s, top + MARK.1 * s);
                         let (_, _, shown, grow, hop, _) = self.motion.look();
-                        // 재킷과 표시 사이를 판 색으로 띄움
-                        let r = ((BADGE / 2.0 + 1.0) * MARK_SCALE * grow + 2.0) * s;
-                        dc.FillEllipse(&circle(c.0, c.1 + hop * MARK_SCALE * s, r), &g.brush(with_alpha(gfx::TINT, shown))?);
-                        self.motion.draw(g, c, s * MARK_SCALE, &identity, arc_live)?;
+                        // 표시 둘레의 재킷을 비움, 판이 비쳐서 색을 칠해 띄우면 테두리로 보임
+                        let r = ((BADGE / 2.0 + 1.0) * MARK_SCALE * grow + 2.0) * s * shown;
+                        // 재킷과 같은 자리에서 자르면 둥근 가장자리가 두 번 옅어짐
+                        let all = g.factory.CreateRectangleGeometry(&rect(jl - s, jt - s, slot.rect.right + s, slot.rect.bottom + s))?.cast()?;
+                        let hole = g.factory.CreateEllipseGeometry(&circle(c.0, c.1 + hop * MARK_SCALE * s, r))?.cast()?;
+                        let rest: ID2D1Geometry = g.factory.CreateGeometryGroup(D2D1_FILL_MODE_ALTERNATE, &[Some(all), Some(hole)])?.cast()?;
+                        dc.PushLayer(&gfx::layer(1.0, Some(&rest)), None);
+                        draw_jacket(g, jacket, &slot, 1.0)?;
+                        dc.PopLayer();
+                        self.motion.draw(g, c, s * MARK_SCALE, &fit, arc_live)?;
                     }
                 } else if self.motion.badge != Badge::None {
-                    self.motion.draw(g, (left + BADGE_X * s, top + ch / 2.0), s, &identity, arc_live)?;
+                    self.motion.draw(g, (left + BADGE_X * s, top + ch / 2.0), s, &fit, arc_live)?;
                 }
                 Ok(())
             };
@@ -966,14 +1019,14 @@ impl Toast {
             let level = self.swap.level();
             let (page, parts) = {
                 let _home = gfx::Retarget(dc, dc.GetTarget()?);
-                let now = popup::record(dc, content)?;
+                let now = gfx::record(dc, content)?;
                 self.swap.compose(g, now)?
             };
             self.swap.last = parts;
             self.drawn_swap = level;
             self.swap.retire();
             let content = || {
-                dc.SetTransform(&ride);
+                dc.SetTransform(&page_xf);
                 dc.DrawImage(&page, None, None, D2D1_INTERPOLATION_MODE_LINEAR, D2D1_COMPOSITE_MODE_SOURCE_OVER);
                 dc.SetTransform(&identity);
             };
@@ -986,7 +1039,7 @@ impl Toast {
             } else {
                 // 그림자도 판과 같은 레이어 안이라 같이 페이드
                 dc.PushLayer(&gfx::layer(alpha, None), None);
-                gfx::draw_plates(g, shadow, &plates, &identity, glass)?;
+                gfx::draw_plates(g, plate_fx, &plates, None, &identity, glass)?;
                 let clip: ID2D1Geometry = g.factory.CreateRoundedRectangleGeometry(&shape)?.cast()?;
                 dc.PushLayer(&gfx::layer(1.0, Some(&clip)), None);
                 content();
@@ -1003,10 +1056,8 @@ impl Toast {
                 eprintln!("toast shine: {e:?}");
             }
             // 유리 효과 마스크: 판과 같은 캡슐, 같은 페이드
-            g.paint_mask(&[l, t, r, b, alpha], || {
-                dc.PushLayer(&gfx::layer(alpha, None), None);
+            g.paint_mask(&[l, t, r, b, alpha], alpha, || {
                 dc.FillRoundedRectangle(&shape, &g.brush(white(1.0))?);
-                dc.PopLayer();
                 Ok(())
             })?;
             d.end()?;
@@ -1029,7 +1080,7 @@ impl Toast {
             let at = rect(shape.rect.left - 0.5, shape.rect.top - 0.5, shape.rect.right + 0.5, shape.rect.bottom + 0.5);
             // 배지 가운데를 캡슐과 같이 키움 (`ride`)
             let (bx, by) = (left + BADGE_X * s, top + ch / 2.0);
-            if let Err(e) = l.place(at, alpha, (cx + (bx - cx) * sx, cy + (by - cy) * sx), sx, arc_live.then_some(alpha * self.drawn_swap)) {
+            if let Err(e) = l.place(at, alpha, (cx + (bx - cx) * k, cy + (by - cy) * k), k, arc_live.then_some(alpha * self.drawn_swap)) {
                 eprintln!("toast lights: {e:?}");
             }
         }

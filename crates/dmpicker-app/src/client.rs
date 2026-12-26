@@ -26,7 +26,7 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 use windows::Win32::UI::WindowsAndMessaging::*;
 
 use crate::anim::{Ease, Spring, Tween};
-use crate::gfx::{self, alpha_step, rect, rounded, rrect, white, with_alpha, Gfx, Retarget, BEARING, DISABLED, FAINT, FILL_FRAME, FILL_HOVER, FILL_SELECTED, FILL_TRACK, SUB, TEXT};
+use crate::gfx::{self, alpha_step, rect, rounded, rrect, white, with_alpha, Gfx, Retarget, BEARING, DISABLED, FAINT, FILL_FRAME, FILL_HOVER, FILL_SELECTED, FILL_TRACK, SUB, TEXT, TINT};
 use crate::icons::Icon;
 use crate::kind_menu;
 use crate::live_text::{self, Align, LiveText, Pen, LIT_SECS, SWAP};
@@ -66,8 +66,9 @@ const CLOSE_LIT: D2D1_COLOR_F = D2D1_COLOR_F { r: 196.0 / 255.0, g: 43.0 / 255.0
 const TITLE_X: f32 = lay::PAD * 2.0 + CELL * 3.0 + CELL_GAP * 2.0;
 /// 목록 위에 떠 있는 검색바, 양옆과 아래가 16
 const FIELD_H: f32 = 40.0;
-/// 검색바 뒤로 지나가는 줄을 흐리는 정도
+/// 검색바 뒤로 지나가는 줄을 흐리는 정도와 그 위에 덮는 바탕색 진하기
 const FIELD_BLUR: f32 = 12.0;
+const FIELD_ALPHA: f32 = 0.71;
 /// 검색바 위에 다 보이는 줄 수, 다음 줄부터는 검색바 뒤로 지나감
 const ROWS: usize = 8;
 /// 휠 한 칸이 한 줄이라 어디서 멈춰도 제목 줄 아래와 검색바 위의 여백이 같음
@@ -1500,11 +1501,7 @@ impl Window {
                     r.gfx.resize(w, h)?;
                     (r.gfx, r.jackets, r.tiers)
                 }
-                None => {
-                    let mut gfx = Gfx::new(self.hwnd, w, h, gfx::TOAST_MAX_FPS, None)?;
-                    gfx.base = gfx::CLIENT_TINT;
-                    (gfx, HashMap::new(), HashMap::new())
-                }
+                None => (Gfx::new(self.hwnd, w, h, gfx::TOAST_MAX_FPS, None)?, HashMap::new(), HashMap::new()),
             };
             let (fonts, badges) = (Fonts::new(&gfx, s)?.with_small_input(), popup::badge_bitmaps(&gfx, lay::RATE_BADGE, s));
             let cross = cross(&gfx.factory)?;
@@ -1561,12 +1558,12 @@ impl Window {
                     Some(blob) => Some(self.layers(&p, res, blob, apart)?),
                     None => None,
                 };
-                let matches = if self.on_matches() { Some(popup::record(dc, || self.draw_matches(&p, res))?.cast()?) } else { None };
+                let matches = if self.on_matches() { Some(gfx::record(dc, || self.draw_matches(&p, res))?.cast()?) } else { None };
                 let sheets = self.songs.sheets(&p, layers.as_ref().map(|l| || self.draw_list(&p, l)), |song| self.draw_song(&p, res, song))?;
                 let over = if let Some(Hit::Kinds(part)) = self.over() { Some(part) } else { None };
                 let kinds = record_panel(&p, self.kinds.panel(self.switch_rect(AUTO), s), || self.kinds.draw(&p, over))?;
                 let chooser = record_panel(&p, self.chooser_rect().map(|r| (r, self.chooser.value())), || self.draw_chooser(&p))?;
-                let list = popup::record(dc, || {
+                let list = gfx::record(dc, || {
                     self.draw_page(&p, &sheets, matches.as_ref())?;
                     [kinds, chooser].iter().flatten().for_each(|panel| show_panel(&p, panel, 0.0));
                     Ok(())
@@ -1578,7 +1575,7 @@ impl Window {
             self.swap.last = parts;
             self.swap.retire();
             let d = gfx::Drawing::begin(dc, &windows_numerics::Matrix3x2::identity());
-            dc.Clear(Some(&g.base));
+            dc.Clear(Some(&TINT));
             // 제목 줄과 메뉴가 한 판, 내용은 그보다 어둡게 들어감
             let (bar, frame) = (self.px(BAR_H), g.brush(white(FILL_FRAME))?);
             dc.FillRectangle(&rect(0.0, 0.0, g.size.0, bar), &frame);
@@ -1726,7 +1723,7 @@ impl Window {
     unsafe fn layers(&self, p: &Paint, res: &Res, blob: ID2D1Geometry, apart: bool) -> Result<Layers> {
         let dc = &p.g.dc;
         let over = if let Some(Hit::Filter(part)) = self.over() { Some(part) } else { None };
-        let rows = popup::record(dc, || self.draw_rows(p, res))?.cast()?;
+        let rows = gfx::record(dc, || self.draw_rows(p, res))?.cast()?;
         if self.on_plays() {
             return Ok(Layers { rows, blob, apart, icon: Vec::new(), picks: None, panels: Default::default() });
         }
@@ -1734,7 +1731,7 @@ impl Window {
         let live = &mut *self.live.borrow_mut();
         let picks = if self.picks.alpha() > 0.0 {
             let over = if let Some(Hit::Picks(part)) = self.over() { Some(part) } else { None };
-            let content = popup::record(dc, || self.picks.draw(p, self.wide_field(), over, (&mut live.picked, self.frame)))?.cast()?;
+            let content = gfx::record(dc, || self.picks.draw(p, self.wide_field(), over, (&mut live.picked, self.frame)))?.cast()?;
             Some((content, self.picks.alpha()))
         } else {
             None
@@ -1762,14 +1759,15 @@ impl Window {
         let plate = |shape: &ID2D1Geometry, light: (f32, f32), at: &windows_numerics::Matrix3x2| -> Result<()> {
             unsafe {
                 // 흐린 그림은 빈 데가 투명해서 먼저 덮지 않으면 뒤 글이 또렷하게 겹침
-                dc.FillGeometry(shape, &g.brush(g.base)?, None);
+                dc.FillGeometry(shape, &g.brush(TINT)?, None);
                 dc.PushLayer(&D2D1_LAYER_PARAMETERS1 { contentBounds: area, ..gfx::layer(1.0, Some(shape)) }, None);
                 // 바가 줄어들어도 뒤에 비치는 줄은 제자리
                 dc.SetTransform(&still);
                 dc.DrawImage(&gfx::blurred(dc, &l.rows, FIELD_BLUR * p.s)?.GetOutput()?, None, None, D2D1_INTERPOLATION_MODE_LINEAR, D2D1_COMPOSITE_MODE_SOURCE_OVER);
                 dc.SetTransform(at);
                 dc.PopLayer();
-                gfx::draw_blob(g, shape, light, 1.0)?;
+                dc.FillGeometry(shape, &g.brush(with_alpha(TINT, FIELD_ALPHA))?, None);
+                gfx::draw_rim(g, shape, light)?;
                 dc.FillGeometry(shape, &g.brush(white(FILL_TRACK))?, None);
             }
             Ok(())
@@ -2249,7 +2247,7 @@ pub(crate) type Panel = (ID2D1Image, f32);
 /// 메뉴와 옆 판, 바탕까지 한 그림으로 만들어 통째로 흐려짐, `draw`는 판 왼쪽 위가 (0, 0)
 unsafe fn record_panel(p: &Paint, shown: Option<(D2D_RECT_F, f32)>, draw: impl FnOnce() -> Result<()>) -> Result<Option<Panel>> {
     let Some((r, alpha)) = shown else { return Ok(None) };
-    let image = popup::record(&p.g.dc, || {
+    let image = gfx::record(&p.g.dc, || {
         p.draw_over(r, filter::RADIUS)?;
         p.g.dc.SetTransform(&windows_numerics::Matrix3x2::translation(r.left, r.top));
         draw()

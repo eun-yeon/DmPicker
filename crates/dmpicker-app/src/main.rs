@@ -1212,7 +1212,7 @@ fn main() -> Result<()> {
                     DispatchMessageW(&msg);
                 }
                 let left = with_app(|a| {
-                    let popup = a.popup.animating();
+                    let popup = a.popup.animating() && !a.popup.idling();
                     // 메시지로 일찍 깨어나도 알림과 패널은 다음 프레임 시각까지 그림을 미룸
                     if !popup {
                         let left = frame_wait(false, frame_start.elapsed());
