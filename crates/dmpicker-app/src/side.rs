@@ -2971,6 +2971,7 @@ impl Window {
         self.beads.update(Instant::now(), force, false);
         self.beads.step_reveal(dt);
         self.beads.step(dt, self.settings, self.scale);
+        self.beads.fill([self.settings]);
         self.beads.rest();
         self.sheet_swap.retire();
         self.tabs.step(dt);
@@ -3200,7 +3201,7 @@ impl Window {
         let (g, f) = (p.g, p.f);
         let (h, cy) = (bar.bottom - bar.top, (bar.top + bar.bottom) / 2.0);
         g.fill_icon(Icon::Upload, bar.left + p.px(lay::LEAD_X), cy, p.px(lay::ICON), &g.brush(SUB)?)?;
-        self.beads.draw(g, 0, Some(Icon::Settings), (self.lit == Some(Command::Settings), self.settings), p.s)?;
+        self.beads.draw(g, 0, Icon::Settings, (self.lit == Some(Command::Settings), self.settings), p.s)?;
         let right = bar.right - p.px(lay::INSET);
         let nick_w = p.measure(&self.texts.nickname, &f.small).ceil().min(p.px(200.0));
         let x = bar.left + p.px(lay::TEXT_X);
@@ -3228,7 +3229,7 @@ impl Window {
             g.fill_icon(Icon::Search, bar.left + p.px(lay::LEAD_X), (bar.top + bar.bottom) / 2.0, p.px(lay::ICON), &g.brush(SUB)?)?;
             let (cmd, label, pill) = self.pill();
             popup::draw_pill_button(g, &p.f.small, pill, label, self.lit == Some(cmd) || cmd == Command::Connect && self.settings)?;
-            self.beads.draw(g, 0, Some(Icon::Settings), (self.lit == Some(Command::Settings), self.settings), p.s)?;
+            self.beads.draw(g, 0, Icon::Settings, (self.lit == Some(Command::Settings), self.settings), p.s)?;
             let x = bar.left + p.px(lay::TEXT_X);
             let s = &self.model.search;
             let caret = self.typing && self.editing.is_none() && popup::caret_on(self.caret_t0, now);

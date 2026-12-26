@@ -30,7 +30,7 @@ pub enum Icon {
     Remove,
     /// 필터 버튼 (테두리)
     Filter,
-    /// 필터 버튼, 레이트·기록 상태 조건을 정해 둠 (채움)
+    /// 필터 버튼, 필터가 열려 있거나 레이트·기록 상태 조건을 정해 둠 (채움)
     FilterOn,
     /// 정렬 방향 위
     /// 11로 작게 그려도 다른 아이콘 (20 크기에 선 16)과 같은 굵기로 보이게 선 29
@@ -63,7 +63,7 @@ pub enum Icon {
     /// 클라이언트 창 제목 줄, 칩의 지우기 (`Remove`)보다 가늚
     Close,
     Minimize,
-    /// 클라이언트 창에서 고른 메뉴 (채움)
+    /// 고른 메뉴, 연 버튼 (채움)
     HistoryOn,
     PlayedOn,
     UploadOn,
@@ -71,6 +71,18 @@ pub enum Icon {
 }
 
 impl Icon {
+    /// 고르거나 연 동안의 채운 그림, 윤곽은 같음
+    pub fn filled(self) -> Icon {
+        match self {
+            Icon::Filter => Icon::FilterOn,
+            Icon::History => Icon::HistoryOn,
+            Icon::Played => Icon::PlayedOn,
+            Icon::Upload => Icon::UploadOn,
+            Icon::Settings => Icon::SettingsOn,
+            icon => icon,
+        }
+    }
+
     /// SVG 경로 데이터
     fn path(self) -> &'static str {
         match self {

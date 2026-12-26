@@ -652,16 +652,16 @@ struct SwapPart {
     wait: f32,
 }
 
-/// 같은 자리 아이콘 바꾸기 (바 왼쪽, 필터 버튼, 정렬 화살표), 마지막이 지금 아이콘이고 그 앞은 빠지는 중
+/// 같은 자리 아이콘 바꾸기 (바 왼쪽, 정렬 화살표), 마지막이 지금 아이콘이고 그 앞은 빠지는 중
 /// 빠지던 아이콘으로 되돌리면 그 자리에서 다시 들어옴
-pub(crate) struct IconSwap(Vec<SwapPart>);
+struct IconSwap(Vec<SwapPart>);
 
 impl IconSwap {
-    pub(crate) fn new(icon: Icon) -> Self {
+    fn new(icon: Icon) -> Self {
         Self(vec![SwapPart { icon, shown: Presence::new(1.0), wait: 0.0 }])
     }
 
-    pub(crate) fn go(&mut self, icon: Icon) {
+    fn go(&mut self, icon: Icon) {
         if self.0.last().is_some_and(|s| s.icon == icon) {
             return;
         }
@@ -678,7 +678,7 @@ impl IconSwap {
         }
     }
 
-    pub(crate) fn step(&mut self, dt: f32) {
+    fn step(&mut self, dt: f32) {
         for s in &mut self.0 {
             if s.wait > 0.0 {
                 s.wait -= dt;
@@ -699,12 +699,12 @@ impl IconSwap {
     }
 
     /// 지금 아이콘, 목록은 늘 하나 이상
-    pub(crate) fn icon(&self) -> Icon {
+    fn icon(&self) -> Icon {
         self.0[self.0.len() - 1].icon
     }
 
     /// 바뀌는 중, 끝나면 지금 아이콘 하나만 1로 남음
-    pub(crate) fn moving(&self) -> bool {
+    fn moving(&self) -> bool {
         self.0.len() > 1 || self.0.last().is_some_and(|s| s.wait > 0.0 || s.shown.moving())
     }
 
@@ -814,6 +814,7 @@ pub(crate) struct Beads<const N: usize, T> {
     stretch: [Spring; N],                // 버튼별 가로로 늘어난 정도, 가로 속도를 따라감
     pub(crate) nudge: Spring,            // 옆에서 튀어나온 막대에 밀려난 거리 (DIP), 그림만 밀리고 누르는 자리는 그대로
     icon_alpha: Tween,                   // 버튼 아이콘
+    fills: [Tween; N],                   // 버튼별 아이콘이 채워진 정도
     hover_since: Option<Instant>,        // 드러내는 영역에 들어온 때
     leave_since: Option<Instant>,        // 판 밖으로 나간 때
     path: Option<(BlobShapes, ID2D1PathGeometry1)>, // 녹여 붙인 바+버튼들 경로와 그 모양들, 같으면 다시 안 만듦
@@ -837,6 +838,7 @@ impl<const N: usize, T: Copy + PartialEq> Beads<N, T> {
             stretch: [Spring::new(0.0, BEAD_STRETCH.0, BEAD_STRETCH.1); N],
             nudge: Spring::new(0.0, BEAD_STRETCH.0, BEAD_STRETCH.1),
             icon_alpha: Tween::new(0.0),
+            fills: [Tween::new(0.0); N],
             hover_since: None,
             leave_since: None,
             path: None,
@@ -854,6 +856,21 @@ impl<const N: usize, T: Copy + PartialEq> Beads<N, T> {
         self.out = true;
         self.reveal.iter_mut().for_each(|r| r.snap(1.0));
         self.icon_alpha.snap(1.0);
+    }
+
+    /// `on`인 버튼의 아이콘을 채움, 앱 창 메뉴와 같은 시간에 같은 모양으로 바뀜
+    pub(crate) fn fill(&mut self, on: [bool; N]) {
+        for (fill, on) in self.fills.iter_mut().zip(on) {
+            fill.go(on as u8 as f32, QUICK_SECS, Ease::STANDARD);
+        }
+    }
+
+    pub(crate) fn snap_fill(&mut self, on: [bool; N]) {
+        self.fills = on.map(|on| Tween::new(on as u8 as f32));
+    }
+
+    pub(crate) fn filled(&self) -> bool {
+        self.fills.iter().all(Tween::done)
     }
 
     /// 그리기 장치를 버리면 경로도 버림
@@ -974,6 +991,7 @@ impl<const N: usize, T: Copy + PartialEq> Beads<N, T> {
             || self.follow.iter().any(Option::is_some)
             || self.press.iter().chain(&self.stretch).chain([&self.nudge]).any(|s| !s.settled_to(BEAD_REST))
             || !self.icon_alpha.done()
+            || !self.filled()
     }
 
     /// 모양 마스크에 녹여 붙일 바와 지금 그리는 버튼들, 1배 넘게 부푼 버튼은 녹이지 않고 그대로 합침 (px)
@@ -1206,20 +1224,12 @@ impl<const N: usize, T: Copy + PartialEq> Beads<N, T> {
         }
     }
 
-    /// 버튼 `k` 아이콘이 바뀌는 동안 [`Beads::draw`] 뒤에 겹쳐 그릴 그림
-    pub(crate) fn record_swap(&self, g: &Gfx, k: usize, swap: &IconSwap, lit: bool, s: f32) -> Result<Vec<ID2D1Image>> {
-        let (bx, by, _, _) = self.shape(k, true, s);
-        let ink = with_alpha(if lit { TEXT } else { SUB }, self.icon_alpha.value() * self.shown(k));
-        swap.record(g, (bx, by), (self.place.icon * s).round() * self.press[k].value, ink, s)
-    }
-
     /// 버튼 `k`의 바탕과 아이콘, 호버 (`hover`)면 옅게 채우고 열린 보기 (`open`)면 눌린 채
-    /// 아이콘은 누름만큼만 커지고 늘어나진 않음, `icon`이 None이면 아이콘은 부른 쪽이 그림
-    /// 아이콘이 안 보이는 버튼은 안 그리고 false
-    pub(crate) fn draw(&self, g: &Gfx, k: usize, icon: Option<Icon>, (hover, open): (bool, bool), s: f32) -> Result<bool> {
+    /// 아이콘은 누름만큼만 커지고 늘어나진 않음, 아이콘이 안 보이는 버튼은 안 그림
+    pub(crate) fn draw(&self, g: &Gfx, k: usize, icon: Icon, (hover, open): (bool, bool), s: f32) -> Result<()> {
         let ia = self.icon_alpha.value() * self.shown(k);
         if ia <= 0.01 {
-            return Ok(false);
+            return Ok(());
         }
         let (bx, by, rx, ry) = self.shape(k, true, s);
         let lit = hover || open;
@@ -1227,11 +1237,9 @@ impl<const N: usize, T: Copy + PartialEq> Beads<N, T> {
             let hb = g.brush(g.press_ink(if open { FILL_SELECTED } else { FILL_HOVER } * ia))?;
             unsafe { g.dc.FillEllipse(&ellipse(bx, by, rx, ry), &hb) };
         }
-        if let Some(icon) = icon {
-            let ink = if lit { TEXT } else { SUB };
-            g.fill_icon(icon, bx, by, (self.place.icon * s).round() * self.press[k].value, &g.brush(with_alpha(ink, ia))?)?;
-        }
-        Ok(true)
+        let ink = with_alpha(if lit { TEXT } else { SUB }, ia);
+        let size = (self.place.icon * s).round() * self.press[k].value;
+        g.fill_between((icon, icon.filled()), alpha_step(self.fills[k].value()), (bx, by), size, ink)
     }
 }
 
@@ -1967,7 +1975,6 @@ pub struct Popup {
     // 애니메이션
     open_s: Spring,      // 띄울 때 0에서 1로 (살짝 튐)
     beads: Beads<{ lay::BEADS }, View>, // 필터, 히스토리, 톱니 버튼
-    filter_swap: IconSwap,  // 필터 버튼 아이콘, 기록 필터가 걸리면 채운 깔때기로 번지며 바뀜
     cond_shown: Presence,   // 바 채보 칸, 나타나고 사라질 때 번지며 줄어듦 (아이콘 바꾸기와 같은 빠르기)
     cond_text: String,      // 바 채보 칸 글, 사라지는 동안엔 마지막 글 그대로
     lead_swap: IconSwap,    // 입력 칸 앞 아이콘, 바뀌면 번지며 바뀜
@@ -2336,7 +2343,6 @@ impl Popup {
             hover: Hit::None,
             open_s: OPEN_SPRING,
             beads: Beads::new(),
-            filter_swap: IconSwap::new(Icon::Filter),
             cond_shown: Presence::new(1.0),
             cond_text: String::new(),
             lead_swap: IconSwap::new(Icon::Search),
@@ -2532,7 +2538,6 @@ impl Popup {
                 || self.sort_arrow.moving()
                 || self.cond_shown.moving()
                 || self.lead_swap.moving()
-                || self.filter_swap.moving()
                 || !self.panel_h.settled_to(PANEL_REST)
                 || !self.shown.done()
                 || (self.shown.target() <= 0.0 && self.panel_h.value != 0.0) // 다 사라진 뒤 높이 정리 (`render`)
@@ -5865,22 +5870,19 @@ impl Popup {
         pattern.label(self.mode_choice, self.diff_choice).unwrap_or_default()
     }
 
-    /// 필터 버튼 아이콘: 조회 토큰을 연결하고 레이트·기록 상태 조건을 정해 두면 채운 깔때기
+    /// 아이콘을 채울 버튼: 지금 연 것
+    /// 필터는 조회 토큰을 연결하고 레이트·기록 상태 조건을 정해 두면 닫혀 있어도 채움
     /// 글자 검색처럼 조건을 안 쓰는 검색에서도 채움, 검색어마다 바꾸면 치는 동안 깜빡임
-    fn filter_icon(&self) -> Icon {
-        if self.filter_marked() {
-            Icon::FilterOn
-        } else {
-            Icon::Filter
-        }
+    fn filled_beads(&self) -> [bool; 3] {
+        let open = self.bead_view();
+        [open == View::Filter || self.filter_marked(), open == View::History, open == View::Settings]
     }
 
-    /// 바 왼쪽 아이콘, 채보 칸, 필터 버튼 아이콘을 지금 보기로 보내고 `dt`만큼 움직임, 한 프레임에 안 바뀌고 번지며 바뀜
+    /// 바 왼쪽 아이콘, 채보 칸, 버튼 아이콘의 채움을 지금 보기로 보내고 `dt`만큼 움직임, 한 프레임에 안 바뀜
     fn step_bar_swaps(&mut self, dt: f32) {
         self.lead_swap.go(self.lead_icon());
         self.lead_swap.step(dt);
-        self.filter_swap.go(self.filter_icon());
-        self.filter_swap.step(dt);
+        self.beads.fill(self.filled_beads());
         let shown = self.shows_cond();
         self.cond_shown.go(shown);
         self.cond_shown.step(dt);
@@ -5891,7 +5893,7 @@ impl Popup {
 
     fn snap_bar_swaps(&mut self) {
         self.lead_swap = IconSwap::new(self.lead_icon());
-        self.filter_swap = IconSwap::new(self.filter_icon());
+        self.beads.snap_fill(self.filled_beads());
         self.cond_shown = Presence::new(self.shows_cond() as u8 as f32);
         self.cond_text = self.cond_label();
     }
@@ -7527,11 +7529,6 @@ impl Popup {
             let cy = (bar.top + bar.bottom) / 2.0;
             let lead_x = bar.left + self.px(lay::LEAD_X);
             let lead_drawn = self.lead_swap.record(g, (lead_x, cy), icon_box, SUB, s)?;
-            // 필터 버튼 아이콘도 같은 식, 다 바뀌면 4)에서 바로 그림
-            // 버튼은 그 보기가 열려 있으면 눌린 채 (`bead_view`), 아니면 호버할 때 밝아짐
-            let pressed = self.bead_view();
-            let filter_lit = self.hover == Hit::Filter || pressed == View::Filter;
-            let filter_drawn = self.beads.record_swap(g, BEAD_FILTER, &self.filter_swap, filter_lit, s)?;
             let cond_v = self.cond_shown.value();
             let cond_drawn = if cond_v > 0.0 && self.cond_shown.moving() {
                 let cr = self.cond_rect();
@@ -7586,16 +7583,15 @@ impl Popup {
             self.text_scroll = self.draw_input(bar, now)?;
 
             // 4) 필터·히스토리·톱니 버튼, 아이콘은 버튼마다 따로 나타남 (`Beads::shown`)
+            // 버튼은 그 보기가 열려 있으면 눌린 채 (`bead_view`), 아니면 호버할 때 밝아짐
+            let pressed = self.bead_view();
             let icons = [
-                (BEAD_FILTER, Hit::Filter, View::Filter, self.filter_swap.icon()),
+                (BEAD_FILTER, Hit::Filter, View::Filter, Icon::Filter),
                 (BEAD_HISTORY, Hit::History, View::History, Icon::History),
                 (BEAD_GEAR, Hit::Gear, View::Settings, Icon::Settings),
             ];
             for (k, hit, view, icon) in icons {
-                let swapping = k == BEAD_FILTER && self.filter_swap.moving();
-                if self.beads.draw(g, k, (!swapping).then_some(icon), (self.hover == hit, pressed == view), s)? && swapping {
-                    filter_drawn.iter().for_each(|img| dc.DrawImage(img, None, None, D2D1_INTERPOLATION_MODE_LINEAR, D2D1_COMPOSITE_MODE_SOURCE_OVER));
-                }
+                self.beads.draw(g, k, icon, (self.hover == hit, pressed == view), s)?;
             }
 
             // 5) 패널 내용 (움직이는 패널 모양으로 자름, 보기·카드·탭을 바꾸면 겹쳐 바꿈)

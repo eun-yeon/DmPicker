@@ -100,12 +100,12 @@ enum Page {
     Settings,
 }
 
-/// `Page` 차례 그대로, 하위 칸이 이어지는 설정은 맨 끝, 아이콘은 평소와 고른 동안
-const PAGES: [(Page, (Icon, Icon), &str); 4] = [
-    (Page::Recent, (Icon::History, Icon::HistoryOn), "최근 등록"),
-    (Page::Played, (Icon::Played, Icon::PlayedOn), played::NAME),
-    (Page::Link, (Icon::Upload, Icon::UploadOn), "V-Archive"),
-    (Page::Settings, (Icon::Settings, Icon::SettingsOn), "설정"),
+/// `Page` 차례 그대로, 하위 칸이 이어지는 설정은 맨 끝
+const PAGES: [(Page, Icon, &str); 4] = [
+    (Page::Recent, Icon::History, "최근 등록"),
+    (Page::Played, Icon::Played, played::NAME),
+    (Page::Link, Icon::Upload, "V-Archive"),
+    (Page::Settings, Icon::Settings, "설정"),
 ];
 
 /// 화면과 그때 고른 설정의 하위 칸, 최근 등록에서 열어 둔 곡의 채보
@@ -1622,12 +1622,12 @@ impl Window {
     fn draw_nav(&self, p: &Paint, (x, right): (f32, f32), faded: impl Fn(D2D1_COLOR_F) -> D2D1_COLOR_F) -> Result<()> {
         let (g, f) = (p.g, p.f);
         unsafe { g.dc.FillRoundedRectangle(&rounded(self.nav_rect(self.nav.value), p.px(lay::BUTTON_R)), &g.brush(white(FILL_SELECTED))?) };
-        for (i, (_, icons, name)) in PAGES.into_iter().enumerate() {
+        for (i, (_, icon, name)) in PAGES.into_iter().enumerate() {
             let r = self.nav_rect(i as f32);
             // 칸 사이가 좁아 호버에도 판을 깔면 고른 칸과 한 덩어리로 보임
             let ink = self.cell_ink(i);
             let size = p.px(CELL_ICON);
-            g.fill_between(icons, alpha_step(self.fills[i].value()), (x + size / 2.0, (r.top + r.bottom) / 2.0), size, ink)?;
+            g.fill_between((icon, icon.filled()), alpha_step(self.fills[i].value()), (x + size / 2.0, (r.top + r.bottom) / 2.0), size, ink)?;
             let (left, band) = (x + size + p.px(lay::PAD), (r.top, r.bottom - r.top));
             p.text_line(name, &f.item, band, &g.brush(faded(ink))?, (left, right))?;
             if i == Page::Recent as usize {
@@ -1725,7 +1725,7 @@ impl Window {
         let over = if let Some(Hit::Filter(part)) = self.over() { Some(part) } else { None };
         let rows = gfx::record(dc, || self.draw_rows(p, res))?.cast()?;
         if self.on_plays() {
-            return Ok(Layers { rows, blob, apart, icon: Vec::new(), picks: None, panels: Default::default() });
+            return Ok(Layers { rows, blob, apart, picks: None, panels: Default::default() });
         }
         let bar = self.full_field();
         let live = &mut *self.live.borrow_mut();
@@ -1738,8 +1738,7 @@ impl Window {
         };
         let menu = record_panel(p, self.filter.menu(bar, p.s), || self.filter.draw_menu(p, over, (&mut live.count, self.frame)))?;
         let [modes, dates] = Flyout::ALL.map(|f| record_panel(p, self.filter.beside(f, bar, p.s), || self.filter.draw_beside(f, p, over)));
-        let icon = self.filter.beads.record_swap(p.g, 0, &self.filter.icon, over == Some(Part::Button) || self.filter.open, p.s)?;
-        Ok(Layers { rows, blob, apart, icon, picks, panels: [menu, modes?, dates?] })
+        Ok(Layers { rows, blob, apart, picks, panels: [menu, modes?, dates?] })
     }
 
     /// 강조할 칸, 다른 칸을 누르고 있으면 없음
@@ -1773,9 +1772,8 @@ impl Window {
             Ok(())
         };
         let button = || -> Result<()> {
-            let icon = (!self.filter.icon.moving()).then(|| self.filter.icon.icon());
-            if self.page == Page::Recent && self.filter.beads.draw(g, 0, icon, (self.lit(Hit::Filter(Part::Button)), self.filter.open), p.s)? {
-                l.icon.iter().for_each(|image| unsafe { dc.DrawImage(image, None, None, D2D1_INTERPOLATION_MODE_LINEAR, D2D1_COMPOSITE_MODE_SOURCE_OVER) });
+            if self.page == Page::Recent {
+                self.filter.beads.draw(g, 0, Icon::Filter, (self.lit(Hit::Filter(Part::Button)), self.filter.open), p.s)?;
             }
             Ok(())
         };
@@ -2233,8 +2231,6 @@ struct Layers {
     blob: ID2D1Geometry,
     /// 필터 버튼이 `blob`에서 빠져 있음
     apart: bool,
-    /// 바뀌는 중인 필터 버튼 아이콘
-    icon: Vec<ID2D1Image>,
     /// 선택 막대의 내용
     picks: Option<Panel>,
     /// 필터 메뉴와 옆 판들, 뒤가 위에 뜸

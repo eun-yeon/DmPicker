@@ -14,7 +14,7 @@ use crate::day;
 use crate::gfx::{alpha_step, pt, rect, rounded, white, DISABLED, FAINT, FILL_HOVER, FILL_STRONG, SUB, TEXT};
 use crate::icons::Icon;
 use crate::live_text::{self, Align, LiveText, Pen};
-use crate::popup::{self, draw_right, lay, Beads, IconSwap, Paint};
+use crate::popup::{self, draw_right, lay, Beads, Paint};
 use crate::side::inside;
 use crate::varchive::upload::Entry;
 
@@ -50,9 +50,6 @@ impl Filter {
         if on.len() == MODES { "전체".into() } else { on.join(", ") }
     }
 
-    fn icon(&self) -> Icon {
-        if self.active() { Icon::FilterOn } else { Icon::Filter }
-    }
 }
 
 const JUDGES: [(Option<Judge>, &str); 4] =
@@ -121,8 +118,6 @@ const HOVER: Duration = Duration::from_millis(100);
 pub struct Menu {
     pub filter: Filter,
     pub beads: Beads<1, bool>,
-    /// 버튼 아이콘, 조건을 켜면 채운 깔때기로 번지며 바뀜
-    pub icon: IconSwap,
     pub open: bool,
     /// 다 멈춘 모습까지 그림
     rested: bool,
@@ -156,7 +151,6 @@ impl Menu {
         Self {
             filter: Filter::default(),
             beads,
-            icon: IconSwap::new(Icon::Filter),
             open: false,
             rested: true,
             marks: HashSet::new(),
@@ -188,13 +182,13 @@ impl Menu {
     pub fn reset(&mut self) {
         *self = Self {
             filter: self.filter,
-            icon: IconSwap::new(self.filter.icon()),
             today: self.today,
             marks: std::mem::take(&mut self.marks),
             count: self.count,
             modes: self.filter.off.map(|off| Tween::new(!off as u8 as f32)),
             ..Self::new(self.beads.place)
         };
+        self.beads.snap_fill([self.filter.active()]);
     }
 
     fn show(&mut self, to: Option<Flyout>) {
@@ -220,22 +214,22 @@ impl Menu {
     }
 
     fn done(&self) -> bool {
-        self.fade.done() && self.shown.iter().chain(&self.modes).all(Tween::done)
+        self.fade.done() && self.beads.filled() && self.shown.iter().chain(&self.modes).all(Tween::done)
     }
 
     pub fn moving(&self) -> bool {
-        !self.rested || !self.done() || self.next.is_some() || self.beads.moving() || self.icon.moving()
+        !self.rested || !self.done() || self.next.is_some() || self.beads.moving()
     }
 
     pub fn step(&mut self, dt: f32, s: f32) {
         for (mode, off) in self.modes.iter_mut().zip(self.filter.off) {
             mode.go(!off as u8 as f32, popup::QUICK_SECS, popup::QUICK_EASE);
         }
+        // 곡 검색 바처럼 열려 있거나 조건을 켜 두면 채움
+        self.beads.fill([self.open || self.filter.active()]);
         self.rested = self.done();
         self.beads.step(dt, self.open, s);
         self.beads.rest();
-        self.icon.go(self.filter.icon());
-        self.icon.step(dt);
         if let Some((_, to)) = self.next.filter(|n| Instant::now() >= n.0) {
             self.show(to);
         }
