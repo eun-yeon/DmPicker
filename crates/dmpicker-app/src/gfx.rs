@@ -46,7 +46,7 @@ pub const TINT: D2D1_COLOR_F = D2D1_COLOR_F { r: 0.0745, g: 0.0745, b: 0.0745, a
 pub const FILL_FRAME: f32 = 0.08;
 /// 창 메뉴 위에 뜨는 메뉴와 달력, 그보다 한 단계 더 밝음
 pub const FILL_OVER: f32 = FILL_FRAME * 2.0;
-/// 게임 위 판 (바와 알림): 위는 검고 높이의 이 비율부터 맑아져 아래 끝에서 [`CLEAR`]만큼 뒤가 비침
+/// 게임 위 판 (바와 알림)과 앱 창 검색바: 위는 검고 높이의 이 비율부터 맑아져 아래 끝에서 [`CLEAR`]만큼 뒤가 비침
 const CLEAR_FROM: f32 = 0.45;
 const CLEAR_CURVE: f32 = 1.6;
 const CLEAR: f32 = 0.75;
@@ -686,6 +686,43 @@ const SHADOW_DROP: f32 = 6.0;
 /// 판 둘레 창 여백 (DIP): 그림자와 열 때 넘치는 자리 (검색창과 알림이 같음)
 pub const MARGIN: f32 = 32.0;
 
+/// 가장자리로 갈수록 옅어지는 판
+struct SoftPlate {
+    plate: ID2D1Effect,
+    edge: ID2D1Effect,
+}
+
+impl SoftPlate {
+    fn new(g: &Gfx, scale: f32) -> Result<Self> {
+        let edge = g.effect(&CLSID_D2D1GaussianBlur)?;
+        set_f32(&edge, D2D1_GAUSSIANBLUR_PROP_STANDARD_DEVIATION.0 as u32, EDGE_BLUR * scale)?;
+        let plate = g.effect(&CLSID_D2D1AlphaMask)?;
+        set_input_effect(&plate, 1, &edge)?;
+        Ok(Self { plate, edge })
+    }
+
+    /// `whole`은 다 보일 때 모양, `tone`은 판 색으로 칠한 모양
+    fn feed(&self, whole: &ID2D1Image, tone: &ID2D1Image) {
+        set_input_image(&self.edge, 0, whole);
+        set_input_image(&self.plate, 0, tone);
+    }
+}
+
+/// `shape`를 게임 위 바와 같은 색으로 칠한 그림, 그리기 전에 따로 기록함
+/// 겹쳐 바꾸는 동안 옛 화면이 이 그림을 들고 있어서 효과를 돌려쓰면 옛 판 모양까지 바뀜
+pub fn soft_plate(g: &Gfx, shape: &ID2D1Geometry, (top, bottom): (f32, f32), s: f32) -> Result<ID2D1Image> {
+    let paint = |ink: ID2D1Brush| unsafe {
+        record(&g.dc, || {
+            g.dc.FillGeometry(shape, &ink, None);
+            Ok(())
+        })?
+        .cast()
+    };
+    let fx = SoftPlate::new(g, s)?;
+    fx.feed(&paint(g.brush(white(1.0))?.into())?, &paint(g.plate_ink(false, top, bottom, 1.0, s)?)?);
+    unsafe { fx.plate.GetOutput() }
+}
+
 /// 게임 위 판의 그림자와 바탕, 입력은 판 모양 (`PlateFx::feed`)
 /// 출력은 입력과 같은 좌표라 변환 없이 그림
 pub struct PlateFx {
@@ -695,10 +732,8 @@ pub struct PlateFx {
     wall: ID2D1Effect,
     wall_color: ID2D1Effect,
     wall_shown: std::cell::Cell<f32>,
-    /// 가장자리로 갈수록 옅어지는 판
-    plate: ID2D1Effect,
+    plate: SoftPlate,
     blur: ID2D1Effect,
-    edge: ID2D1Effect,
     scale: f32,
 }
 
@@ -716,11 +751,7 @@ impl PlateFx {
         let wall_color = g.effect(&CLSID_D2D1Flood)?;
         let wall = g.effect(&CLSID_D2D1AlphaMask)?;
         set_input_effect(&wall, 0, &wall_color)?;
-        let edge = g.effect(&CLSID_D2D1GaussianBlur)?;
-        set_f32(&edge, D2D1_GAUSSIANBLUR_PROP_STANDARD_DEVIATION.0 as u32, EDGE_BLUR * scale)?;
-        let plate = g.effect(&CLSID_D2D1AlphaMask)?;
-        set_input_effect(&plate, 1, &edge)?;
-        Ok(Self { shadow, wall, wall_color, wall_shown: std::cell::Cell::new(f32::NAN), plate, blur, edge, scale })
+        Ok(Self { shadow, wall, wall_color, wall_shown: std::cell::Cell::new(f32::NAN), plate: SoftPlate::new(g, scale)?, blur, scale })
     }
 
     /// `mask`는 판 불투명도만큼 흰 모양, `tone`은 판 색으로 칠한 모양
@@ -729,8 +760,7 @@ impl PlateFx {
         set_input_image(&self.blur, 0, mask);
         set_input_image(&self.shadow, 1, mask);
         set_input_image(&self.wall, 1, mask);
-        set_input_image(&self.edge, 0, whole);
-        set_input_image(&self.plate, 0, tone);
+        self.plate.feed(whole, tone);
     }
 
     /// 판 모양을 기록해 넣고 유리 효과 마스크로 쓸 그림을 돌려줌, `xf`는 판 전체를 움직이는 변환
@@ -770,7 +800,7 @@ impl PlateFx {
             set_floats(&self.wall_color, D2D1_FLOOD_PROP_COLOR.0 as u32, &[WALL.r * a, WALL.g * a, WALL.b * a, a])?;
             self.wall_shown.set(wall);
         }
-        for fx in [Some(&self.shadow), Some(&self.wall).filter(|_| wall > 0.0), Some(&self.plate)].into_iter().flatten() {
+        for fx in [Some(&self.shadow), Some(&self.wall).filter(|_| wall > 0.0), Some(&self.plate.plate)].into_iter().flatten() {
             unsafe { dc.DrawImage(&fx.GetOutput()?, None, None, D2D1_INTERPOLATION_MODE_LINEAR, D2D1_COMPOSITE_MODE_SOURCE_OVER) };
         }
         Ok(())
@@ -820,7 +850,7 @@ pub fn draw_in_plate(g: &Gfx, content: &ID2D1Image, plate: D2D_RECT_F, radius: f
     Ok(())
 }
 
-/// 클라이언트 창과 메뉴의 테두리 선: 위는 밝게, 옆은 흐리게, 아래는 은은하게
+/// 앱 창에 뜨는 메뉴와 안내 판의 테두리 선: 위는 밝게, 옆은 흐리게, 아래는 은은하게
 /// 아무 모양이나 됨, `top`과 `bottom`은 테두리 빛이 흐르는 범위
 pub fn draw_rim(g: &Gfx, shape: &ID2D1Geometry, (top, bottom): (f32, f32)) -> Result<()> {
     let stops = [(0.0, 0.22), (0.3, 0.10), (1.0, 0.06)].map(|(position, a)| D2D1_GRADIENT_STOP { position, color: white(a) });
