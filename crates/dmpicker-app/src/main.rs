@@ -950,7 +950,7 @@ fn on_message(a: &mut App, hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> (Opt
         if a.side.model.visible() {
             if a.side.model.busy() {
                 a.side.finish_pending();
-            } else {
+            } else if !a.side.skip_wait() {
                 music::close(a);
             }
         } else if a.popup.is_open() {

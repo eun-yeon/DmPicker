@@ -1968,6 +1968,8 @@ impl Res {
 struct Texts {
     title: String,
     note: String,
+    /// 고리가 다 차면 바꿀 제목과 안내, 먼저 바꾸면 덜 찬 고리 옆에 완료라고 뜸
+    late: Option<(String, String)>,
     nickname: String,
     link: link::Look,
     /// 카드 버튼
@@ -2072,6 +2074,8 @@ pub(crate) struct Window {
     settings: bool,
     /// 목록과 설정 시트를 겹쳐 바꿈
     sheet_swap: popup::Crossfade,
+    /// 합성기가 비추는 제목은 시트 그림에 없어서 설정이 열리고 닫힐 때 따로 섞음
+    title_alpha: Tween,
     link_focus: Option<link::Button>,
 }
 
@@ -2138,6 +2142,7 @@ impl Window {
             dragging: false,
             settings: false,
             sheet_swap: popup::Crossfade::new(),
+            title_alpha: Tween::new(1.0),
             link_focus: None,
         }
     }
@@ -2329,6 +2334,7 @@ impl Window {
         if opening {
             self.open_look(kind, popup);
             self.settings = linking;
+            self.title_alpha.snap(!linking as u8 as f32);
         }
         if self.model.phase == Phase::Card(Card::Account) && !self.settings {
             self.toggle_settings(popup);
@@ -2544,9 +2550,17 @@ impl Window {
 
     /// 읽기 미리보기에는 머리글과 설정이 없어 계정 파일도 확인할 필요가 없음
     fn sync_texts(&mut self, popup: &Popup, header: &Header) {
+        // 기록을 다 받았을 때는 버튼이 바로 켜져서 글도 바로 바꿈
+        let held = self.head.filling() || self.texts.late.is_some() && !self.title_alpha.done();
+        let wait = self.kind == Kind::Panel && self.model.outcome().is_some() && held;
         let t = &mut self.texts;
-        t.title.clone_from(&header.title);
-        t.note.clone_from(&header.note);
+        if wait && t.title != header.title {
+            t.late = Some((header.title.clone(), header.note.clone()));
+        } else {
+            t.late = None;
+            t.title.clone_from(&header.title);
+            t.note.clone_from(&header.note);
+        }
         popup.member_label().clone_into(&mut t.nickname);
         let link = link::Look::new(popup);
         if self.settings && t.link.linked != link.linked {
@@ -2566,6 +2580,13 @@ impl Window {
     /// 모델과 검색창 설정에서 그릴 것을 맞춤, `opening`이면 움직임 없이 그 자리에
     fn sync(&mut self, popup: &Popup, header: &Header, opening: bool) {
         self.jacket_dir = popup.jacket_dir().to_path_buf();
+        if self.kind == Kind::Panel {
+            let badge = head_badge(&self.model);
+            // 다시 열 때만 바뀌는 움직임 없이 끝 모습, 체크는 다 읽은 알림이 이미 보여 줘서 처음에도
+            let rest = opening && (badge != toast::Badge::Failed || self.head_seen == badge);
+            sync_head(&mut self.head, badge, opening, rest);
+            self.head_seen = badge;
+        }
         if self.kind != Kind::Preview {
             self.sync_texts(popup, header);
         }
@@ -2625,11 +2646,6 @@ impl Window {
             }
         }
         self.detail.sync(&self.model, &self.names, self.scale);
-        let badge = head_badge(&self.model);
-        // 다시 열 때만 바뀌는 움직임 없이 끝 모습, 체크는 다 읽은 알림이 이미 보여 줘서 처음에도
-        let rest = opening && (badge != toast::Badge::Failed || self.head_seen == badge);
-        sync_head(&mut self.head, badge, opening, rest);
-        self.head_seen = badge;
         self.button.sync(&self.model, header, opening, |label| {
             self.res.as_ref().map_or(0.0, |r| {
                 let p = r.paint();
@@ -2921,6 +2937,7 @@ impl Window {
                 self.drawn.clear();
                 self.contents.reset();
                 self.sheet_swap.reset();
+                self.title_alpha.snap(!self.settings as u8 as f32);
                 self.stop_sweep();
                 self.dirty = true;
             }
@@ -2986,6 +3003,10 @@ impl Window {
         self.list.scroll.lay(self.span(), self.mouse.is_some_and(|m| self.list.scroll.over(self.panel_point(m))));
         self.list.step(dt);
         self.head.step();
+        // 제목이 시트와 섞이는 중에 바꾸면 옛 제목이 툭 사라짐
+        if !self.head.filling() && self.title_alpha.done() {
+            self.say_late();
+        }
         self.button.step(dt);
         self.detail.h.step(dt);
         if self.detail.h.settled_to(popup::PANEL_REST) {
@@ -3003,6 +3024,19 @@ impl Window {
         }
     }
 
+    /// 단축키로 끝 글을 바로 보여 줌, 이미 보였거나 설정이 열려 있으면 false
+    pub(crate) fn skip_wait(&mut self) -> bool {
+        !self.settings && self.say_late()
+    }
+
+    /// 고리를 기다리던 글로 바꿈, 기다리던 글이 있었는지 돌려줌
+    fn say_late(&mut self) -> bool {
+        let Some((title, note)) = self.texts.late.take() else { return false };
+        (self.texts.title, self.texts.note) = (title, note);
+        self.dirty = true;
+        true
+    }
+
     fn closed(&self) -> bool {
         if self.kind == Kind::Preview { self.open.value < toast::CLOSED } else { self.close.done() }
     }
@@ -3014,7 +3048,7 @@ impl Window {
             || !self.card_h.settled_to(popup::PANEL_REST)
             || !self.card_shown.done()
             || !self.tabs.settled() || !self.tab_alpha.done() || self.contents.animating()
-            || self.beads.moving() || self.sheet_swap.animating()
+            || self.beads.moving() || self.sheet_swap.animating() || !self.title_alpha.done()
             || self.list.moving()
             || !self.entering.settled()
             || self.detail.moving()
@@ -3181,11 +3215,11 @@ impl Window {
         }
         g.end_content();
         // 빛 띠를 비출 제목, 판과 같은 변환과 페이드
-        let panel = plates.get(1).filter(|_| self.kind == Kind::Panel && !self.settings);
+        let panel = plates.get(1).filter(|_| self.kind == Kind::Panel && self.title_alpha.value() > 0.0);
         let xf = panel.map_or(identity, |p| p.xf * win);
         let lit = if let Some(panel) = panel {
             let (pen, at) = self.head_pen(&res.paint(), 0);
-            self.head_live.borrow()[0].paint_shine(&pen, at, &xf, alpha * alpha_step(panel.alpha * content_a))?
+            self.head_live.borrow()[0].paint_shine(&pen, at, &xf, alpha * alpha_step(panel.alpha * content_a * self.title_alpha.value()))?
         } else {
             None
         };
@@ -3290,7 +3324,7 @@ impl Window {
         let alpha = alpha_step(self.button.alpha.value());
         // 읽거나 올리거나 기록을 받는 동안 제목에 빛 띠
         {
-            let lit = matches!(self.model.phase, Phase::Reading | Phase::Uploading { .. }) || self.model.awaiting();
+            let lit = matches!(self.model.phase, Phase::Reading | Phase::Uploading { .. }) || self.model.awaiting() || self.texts.late.is_some();
             let mut live = self.head_live.borrow_mut();
             let [title, note, _] = &mut *live;
             title.show(&self.texts.title, lit, 0, self.frame_no);
@@ -3746,10 +3780,13 @@ impl Window {
         }
         self.settings = !self.settings;
         self.link_focus = None;
+        let title = !self.settings as u8 as f32;
         if self.card_shown.value() >= 0.5 {
             self.sheet_swap.swap();
+            self.title_alpha.go(title, popup::SWAP_SECS, Ease::DECEL);
         } else {
             self.sheet_swap.reset();
+            self.title_alpha.snap(title);
         }
         if !self.settings && !self.in_zone {
             self.beads.left();

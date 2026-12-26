@@ -101,7 +101,7 @@ const ROW_FADE_SECS: f32 = 0.15;
 /// 목록·설정·검색 제외 스크롤 스프링 (stiffness, damping)
 pub(crate) const SCROLL_SPRING: (f32, f32) = (600.0, 46.0);
 /// 보기·탭·카드를 바꿀 때 옛 내용에서 새 내용으로 섞이는 시간 (`Crossfade`)
-const SWAP_SECS: f32 = 0.25;
+pub(crate) const SWAP_SECS: f32 = 0.25;
 /// 필터와 설정을 오갈 때, 둘 다 줄이 빽빽해서 오래 섞으면 글자가 겹쳐 보임
 const SWAP_DENSE_SECS: f32 = 0.12;
 /// 즐겨찾기 별 (`StarMotion`): 색과 채움은 켤 때도 끌 때도 이 시간에 바뀜, 눌림과 점 튀기는 켤 때만
