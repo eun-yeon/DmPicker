@@ -7855,7 +7855,7 @@ impl Paint<'_> {
         Ok(())
     }
 
-    /// 바 입력 칸: 비었으면 안내 글, 아니면 입력한 글과 선택, 조합 중인 글자는 캐럿 자리에 밑줄, `caret`이면 캐럿
+    /// 바 입력 칸: 비었으면 안내 글, 아니면 입력한 글과 선택, 조합 중인 글자는 밑줄을 긋고 그 뒤에 캐럿, `caret`이면 캐럿이 보이는 차례
     /// 글 자리는 `x`부터 폭 `w`, 글은 가로로 자르지 않고 칸 밖을 잘라 그림
     /// `fit`이 (캐럿 x, 글 끝 x, 보이는 폭)으로 글을 가로로 민 거리를 정함, 그 거리를 돌려줌
     pub fn draw_input(&self, bar: D2D_RECT_F, (tx, w): (f32, f32), hint: &str, (edit, preedit): (&Editor, &str), caret: bool, fit: impl FnOnce(f32, f32, f32) -> f32) -> Result<f32> {
@@ -7889,7 +7889,7 @@ impl Paint<'_> {
             let text_scroll = fit(caret_x, end, tw - self.px(3.0));
             let ox = tx - text_scroll;
             let selection = edit.selection().filter(|_| preedit.is_empty());
-            let line = (caret && preedit.is_empty() && selection.is_none()).then(|| {
+            let line = (caret && selection.is_none()).then(|| {
                 let x = ox + caret_x + self.px(1.0);
                 // 둥근 끝은 픽셀에 안 맞으면 흐려 보임
                 let (x, w) = if g.overlay { (x.round(), (1.7 * self.s).round().max(1.0)) } else { (x, (1.5 * self.s).round()) };
