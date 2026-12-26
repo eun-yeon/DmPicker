@@ -2804,8 +2804,9 @@ fn scan_job(ctx: &Ctx, whole: bool, cancel: &AtomicBool, mut progress: impl FnMu
     if hands.watching() {
         if !sorted {
             progress(ScanStage::Sorting);
-            if let Err(stop) = sort_by_title(&mut LiveSort { screen: &screen, cancel }, &|| hands.check()) {
-                return stop.into();
+            match sort_by_title(&mut LiveSort { screen: &screen, cancel }, &|| hands.check()) {
+                Ok(f) => frame = f,
+                Err(stop) => return stop.into(),
             }
         }
         progress(ScanStage::Reading(0.0));
@@ -2813,10 +2814,13 @@ fn scan_job(ctx: &Ctx, whole: bool, cancel: &AtomicBool, mut progress: impl FnMu
         diagnostic!("scan: the sort is unknown and the keys are not watched");
         return JobResult::Failed(SORT_ASK.into());
     }
-    drop(frame); // 목록을 읽는 동안엔 안 씀
     // 저장된 목록 길이, 처음이면 곡 데이터의 모든 곡과 RANDOM (ALL TRACK엔 가진 곡만 있어서 더 길게 잡힘)
     // 그리고 끝을 지나 더 읽는 구간
-    let songs = saved.map_or(ctx.titles.len() + 1, |l| l.entries.len());
+    // 온라인 방이 아닌데 전체를 읽는 건 저장 목록이 안 맞을 때라 길이도 못 믿음
+    // 240곡 목록으로 807곡을 읽으면 셋 중 하나쯤에서 99 %에 멈춤
+    let known = saved.filter(|l| !whole && l.kind == ScreenKind::OnlineList && fits(&frame, l));
+    let songs = known.map_or(ctx.titles.len() + 1, |l| l.entries.len());
+    drop(frame); // 목록을 읽는 동안엔 안 씀
     let est = songs as i64 + PAST_END;
     let reading = |seen: usize| if (seen as i64) < est { ScanStage::Reading(seen as f32 / est as f32) } else { ScanStage::FindingEnd };
     match scan(&screen, &ctx.refs, &mut prover, cancel, &hands, |seen| progress(reading(seen))) {

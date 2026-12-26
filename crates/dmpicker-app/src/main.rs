@@ -54,7 +54,7 @@ mod varchive;
 use varchive::upload;
 
 use std::cell::{Cell, RefCell};
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -105,7 +105,7 @@ struct App {
     refs: Option<Arc<dmpicker_engine::RefSet>>,
     titles: Arc<HashMap<u32, String>>,
     store: PathBuf,
-    status: Arc<Mutex<Option<Status>>>,
+    status: Arc<Mutex<VecDeque<Status>>>,
     job: Option<(Arc<AtomicBool>, std::thread::JoinHandle<()>)>, // 실행 중인 작업과 취소 플래그
     retired_jobs: Vec<std::thread::JoinHandle<()>>,
     initial_refs: Option<std::thread::JoinHandle<update::Startup>>,
@@ -214,11 +214,11 @@ fn reset_hotkey(a: &mut App) {
     }
 }
 
-/// 아무 스레드에서나 상태 문구를 올림
-fn post_status(slot: &Arc<Mutex<Option<Status>>>, hwnd: isize, text: impl Into<String>, badge: Badge, secs: Option<f32>) {
+/// 아무 스레드에서나 상태 문구를 올림, 100 % 바로 뒤에 완료가 와도 100 %를 빠뜨리지 않게 차례로 쌓아 둠
+fn post_status(slot: &Arc<Mutex<VecDeque<Status>>>, hwnd: isize, text: impl Into<String>, badge: Badge, secs: Option<f32>) {
     let text = text.into();
     println!("STATUS {text}");
-    *slot.lock().unwrap() = Some(Status { text, badge, secs });
+    slot.lock().unwrap().push_back(Status { text, badge, secs });
     sys::notify(hwnd, WM_APP_STATUS);
 }
 
@@ -669,7 +669,7 @@ fn update_opened(a: &mut App) {
 
 fn show_update_notice(a: &mut App) {
     if !a.popup.is_open() || jobs_busy(a)
-        || a.status.lock().map_or(true, |slot| slot.is_some()) { return; }
+        || a.status.lock().map_or(true, |slot| !slot.is_empty()) { return; }
     if let Some(text) = a.updates.notice(a.popup.has_recognition()) {
         a.toast.show(&text, Badge::None, Some(4.0));
         a.updates.notice_shown();
@@ -1055,7 +1055,8 @@ fn on_message(a: &mut App, hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> (Opt
         return (Some(LRESULT(0)), after);
     }
     if msg == WM_APP_STATUS {
-        if let Some(st) = a.status.lock().unwrap().take() {
+        let waiting = std::mem::take(&mut *a.status.lock().unwrap());
+        for st in waiting {
             a.toast.show(&st.text, st.badge, st.secs);
         }
         return (Some(LRESULT(0)), None);
@@ -1147,7 +1148,7 @@ fn main() -> Result<()> {
             refs,
             titles,
             store: store_dir(),
-            status: Arc::new(Mutex::new(None)),
+            status: Arc::default(),
             job: None,
             retired_jobs: Vec::new(),
             initial_refs,

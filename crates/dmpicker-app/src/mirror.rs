@@ -78,9 +78,8 @@ pub fn remove(front: &ContainerVisual) {
 }
 
 /// 유리 효과가 꺼진 만큼은 창이 같은 색을 직접 깖 ([`gfx::PlateFx::draw`])
-/// 켜고 끄는 동안 반씩만 겹치면 옅어져서, 판 안쪽 진하기가 그대로이게 나머지를 채움
 pub fn set_glass(front: &ContainerVisual, glass: f32) {
-    let rest = glass / (1.0 - gfx::WALL.a * (1.0 - glass));
+    let rest = gfx::glass_rest(glass);
     SCREEN.with_borrow(|s| {
         for l in s.iter().flat_map(|s| &s.layers).filter(|l| l.front == *front) {
             let _ = l.plate.SetOpacity(rest);

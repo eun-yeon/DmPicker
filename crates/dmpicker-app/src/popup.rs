@@ -76,8 +76,9 @@ const SEG_TRAIL: (f32, f32) = (224.0, 20.9);
 const KNOB_SECS: f32 = 0.24;
 const KNOB_EASE: Ease = Ease(0.34, 1.56, 0.64, 1.0);
 /// 토글 색은 노브보다 짧게 따로, 눌렸던 노브도 이걸로 돌아옴
-/// 유리 효과 전환도 토글 색과 같이 이걸로 (알림 포함)
 pub(crate) const QUICK_SECS: f32 = 0.18;
+/// 유리 효과를 켜고 끄는 시간 (알림 포함), 판 전체가 바뀌어서 토글처럼 빠르면 몇 단계로 끊겨 보임
+pub(crate) const GLASS_SECS: f32 = 0.4;
 /// 누른 채 세로로 이만큼 넘게 움직여야 끌기
 pub(crate) const DRAG_START: f32 = 4.0;
 pub(crate) const QUICK_EASE: Ease = Ease(0.16, 1.0, 0.3, 1.0);
@@ -1989,7 +1990,7 @@ pub struct Popup {
     toggles: [ToggleMotion; Toggle::ALL.len()],
     tips: [Tween; Toggle::ALL.len()],
     tips_below: [bool; Toggle::ALL.len()], // 낮은 시트를 스크롤하면 아이콘 위에 자리가 없음
-    glass_fade: Tween, // 유리 효과가 보이는 정도, 설정에서 바꾸면 토글 색과 같이 바뀜
+    glass_fade: Tween, // 유리 효과가 보이는 정도, 설정에서 바꾸면 천천히 바뀜
     in_zone: bool, // 커서가 버튼들을 드러내는 영역에 있음
     tracking: bool,
     shown_at: Instant,
@@ -5782,7 +5783,7 @@ impl Popup {
             Toggle::AutoRecord => self.auto_record = on,
         }
         self.toggles[toggle as usize].go(on);
-        self.glass_fade.go(self.glass_now() as u8 as f32, QUICK_SECS, QUICK_EASE);
+        self.glass_fade.go(self.glass_now() as u8 as f32, GLASS_SECS, Ease::STANDARD);
     }
 
     /// 토글에서 손을 뗌, 노브가 원으로 돌아옴

@@ -87,7 +87,7 @@ pub struct Scene {
 /// 마스크는 그린 화면 아래 칸, 앱이 판과 같은 모양·불투명도로 그려 넣음 (`Gfx::paint_mask`)
 struct Glass {
     visual: SpriteVisual,
-    shown: Cell<f32>, // 마지막으로 넣은 불투명도, 같으면 합성기를 안 건드림
+    shown: Cell<f32>, // 마지막으로 넣은 유리 효과 정도, 같으면 합성기를 안 건드림
 }
 
 impl Glass {
@@ -199,7 +199,7 @@ impl Scene {
     pub fn set_glass(&self, glass: f32) -> Result<()> {
         let Some(gl) = &self.glass else { return Ok(()) };
         if gl.shown.get() != glass {
-            gl.visual.SetOpacity(glass)?;
+            gl.visual.SetOpacity(crate::gfx::glass_rest(glass))?;
             gl.visual.SetIsVisible(glass > 0.0)?;
             gl.shown.set(glass);
             crate::mirror::set_glass(&self.front, glass);

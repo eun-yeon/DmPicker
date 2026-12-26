@@ -21,7 +21,7 @@ use crate::anim::{open_scale, Ease, Spring, Tween, OPEN, OPEN_FADE, OPEN_KICK};
 use crate::beam::{self, Beam, Glow, Kind};
 use crate::gfx::{self, alpha_step, circle, rect, white, with_alpha, Gfx, BEARING, MARGIN, SUB, TEXT};
 use crate::live_text::{self, Align, LiveText, Pen, Shine, SWAP_LIT};
-use crate::popup::{self, badge_bitmaps, draw_jacket, glass_level, load_jacket, Badges, Crossfade, Popup, QUICK_EASE, QUICK_SECS};
+use crate::popup::{self, badge_bitmaps, draw_jacket, glass_level, load_jacket, Badges, Crossfade, Popup, GLASS_SECS};
 use crate::scene::Scene;
 use crate::{sys, varchive};
 
@@ -56,12 +56,15 @@ pub(crate) struct BadgeMotion {
 
 impl BadgeMotion {
     pub fn new() -> Self {
-        Self { badge: Badge::None, ring: Spring::new(0.0, 300.0, 34.0), end_at: None, solid: false }
+        Self { badge: Badge::None, ring: Spring::new(0.0, RING_FLOW.0, RING_FLOW.1), end_at: None, solid: false }
     }
 
     /// `snap`이면 고리를 바로 맞춤 (띄울 때, 진행이 아니던 배지에서)
     /// 진행 중에 끝나면 고리가 다 찬 걸 보여 준 뒤 체크로 (`step`)
     pub fn set(&mut self, badge: Badge, snap: bool) {
+        // 처음부터 다시 셀 땐 빨리 비움, 천천히 줄면 오르는 숫자와 거꾸로 감
+        let flow = matches!(badge, Badge::Progress(p) if p >= self.ring.target);
+        self.ring.tune(if flow { RING_FLOW } else { RING_FILL });
         match badge {
             Badge::Progress(p) if snap => self.ring.snap(p),
             Badge::Progress(p) => self.ring.target = p,
@@ -105,7 +108,12 @@ impl BadgeMotion {
     /// 다시 그려야 하는 움직임, `arc_live`면 차오르는 고리는 합성기가 그림
     pub fn needs_draw(&self, arc_live: bool) -> bool {
         let morphing = self.end_at.is_some_and(|t| t.elapsed().as_secs_f32() * 1000.0 < MORPH_MS);
-        morphing || (!arc_live && (!self.ring.settled() || self.filling()))
+        morphing || (!arc_live && self.flowing())
+    }
+
+    /// 고리가 아직 차오르는 중, 한 바퀴를 1로 봐서 다른 스프링보다 촘촘히 잼 (0.01이면 3.6도)
+    pub fn flowing(&self) -> bool {
+        !self.ring.settled_to(0.0005) || self.filling()
     }
 
     /// 지금 순간의 [`morph`]
@@ -258,7 +266,7 @@ pub struct Toast {
     glass: bool,        // 검색창의 유리 효과 설정 (`follow`)
     glass_ok: bool,     // 윈도우 11이라 켤 수 있음
     glass_paused: bool, // 띄울 때 읽은 `sys::glass_paused`
-    glass_fade: Tween,  // 유리 효과가 보이는 정도, 떠 있을 때 설정을 바꾸면 검색창 토글 색과 같이 바뀜
+    glass_fade: Tween,  // 유리 효과가 보이는 정도, 떠 있을 때 설정을 바꾸면 검색창과 같이 바뀜
     drawn_glass: f32,   // 마지막으로 그린 유리 효과 정도, 다르면 다시 그림
     drawn_swap: f32,    // 마지막으로 그린 섞인 비율 (`swap`), 다르면 다시 그림
     gfx: Option<Gfx>,
@@ -358,7 +366,7 @@ const RED: D2D1_COLOR_F = D2D1_COLOR_F { r: 0.941, g: 0.267, b: 0.322, a: 1.0 };
 const RING_R: f32 = 10.75;
 /// 링 밑에 깔리는 트랙의 굵기 (DIP)와 진하기
 const TRACK_STROKE: f32 = 2.5;
-const TRACK: f32 = 0.14;
+const TRACK: f32 = 0.22;
 /// 번지는 진행 링 (색, 바깥으로 비킨 거리, 굵기, 진하기), 거리와 굵기는 DIP, 앞에 있는 게 아래에 깔림
 /// 흐림 효과는 프레임마다 비싸서 굵기를 줄여 가며 겹침, 바깥으로 주황 안쪽으로 파랑이 샘
 const RING: [([f32; 3], f32, f32, f32); 16] = [
@@ -379,6 +387,10 @@ const RING: [([f32; 3], f32, f32, f32); 16] = [
     ([255.0, 255.0, 255.0], 0.0, 1.7, 0.62),
     ([255.0, 255.0, 255.0], 0.0, 1.2, 0.85),
 ];
+/// 진행 링 스프링, 목록 인식은 0.3초마다 2 %씩 와서 빨리 따라가면 가다 서다 함, 다음 값이 올 때까지 이어 감
+const RING_FLOW: (f32, f32) = (25.0, 10.0);
+/// 끝난 뒤 남은 링을 채우는 스프링, 체크가 늦지 않게 빠름
+const RING_FILL: (f32, f32) = (300.0, 34.0);
 /// 진행 링이 다 찬 것으로 보는 채움, 완료면 여기서 체크로 바뀜
 const FULL: f32 = 0.995;
 
@@ -593,11 +605,11 @@ impl Toast {
         }
     }
 
-    /// 숨어 있으면 바로, 떠 있으면 검색창 토글 색과 같은 시간에 바뀜
+    /// 숨어 있으면 바로, 떠 있으면 검색창과 같은 시간에 바뀜
     fn follow_glass(&mut self) {
         let to = self.glass_now() as u8 as f32;
         if self.shown {
-            self.glass_fade.go(to, QUICK_SECS, QUICK_EASE);
+            self.glass_fade.go(to, GLASS_SECS, Ease::STANDARD);
         } else {
             self.glass_fade.snap(to);
         }
@@ -841,7 +853,7 @@ impl Toast {
 
     /// 프레임마다 볼 게 있음, 링 스프링은 합성기가 그려도 끝 배지로 넘어갈 때를 알려고 따라감
     pub fn animating(&self) -> bool {
-        self.shown && (self.needs_draw() || self.swap.animating() || !self.motion.ring.settled() || self.motion.filling() || self.any_line(LiveText::animating))
+        self.shown && (self.needs_draw() || self.swap.animating() || self.motion.flowing() || self.any_line(LiveText::animating))
     }
 
     /// 애니메이션 한 프레임 ([`Toast::animating`] 동안 UI 루프에서 부름)
