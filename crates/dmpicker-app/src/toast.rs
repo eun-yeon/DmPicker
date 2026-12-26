@@ -1,6 +1,7 @@
 //! 게임 위에 뜨는 상태 알림 캡슐, 포커스를 안 가져가고 클릭은 통과함
 //! 검색창처럼 제자리에서 열고 닫힘, 살짝 작은 크기에서 튀어 오르듯 커짐
 
+use std::cell::Cell;
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
@@ -14,7 +15,7 @@ use windows::Win32::UI::WindowsAndMessaging::*;
 
 use windows::core::HSTRING;
 use windows::Foundation::{IReference, PropertyValue};
-use windows::UI::Composition::{CompositionEllipseGeometry, CompositionPropertySet, CompositionStrokeCap, ShapeVisual};
+use windows::UI::Composition::{CompositionObject, CompositionPropertySet, CompositionStrokeCap, ShapeVisual};
 use windows_numerics::{Vector2, Vector3};
 
 use crate::anim::{open_scale, Ease, Spring, Tween, OPEN, OPEN_FADE, OPEN_KICK};
@@ -52,11 +53,132 @@ pub(crate) struct BadgeMotion {
     pub end_at: Option<Instant>, // 끝 배지로 바뀌기 시작한 때
     /// 앞 알림과 섞이며 나타나는 끝 배지, 고리부터 그리면 색이 바뀌는 사이에 빈 고리가 보여서 처음부터 찬 원
     solid: bool,
+    light: WaitLight,
+}
+
+/// 진행률이 0인 동안 고리 대신 도는 짧은 빛, 알림에선 테두리를 도는 빛의 심과 나란히 돎
+/// 진행률이 나오면 느려지며 12시에 멈추고, 그동안 길이가 진행률로 이어짐
+/// 고리를 비우고 다시 0이 되면 지금 자리에서 테두리 빛을 따라잡음
+struct WaitLight {
+    /// 나란히 도는 자리 (바퀴)와 그걸 잰 때
+    lap: (f32, Instant),
+    len: Tween,
+    alpha: Tween,
+    ride: Ride,
+}
+
+/// 멈출 12시나 나란한 자리까지 `left` 바퀴를 좁혀 가는 움직임
+#[derive(Clone, Copy)]
+struct Ride {
+    at: Instant,
+    left: f32,
+    /// 출발할 때 좁혀지는 빠르기, 하던 빠르기 그대로 이어 감
+    slope: f32,
+    /// 12시에 멈추러 감, 아니면 나란히 돌러 감
+    land: bool,
+}
+
+impl Ride {
+    fn new(left: f32, slope: f32, land: bool) -> Self {
+        Self { at: Instant::now(), left, slope, land }
+    }
+
+    /// 도는 빠르기에서 고르게 느려져 `left` 바퀴 뒤에 멈추는 시간 (초)
+    fn secs(&self) -> f32 {
+        2.0 * self.left * beam::SPIN_SECS
+    }
+
+    fn done(&self) -> f32 {
+        if self.left > 0.0 { (self.at.elapsed().as_secs_f32() / self.secs()).min(1.0) } else { 1.0 }
+    }
+
+    /// 아직 남은 바퀴와 좁혀지는 빠르기, 합성기 식 (`RIDE_LEFT`)과 같은 계산
+    fn now(&self) -> (f32, f32) {
+        let k = self.done();
+        let left = 1.0 - smooth(k) - self.slope * k * (1.0 - k) * (1.0 - k);
+        (self.left * left, 6.0 * k * (1.0 - k) + self.slope * (1.0 - k) * (1.0 - 3.0 * k))
+    }
+}
+
+impl WaitLight {
+    /// 고리로 다 이어진 모습
+    fn new() -> Self {
+        Self { lap: (WAIT_TAIL, Instant::now()), len: Tween::new(WAIT_LEN), alpha: Tween::new(WAIT_ALPHA), ride: Ride::new(0.0, 0.0, true) }
+    }
+
+    /// 테두리를 도는 빛이 돈 바퀴에 맞춤
+    fn keep_beat(&mut self, laps: f32) {
+        self.lap = (WAIT_TAIL + laps, Instant::now());
+    }
+
+    fn beside(&self) -> f32 {
+        self.lap.0 + self.lap.1.elapsed().as_secs_f32() / beam::SPIN_SECS
+    }
+
+    /// 고리로 이어진 정도 (0..1)
+    fn landed(&self) -> f32 {
+        if self.ride.land { self.ride.done() } else { 0.0 }
+    }
+
+    /// 꼬리가 있는 자리 (바퀴)와 빠르기 (도는 빠르기가 1)
+    fn tail(&self) -> (f32, f32) {
+        let (left, speed) = self.ride.now();
+        if self.ride.land { (-left, speed / 2.0) } else { (self.beside() + left, 1.0 - speed / 2.0) }
+    }
+
+    fn turn(&mut self) {
+        self.len.snap(WAIT_LEN);
+        // 합성기 그림은 판보다 한 프레임 먼저 보일 때가 있어서 서서히 밝힘
+        self.alpha.snap(0.0);
+        self.alpha.go(WAIT_ALPHA, WAIT_BACK, SMOOTH);
+        self.ride = Ride::new(0.0, 0.0, false);
+    }
+
+    /// 고리였거나 고리로 가던 모습에서 다시 돌기 시작함
+    fn turn_from(&mut self, ring: f32) {
+        let ((from, speed), (_, len, alpha)) = (self.tail(), self.arc(ring));
+        for (t, now, to) in [(&mut self.len, len.min(WAIT_LEN), WAIT_LEN), (&mut self.alpha, alpha, WAIT_ALPHA)] {
+            t.snap(now);
+            t.go(to, WAIT_BACK, SMOOTH);
+        }
+        self.ride = Ride::new(lap_left(self.beside() - from), 2.0 * (1.0 - speed), false);
+    }
+
+    fn land(&mut self) {
+        let (from, speed) = self.tail();
+        self.ride = Ride::new(lap_left(from), 2.0 * speed, true);
+    }
+
+    fn rest(&mut self) {
+        self.ride = Ride::new(0.0, 0.0, true);
+    }
+
+    /// 가던 자리에 바로 도착함
+    fn settle(&mut self) {
+        self.ride = Ride::new(0.0, 0.0, self.ride.land);
+    }
+
+    /// 고리 채움이 `ring`일 때 호가 시작하는 자리와 길이 (바퀴), 진하기, 합성기 식 (`WAIT_*_EXPR`)과 같은 계산
+    fn arc(&self, ring: f32) -> (f32, f32, f32) {
+        let w = smooth(self.landed());
+        let mix = |a: f32, b: f32| a + (b - a) * w;
+        (self.tail().0, mix(self.len.value().max(ring), ring).clamp(0.0, 1.0), mix(self.alpha.value(), 1.0))
+    }
+}
+
+fn smooth(k: f32) -> f32 {
+    k * k * (3.0 - 2.0 * k)
+}
+
+/// `at`에서 12시까지 남은 바퀴, 코앞이면 한 바퀴 더, 안 그러면 한순간에 멈춤
+fn lap_left(at: f32) -> f32 {
+    let left = 1.0 - at.rem_euclid(1.0);
+    if left < WAIT_NEAR { left + 1.0 } else { left }
 }
 
 impl BadgeMotion {
     pub fn new() -> Self {
-        Self { badge: Badge::None, ring: Spring::new(0.0, RING_FLOW.0, RING_FLOW.1), end_at: None, solid: false }
+        Self { badge: Badge::None, ring: Spring::new(0.0, RING_FLOW.0, RING_FLOW.1), end_at: None, solid: false, light: WaitLight::new() }
     }
 
     /// `snap`이면 고리를 바로 맞춤 (띄울 때, 진행이 아니던 배지에서)
@@ -68,6 +190,16 @@ impl BadgeMotion {
         if flow {
             // 비우던 속도가 남으면 0 아래로 내려가 고리가 잠깐 사라짐
             self.ring.velocity = self.ring.velocity.max(0.0);
+        }
+        match (badge, self.light.ride.land) {
+            // 차오르는 중에 같은 완료가 또 와도 가던 빛을 안 끊음
+            _ if badge == self.badge => {}
+            (Badge::Progress(p), _) if p <= 0.0 && snap => self.light.turn(),
+            (Badge::Progress(p), true) if p <= 0.0 => self.light.turn_from(self.ring.value),
+            (Badge::Progress(p), false) if p <= 0.0 => {}
+            (Badge::Progress(_) | Badge::Done, _) if snap => self.light.rest(),
+            (Badge::Progress(_) | Badge::Done, false) => self.light.land(),
+            _ => {}
         }
         match badge {
             Badge::Progress(p) if snap => self.ring.snap(p),
@@ -112,6 +244,11 @@ impl BadgeMotion {
     /// 끝났는데 고리가 아직 덜 참, 0.99에서 멈춘 고리도 끝까지
     pub fn filling(&self) -> bool {
         self.badge == Badge::Done && self.end_at.is_none()
+    }
+
+    /// 짧은 빛이 돌거나 고리로 이어지는 중, 합성기가 그리지 않으면 프레임마다 그려야 함
+    pub fn waiting(&self) -> bool {
+        matches!(self.badge, Badge::Progress(_)) && self.light.landed() < 1.0
     }
 
     /// 다시 그려야 하는 움직임, `arc_live`면 차오르는 고리는 합성기가 그림
@@ -161,14 +298,14 @@ impl BadgeMotion {
                     None,
                 )
             };
-            let fill = self.ring.value.clamp(0.0, 1.0);
-            if ring_a > 0.0 && fill > 0.002 && !arc_live {
+            let (from, fill, ink_a) = self.light.arc(self.ring.value);
+            if ring_a > 0.0 && fill > 0.0 && !arc_live {
                 let round = round()?;
                 // 같은 반지름이 이어지는 겹은 한 경로로 그림
                 let mut last: Option<(f32, ID2D1PathGeometry1)> = None;
                 for (rgb, out, width, a) in RING {
                     let r = (RING_R + out) * s;
-                    let ink = g.brush(gfx::color(rgb[0] / 255.0, rgb[1] / 255.0, rgb[2] / 255.0, a * alpha_step(ring_a)))?;
+                    let ink = g.brush(gfx::color(rgb[0] / 255.0, rgb[1] / 255.0, rgb[2] / 255.0, a * alpha_step(ring_a * ink_a)))?;
                     if fill > 0.998 {
                         dc.DrawEllipse(&circle(c.0, c.1, r), &ink, width * s, None);
                         continue;
@@ -176,13 +313,14 @@ impl BadgeMotion {
                     let path = match &last {
                         Some((at, path)) if *at == r => path.clone(),
                         _ => {
-                            // 12시 방향부터 시계 방향
-                            let a = fill * std::f32::consts::TAU;
+                            // 12시 방향부터 시계 방향, 길이가 없으면 둥근 끝도 안 그려짐
+                            let [a0, a1] = [from, from + fill.max(0.002)].map(|v| v * std::f32::consts::TAU);
+                            let at = |a: f32| gfx::pt(c.0 + r * a.sin(), c.1 - r * a.cos());
                             let path = g.factory.CreatePathGeometry()?;
                             let sink = path.Open()?;
-                            sink.BeginFigure(gfx::pt(c.0, c.1 - r), D2D1_FIGURE_BEGIN_HOLLOW);
+                            sink.BeginFigure(at(a0), D2D1_FIGURE_BEGIN_HOLLOW);
                             sink.AddArc(&D2D1_ARC_SEGMENT {
-                                point: gfx::pt(c.0 + r * a.sin(), c.1 - r * a.cos()),
+                                point: at(a1),
                                 size: D2D_SIZE_F { width: r, height: r },
                                 rotationAngle: 0.0,
                                 sweepDirection: D2D1_SWEEP_DIRECTION_CLOCKWISE,
@@ -311,6 +449,8 @@ pub struct Toast {
     hold: Option<Duration>,
     /// 고리를 다 채우고 체크로 바뀐 뒤부터 잼 (`show_done`)
     after_fill: bool,
+    /// 도는 빛을 막 켜서 아직 안 돌기 시작함
+    kindled: bool,
     open: Spring, // 0 숨김, 1 표시 (가는 길에 살짝 넘침)
     opened_at: Instant, // 페이드 인 시작, 검색창처럼 스프링과 따로 감
     fade_from: f32,     // 페이드 인 시작 불투명도 (닫히던 알림을 다시 열 때)
@@ -400,6 +540,23 @@ const RING: [([f32; 3], f32, f32, f32); 16] = [
     ([255.0, 255.0, 255.0], 0.0, 1.7, 0.62),
     ([255.0, 255.0, 255.0], 0.0, 1.2, 0.85),
 ];
+/// 기다리는 짧은 빛의 길이 (바퀴)와 진하기, 꼬리 자리는 가운데가 테두리를 도는 빛의 심에 오게 잡음
+const WAIT_LEN: f32 = 0.2;
+const WAIT_ALPHA: f32 = 0.9;
+const WAIT_TAIL: f32 = beam::SPIN_PEAK - WAIT_LEN / 2.0;
+/// 12시까지 이보다 덜 남았으면 한 바퀴 더 돌고 멈춤 (바퀴)
+const WAIT_NEAR: f32 = 0.1;
+/// 짧은 빛이 나타나거나, 다시 돌기 시작할 때 고리가 짧은 빛 길이로 바뀌는 시간 (초)
+const WAIT_BACK: f32 = 0.25;
+/// [`smooth`]와 같은 곡선
+const SMOOTH: Ease = Ease(1.0 / 3.0, 0.0, 2.0 / 3.0, 1.0);
+/// 합성기 식: 간 정도 ([`smooth`]), 아직 남은 바퀴 ([`Ride::now`]), 화면의 각도와 앱이 잰 자리의 차이, 호의 길이와 진하기 ([`WaitLight::arc`])
+/// 합성기는 앱보다 조금 늦게 돌기 시작함, 차이를 안 더하면 출발할 때 몇 도씩 튐
+const RIDE_GONE: &str = "(p.k * p.k * (3 - 2 * p.k))";
+const RIDE_LEFT: &str = "(p.left * (1 - {gone} - p.slope * p.k * (1 - p.k) * (1 - p.k)))";
+const RIDE_OFF: &str = "((Mod(this.StartingValue / 360 {beside} + 8.5, 1) - 0.5) * (1 - {gone}))";
+const WAIT_LEN_EXPR: &str = "Clamp(Lerp(Max(p.len, p.ring), p.ring, p.land * {gone}), 0, 1)";
+const WAIT_ALPHA_EXPR: &str = "p.alpha * Lerp(p.dim, 1, p.land * {gone})";
 /// 진행 링 스프링, 목록 인식은 0.3초마다 한 번 와서 빨리 따라가면 가다 서다 함, 다음 값이 올 때까지 이어 감
 const RING_FLOW: (f32, f32) = (25.0, 10.0);
 /// 끝난 뒤 남은 링을 채우는 스프링, 체크가 늦지 않게 빠름
@@ -428,8 +585,10 @@ fn morph(t: f32) -> (f32, f32, f32, f32, f32, f32) {
 /// 호는 진행률이 바뀔 때마다 링 스프링과 같은 스프링으로 합성기가 그림, 그동안 앱은 안 그림
 struct Lights {
     arc: ShapeVisual,
-    geo: CompositionEllipseGeometry,
+    /// 고리 채움 (ring), 짧은 빛의 길이 (len)와 진하기 (dim), 알림 페이드 (alpha), [`Ride`]의 간 정도 (k)와 나머지
     props: CompositionPropertySet,
+    /// 마지막으로 맞춘 [`Ride`]가 시작된 때
+    ridden: Cell<Option<Instant>>,
     size: f32,
     run: Beam,
     /// 결과 빛, [`Glow`] 순서
@@ -465,20 +624,24 @@ impl Lights {
         // 타원 둘레가 12시에서 시계 방향으로 시작해서 안 돌림, 가운데는 배율 기준
         arc.SetCenterPoint(Vector3 { X: size / 2.0, Y: size / 2.0, Z: 0.0 })?;
         let props = c.CreatePropertySet()?;
-        props.InsertScalar(&HSTRING::from("alpha"), 1.0)?;
-        // 다 비었으면 둥근 끝이 점으로 찍히지 않게 숨김
-        let e = c.CreateExpressionAnimationWithExpression(&HSTRING::from("g.TrimEnd > 0.002 ? p.alpha : 0"))?;
-        e.SetReferenceParameter(&HSTRING::from("g"), &geo)?;
-        e.SetReferenceParameter(&HSTRING::from("p"), &props)?;
-        arc.StartAnimation(&HSTRING::from("Opacity"), &e)?;
+        for (name, v) in [("alpha", 1.0), ("ring", 0.0), ("len", WAIT_LEN), ("dim", WAIT_ALPHA), ("k", 1.0), ("left", 0.0), ("slope", 0.0), ("land", 1.0)] {
+            props.InsertScalar(&HSTRING::from(name), v)?;
+        }
+        let follow = |on: &CompositionObject, name: &str, text: &str| -> Result<()> {
+            let e = c.CreateExpressionAnimationWithExpression(&HSTRING::from(text.replace("{gone}", RIDE_GONE)))?;
+            e.SetReferenceParameter(&HSTRING::from("p"), &props)?;
+            on.StartAnimation(&HSTRING::from(name), &e)
+        };
+        follow(&geo.cast()?, "TrimEnd", WAIT_LEN_EXPR)?;
+        follow(&arc.cast()?, "Opacity", WAIT_ALPHA_EXPR)?;
         arc.SetIsVisible(false)?;
         scene.over.Children()?.InsertAtTop(&arc)?;
         let (w, h) = (W * s, H * s);
         let end = |glow| Beam::new(scene, Kind::Glow(glow), w, h, beam::CAPSULE, s);
         Ok(Self {
             arc,
-            geo,
             props,
+            ridden: Cell::new(None),
             size,
             run: Beam::new(scene, Kind::Spin, w, h, beam::CAPSULE, s)?,
             ends: [end(Glow::Done)?, end(Glow::Failed)?, end(Glow::Hard)?, end(Glow::Max)?],
@@ -486,15 +649,69 @@ impl Lights {
         })
     }
 
-    /// 호를 `value` 길이 (0..1)로 바로 맞춤
-    fn snap(&self, value: f32) -> Result<()> {
-        self.geo.StopAnimation(&HSTRING::from("TrimEnd"))?;
-        self.geo.SetTrimEnd(value.clamp(0.0, 1.0))
+    /// 움직이던 속성을 멈추고 `value`로 바로 맞춤
+    fn put(&self, name: &str, value: f32) -> Result<()> {
+        self.props.StopAnimation(&HSTRING::from(name))?;
+        self.props.InsertScalar(&HSTRING::from(name), value)
+    }
+
+    /// 속성을 `t`의 지금 값에서 끝까지 이어 움직임
+    fn glide(&self, name: &str, t: &Tween) -> Result<()> {
+        self.put(name, t.value())?;
+        if t.done() {
+            return Ok(());
+        }
+        let c = self.props.Compositor()?;
+        let a = c.CreateScalarKeyFrameAnimation()?;
+        let Ease(x1, y1, x2, y2) = t.ease();
+        a.InsertKeyFrameWithEasingFunction(1.0, t.target(), &c.CreateCubicBezierEasingFunction(Vector2 { X: x1, Y: y1 }, Vector2 { X: x2, Y: y2 })?)?;
+        a.SetDuration(beam::ts(t.left()))?;
+        self.props.StartAnimation(&HSTRING::from(name), &a)
+    }
+
+    /// 짧은 빛이 돌기 시작하거나 멈추러 갈 때만 다시 맞춤, 그 사이 진행률은 고리 채움만 바꿈
+    fn ride(&self, light: &WaitLight) -> Result<()> {
+        let ride = light.ride;
+        if self.ridden.replace(Some(ride.at)) == Some(ride.at) {
+            return Ok(());
+        }
+        for (name, v) in [("left", ride.left), ("slope", ride.slope), ("land", ride.land as u8 as f32)] {
+            self.put(name, v)?;
+        }
+        self.put("k", ride.done())?;
+        if ride.left > 0.0 {
+            let c = self.props.Compositor()?;
+            let a = c.CreateScalarKeyFrameAnimation()?;
+            a.InsertKeyFrameWithEasingFunction(1.0, 1.0, &c.CreateLinearEasingFunction()?)?;
+            a.SetDuration(beam::ts(ride.secs() * (1.0 - ride.done())))?;
+            self.props.StartAnimation(&HSTRING::from("k"), &a)?;
+        }
+        let turn = HSTRING::from("RotationAngleInDegrees");
+        self.arc.StopAnimation(&turn)?;
+        let beside = format!("{} + {WAIT_TAIL}", beam::LAPS);
+        let text = if ride.land {
+            if ride.left == 0.0 {
+                return self.arc.SetRotationAngleInDegrees(0.0);
+            }
+            format!("360 * ({} - {RIDE_LEFT})", RIDE_OFF.replace("{beside}", "+ p.left"))
+        } else {
+            self.glide("len", &light.len)?;
+            self.glide("dim", &light.alpha)?;
+            if ride.left == 0.0 {
+                format!("360 * ({beside})")
+            } else {
+                // 출발할 때의 나란한 자리는 그 뒤 돈 만큼을 뺀 값
+                format!("360 * ({beside} + {} + {RIDE_LEFT})", RIDE_OFF.replace("{beside}", &format!("- ({beside}) - p.left + 2 * p.left * p.k")))
+            }
+        };
+        let e = self.run.expression(&text.replace("{gone}", RIDE_GONE))?;
+        e.SetReferenceParameter(&HSTRING::from("p"), &self.props)?;
+        self.arc.StartAnimation(&turn, &e)
     }
 
     /// 링 스프링의 지금 값·속도에서 목표까지를 합성기 스프링으로 이어 감
     fn aim(&self, ring: &Spring) -> Result<()> {
-        let a = self.geo.Compositor()?.CreateSpringScalarAnimation()?;
+        let a = self.props.Compositor()?.CreateSpringScalarAnimation()?;
         // 합성기는 강성과 감쇠 대신 감쇠비와 감쇠 없을 때 주기를 받음
         let root = ring.stiffness.sqrt();
         a.SetDampingRatio(ring.damping / (2.0 * root))?;
@@ -502,15 +719,19 @@ impl Lights {
         a.SetInitialValue(&PropertyValue::CreateSingle(ring.value)?.cast::<IReference<f32>>()?)?;
         a.SetInitialVelocity(ring.velocity)?;
         a.SetFinalValue(&PropertyValue::CreateSingle(ring.target)?.cast::<IReference<f32>>()?)?;
-        self.geo.StartAnimation(&HSTRING::from("TrimEnd"), &a)
+        self.props.StartAnimation(&HSTRING::from("ring"), &a)
     }
 
     /// 새 메시지의 배지를 따라감: 진행 링, 인식 중 도는 빛, 끝 배지가 아니면 지난 결과 빛은 사라짐
-    fn follow(&self, badge: Badge, snap: bool, ring: &Spring) -> Result<()> {
+    fn follow(&self, motion: &BadgeMotion, snap: bool) -> Result<()> {
+        let (badge, ring) = (motion.badge, &motion.ring);
         match badge {
-            Badge::Progress(_) if snap => self.snap(ring.value)?,
+            Badge::Progress(_) if snap => self.put("ring", ring.value)?,
             Badge::Progress(_) | Badge::Done => self.aim(ring)?,
             _ => {}
+        }
+        if !matches!(badge, Badge::None | Badge::Failed) {
+            self.ride(&motion.light)?;
         }
         if !badge.is_end() {
             self.ends.iter().try_for_each(Beam::fade_out)?;
@@ -603,6 +824,7 @@ impl Toast {
             shown_at: Instant::now(),
             hold: None,
             after_fill: false,
+            kindled: false,
             open: Spring::new(0.0, OPEN.0, OPEN.1),
             opened_at: Instant::now(),
             fade_from: 0.0,
@@ -688,12 +910,13 @@ impl Toast {
         let swap = self.shown && (fresh || !ringing) && (changed || restyled || moved);
         if swap {
             // 합성기가 그리는 고리와 빛나는 글은 기록한 그림에 없어서, 앱이 그린 한 장을 옛 그림으로 씀
-            if fresh || self.judge().is_some() {
+            // 막 끝난 진행 글도 다 빠질 때까지는 합성기가 비춤
+            if fresh || self.judge().is_some() || self.lines[0].changing() {
                 let lights = self.lights.take();
                 let shone = lights.as_ref().is_some_and(|l| l.shine.is_some());
                 self.lines[0].set_shone(false);
                 self.tag.set_shone(false);
-                if let Some(l) = lights.as_ref().filter(|_| fresh) {
+                if let Some(l) = lights.as_ref().filter(|_| shone && self.judge().is_none()) {
                     self.lines[0].set_band(l.run.beat_now());
                 }
                 self.render(false);
@@ -731,6 +954,7 @@ impl Toast {
             self.lines[1].set(line2.unwrap_or_default(), false, 0);
         }
         self.two = line2.is_some();
+        self.keep_beat();
         self.motion.set(badge, snap);
         if !self.told() {
             self.motion.end_at = None;
@@ -778,6 +1002,8 @@ impl Toast {
                 // 빛을 못 만들면 링은 앱이 그리고 빛은 없음
                 let scene = self.gfx.as_ref().and_then(|g| g.scene());
                 self.lights = scene.and_then(|sc| Lights::new(sc, scale, (w as f32, h as f32)).inspect_err(|e| eprintln!("toast lights: {e:?}")).ok());
+                // 새로 만든 빛은 가던 자리를 못 이어 감
+                self.motion.light.settle();
                 let shone = self.lights.as_ref().is_some_and(|l| l.shine.is_some());
                 self.lines[0].set_shone(shone);
                 self.tag.set_shone(shone);
@@ -815,14 +1041,23 @@ impl Toast {
         } else if bump {
             self.open.velocity = BUMP;
         }
-        if let Some(Err(e)) = self.lights.as_ref().map(|l| l.follow(badge, snap, &self.motion.ring)) {
+        self.kindled = self.lights.as_ref().is_some_and(|l| !l.run.turning());
+        if let Some(Err(e)) = self.lights.as_ref().map(|l| l.follow(&self.motion, snap)) {
             eprintln!("toast lights: {e:?}");
         }
+        // 빛을 새로 만들었으면 방금 돌기 시작함
+        self.keep_beat();
         self.shown = true;
         // 연달아 들어온 진행률은 다음 프레임에 한 번만 그림
         // 글이 그대로고 링만 움직이면 합성기가 이미 새 목표를 받아서 안 그려도 됨
         if !progress {
             self.render(true);
+        }
+    }
+
+    fn keep_beat(&mut self) {
+        if let Some(l) = &self.lights {
+            self.motion.light.keep_beat(l.run.laps());
         }
     }
 
@@ -872,6 +1107,7 @@ impl Toast {
         let glass = self.glass_mix() != self.drawn_glass;
         let swapping = self.swap.level() != self.drawn_swap;
         !self.open.settled() || fading || glass || swapping || self.motion.needs_draw(self.arc_live()) || self.any_line(LiveText::stale)
+            || (self.gfx.is_some() && !self.arc_live() && self.motion.waiting())
     }
 
     /// 장치를 잃어 못 그리는 동안엔 글줄 때문에 루프를 돌리지 않음
@@ -907,6 +1143,13 @@ impl Toast {
     pub fn frame(&mut self) {
         let now = Instant::now();
         let dt = (now - self.last).as_secs_f32();
+        // 합성기는 첫 그림이 화면에 나갈 때부터 돌림, 앱이 재는 자리도 그때부터 셈
+        if std::mem::take(&mut self.kindled) {
+            if let Some(l) = &self.lights {
+                l.run.turn_from_now();
+            }
+            self.keep_beat();
+        }
         let was_moving = !self.open.settled();
         self.open.step(dt);
         self.motion.step_when(dt, self.told());

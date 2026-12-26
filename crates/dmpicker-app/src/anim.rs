@@ -158,6 +158,15 @@ impl Tween {
         self.from + (self.to - self.from) * self.ease.apply(t)
     }
 
+    pub fn ease(&self) -> Ease {
+        self.ease
+    }
+
+    /// 끝날 때까지 남은 시간 (초)
+    pub fn left(&self) -> f32 {
+        (self.delay + self.dur - self.start.elapsed().as_secs_f32()).max(0.0)
+    }
+
     pub fn done(&self) -> bool {
         self.dur == 0.0 || self.start.elapsed().as_secs_f32() >= self.delay + self.dur
     }

@@ -40,7 +40,9 @@ const CARD_FADE_OUT: f32 = 0.2;
 /// 한 번 보여 주던 빛을 다시 켤 때 지금 모습에서 새 움직임으로 넘어가는 시간
 const CARRY: f32 = 0.4;
 /// 도는 빛 한 바퀴 (초)
-const SPIN_SECS: f32 = 1.96;
+pub const SPIN_SECS: f32 = 1.96;
+/// 도는 빛이 돈 바퀴, 합성기 식에 넣는 글 ([`Beam::expression`])
+pub const LAPS: &str = "((b.angle + b.coast) / 360)";
 /// 지금 판 크기 (px), `Beam::place`가 넣음
 const PLATE: &str = "Vector2(p.cw, p.ch)";
 /// 훑는 빛 한 바퀴 (초)와 틈 가운데가 가는 곡선, 처음엔 빠르고 끝에서 천천히
@@ -430,15 +432,25 @@ impl Beam {
     /// 도는 빛에 박자를 맞춘 빛 띠의 진행 (0..1), 빛이 아래 가운데를 지날 때 띠가 글 가운데를 지남
     /// 위쪽 테두리를 지나는 동안엔 띠가 글 밖에 있어서 둘이 겹쳐 보이지 않음
     pub fn beat(&self) -> Result<ExpressionAnimation> {
-        let e = self.compositor.CreateExpressionAnimationWithExpression(&HSTRING::from(format!("Mod((b.angle + b.coast) / 360 + {SPIN_PEAK}, 1)")))?;
+        self.expression(&format!("Mod({LAPS} + {SPIN_PEAK}, 1)"))
+    }
+
+    /// 이 빛의 속성을 `b`로 읽는 식, 돈 바퀴는 [`LAPS`]
+    pub fn expression(&self, text: &str) -> Result<ExpressionAnimation> {
+        let e = self.compositor.CreateExpressionAnimationWithExpression(&HSTRING::from(text))?;
         e.SetReferenceParameter(&HSTRING::from("b"), &self.props)?;
         Ok(e)
     }
 
     /// [`Beam::beat`]의 지금 값, 앱이 띠를 직접 그릴 때 씀
     pub fn beat_now(&self) -> f32 {
+        (self.laps() + SPIN_PEAK).fract()
+    }
+
+    /// [`LAPS`]의 지금 값
+    pub fn laps(&self) -> f32 {
         let coast = self.ending.get().map_or(0.0, |(at, end)| end.coast(at.elapsed().as_secs_f32()));
-        ((self.turned() + self.slid.get() + coast) / 360.0 + SPIN_PEAK).fract()
+        (self.turned() + self.slid.get() + coast) / 360.0
     }
 
     fn turned(&self) -> f32 {
@@ -449,6 +461,16 @@ impl Beam {
     /// 돌기 시작하거나 멈춘 때를 적어 둠
     fn turn(&self, on: bool) {
         self.lap.set((self.turned(), on.then(Instant::now)));
+    }
+
+    pub fn turning(&self) -> bool {
+        self.lap.get().1.is_some()
+    }
+
+    /// 지금까지 돈 시간을 빼고 다시 잼
+    pub fn turn_from_now(&self) {
+        let (from, since) = self.lap.get();
+        self.lap.set((from, since.map(|_| Instant::now())));
     }
 
     fn fade_out_secs(&self) -> f32 {
@@ -1411,7 +1433,7 @@ fn stop_at(stops: &[(f32, f32)], f: f32) -> f32 {
 const SPIN_BODY: [(f32, f32); 10] = [(0.0, 0.0), (0.30, 0.0), (0.36, 0.1), (0.44, 0.35), (0.52, 1.0), (0.80, 1.0), (0.86, 0.35), (0.92, 0.1), (0.95, 0.0), (1.0, 0.0)];
 const SPIN_CORE: [(f32, f32); 11] = [(0.0, 0.0), (0.52, 0.0), (0.57, 0.12), (0.60, 0.3), (0.63, 0.62), (0.66, 0.9), (0.68, 1.0), (0.70, 0.9), (0.73, 0.45), (0.76, 0.14), (0.79, 0.0)];
 /// 심이 가장 밝은 자리, 그 앞쪽과 지나온 쪽의 색 (진행 고리의 번지는 색)
-const SPIN_PEAK: f32 = 0.68;
+pub const SPIN_PEAK: f32 = 0.68;
 const SPIN_HEAD: [f32; 3] = [120.0, 184.0, 255.0];
 const SPIN_TAIL: [f32; 3] = [255.0, 158.0, 92.0];
 /// 무늬를 나눈 수, 무늬 그림을 판 px의 몇 배로 그릴지, 판 밖으로 번지는 여유

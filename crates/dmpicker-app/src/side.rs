@@ -3013,6 +3013,7 @@ impl Window {
             || self.detail.moving()
             || self.button.moving()
             || self.head.needs_draw(false)
+            || (!self.settings && self.res.is_some() && self.head.waiting())
             || self.head_live.borrow().iter().chain(self.card_live.borrow().iter()).chain(self.link_live.borrow().iter()).any(|t| t.moving(self.frame_no))
     }
 
