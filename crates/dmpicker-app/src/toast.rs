@@ -63,8 +63,12 @@ impl BadgeMotion {
     /// 진행 중에 끝나면 고리가 다 찬 걸 보여 준 뒤 체크로 (`step`)
     pub fn set(&mut self, badge: Badge, snap: bool) {
         // 처음부터 다시 셀 땐 빨리 비움, 천천히 줄면 오르는 숫자와 거꾸로 감
-        let flow = matches!(badge, Badge::Progress(p) if p >= self.ring.target);
+        let flow = matches!(badge, Badge::Progress(p) if p >= self.ring.value);
         self.ring.tune(if flow { RING_FLOW } else { RING_FILL });
+        if flow {
+            // 비우던 속도가 남으면 0 아래로 내려가 고리가 잠깐 사라짐
+            self.ring.velocity = self.ring.velocity.max(0.0);
+        }
         match badge {
             Badge::Progress(p) if snap => self.ring.snap(p),
             Badge::Progress(p) => self.ring.target = p,
@@ -89,8 +93,13 @@ impl BadgeMotion {
     }
 
     pub fn step(&mut self, dt: f32) {
+        self.step_when(dt, true);
+    }
+
+    /// `ready`가 될 때까지는 고리가 다 차도 끝 배지로 안 넘어감
+    fn step_when(&mut self, dt: f32, ready: bool) {
         self.ring.step(dt);
-        if self.filling() && self.ring.value >= FULL {
+        if ready && self.filling() && self.ring.value >= FULL {
             self.end_at = Some(Instant::now());
         }
     }
@@ -286,6 +295,10 @@ pub struct Toast {
     text: String,
     /// 윗줄과 아랫줄, 숫자는 굴리고 글은 겹쳐 바꿈
     lines: [LiveText; 2],
+    /// 진행 중에 온 완료 글 (윗줄, 아랫줄), 고리가 다 차고 마지막 진행 글을 보여 준 뒤 배지와 같이 바뀜
+    late: Option<(String, String)>,
+    /// 윗줄을 마지막으로 바꾼 때 (`late`가 기다리는 기준)
+    said: Instant,
     /// 윗줄 뒤에 붙는 판정 이름, 색 글자 위로 빛 띠가 지나감
     tag: LiveText,
     /// 두 줄짜리 메시지
@@ -387,10 +400,12 @@ const RING: [([f32; 3], f32, f32, f32); 16] = [
     ([255.0, 255.0, 255.0], 0.0, 1.7, 0.62),
     ([255.0, 255.0, 255.0], 0.0, 1.2, 0.85),
 ];
-/// 진행 링 스프링, 목록 인식은 0.3초마다 2 %씩 와서 빨리 따라가면 가다 서다 함, 다음 값이 올 때까지 이어 감
+/// 진행 링 스프링, 목록 인식은 0.3초마다 한 번 와서 빨리 따라가면 가다 서다 함, 다음 값이 올 때까지 이어 감
 const RING_FLOW: (f32, f32) = (25.0, 10.0);
 /// 끝난 뒤 남은 링을 채우는 스프링, 체크가 늦지 않게 빠름
 const RING_FILL: (f32, f32) = (300.0, 34.0);
+/// 완료로 넘어가기 전에 마지막 진행 글을 보여 주는 시간 (초), 숫자가 구르는 시간과 같아서 100 %가 멈추면 바로 넘어감
+const SAID_SECS: f32 = 0.5;
 /// 진행 링이 다 찬 것으로 보는 채움, 완료면 여기서 체크로 바뀜
 const FULL: f32 = 0.995;
 
@@ -409,7 +424,7 @@ fn morph(t: f32) -> (f32, f32, f32, f32, f32, f32) {
     (1.0 - EASE.apply(at(245.0)), 1.0 - EASE.apply(at(175.0)), disc, 1.0 + 0.09 * POP.apply(at(350.0)), hop, check)
 }
 
-/// 합성기에 올린 알림의 빛: 차오르는 진행 링의 호, 인식 중 아래 테두리를 지나가는 빛, 결과 빛 (완료·실패)
+/// 합성기에 올린 알림의 빛: 차오르는 진행 링의 호, 인식 중 테두리를 도는 빛, 결과 빛 (완료·실패)
 /// 호는 진행률이 바뀔 때마다 링 스프링과 같은 스프링으로 합성기가 그림, 그동안 앱은 안 그림
 struct Lights {
     arc: ShapeVisual,
@@ -465,7 +480,7 @@ impl Lights {
             geo,
             props,
             size,
-            run: Beam::new(scene, Kind::Run, w, h, h / 2.0, s)?,
+            run: Beam::new(scene, Kind::Spin, w, h, h / 2.0, s)?,
             ends: [end(Glow::Done)?, end(Glow::Failed)?, end(Glow::Hard)?, end(Glow::Max)?],
             shine: Shine::new(scene, window).inspect_err(|e| eprintln!("toast shine: {e:?}")).ok(),
         })
@@ -490,7 +505,7 @@ impl Lights {
         self.geo.StartAnimation(&HSTRING::from("TrimEnd"), &a)
     }
 
-    /// 새 메시지의 배지를 따라감: 진행 링, 인식 중 지나가는 빛, 끝 배지가 아니면 지난 결과 빛은 사라짐
+    /// 새 메시지의 배지를 따라감: 진행 링, 인식 중 도는 빛, 끝 배지가 아니면 지난 결과 빛은 사라짐
     fn follow(&self, badge: Badge, snap: bool, ring: &Spring) -> Result<()> {
         match badge {
             Badge::Progress(_) if snap => self.snap(ring.value)?,
@@ -500,10 +515,11 @@ impl Lights {
         if !badge.is_end() {
             self.ends.iter().try_for_each(Beam::fade_out)?;
         }
-        self.run.set(matches!(badge, Badge::Progress(_)))
+        // 완료는 고리가 다 찬 뒤 `ended`가 끔
+        if badge == Badge::Done { Ok(()) } else { self.run.set(matches!(badge, Badge::Progress(_))) }
     }
 
-    /// 결과 배지 모션이 시작될 때, 지나가던 빛과 다른 결과 빛은 사라지고 결과 빛을 한 번 보여 줌
+    /// 결과 배지 모션이 시작될 때, 돌던 빛과 다른 결과 빛은 사라지고 결과 빛을 한 번 보여 줌
     fn ended(&self, tone: Glow) -> Result<()> {
         self.run.set(false)?;
         for (i, b) in self.ends.iter().enumerate() {
@@ -573,6 +589,8 @@ impl Toast {
             scale: 1.0,
             text: String::new(),
             lines: [LiveText::new(SWAP_LIT), LiveText::new(SWAP_LIT)],
+            late: None,
+            said: Instant::now(),
             tag: LiveText::new(SWAP_LIT),
             two: false,
             motion: BadgeMotion::new(),
@@ -678,16 +696,26 @@ impl Toast {
         }
         let judge = self.judge().map_or("", Glow::judge_name);
         self.tag.snap(judge, !judge.is_empty(), 0);
+        self.late = None;
+        let finishing = !moved && was_progress && badge == Badge::Done;
+        if !finishing {
+            self.said = Instant::now();
+        }
         if moved {
             self.lines[0].snap(line1, lit, 0);
             // 배지가 붙은 레이트는 조각을 나눠 따로 그림 (`draw_rates`)
             self.lines[1].snap(if self.marked() { "" } else { line2.unwrap_or_default() }, false, 0);
+        } else if finishing {
+            self.late = Some((line1.to_owned(), line2.unwrap_or_default().to_owned()));
         } else {
             self.lines[0].set(line1, lit, 0);
             self.lines[1].set(line2.unwrap_or_default(), false, 0);
         }
         self.two = line2.is_some();
         self.motion.set(badge, snap);
+        if !self.told() {
+            self.motion.end_at = None;
+        }
         if again {
             self.motion.end_at = Some(Instant::now());
         }
@@ -697,7 +725,7 @@ impl Toast {
         self.text = text.to_string();
         self.shown_at = Instant::now();
         self.hold = secs.map(Duration::from_secs_f32);
-        self.after_fill = false;
+        self.after_fill = finishing;
         let (anchor, scale) = anchor();
         // 조금 다르면 그대로 둠, 창과 swapchain이 늘 같은 배율로 만들어짐
         if (scale - self.scale).abs() > 0.01 || self.gfx.as_ref().is_some_and(Gfx::lost) {
@@ -862,7 +890,13 @@ impl Toast {
         let dt = (now - self.last).as_secs_f32();
         let was_moving = !self.open.settled();
         self.open.step(dt);
-        self.motion.step(dt);
+        self.motion.step_when(dt, self.told());
+        if self.motion.end_at.is_some() {
+            if let Some((line1, line2)) = self.late.take() {
+                self.lines[0].set(&line1, false, 0);
+                self.lines[1].set(&line2, false, 0);
+            }
+        }
         self.lines.iter_mut().chain([&mut self.tag]).for_each(|l| l.step(dt));
         self.last = now;
         if self.open.target == 0.0 && self.open.value < CLOSED {
@@ -882,6 +916,11 @@ impl Toast {
         if self.needs_draw() || (was_moving && self.open.settled()) {
             self.render();
         }
+    }
+
+    /// 완료로 넘어가도 됨: 기다리는 완료 글이 없거나, 마지막 진행 글 (100 %)이 다 바뀌어 읽을 만큼 보임
+    fn told(&self) -> bool {
+        self.late.is_none() || (self.said.elapsed().as_secs_f32() >= SAID_SECS && !self.lines[0].changing())
     }
 
     /// 진행 고리를 다 채우고 체크로 바뀐 뒤 `secs` 동안 보이는 완료 알림
@@ -1061,7 +1100,7 @@ impl Toast {
                 Some(pen3) => self.tag.paint_shine(pen3, at3, &ride, alpha * level)?,
                 None => self.lines[0].paint_shine(&pen1, at1, &ride, alpha * level)?,
             };
-            // 빛나는 윗줄은 진행 글뿐, 끝나서 빠지는 동안에도 아래 테두리를 지나가는 빛과 같이 밝아짐
+            // 빛나는 윗줄은 진행 글뿐, 끝나서 빠지는 동안에도 도는 빛과 박자를 맞춤
             let follow = |l: &Lights| l.shine.as_ref().map(|s| s.follow(lit, &ride, pen3.is_none().then_some(&l.run)));
             if let Some(Err(e)) = self.lights.as_ref().and_then(follow) {
                 eprintln!("toast shine: {e:?}");

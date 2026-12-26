@@ -117,18 +117,20 @@ struct Digit {
     digit: u8,
     /// 자리수가 줄어 빠지는 칸
     leaving: bool,
+    /// 맨 앞자리라 9와 1 사이의 0을 건너뜀, 99가 100이 될 때 00으로 읽히지 않게
+    skip_zero: bool,
 }
 
 impl Digit {
     fn new(digit: u8, shown: f32) -> Self {
-        Digit { wheel: Glide::new(digit as f32, ROLL_SECS), shown: Glide::new(shown, OPEN_SECS), digit, leaving: false }
+        Digit { wheel: Glide::new(digit as f32, ROLL_SECS), shown: Glide::new(shown, OPEN_SECS), digit, leaving: false, skip_zero: false }
     }
 
     /// 창에 걸친 두 숫자와 넘어간 정도: (위 숫자, 아래 숫자, 0..1)
     /// 0이면 위 숫자가 제자리, 1에 가까울수록 아래 숫자가 올라와 있음
     fn faces(&self) -> (u8, u8, f32) {
         let base = self.wheel.value.floor();
-        let face = |v: f32| v.rem_euclid(10.0) as u8;
+        let face = |v: f32| if self.skip_zero { (v - 1.0).rem_euclid(9.0) as u8 + 1 } else { v.rem_euclid(10.0) as u8 };
         (face(base), face(base + 1.0), self.wheel.value - base)
     }
 
@@ -144,12 +146,20 @@ impl Digit {
         self.wheel.moving() || self.shown.moving()
     }
 
-    /// `digit`으로 구름, 수가 늘면 (`up`) 위로 줄면 아래로
-    fn roll(&mut self, digit: u8, up: bool) {
+    /// `digit`으로 구름, 수가 늘면 (`up`) 위로 줄면 아래로, `lead`는 맨 앞자리
+    fn roll(&mut self, digit: u8, up: bool, lead: bool) {
         if digit != self.digit {
+            let skip = lead && digit != 0 && self.digit != 0;
+            let (over, under, turn) = self.faces();
+            // 0이 이미 걸쳐 보이면 이번엔 그대로 지나감
+            if self.skip_zero != skip && (!skip || (over != 0 && (turn == 0.0 || under != 0))) {
+                self.wheel = Glide::new(over as f32 + turn, ROLL_SECS);
+                self.skip_zero = skip;
+            }
+            let around = if self.skip_zero { 9.0 } else { 10.0 };
             let at = self.wheel.to.round();
-            let ahead = (digit as f32 - at).rem_euclid(10.0);
-            self.wheel.go(at + if up || ahead == 0.0 { ahead } else { ahead - 10.0 });
+            let ahead = (digit as f32 - at).rem_euclid(around);
+            self.wheel.go(at + if up || ahead == 0.0 { ahead } else { ahead - around });
             self.digit = digit;
         }
     }
@@ -200,6 +210,7 @@ impl Number {
             self.digits.reverse();
             now.reverse();
         }
+        let lead = if right { now.len() - 1 } else { 0 };
         for (i, &digit) in now.iter().enumerate() {
             let Some(d) = self.digits.get_mut(i) else {
                 self.digits.push(Digit::new(digit, 0.0));
@@ -208,7 +219,7 @@ impl Number {
             };
             d.leaving = false;
             d.shown.go(1.0);
-            d.roll(digit, up);
+            d.roll(digit, up, i == lead);
         }
         for d in self.digits.iter_mut().skip(now.len()) {
             d.leaving = true;
@@ -505,7 +516,7 @@ impl LiveText {
     }
 
     /// 줄이 바뀌거나 숫자가 구르는 중
-    fn changing(&self) -> bool {
+    pub fn changing(&self) -> bool {
         self.rolling() || self.lines.iter().any(|l| !matches!(l.phase, Phase::Shown))
     }
 
@@ -956,7 +967,7 @@ impl Shine {
 
     /// 방금 그린 글 자리 (`draw_shone`)를 따라감, `xf`는 그 글을 창에 놓은 변환
     /// 띠가 새로 생겼으면 처음부터 지나가고 None이면 숨김, 숨긴 동안엔 글 모양 칸을 안 지워도 됨
-    /// `lead`가 있으면 띠가 그 빛과 같은 자리로 지나감
+    /// `lead`가 있으면 띠가 그 도는 빛에 박자를 맞춤
     pub fn follow(&self, lit: Option<Lit>, xf: &Matrix3x2, lead: Option<&beam::Beam>) -> Result<()> {
         let Some(Lit { x, width, since }) = lit else { return self.stop() };
         self.props.InsertScalar(&HSTRING::from("x"), x * xf.M11 + xf.M31)?;
@@ -966,9 +977,7 @@ impl Shine {
             let t = HSTRING::from("t");
             match lead {
                 Some(beam) => {
-                    let e = beam.lead(&format!("((lead - p.x) / p.w + {}) / {}", BAND / 2.0 - 1.0, BAND - 1.0))?;
-                    e.SetReferenceParameter(&HSTRING::from("p"), &self.props)?;
-                    self.props.StartAnimation(&t, &e)?;
+                    self.props.StartAnimation(&t, &beam.beat()?)?;
                 }
                 None => self.props.StartAnimation(&t, &self.pass)?,
             }

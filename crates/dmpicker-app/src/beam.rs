@@ -1,6 +1,7 @@
 //! 판에 얹는 빛, 움직임은 합성기가 화면 주사율로 그리고 앱은 켜고 끄고 자리만 알려 줌
+//! - `Kind::Spin`: 꼬리를 남기며 테두리를 도는 빛 (곡 목록 인식 중 알림)
 //! - 아래 테두리에 스미는 은은한 빛 하나를 자리마다 다르게 움직임 ([`pose`])
-//!   `Kind::Run`은 지나가고 (곡 목록 인식 중 알림) `Kind::Rise`는 한 번 피어오름 (검색창을 열 때)
+//!   `Kind::Rise`는 한 번 피어오름 (검색창을 열 때)
 //!   `Kind::Flow`는 버튼 쪽으로 흐르고 `Kind::Touch`는 그 빛이 닿은 버튼 (목록 인식 카드)
 //!   `Kind::Glow`는 결과 색으로 피어올랐다 사라짐 (알림, 완료는 초록, 실패는 빨강, 하드·맥스는 그 판정 색)
 //! - `Kind::Line`: 여러 색 빛이 아래 테두리를 좌우로 오감 (무작위로 고르기 줄)
@@ -38,6 +39,8 @@ const FADE_OUT: f32 = 0.5;
 const CARD_FADE_OUT: f32 = 0.2;
 /// 한 번 보여 주던 빛을 다시 켤 때 지금 모습에서 새 움직임으로 넘어가는 시간
 const CARRY: f32 = 0.4;
+/// 도는 빛 한 바퀴 (초)
+const SPIN_SECS: f32 = 1.96;
 /// 지금 판 크기 (px), `Beam::place`가 넣음
 const PLATE: &str = "Vector2(p.cw, p.ch)";
 /// 훑는 빛 한 바퀴 (초)와 틈 가운데가 가는 곡선, 처음엔 빠르고 끝에서 천천히
@@ -81,7 +84,7 @@ impl Glow {
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Kind {
-    Run,
+    Spin,
     Rise,
     Flow,
     Touch,
@@ -122,13 +125,12 @@ const FLOW_EASE: Ease = Ease(0.35, 0.0, 0.25, 1.0);
 const FLOW_END: f32 = 72.0;
 /// 결과 빛이 숨 쉬듯 오가는 주기, 밝기는 가장 밝을 때의 64 %까지만 내려감
 const BREATH_SECS: f32 = 2.13;
-/// 결과 빛은 지나가던 빛이 잦아든 뒤에 피어오름
+/// 결과 빛은 돌던 빛이 잦아든 뒤에 피어오름
 const GLOW_WAIT: f32 = 0.15;
 
 /// 은은한 빛의 움직임 길이 (초)와 되풀이하는지
 fn lap(kind: Kind) -> (f32, bool) {
     match kind {
-        Kind::Run => (3.2, true),
         Kind::Flow | Kind::Touch => (FLOW_SECS, true),
         Kind::Rise => (1.2, false),
         _ => (GLOW_WAIT + 2.2, false),
@@ -140,12 +142,6 @@ fn pose(kind: Kind, t: f32, w: f32) -> Pose {
     // 가운데에 머무는 빛은 밝기가 반인 폭이 판의 절반쯤
     let wide = w * 0.2166;
     match kind {
-        Kind::Run => {
-            // 판 밖에서 들어와 밖으로 나가서 되풀이하는 순간이 안 보임, 가운데에서 조금 빨라짐
-            let (u, out) = (t / lap(kind).0, 42.0 * 3.2);
-            let u = 0.8 * u + 0.1 * (1.0 - (std::f32::consts::PI * u).cos());
-            Pose { x: (-out + (w + 2.0 * out) * u) / w, spread: 42.0, level: 0.62 }
-        }
         Kind::Rise => {
             let u = t - 0.1;
             Pose { x: 0.5, spread: wide * (1.0 + 0.1 * ramp(0.3, 1.1, u)), level: 0.62 * ramp(0.0, 0.27, u) * (1.0 - ramp(0.35, 1.1, u)) }
@@ -172,7 +168,7 @@ enum State {
     Fading(Instant),
 }
 
-/// 빛 하나: 창의 위 층 (은은한 빛은 아래 층에도)에 붙은 비주얼과 그 움직임
+/// 빛 하나: 창의 위 층 (판 밖으로 번지는 빛은 아래 층에도)에 붙은 비주얼과 그 움직임
 pub struct Beam {
     kind: Kind,
     /// 만든 판 너비 (DIP)
@@ -232,7 +228,7 @@ impl Beam {
             _ => {
                 let under = c.CreateContainerVisual()?;
                 under.SetSize(Vector2 { X: w, Y: h })?;
-                m.soft(&over, Some(&under), radius, kind)?;
+                if kind == Kind::Spin { m.spin(&over, &under, radius)? } else { m.soft(&over, Some(&under), radius, kind)? }
                 Some(under)
             }
         };
@@ -311,7 +307,7 @@ impl Beam {
         Ok(())
     }
 
-    /// 서서히 나타나지 않고 바로 다 보이게 켬, 판 밖에서 들어오는 빛이라 나타나는 동안이 안 보임
+    /// 서서히 나타나지 않고 바로 다 보이게 켬, 스스로 밝아지며 시작하는 빛이라 튀지 않음
     pub fn show(&self) -> Result<()> {
         self.start()?;
         let fade = HSTRING::from("fade");
@@ -356,10 +352,10 @@ impl Beam {
         from.map_or(to, |from| from.mix(to, ramp(0.0, CARRY, t)))
     }
 
-    /// 지금 빛 가운데의 창 가로 자리 (px)를 `lead`로 쓰는 식, 글자를 지나는 빛 띠가 같이 움직임
-    pub fn lead(&self, text: &str) -> Result<ExpressionAnimation> {
-        let e = self.compositor.CreateExpressionAnimationWithExpression(&HSTRING::from(text.replace("lead", "(o.Offset.X + b.x * b.cw)")))?;
-        e.SetReferenceParameter(&HSTRING::from("o"), &self.over)?;
+    /// 도는 빛에 박자를 맞춘 빛 띠의 진행 (0..1), 빛이 아래 가운데를 지날 때 띠가 글 가운데를 지남
+    /// 위쪽 테두리를 지나는 동안엔 띠가 글 밖에 있어서 둘이 겹쳐 보이지 않음
+    pub fn beat(&self) -> Result<ExpressionAnimation> {
+        let e = self.compositor.CreateExpressionAnimationWithExpression(&HSTRING::from(format!("Mod(b.angle / 360 + {SPIN_PEAK}, 1)")))?;
         e.SetReferenceParameter(&HSTRING::from("b"), &self.props)?;
         Ok(e)
     }
@@ -762,9 +758,9 @@ impl Make<'_> {
         b.cast()
     }
 
-    /// 판 테두리의 1 DIP 고리 (바깥 모서리 `outer`), 지금 판 크기로 그려서 모서리가 판과 맞음
-    fn ring(&self, outer: f32) -> Result<CompositionBrush> {
-        self.plate_surface(&self.rim(outer, self.s, &self.c.CreateColorBrushWithColor(rgb([255.0; 3], 1.0))?.cast()?)?.cast()?)
+    /// 판 테두리의 `thick` px 고리 (바깥 모서리 `outer`), 지금 판 크기로 그려서 모서리가 판과 맞음
+    fn ring(&self, outer: f32, thick: f32) -> Result<CompositionBrush> {
+        self.plate_surface(&self.rim(outer, thick, &self.c.CreateColorBrushWithColor(rgb([255.0; 3], 1.0))?.cast()?)?.cast()?)
     }
 
     /// 판 가장자리 안쪽에 `thick` px 굵기 선을 `ink`로 그음
@@ -880,6 +876,81 @@ impl Make<'_> {
         parent.Children()?.InsertAtTop(&v)
     }
 
+    // ---------------------------------------------------------------- 도는 빛
+
+    /// 판 가운데에서 도는 원뿔 무늬를 테두리에만 비춤: 안쪽에 스미는 빛, 테두리 선, `under`엔 판 밖으로 번지는 빛
+    /// 무늬와 가림은 한 번 그려 두고 합성기가 무늬의 각도만 돌림
+    fn spin(&self, over: &ContainerVisual, under: &ContainerVisual, radius: f32) -> Result<()> {
+        let (w, h, s) = (self.w, self.h, self.s);
+        self.motion("angle", SPIN_SECS, &[(0.0, 0.0), (1.0, 360.0)], Curve::Linear, 0.0)?;
+        let pad = SPIN_ROOM * s;
+        let light = spin_light();
+        // 번짐까지 들어간 판 대각선보다 크게, 판이 조금 커져도 (스프링이 넘칠 때) 모서리까지 덮음
+        let side = ((w + 2.0 * pad).hypot(h + 2.0 * pad) * 1.05 * SPIN_RES).ceil();
+        // 꼬리 `tail`, 심 `core` 세기의 무늬와 가장 밝은 자리의 세기, 그림은 가장 밝은 자리를 1로 둠
+        let cone = |tail: f32, core: f32, center: &str| -> Result<CompositionBrush> {
+            let b: CompositionSurfaceBrush = self
+                .pixels(side, side, |x, y| {
+                    let f = ((x - side / 2.0).atan2(side / 2.0 - y) / std::f32::consts::TAU).rem_euclid(1.0) * SPIN_STEPS as f32;
+                    let (a, b, k) = (light[f as usize % SPIN_STEPS], light[(f as usize + 1) % SPIN_STEPS], f.fract());
+                    let [r, g, bl, t, c] = std::array::from_fn(|i| a[i] + (b[i] - a[i]) * k);
+                    ([r, g, bl], (tail * t + core * c) / (tail + core))
+                })?
+                .cast()?;
+            b.SetHorizontalAlignmentRatio(0.5)?;
+            b.SetVerticalAlignmentRatio(0.5)?;
+            b.SetScale(Vector2 { X: 1.0 / SPIN_RES, Y: 1.0 / SPIN_RES })?;
+            let bo: CompositionObject = b.cast()?;
+            self.bind(&bo, "CenterPoint", center)?;
+            self.bind(&bo, "RotationAngleInDegrees", "p.angle")?;
+            b.cast()
+        };
+        // 판 가장자리에서 안쪽으로 들어온 깊이 (DIP), 밖이면 음수
+        let depth = move |x: f32, y: f32| {
+            let (qx, qy) = ((x - w / 2.0).abs() - (w / 2.0 - radius), (y - h / 2.0).abs() - (h / 2.0 - radius));
+            (radius - qx.max(0.0).hypot(qy.max(0.0)) - qx.max(qy).min(0.0)) / s
+        };
+        let white = [255.0; 3];
+        let inner = self.pixels(w, h, |x, y| {
+            let d = depth(x, y).max(0.0);
+            (white, 0.55 * (-d / 3.4).exp() + 0.45 * (-d / 12.0).exp() * (1.0 - ramp(14.0, 31.0, d)))
+        })?;
+        self.bind(&inner.cast()?, "Scale", &format!("Vector2(p.cw / {w}, p.ch / {h})"))?;
+        let middle = "Vector2(p.cw / 2, p.ch / 2)";
+        self.clip(over, radius)?;
+        self.layer(over, &cone(0.21, 0.1, middle)?, &inner, 0.31, false)?;
+        self.layer(over, &cone(0.2, 0.27, middle)?, &self.ring(radius, 1.0)?, 0.47, false)?;
+        // 아래로 갈수록 진하게 번짐, 판 밑에 1 px 겹쳐서 경계가 안 뜸
+        let (ow, oh) = (w + 2.0 * pad, h + 2.0 * pad);
+        let outer = self.pixels(ow, oh, |x, y| {
+            let (d, y) = (depth(x - pad, y - pad), (y - pad) / s);
+            let a = (d.min(0.0) / 5.0).exp() * (0.25 + 0.75 * ramp(6.0, 58.0, y)) * (1.0 - ramp(12.0, SPIN_ROOM, -d));
+            (white, if d * s > 1.0 { 0.0 } else { a })
+        })?;
+        let v = self.sprite(ow, oh, &self.masked(&cone(0.07, 0.08, &format!("Vector2({}, {})", ow / 2.0, oh / 2.0))?, &outer)?)?;
+        v.SetOffset(Vector3 { X: -pad, Y: -pad, Z: 0.0 })?;
+        self.bind(&v.cast()?, "Opacity", "Clamp(p.fade * p.alpha * 0.15, 0, 1)")?;
+        under.Children()?.InsertAtTop(&v)
+    }
+
+    /// 픽셀마다 (색 0..255, 불투명도)를 매겨 한 번 그려 두는 그림, `at`은 px 가운데 좌표를 받음
+    fn pixels(&self, w: f32, h: f32, at: impl Fn(f32, f32) -> ([f32; 3], f32)) -> Result<CompositionBrush> {
+        let (cols, rows) = (w.ceil() as u32, h.ceil() as u32);
+        let mut px = Vec::with_capacity((cols * rows * 4) as usize);
+        for y in 0..rows {
+            for x in 0..cols {
+                let ([r, g, b], a) = at(x as f32 + 0.5, y as f32 + 0.5);
+                px.extend([b * a, g * a, r * a, 255.0 * a].map(|v| v.round() as u8));
+            }
+        }
+        self.drawn(w, h, |dc| unsafe {
+            let props = gfx::bitmap_props(D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_BITMAP_OPTIONS_NONE);
+            let bmp = dc.CreateBitmap(D2D_SIZE_U { width: cols, height: rows }, Some(px.as_ptr() as _), cols * 4, &props)?;
+            dc.DrawBitmap(&bmp, None, 1.0, D2D1_INTERPOLATION_MODE_NEAREST_NEIGHBOR, None, None);
+            Ok(())
+        })
+    }
+
     // ---------------------------------------------------------------- 은은한 빛
 
     /// 판 안쪽 아래에 스미는 빛 둘 (넓은 빛 위에 심)과 테두리 선, `under`엔 판 아래로 비치는 빛
@@ -920,7 +991,7 @@ impl Make<'_> {
         self.bind(&rim.cast()?, "Opacity", line.opacity.as_deref().unwrap_or("1"))?;
         over.Children()?.InsertAtTop(&rim)?;
         let Some(under) = under else { return Ok(()) };
-        // 빛이 판 밖에 있으면 배경에 먼저 뜨지 않게 모서리 안쪽에 묶어 두고 들어온 만큼만 밝힘
+        // 모서리 가까이에선 둥근 모서리 밖 배경에 뜨지 않게 안쪽에 묶어 두고 들어온 만큼만 밝힘
         let (pad, room) = (64.0 * s, 3.0 * look.below_high * s);
         let edge = radius * 0.6;
         let inside = format!("Clamp(p.x * {w}, {edge}, {})", w - edge);
@@ -966,7 +1037,7 @@ impl Make<'_> {
         let mask_of = |shape: &CompositionBrush| self.both(&self.spot_mask(0.45, "78 * p.w", "60 * p.h")?, shape);
         self.clip(root, radius)?;
         self.layer(root, &inner_src, &mask_of(&self.edges()?)?, 0.7, true)?;
-        self.layer(root, &stroke_src, &mask_of(&self.ring(radius - s)?)?, 1.14, true)?;
+        self.layer(root, &stroke_src, &mask_of(&self.ring(radius - s, s)?)?, 1.14, true)?;
         self.layer(root, &bloom_src, &self.spot_mask(0.35, "84 * p.w", "110 * p.h")?, 0.8, true)
     }
 
@@ -1138,7 +1209,45 @@ fn corner(radius: f32) -> String {
     format!("Min({radius}, Min(p.cw, p.ch) / 2)")
 }
 
+/// 도는 빛의 각도별 색 (0..255)과 꼬리, 심의 세기, 12시부터 시계 방향으로 고르게 나눔
+fn spin_light() -> [[f32; 5]; SPIN_STEPS] {
+    // 꺾이는 자리가 줄로 보이지 않게 앞뒤를 조금 섞음
+    let soft = |stops: &[(f32, f32)], f: f32| {
+        let (sum, all) = (-4..=4).fold((0.0, 0.0), |(sum, all), i| {
+            let g = (-(i * i) as f32 / 6.0).exp();
+            (sum + g * stop_at(stops, (f + i as f32 * 0.007).rem_euclid(1.0)), all + g)
+        });
+        sum / all
+    };
+    std::array::from_fn(|i| {
+        let f = i as f32 / SPIN_STEPS as f32;
+        // 앞쪽은 파랑, 지나온 쪽은 주황으로 식음
+        let (to, k) = if f > SPIN_PEAK { (SPIN_HEAD, ramp(0.02, 0.2, f - SPIN_PEAK)) } else { (SPIN_TAIL, ramp(0.05, 0.3, SPIN_PEAK - f)) };
+        let [r, g, b] = to.map(|v| 255.0 + (v - 255.0) * k);
+        [r, g, b, soft(&SPIN_BODY, f), soft(&SPIN_CORE, f)]
+    })
+}
+
+/// 멈춤점 (비율, 알파) 사이를 직선으로 이음, 양 끝 밖은 끝 값 그대로
+fn stop_at(stops: &[(f32, f32)], f: f32) -> f32 {
+    let k = stops.partition_point(|&(at, _)| at < f).clamp(1, stops.len() - 1);
+    let ((a, p), (b, q)) = (stops[k - 1], stops[k]);
+    p + (q - p) * ((f - a) / (b - a)).clamp(0.0, 1.0)
+}
+
 // ---------------------------------------------------------------- 빛 모양 수치 (DIP)
+
+/// 도는 빛의 원뿔 무늬 (꼬리, 심), 멈춤점은 (12시부터 시계 방향 비율, 알파)
+const SPIN_BODY: [(f32, f32); 10] = [(0.0, 0.0), (0.30, 0.0), (0.36, 0.1), (0.44, 0.35), (0.52, 1.0), (0.80, 1.0), (0.86, 0.35), (0.92, 0.1), (0.95, 0.0), (1.0, 0.0)];
+const SPIN_CORE: [(f32, f32); 11] = [(0.0, 0.0), (0.52, 0.0), (0.57, 0.12), (0.60, 0.3), (0.63, 0.62), (0.66, 0.9), (0.68, 1.0), (0.70, 0.9), (0.73, 0.45), (0.76, 0.14), (0.79, 0.0)];
+/// 심이 가장 밝은 자리, 그 앞쪽과 지나온 쪽의 색 (진행 고리의 번지는 색)
+const SPIN_PEAK: f32 = 0.68;
+const SPIN_HEAD: [f32; 3] = [120.0, 184.0, 255.0];
+const SPIN_TAIL: [f32; 3] = [255.0, 158.0, 92.0];
+/// 무늬를 나눈 수, 무늬 그림을 판 px의 몇 배로 그릴지, 판 밖으로 번지는 여유
+const SPIN_STEPS: usize = 192;
+const SPIN_RES: f32 = 0.5;
+const SPIN_ROOM: f32 = 20.0;
 
 /// 은은한 빛의 색과 세기: 안쪽 넓은 빛, 그 위 심과 세로 퍼짐에 곱할 값, 테두리 선, 판 아래로 비치는 빛과 세로 퍼짐 (DIP)
 struct Soft {
