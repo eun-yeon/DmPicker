@@ -965,8 +965,8 @@ pub enum ScanStage {
     FindingEnd,
     /// 읽고도 불확실한 칸을 다시 보는 중: 끝낸 수, 전체 수
     Rechecking(usize, usize),
-    /// 저장 목록에 없는 곡이 들어갈 자리만 보는 중: 끝낸 수, 전체 수
-    Checking(usize, usize),
+    /// 저장 목록에 없는 곡이 들어갈 자리만 보는 중: 끝낸 수, 전체 수, 지금 보는 구간에서 간 정도 (0..1)
+    Checking(usize, usize, f32),
 }
 
 /// 끝을 찾기 전 링의 최대 채움, 100 %는 다 읽었을 때만
@@ -980,7 +980,7 @@ impl ScanStage {
             ScanStage::Reading(p) => p.clamp(0.0, 1.0),
             ScanStage::FindingEnd => FINDING_FILL,
             ScanStage::Rechecking(..) => 1.0,
-            ScanStage::Checking(done, of) => done as f32 / of.max(1) as f32,
+            ScanStage::Checking(done, of, part) => (done as f32 + part) / of.max(1) as f32,
         }
     }
 }
@@ -2440,6 +2440,7 @@ type Walked = (usize, usize, [RowRead; NROWS], [bool; 2]);
 /// 화면이 예상과 다르면 None (목록은 넣다 만 상태일 수 있음)
 /// `first`는 지금 멈춰 있는 화면을 이미 읽은 줄들, 다시 안 찍고 씀
 /// `missing`은 목록에 없는 곡 전부, 구간 밖 자리에 그런 곡이 닮은 재킷으로 숨어 있는지 볼 때 견줌
+/// 긴 구간은 몇 초씩 걸려서 한 줄 내려갈 때마다 `walked`로 간 정도를 알림
 fn walk_span(
     screen: &Screen,
     ctx: &Ctx,
@@ -2450,6 +2451,7 @@ fn walk_span(
     prover: &mut Prover,
     cancel: &AtomicBool,
     hands: &HandsOff,
+    mut walked: impl FnMut(f32),
 ) -> Result<Option<Walked>, Stop> {
     let model = match l.model(&|id| ctx.title(id)) {
         Ok(m) => m,
@@ -2528,8 +2530,9 @@ fn walk_span(
     }
     let (mut at, mut hi) = (span.lo, span.hi);
     let mut songs = span.songs.clone();
-    let (mut added, mut stuck) = (0, 0);
+    let (mut added, mut stuck, mut down) = (0, 0, 0);
     for _ in 0..dist + songs.len() + 4 {
+        walked((down as f32 / (dist + span.songs.len()).max(1) as f32).min(1.0));
         let Some(mut rows) = step(NKey::Down)? else { return Ok(None) };
         let row = &rows[SEL_ROW];
         let found = judge(row, l, at, &songs, &rivals);
@@ -2541,7 +2544,7 @@ fn walk_span(
         match found {
             Found::Next => {
                 at = (at + 1) % l.entries.len();
-                stuck = 0;
+                (stuck, down) = (0, down + 1);
                 if at != hi {
                     continue;
                 }
@@ -2578,7 +2581,7 @@ fn walk_span(
                 songs.retain(|&s| s != id);
                 rivals.retain(|&s| s != id);
                 added += 1;
-                stuck = 0;
+                (stuck, down) = (0, down + 1);
             }
             Found::Same if stuck < 2 => stuck += 1,
             _ => {
@@ -2636,8 +2639,8 @@ fn check_spots(
     if !worth {
         return Ok(Spots::Many);
     }
-    progress(ScanStage::Checking(0, total));
-    recheck(screen, ctx, &mut l, &unknown, true, prover, cancel, hands, |done| progress(ScanStage::Checking(done, total)))?;
+    progress(ScanStage::Checking(0, total, 0.0));
+    recheck(screen, ctx, &mut l, &unknown, true, prover, cancel, hands, |done| progress(ScanStage::Checking(done, total, 0.0)))?;
     let named = unknown.iter().filter(|&&i| l.entries[i].id.is_some()).count();
     // 곡을 넣으면 칸 번호가 밀려서 구간은 하나 볼 때마다 다시 구함
     let (mut added, mut done) = (0, unknown.len());
@@ -2650,7 +2653,7 @@ fn check_spots(
         let n = l.entries.len();
         // 곡을 넣으면 구간이 합쳐지거나 나뉘어서 남은 수를 다시 셈
         let total = done + plan.len();
-        progress(ScanStage::Checking(done, total));
+        progress(ScanStage::Checking(done, total, 0.0));
         // 처음엔 앞 구간에서 가장 멀리 떨어진 구간부터, 그 뒤론 방금 본 곳에서 아래로 가장 가까운 구간
         // 위쪽에 아직 안 본 구간이 바짝 붙어 있으면 그 구간의 새 곡이 화면 위쪽에 걸려서 확인이 어긋남
         let pick = match cur {
@@ -2664,7 +2667,8 @@ fn check_spots(
             return Ok(Spots::Many);
         }
         let at = Instant::now();
-        let Some((new, hi, last, [before, after])) = walk_span(screen, ctx, &mut l, &span, &rest, rows.take(), prover, cancel, hands)? else { return Ok(Spots::Lost) };
+        let walked = |part| progress(ScanStage::Checking(done, total, part));
+        let Some((new, hi, last, [before, after])) = walk_span(screen, ctx, &mut l, &span, &rest, rows.take(), prover, cancel, hands, walked)? else { return Ok(Spots::Lost) };
         rows = Some(last);
         // 구간 바로 밖에 목록에 없는 줄이 있으면 그쪽으로 이어지는 구간의 곡이어야 함
         // 아니면 제목 순서로 계산한 자리가 아닌 곳에 곡이 있는 것 (게임이 다르게 놓는 제목, 다른 계정의 목록)

@@ -454,7 +454,7 @@ fn scan_status(s: driver::ScanStage) -> String {
         driver::ScanStage::Reading(_) => format!("곡 목록 인식 중 {}%", (s.fill() * 100.0) as u32),
         driver::ScanStage::FindingEnd => "목록 끝 확인 중".to_string(),
         driver::ScanStage::Rechecking(done, of) => format!("다시 확인 중 {done}/{of}"),
-        driver::ScanStage::Checking(done, of) => format!("새 곡 자리 확인 중 {done}/{of}"),
+        driver::ScanStage::Checking(done, of, _) => format!("새 곡 자리 확인 중 {done}/{of}"),
     };
     format!("{head}\n{}", driver::READING_NOTE)
 }

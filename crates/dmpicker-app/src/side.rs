@@ -2392,7 +2392,7 @@ impl Window {
                 return;
             }
         }
-        let paint = self.shown && (self.sweep_step() || self.dirty || self.motion_left());
+        let paint = self.shown && (self.sweep_step() || self.dirty || self.motion_left() || self.unsettled());
         if paint {
             self.paint();
             // 시작 카드가 닫히는 동안 이어 읽을 줄이 먼저 도착할 수 있음
@@ -2403,8 +2403,13 @@ impl Window {
     }
 
     pub fn animating(&self) -> bool {
-        self.shown && (self.dirty || self.sweep.is_some() || self.motion_left())
+        self.shown && (self.dirty || self.sweep.is_some() || self.motion_left() || self.unsettled())
             || !self.model.feed.starts.is_empty() || self.model.feed.finishing
+    }
+
+    /// 움직임이 프레임 사이에 끝남, 멈춘 모습을 한 장 더 그려야 함
+    fn unsettled(&self) -> bool {
+        self.moving && self.res.is_some()
     }
 
     /// 캐럿 깜빡임 타이머
@@ -2940,6 +2945,7 @@ impl Window {
             return Ok(());
         }
         self.ensure_res();
+        let moving = self.motion_left();
         let Some(mut res) = self.res.take() else {
             // 장치를 못 만드는 동안 프레임마다 다시 만들지 않음
             self.dirty = false;
@@ -2949,7 +2955,8 @@ impl Window {
         let r = unsafe { self.paint_with(&mut res, now) };
         self.res = Some(res);
         self.dirty = false;
-        self.moving = self.motion_left();
+        // 그리는 사이에 끝난 움직임도 한 장 더 그림
+        self.moving = moving || self.motion_left();
         r
     }
 
@@ -2978,7 +2985,7 @@ impl Window {
         self.contents.retire();
         self.list.scroll.lay(self.span(), self.mouse.is_some_and(|m| self.list.scroll.over(self.panel_point(m))));
         self.list.step(dt);
-        self.head.step(dt);
+        self.head.step();
         self.button.step(dt);
         self.detail.h.step(dt);
         if self.detail.h.settled_to(popup::PANEL_REST) {
