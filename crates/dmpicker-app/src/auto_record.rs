@@ -57,7 +57,7 @@ impl Kind {
         match self {
             Self::Freestyle => "프리스타일",
             Self::OpenMatch => "프리매치",
-            Self::Versus => "버서스 · 래더",
+            Self::Versus => "버서스와 래더",
         }
     }
 }

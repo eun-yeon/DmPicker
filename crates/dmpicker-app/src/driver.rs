@@ -1104,9 +1104,8 @@ impl From<Abort> for Stop {
 
 pub(crate) const READ_NOTE: &str = "읽는 동안 잠시 손을 쉬어 주세요";
 
-pub(crate) fn reading_note(hotkey: &str) -> String {
-    format!("잠시 손을 쉬어 주세요 · 멈추려면 {hotkey}")
-}
+/// 읽는 중 아랫줄, 단축키가 아니어도 뭐든 누르면 멈춰서 키 이름은 안 적음
+pub(crate) const READING_NOTE: &str = "키보드나 마우스를 쓰면 멈춰요";
 
 const FOCUS_LEFT: &str = "다른 창으로 바뀌었어요";
 const MOVED: &str = "키보드나 마우스 입력이 있었어요";
@@ -2593,9 +2592,17 @@ fn walk_span(
     Ok(None)
 }
 
+/// 저장 목록에서 볼 자리만 보고 난 결과, 고친 게 아니면 목록을 다 읽어야 함
+enum Spots {
+    /// 새로 알게 된 곡이 있어서 고치고 저장함
+    Done(JobResult),
+    /// 새 곡이 없거나 볼 자리가 너무 많음, 목록 길이는 믿을 만함
+    Same,
+    /// 화면이 저장 목록과 다름
+    Lost,
+}
+
 /// 저장 목록을 다 읽지 않고 고침: 모르던 칸을 다시 읽고, 곡 데이터엔 있는데 목록에 없는 곡의 자리만 봄
-/// 새로 알게 된 곡이 있으면 저장하고 그 결과를 돌려줌
-/// 없거나, 볼 자리가 너무 많거나, 화면이 목록과 다르면 None (목록을 다 읽어야 함)
 fn check_spots(
     screen: &Screen,
     ctx: &Ctx,
@@ -2605,7 +2612,7 @@ fn check_spots(
     cancel: &AtomicBool,
     hands: &HandsOff,
     progress: &mut impl FnMut(ScanStage),
-) -> Result<Option<JobResult>, Stop> {
+) -> Result<Spots, Stop> {
     let missing = |l: &Learned, seen: &HashSet<u32>| {
         let have: HashSet<u32> = l.entries.iter().filter_map(|e| e.id).collect();
         let mut ids: Vec<u32> = ctx.titles.keys().copied().filter(|id| ctx.refs.contains(*id) && !have.contains(id) && !seen.contains(id)).collect();
@@ -2616,13 +2623,13 @@ fn check_spots(
     let mut seen = HashSet::new();
     let Some(plan) = spans(&l, &missing(&l, &seen), &ctx.titles) else {
         diagnostic!("spots: no place for a missing song");
-        return Ok(None);
+        return Ok(Spots::Lost);
     };
     let total = unknown.len() + plan.len();
     let worth = worth_spots(unknown.len() as f32 * SPOT_SECS + spans_secs(&plan, l.entries.len()), l.entries.len());
     diagnostic!("spots: {} unknown entries, {} spans for {} missing songs", unknown.len(), plan.len(), plan.iter().map(|s| s.songs.len()).sum::<usize>());
     if total == 0 || !worth {
-        return Ok(None);
+        return Ok(Spots::Same);
     }
     progress(ScanStage::Checking(0, total));
     recheck(screen, ctx, &mut l, &unknown, true, prover, cancel, hands, |done| progress(ScanStage::Checking(done, total)))?;
@@ -2632,7 +2639,7 @@ fn check_spots(
     let mut cur: Option<usize> = None;
     let mut rows = None;
     loop {
-        let Some(plan) = spans(&l, &missing(&l, &seen), &ctx.titles) else { return Ok(None) };
+        let Some(plan) = spans(&l, &missing(&l, &seen), &ctx.titles) else { return Ok(Spots::Lost) };
         // 이미 본 구간에서 못 찾은 곡도 다른 자리에 있을 수 있어서 견줄 때는 다 넣음
         let rest = missing(&l, &HashSet::new());
         let n = l.entries.len();
@@ -2649,16 +2656,16 @@ fn check_spots(
         // 모르던 칸의 이름을 알고 나면 구간이 훨씬 길어질 수 있음
         if !worth_spots(spans_secs(&plan, n), n) {
             diagnostic!("spots: the places left take too long");
-            return Ok(None);
+            return Ok(Spots::Same);
         }
         let at = Instant::now();
-        let Some((new, hi, last, [before, after])) = walk_span(screen, ctx, &mut l, &span, &rest, rows.take(), prover, cancel, hands)? else { return Ok(None) };
+        let Some((new, hi, last, [before, after])) = walk_span(screen, ctx, &mut l, &span, &rest, rows.take(), prover, cancel, hands)? else { return Ok(Spots::Lost) };
         rows = Some(last);
         // 구간 바로 밖에 목록에 없는 줄이 있으면 그쪽으로 이어지는 구간의 곡이어야 함
         // 아니면 제목 순서로 계산한 자리가 아닌 곳에 곡이 있는 것 (게임이 다르게 놓는 제목, 다른 계정의 목록)
         if (!before && !plan.iter().any(|s| s.hi == span.lo)) || (!after && !plan.iter().any(|s| s.lo == span.hi)) {
             diagnostic!("spots: a row the list lacks next to entries {}..{}, where no missing song belongs", span.lo, span.hi);
-            return Ok(None);
+            return Ok(Spots::Lost);
         }
         diagnostic!("spots: entries {}..{} for {} songs, {new} new, {} ms", span.lo, span.hi, span.songs.len(), at.elapsed().as_millis());
         added += new;
@@ -2672,14 +2679,14 @@ fn check_spots(
     hands.check()?;
     if named + added == 0 {
         diagnostic!("spots: nothing new");
-        return Ok(None);
+        return Ok(Spots::Same);
     }
     if let Err(e) = l.model(&|id| ctx.title(id)) {
         diagnostic!("spots: no model ({e})");
-        return Ok(None);
+        return Ok(Spots::Lost);
     }
     if out_of_order(&l, &ctx.titles) {
-        return Ok(None);
+        return Ok(Spots::Lost);
     }
     if let Err(e) = l.save(&ctx.store) {
         diagnostic!("save: {e}");
@@ -2690,7 +2697,7 @@ fn check_spots(
     }
     let unknown = l.entries.iter().filter(|e| e.unknown()).count();
     diagnostic!("spots: {} entries, {named} named, {added} added, {unknown} unknown", l.entries.len());
-    Ok(Some(JobResult::Scanned { entries: l.entries.len(), unknown, secs: t0.elapsed().as_secs_f32(), added: Some(named + added) }))
+    Ok(Spots::Done(JobResult::Scanned { entries: l.entries.len(), unknown, secs: t0.elapsed().as_secs_f32(), added: Some(named + added) }))
 }
 
 /// 원형 목록이 제목 순서상 거꾸로 가는 곳들 (앞 칸, 뒤 칸), 목록 끝은 뺌
@@ -2770,6 +2777,8 @@ fn scan_job(ctx: &Ctx, whole: bool, cancel: &AtomicBool, mut progress: impl FnMu
         locate(&m).0.is_some() || locate_with_extra(&m).is_some()
     };
     let mut sorted = false;
+    // 저장 목록이 지금 화면과 맞아서 길이를 믿을 만함
+    let mut sound = false;
     // 온라인 방은 LOCKED 칸이 풀렸는지, 새로 생겼는지를 다 봐야 알아서 목록을 다 읽음
     if let Some(l) = saved.as_ref().filter(|l| !whole && l.kind == ScreenKind::FreestyleList) {
         // 한 번 잘못 읽었을 수 있어서 프레임을 하나 더 보고, 그래도 안 맞으면 다른 정렬일 수 있음
@@ -2793,8 +2802,11 @@ fn scan_job(ctx: &Ctx, whole: bool, cancel: &AtomicBool, mut progress: impl FnMu
         }
         if found {
             match check_spots(&screen, ctx, l.clone(), t0, &mut prover, cancel, &hands, &mut progress) {
-                Ok(Some(done)) => return done,
-                Ok(None) => diagnostic!("scan: reading the whole list"),
+                Ok(Spots::Done(done)) => return done,
+                Ok(rest) => {
+                    diagnostic!("scan: reading the whole list");
+                    sound = matches!(rest, Spots::Same);
+                }
                 Err(stop) => return stop.into(),
             }
         }
@@ -2816,9 +2828,8 @@ fn scan_job(ctx: &Ctx, whole: bool, cancel: &AtomicBool, mut progress: impl FnMu
     }
     // 저장된 목록 길이, 처음이면 곡 데이터의 모든 곡과 RANDOM (ALL TRACK엔 가진 곡만 있어서 더 길게 잡힘)
     // 그리고 끝을 지나 더 읽는 구간
-    // 온라인 방이 아닌데 전체를 읽는 건 저장 목록이 안 맞을 때라 길이도 못 믿음
-    // 240곡 목록으로 807곡을 읽으면 셋 중 하나쯤에서 99 %에 멈춤
-    let known = saved.filter(|l| !whole && l.kind == ScreenKind::OnlineList && fits(&frame, l));
+    // 화면과 안 맞는 목록은 길이도 못 믿음, 240곡 목록으로 807곡을 읽으면 셋 중 하나쯤에서 99 %에 멈춤
+    let known = saved.filter(|l| sound || !whole && l.kind == ScreenKind::OnlineList && fits(&frame, l));
     let songs = known.map_or(ctx.titles.len() + 1, |l| l.entries.len());
     drop(frame); // 목록을 읽는 동안엔 안 씀
     let est = songs as i64 + PAST_END;
@@ -3122,7 +3133,7 @@ fn label_ro(d: Diff) -> String {
 }
 
 /// 버튼 모드나 난이도를 못 맞췄거나 확인 못 함, 사용자가 직접 확인
-pub(crate) const CHART_ASK: &str = "버튼 모드·난이도 확인 필요\n게임에서 직접 확인해 주세요";
+pub(crate) const CHART_ASK: &str = "버튼 모드와 난이도 확인 필요\n게임에서 직접 확인해 주세요";
 
 /// 곡에 도착한 뒤 버튼 모드와 난이도를 맞추고 화면으로 확인, 하나라도 못 맞추면 사용자용 안내 문구를 돌려줌
 /// 모드 키는 모드를 바로 지정하니 표시가 아직 다른 모드면 다시 눌러도 됨 (최대 두 번 더)

@@ -5960,7 +5960,7 @@ impl Popup {
             View::History if self.history_tab == HistoryTab::Presets => "프리셋에서 찾기",
             View::History if self.history_tab == HistoryTab::Favorites => "즐겨찾기에서 찾기",
             View::History => "최근 기록에서 찾기",
-            _ => "곡 · 작곡가 · 디맥지지 플리",
+            _ => "곡, 작곡가, 디맥지지 플리",
         }
     }
 

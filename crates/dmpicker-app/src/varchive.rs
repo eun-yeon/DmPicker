@@ -352,7 +352,7 @@ impl Cache {
         }
         let snapshot = self.modes[mode.index()].as_ref();
         if self.failed[mode.index()] {
-            return snapshot.map_or_else(|| LOAD_FAILED.into(), |s| format!("갱신 실패 · {} 기록 사용 중", ago(s.received_at, now)));
+            return snapshot.map_or_else(|| LOAD_FAILED.into(), |s| format!("갱신 실패, {} 기록 사용 중", ago(s.received_at, now)));
         }
         let Some(snapshot) = snapshot else {
             return "새로고침으로 기록 불러오기".into();

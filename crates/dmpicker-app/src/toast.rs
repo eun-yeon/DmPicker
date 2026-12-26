@@ -474,13 +474,13 @@ impl Lights {
         arc.SetIsVisible(false)?;
         scene.over.Children()?.InsertAtTop(&arc)?;
         let (w, h) = (W * s, H * s);
-        let end = |glow| Beam::new(scene, Kind::Glow(glow), w, h, h / 2.0, s);
+        let end = |glow| Beam::new(scene, Kind::Glow(glow), w, h, beam::CAPSULE, s);
         Ok(Self {
             arc,
             geo,
             props,
             size,
-            run: Beam::new(scene, Kind::Spin, w, h, h / 2.0, s)?,
+            run: Beam::new(scene, Kind::Spin, w, h, beam::CAPSULE, s)?,
             ends: [end(Glow::Done)?, end(Glow::Failed)?, end(Glow::Hard)?, end(Glow::Max)?],
             shine: Shine::new(scene, window).inspect_err(|e| eprintln!("toast shine: {e:?}")).ok(),
         })
@@ -515,15 +515,20 @@ impl Lights {
         if !badge.is_end() {
             self.ends.iter().try_for_each(Beam::fade_out)?;
         }
-        // 완료는 고리가 다 찬 뒤 `ended`가 끔
-        if badge == Badge::Done { Ok(()) } else { self.run.set(matches!(badge, Badge::Progress(_))) }
+        // 진행에서 이어진 결과면 배지가 바뀌기 시작할 때 `ended`가 돌던 빛을 이어받음
+        // 다른 알림이면 물들며 잦아들던 빛도 거둠
+        let turning = matches!(badge, Badge::Progress(_)) || (badge.is_end() && !snap);
+        if turning { self.run.set(true) } else { self.run.fade_out() }
     }
 
-    /// 결과 배지 모션이 시작될 때, 돌던 빛과 다른 결과 빛은 사라지고 결과 빛을 한 번 보여 줌
+    /// 결과 배지 모션이 시작될 때, 돌던 빛이 있으면 그 빛이 결과 색으로 물들고 없으면 결과 빛을 한 번 보여 줌
     fn ended(&self, tone: Glow) -> Result<()> {
-        self.run.set(false)?;
+        let turned = self.run.finish(tone)?;
+        if !turned {
+            self.run.fade_out()?;
+        }
         for (i, b) in self.ends.iter().enumerate() {
-            if i == tone as usize { b.play()? } else { b.fade_out()? }
+            if i == tone as usize && !turned { b.play()? } else { b.fade_out()? }
         }
         Ok(())
     }
@@ -661,7 +666,10 @@ impl Toast {
             self.motion = BadgeMotion::new();
         }
         self.pick_side();
-        let was_progress = matches!(self.motion.badge, Badge::Progress(_));
+        let ringing = matches!(self.motion.badge, Badge::Progress(_)) || self.motion.filling();
+        // 재킷 자리엔 큰 고리가 못 들어가서 돌던 고리는 옛 그림으로 넘기고 배지를 새로 시작
+        let fresh = ringing && art.is_some();
+        let was_progress = !fresh && matches!(self.motion.badge, Badge::Progress(_));
         let snap = opening || !was_progress;
         let (line1, line2) = text.split_once('\n').map_or((text, None), |(a, b)| (a, Some(b)));
         // 줄 수, 곡, 재킷 없는 알림의 배지 유무가 바뀌면 제자리 바꾸기를 안 함, 글 자리가 달라지거나 다른 곡의 숫자로 굴러감
@@ -674,18 +682,26 @@ impl Toast {
         let bump = !opening && badge == Badge::None && text != self.text;
         // 똑같은 실패가 또 오면 달라지는 게 없어서 X를 다시 그림
         let again = self.shown && badge == Badge::Failed && badge == self.motion.badge && text == self.text;
-        let changed = again || badge != self.motion.badge;
+        let changed = again || fresh || badge != self.motion.badge;
         let restyled = art != self.art;
         // 진행 고리는 결과 배지로 이어지며 바뀌어서 안 섞음, 완료 뒤 고리를 마저 채우는 동안도 같음
-        let swap = self.shown && !was_progress && !self.motion.filling() && (changed || restyled || moved);
+        let swap = self.shown && (fresh || !ringing) && (changed || restyled || moved);
         if swap {
-            // 합성기가 비추는 판정 이름은 기록한 그림에 없어서, 앱이 그린 한 장을 옛 그림으로 씀
-            if self.judge().is_some() {
+            // 합성기가 그리는 고리와 글의 빛은 기록한 그림에 없어서, 앱이 그린 한 장을 옛 그림으로 씀
+            if fresh || self.judge().is_some() {
+                let lights = self.lights.take();
+                self.lines[0].set_shone(false);
                 self.tag.set_shone(false);
                 self.render();
-                self.tag.set_shone(self.lights.as_ref().is_some_and(|l| l.shine.is_some()));
+                let shone = lights.as_ref().is_some_and(|l| l.shine.is_some());
+                self.lights = lights;
+                self.lines[0].set_shone(shone);
+                self.tag.set_shone(shone);
             }
             self.swap.swap();
+        }
+        if fresh {
+            self.motion = BadgeMotion::new();
         }
         if changed {
             self.motion.solid = swap;

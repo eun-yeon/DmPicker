@@ -182,6 +182,11 @@ pub struct Beam {
     props: CompositionPropertySet,
     /// 켤 때 다시 거는 움직임 (대상, 속성 이름, 애니메이션)
     motion: Vec<(CompositionObject, HSTRING, CompositionAnimation)>,
+    /// 도는 빛이 끝날 때만 보이는 결과 색 층, 그렇게 끝나기 시작한 때와 방식
+    ends: Vec<ContainerVisual>,
+    ending: Cell<Option<(Instant, &'static Finish)>>,
+    /// 앞서 미끄러진 각도 (도), 다시 돌 때 멈춘 자리에서 이어 가려고 더함
+    slid: Cell<f32>,
     /// 만든 크기 (px), 아래 층은 이 크기에서 늘려서 맞춤
     size: (f32, f32),
     /// 지금 판 크기 (px), 위 층 모양은 늘리지 않고 이 크기로 다시 잡음 (속성 `cw`·`ch`)
@@ -211,6 +216,7 @@ impl Beam {
         let m = Make { c, graphics: &scene.graphics, props: &props, w, h, s, motion: RefCell::new(Vec::new()) };
         let over = c.CreateContainerVisual()?;
         over.SetSize(Vector2 { X: w, Y: h })?;
+        let mut ends = Vec::new();
         let under = match kind {
             Kind::Line => {
                 m.line(&over, radius)?;
@@ -228,7 +234,7 @@ impl Beam {
             _ => {
                 let under = c.CreateContainerVisual()?;
                 under.SetSize(Vector2 { X: w, Y: h })?;
-                if kind == Kind::Spin { m.spin(&over, &under, radius)? } else { m.soft(&over, Some(&under), radius, kind)? }
+                if kind == Kind::Spin { ends = m.spin(&over, &under, radius)? } else { m.soft(&over, Some(&under), radius, kind)? }
                 Some(under)
             }
         };
@@ -249,6 +255,9 @@ impl Beam {
             parents: (scene.over.clone(), scene.under.clone()),
             props,
             motion,
+            ends,
+            ending: Cell::new(None),
+            slid: Cell::new(0.0),
             size: (w, h),
             now: Cell::new((w, h)),
             state: Cell::new(State::Off),
@@ -286,6 +295,9 @@ impl Beam {
             // 지금 밝기에서 이어감 (사라지는 중에 다시 켜도 튀지 않게)
             (true, _) => {
                 self.start()?;
+                if let Some((at, end)) = self.ending.take() {
+                    self.turn_again(end.coast(at.elapsed().as_secs_f32()))?;
+                }
                 self.fade(&[(1.0, 1.0)], FADE_IN)?;
                 self.state.set(State::On);
                 Ok(())
@@ -346,6 +358,64 @@ impl Beam {
         Ok(())
     }
 
+    /// 돌던 빛을 결과 빛으로 끝냄: 달리던 빠르기에서 느려지며 결과 색으로 물들고 사라짐
+    /// 돌고 있지 않았거나 배지 색이 없는 판정이면 아무것도 안 하고 false
+    pub fn finish(&self, tone: Glow) -> Result<bool> {
+        let Some(end) = FINISH.iter().find(|f| f.tone == tone).filter(|_| self.kind == Kind::Spin && self.state.get() == State::On) else {
+            return Ok(false);
+        };
+        // 멈춘 각도에 미끄러지는 각도를 더함, 도는 움직임은 멈춰도 지금 값이 남음
+        self.props.StopAnimation(&HSTRING::from("angle"))?;
+        let secs = end.secs();
+        let (c, linear) = (&self.compositor, self.compositor.CreateLinearEasingFunction()?);
+        let slide = c.CreateScalarKeyFrameAnimation()?;
+        for (at, v) in samples(secs, |t| self.slid.get() + end.coast(t)) {
+            slide.InsertKeyFrameWithEasingFunction(at, v, &linear)?;
+        }
+        slide.SetDuration(ts(secs))?;
+        self.props.StartAnimation(&HSTRING::from("coast"), &slide)?;
+        self.glide(end.name, &[(end.tint, 1.0)])?;
+        if end.even {
+            self.glide("even", &[(0.05, 0.0), (1.1, 1.0)])?;
+        }
+        self.glide("fade", end.fade)?;
+        for v in &self.ends {
+            v.SetIsVisible(true)?;
+        }
+        let now = Instant::now();
+        self.ending.set(Some((now, end)));
+        self.state.set(State::Fading(now + Duration::from_secs_f32(secs - FADE_OUT)));
+        Ok(true)
+    }
+
+    /// `by`도 미끄러진 자리에서 다시 돌고 결과 색을 거둠
+    fn turn_again(&self, by: f32) -> Result<()> {
+        let coast = HSTRING::from("coast");
+        self.slid.set((self.slid.get() + by) % 360.0);
+        self.props.StopAnimation(&coast)?;
+        self.props.InsertScalar(&coast, self.slid.get())?;
+        for (obj, name, anim) in &self.motion {
+            obj.StartAnimation(name, anim)?;
+        }
+        for name in FINISH.iter().map(|f| f.name).chain(["even"]) {
+            self.glide(name, &[(CARRY, 0.0)])?;
+        }
+        Ok(())
+    }
+
+    /// 속성 집합의 `name`을 지금 값에서 `keys` (초, 값)대로, 구간마다 부드럽게 출발하고 멈춤 (`ramp`와 같은 곡선)
+    fn glide(&self, name: &str, keys: &[(f32, f32)]) -> Result<()> {
+        let c = &self.compositor;
+        let a = c.CreateScalarKeyFrameAnimation()?;
+        let ease = c.CreateCubicBezierEasingFunction(Vector2 { X: 1.0 / 3.0, Y: 0.0 }, Vector2 { X: 2.0 / 3.0, Y: 1.0 })?;
+        let secs = keys[keys.len() - 1].0;
+        for &(at, v) in keys {
+            a.InsertKeyFrameWithEasingFunction(at / secs, v, &ease)?;
+        }
+        a.SetDuration(ts(secs))?;
+        self.props.StartAnimation(&HSTRING::from(name), &a)
+    }
+
     /// `from`에서 이어 켠 빛의 `t`초 뒤 모습
     fn posed(&self, from: Option<Pose>, t: f32) -> Pose {
         let to = pose(self.kind, t, self.width);
@@ -355,7 +425,7 @@ impl Beam {
     /// 도는 빛에 박자를 맞춘 빛 띠의 진행 (0..1), 빛이 아래 가운데를 지날 때 띠가 글 가운데를 지남
     /// 위쪽 테두리를 지나는 동안엔 띠가 글 밖에 있어서 둘이 겹쳐 보이지 않음
     pub fn beat(&self) -> Result<ExpressionAnimation> {
-        let e = self.compositor.CreateExpressionAnimationWithExpression(&HSTRING::from(format!("Mod(b.angle / 360 + {SPIN_PEAK}, 1)")))?;
+        let e = self.compositor.CreateExpressionAnimationWithExpression(&HSTRING::from(format!("Mod((b.angle + b.coast) / 360 + {SPIN_PEAK}, 1)")))?;
         e.SetReferenceParameter(&HSTRING::from("b"), &self.props)?;
         Ok(e)
     }
@@ -397,6 +467,17 @@ impl Beam {
         }
         let _ = self.props.StopAnimation(&HSTRING::from("fade"));
         let _ = self.props.InsertScalar(&HSTRING::from("fade"), 0.0);
+        self.slid.set(0.0);
+        if !self.ends.is_empty() {
+            self.ending.set(None);
+            for name in FINISH.iter().map(|f| f.name).chain(["even", "coast"]).map(HSTRING::from) {
+                let _ = self.props.StopAnimation(&name);
+                let _ = self.props.InsertScalar(&name, 0.0);
+            }
+        }
+        for v in &self.ends {
+            let _ = v.SetIsVisible(false);
+        }
         for v in std::iter::once(&self.over).chain(&self.under) {
             let _ = v.SetIsVisible(false);
         }
@@ -880,35 +961,57 @@ impl Make<'_> {
 
     /// 판 가운데에서 도는 원뿔 무늬를 테두리에만 비춤: 안쪽에 스미는 빛, 테두리 선, `under`엔 판 밖으로 번지는 빛
     /// 무늬와 가림은 한 번 그려 두고 합성기가 무늬의 각도만 돌림
-    fn spin(&self, over: &ContainerVisual, under: &ContainerVisual, radius: f32) -> Result<()> {
+    /// 돌려주는 층은 끝날 때만 보임: 같은 무늬의 결과 색과, 테두리에 고르게 퍼진 결과 색
+    fn spin(&self, over: &ContainerVisual, under: &ContainerVisual, radius: f32) -> Result<Vec<ContainerVisual>> {
         let (w, h, s) = (self.w, self.h, self.s);
-        self.motion("angle", SPIN_SECS, &[(0.0, 0.0), (1.0, 360.0)], Curve::Linear, 0.0)?;
+        for name in ["angle", "coast", "even"].into_iter().chain(FINISH.iter().map(|f| f.name)) {
+            self.props.InsertScalar(&HSTRING::from(name), 0.0)?;
+        }
+        // 잦아들던 중에 다시 돌아도 빛이 튀지 않게 멈춘 자리에서 이어 돎
+        let a = self.c.CreateScalarKeyFrameAnimation()?;
+        let linear = self.ease(Curve::Linear)?;
+        a.InsertExpressionKeyFrameWithEasingFunction(0.0, &HSTRING::from("this.StartingValue"), &linear)?;
+        a.InsertExpressionKeyFrameWithEasingFunction(1.0, &HSTRING::from("this.StartingValue + 360"), &linear)?;
+        a.SetDuration(ts(SPIN_SECS))?;
+        a.SetIterationBehavior(AnimationIterationBehavior::Forever)?;
+        self.motion.borrow_mut().push((self.props.cast()?, HSTRING::from("angle"), a.cast()?));
         let pad = SPIN_ROOM * s;
-        let light = spin_light();
         // 번짐까지 들어간 판 대각선보다 크게, 판이 조금 커져도 (스프링이 넘칠 때) 모서리까지 덮음
-        let side = ((w + 2.0 * pad).hypot(h + 2.0 * pad) * 1.05 * SPIN_RES).ceil();
-        // 꼬리 `tail`, 심 `core` 세기의 무늬와 가장 밝은 자리의 세기, 그림은 가장 밝은 자리를 1로 둠
-        let cone = |tail: f32, core: f32, center: &str| -> Result<CompositionBrush> {
-            let b: CompositionSurfaceBrush = self
-                .pixels(side, side, |x, y| {
-                    let f = ((x - side / 2.0).atan2(side / 2.0 - y) / std::f32::consts::TAU).rem_euclid(1.0) * SPIN_STEPS as f32;
+        // 판 px의 `res`배로 그릴 무늬 한 변과 픽셀마다의 각도 (`SPIN_FINE`으로 나눈 번호)
+        let dial = |res: f32| {
+            let side = ((w + 2.0 * pad).hypot(h + 2.0 * pad) * 1.05 * res).ceil();
+            let turn = |x: f32, y: f32| ((x - side / 2.0).atan2(side / 2.0 - y) / std::f32::consts::TAU).rem_euclid(1.0) * SPIN_FINE as f32;
+            let n = side as usize;
+            (res, side, (0..n * n).map(|i| turn((i % n) as f32 + 0.5, (i / n) as f32 + 0.5) as usize % SPIN_FINE).collect::<Vec<_>>())
+        };
+        let (fine, rough) = (dial(SPIN_RES), dial(SPIN_RES / 2.0));
+        let light = spin_light();
+        // 꼬리 `tail`, 심 `core` 세기의 무늬, 가장 밝은 자리를 1로 둠, `ink`가 없으면 도는 빛의 색
+        let cone = |(res, side, turns): &(f32, f32, Vec<usize>), (tail, core): (f32, f32), ink: Option<[f32; 3]>, center: &str| -> Result<CompositionBrush> {
+            // 픽셀마다 섞으면 큰 화면에서 알림이 늦게 떠서 각도별 색을 먼저 다 구함
+            let inks: Vec<[u8; 4]> = (0..SPIN_FINE)
+                .map(|i| {
+                    let f = (i as f32 + 0.5) * SPIN_STEPS as f32 / SPIN_FINE as f32;
                     let (a, b, k) = (light[f as usize % SPIN_STEPS], light[(f as usize + 1) % SPIN_STEPS], f.fract());
                     let [r, g, bl, t, c] = std::array::from_fn(|i| a[i] + (b[i] - a[i]) * k);
-                    ([r, g, bl], (tail * t + core * c) / (tail + core))
-                })?
-                .cast()?;
+                    bgra(ink.unwrap_or([r, g, bl]), (tail * t + core * c) / (tail + core))
+                })
+                .collect();
+            let px: Vec<u8> = turns.iter().flat_map(|&i| inks[i]).collect();
+            let b: CompositionSurfaceBrush = self.bitmap(*side, *side, &px)?.cast()?;
             b.SetHorizontalAlignmentRatio(0.5)?;
             b.SetVerticalAlignmentRatio(0.5)?;
-            b.SetScale(Vector2 { X: 1.0 / SPIN_RES, Y: 1.0 / SPIN_RES })?;
+            b.SetScale(Vector2 { X: 1.0 / res, Y: 1.0 / res })?;
             let bo: CompositionObject = b.cast()?;
             self.bind(&bo, "CenterPoint", center)?;
-            self.bind(&bo, "RotationAngleInDegrees", "p.angle")?;
+            self.bind(&bo, "RotationAngleInDegrees", "p.angle + p.coast")?;
             b.cast()
         };
         // 판 가장자리에서 안쪽으로 들어온 깊이 (DIP), 밖이면 음수
+        let round = radius.min(w.min(h) / 2.0);
         let depth = move |x: f32, y: f32| {
-            let (qx, qy) = ((x - w / 2.0).abs() - (w / 2.0 - radius), (y - h / 2.0).abs() - (h / 2.0 - radius));
-            (radius - qx.max(0.0).hypot(qy.max(0.0)) - qx.max(qy).min(0.0)) / s
+            let (qx, qy) = ((x - w / 2.0).abs() - (w / 2.0 - round), (y - h / 2.0).abs() - (h / 2.0 - round));
+            (round - qx.max(0.0).hypot(qy.max(0.0)) - qx.max(qy).min(0.0)) / s
         };
         let white = [255.0; 3];
         let inner = self.pixels(w, h, |x, y| {
@@ -916,10 +1019,7 @@ impl Make<'_> {
             (white, 0.55 * (-d / 3.4).exp() + 0.45 * (-d / 12.0).exp() * (1.0 - ramp(14.0, 31.0, d)))
         })?;
         self.bind(&inner.cast()?, "Scale", &format!("Vector2(p.cw / {w}, p.ch / {h})"))?;
-        let middle = "Vector2(p.cw / 2, p.ch / 2)";
-        self.clip(over, radius)?;
-        self.layer(over, &cone(0.21, 0.1, middle)?, &inner, 0.31, false)?;
-        self.layer(over, &cone(0.2, 0.27, middle)?, &self.ring(radius, 1.0)?, 0.47, false)?;
+        let edge = self.ring(radius, 1.0)?;
         // 아래로 갈수록 진하게 번짐, 판 밑에 1 px 겹쳐서 경계가 안 뜸
         let (ow, oh) = (w + 2.0 * pad, h + 2.0 * pad);
         let outer = self.pixels(ow, oh, |x, y| {
@@ -927,10 +1027,42 @@ impl Make<'_> {
             let a = (d.min(0.0) / 5.0).exp() * (0.25 + 0.75 * ramp(6.0, 58.0, y)) * (1.0 - ramp(12.0, SPIN_ROOM, -d));
             (white, if d * s > 1.0 { 0.0 } else { a })
         })?;
-        let v = self.sprite(ow, oh, &self.masked(&cone(0.07, 0.08, &format!("Vector2({}, {})", ow / 2.0, oh / 2.0))?, &outer)?)?;
-        v.SetOffset(Vector3 { X: -pad, Y: -pad, Z: 0.0 })?;
-        self.bind(&v.cast()?, "Opacity", "Clamp(p.fade * p.alpha * 0.15, 0, 1)")?;
-        under.Children()?.InsertAtTop(&v)
+        self.clip(over, radius)?;
+        let (middle, outside) = ("Vector2(p.cw / 2, p.ch / 2)", format!("Vector2({}, {})", ow / 2.0, oh / 2.0));
+        // 안쪽, 테두리 선, 판 밖 세 겹, `share`는 지금 이 색이 맡는 몫
+        let lay = |over: &ContainerVisual, under: &ContainerVisual, inks: [&CompositionBrush; 3], levels: [f32; 3], share: &str| -> Result<()> {
+            let [a, b, c] = [
+                self.plate_sprite(&self.masked(inks[0], &inner)?)?,
+                self.plate_sprite(&self.masked(inks[1], &edge)?)?,
+                self.sprite(ow, oh, &self.masked(inks[2], &outer)?)?,
+            ];
+            c.SetOffset(Vector3 { X: -pad, Y: -pad, Z: 0.0 })?;
+            for ((v, k), at) in [&a, &b, &c].into_iter().zip(levels).zip([over, over, under]) {
+                self.bind(&v.cast()?, "Opacity", &format!("Clamp(p.fade * p.alpha * ({share}) * {k}, 0, 1)"))?;
+                at.Children()?.InsertAtTop(v)?;
+            }
+            Ok(())
+        };
+        let own = |tail: f32, core: f32, center: &str| cone(&fine, (tail, core), None, center);
+        let left = FINISH.iter().map(|f| format!(" - p.{}", f.name)).collect::<String>();
+        lay(over, under, [&own(0.21, 0.1, middle)?, &own(0.2, 0.27, middle)?, &own(0.07, 0.08, &outside)?], [0.31, 0.47, 0.15], &format!("1{left}"))?;
+        let ends = [self.plate_holder()?, self.holder(w, h)?];
+        for f in &FINISH {
+            let (deep, pale) = f.tone.inks();
+            // 심은 물드는 동안 옅어짐
+            let tinted = |tail: f32, core: f32, ink: [f32; 3], center: &str| cone(&rough, (tail, core), Some(ink), center);
+            let turning = [&tinted(0.21, 0.05, deep, middle)?, &tinted(0.2, 0.135, pale, middle)?, &tinted(0.07, 0.04, deep, &outside)?];
+            lay(&ends[0], &ends[1], turning, [0.416, 0.335, 0.176], &format!("p.{} * {}", f.name, if f.even { "(1 - p.even)" } else { "1" }))?;
+            if f.even {
+                let ink = |c: [f32; 3]| -> Result<CompositionBrush> { self.c.CreateColorBrushWithColor(rgb(c, 1.0))?.cast() };
+                lay(&ends[0], &ends[1], [&ink(deep)?, &ink(pale)?, &ink(deep)?], [0.185, 0.11, 0.062], &format!("p.{} * p.even", f.name))?;
+            }
+        }
+        for (v, at) in ends.iter().zip([over, under]) {
+            v.SetIsVisible(false)?;
+            at.Children()?.InsertAtTop(v)?;
+        }
+        Ok(ends.into())
     }
 
     /// 픽셀마다 (색 0..255, 불투명도)를 매겨 한 번 그려 두는 그림, `at`은 px 가운데 좌표를 받음
@@ -939,10 +1071,16 @@ impl Make<'_> {
         let mut px = Vec::with_capacity((cols * rows * 4) as usize);
         for y in 0..rows {
             for x in 0..cols {
-                let ([r, g, b], a) = at(x as f32 + 0.5, y as f32 + 0.5);
-                px.extend([b * a, g * a, r * a, 255.0 * a].map(|v| v.round() as u8));
+                let (ink, a) = at(x as f32 + 0.5, y as f32 + 0.5);
+                px.extend(bgra(ink, a));
             }
         }
+        self.bitmap(w, h, &px)
+    }
+
+    /// 색을 미리 곱해 둔 픽셀을 그대로 옮긴 그림
+    fn bitmap(&self, w: f32, h: f32, px: &[u8]) -> Result<CompositionBrush> {
+        let (cols, rows) = (w.ceil() as u32, h.ceil() as u32);
         self.drawn(w, h, |dc| unsafe {
             let props = gfx::bitmap_props(D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_BITMAP_OPTIONS_NONE);
             let bmp = dc.CreateBitmap(D2D_SIZE_U { width: cols, height: rows }, Some(px.as_ptr() as _), cols * 4, &props)?;
@@ -993,7 +1131,7 @@ impl Make<'_> {
         let Some(under) = under else { return Ok(()) };
         // 모서리 가까이에선 둥근 모서리 밖 배경에 뜨지 않게 안쪽에 묶어 두고 들어온 만큼만 밝힘
         let (pad, room) = (64.0 * s, 3.0 * look.below_high * s);
-        let edge = radius * 0.6;
+        let edge = radius.min(self.w.min(self.h) / 2.0) * 0.6;
         let inside = format!("Clamp(p.x * {w}, {edge}, {})", w - edge);
         let dim = format!(" * Clamp(0.5 + Min(p.x * {w} - {edge}, {} - p.x * {w}) / (p.spread * {}), 0, 1)", w - edge, 2.6 * s);
         let below = spot(look.below, format!("Vector2({inside} + {pad}, {room})"), (0.95, look.below_high), &dim);
@@ -1204,9 +1342,18 @@ impl Make<'_> {
     }
 }
 
+/// 늘 양 끝이 반원인 판의 모서리, 튀며 커지는 순간에도 높이의 반을 따라감
+pub const CAPSULE: f32 = f32::INFINITY;
+
 /// 지금 판에 맞는 모서리 반지름 식, 판 높이·너비의 반을 안 넘음
 fn corner(radius: f32) -> String {
-    format!("Min({radius}, Min(p.cw, p.ch) / 2)")
+    let half = "Min(p.cw, p.ch) / 2";
+    if radius == CAPSULE { half.to_owned() } else { format!("Min({radius}, {half})") }
+}
+
+/// 색 (0..255)에 불투명도를 미리 곱한 한 픽셀
+fn bgra([r, g, b]: [f32; 3], a: f32) -> [u8; 4] {
+    [b * a, g * a, r * a, 255.0 * a].map(|v| (v + 0.5) as u8)
 }
 
 /// 도는 빛의 각도별 색 (0..255)과 꼬리, 심의 세기, 12시부터 시계 방향으로 고르게 나눔
@@ -1246,8 +1393,41 @@ const SPIN_HEAD: [f32; 3] = [120.0, 184.0, 255.0];
 const SPIN_TAIL: [f32; 3] = [255.0, 158.0, 92.0];
 /// 무늬를 나눈 수, 무늬 그림을 판 px의 몇 배로 그릴지, 판 밖으로 번지는 여유
 const SPIN_STEPS: usize = 192;
+/// 무늬를 그릴 때 각도를 나누는 수
+const SPIN_FINE: usize = SPIN_STEPS * 16;
 const SPIN_RES: f32 = 0.5;
 const SPIN_ROOM: f32 = 20.0;
+
+/// 돌던 빛이 결과 빛으로 끝나는 방식, 시간은 초
+struct Finish {
+    tone: Glow,
+    /// 물든 정도를 담는 속성
+    name: &'static str,
+    /// 느려지는 빠르기 (시간 상수), 작을수록 빨리 멈춤
+    slow: f32,
+    /// 결과 색으로 다 물드는 때
+    tint: f32,
+    /// 물든 빛이 테두리에 고르게 퍼짐, 아니면 멈춘 자리에서 식음
+    even: bool,
+    /// 밝기 (때, 값), 마지막에 0
+    fade: &'static [(f32, f32)],
+}
+
+const FINISH: [Finish; 2] = [
+    Finish { tone: Glow::Done, name: "done", slow: 0.5, tint: 0.5, even: true, fade: &[(0.8, 1.15), (1.1, 1.15), (2.5, 0.0)] },
+    Finish { tone: Glow::Failed, name: "failed", slow: 0.2, tint: 0.28, even: false, fade: &[(0.45, 1.0), (1.6, 0.0)] },
+];
+
+impl Finish {
+    fn secs(&self) -> f32 {
+        self.fade[self.fade.len() - 1].0
+    }
+
+    /// 끝나기 시작해 `t`초 동안 더 도는 각도 (도), 처음 빠르기는 돌던 빠르기와 같음
+    fn coast(&self, t: f32) -> f32 {
+        360.0 / SPIN_SECS * self.slow * (1.0 - (-t / self.slow).exp())
+    }
+}
 
 /// 은은한 빛의 색과 세기: 안쪽 넓은 빛, 그 위 심과 세로 퍼짐에 곱할 값, 테두리 선, 판 아래로 비치는 빛과 세로 퍼짐 (DIP)
 struct Soft {
@@ -1263,14 +1443,19 @@ struct Soft {
 const SOFT_WHITE: Soft = Soft { wide: ([176.0, 206.0, 255.0], 0.15), core: (W, 0.3), core_high: 1.0, line: (W, 0.95), below: (W, 0.1), below_high: 7.0 };
 
 impl Glow {
-    /// 배지와 판정 글자 색에 맞춘 결과 빛, 번지는 색은 진하고 선은 거의 흰색
-    fn soft(self) -> Soft {
-        let (deep, pale) = match self {
+    /// 결과 빛의 색: 번지는 진한 색과 거의 흰색인 선
+    fn inks(self) -> ([f32; 3], [f32; 3]) {
+        match self {
             Glow::Done => ([40.0, 196.0, 132.0], [176.0, 255.0, 222.0]),
             Glow::Failed => ([240.0, 84.0, 98.0], [255.0, 196.0, 200.0]),
             Glow::Hard => ([240.0, 72.0, 122.0], [255.0, 194.0, 212.0]),
             Glow::Max => ([178.0, 92.0, 236.0], [234.0, 208.0, 255.0]),
-        };
+        }
+    }
+
+    /// 배지와 판정 글자 색에 맞춘 결과 빛
+    fn soft(self) -> Soft {
+        let (deep, pale) = self.inks();
         Soft { wide: (deep, 0.34), core: (pale, 0.16), core_high: 0.8, line: (pale, 0.8), below: (deep, 0.17), below_high: 8.0 }
     }
 }

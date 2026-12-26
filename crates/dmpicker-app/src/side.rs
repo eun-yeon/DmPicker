@@ -575,7 +575,7 @@ impl Model {
                     // 곡 수는 언제든 달라져서 전체 수를 붙이지 않음
                     _ => format!("기록 읽는 중 {}곡", self.read_count()),
                 };
-                Header::new(title, crate::driver::reading_note(hotkey), None)
+                Header::new(title, crate::driver::READING_NOTE, None)
             }
             // 등록 뒤의 새로고침은 결과를 덮지 않음
             Phase::Confirm if self.awaiting() => Header::new(varchive::LOADING, "", None),
@@ -601,7 +601,7 @@ impl Model {
                     }
                 } else {
                     let count = self.rows.iter().filter(|r| self.in_tab(r) && self.candidate(r)).count();
-                    format!("{count}개 · 올릴 기록 {total}개")
+                    format!("{count}개, 올릴 기록 {total}개")
                 };
                 let title = self.outcome.map_or_else(|| read_title(n), |(uploaded, _)| upload_title(uploaded));
                 Header::new(title, note, register)

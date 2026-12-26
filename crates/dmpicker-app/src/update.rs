@@ -1303,7 +1303,7 @@ fn notice_text(notice: &Notice, recognized: bool) -> Option<String> {
     let mut text = if parts.is_empty() {
         format!("자켓 {}개 변경", notice.changed_jackets)
     } else {
-        format!("{} 추가", parts.join(" · "))
+        format!("{} 추가", parts.join(", "))
     };
     // 다시 인식이 필요한 건 새 곡뿐, 새 패턴·재킷은 저장한 목록과 상관없음
     if recognized && notice.new_songs != 0 {
@@ -1382,5 +1382,5 @@ fn failure_text(state: &UpdateState, has_generation: bool) -> String {
         return "곡 데이터 확인 실패".into();
     }
     let hours = seconds.saturating_add(3599) / 3600;
-    format!("곡 데이터 확인 실패 · {hours}시간 뒤 다시 확인")
+    format!("곡 데이터 확인 실패, {hours}시간 뒤 다시 확인")
 }

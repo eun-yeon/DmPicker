@@ -432,7 +432,7 @@ fn on_pick(a: &mut App, id: u32, chart: Option<(dmpicker_search::Mode, dmpicker_
                 say(&n, Badge::None, Some(3.0));
             }
         }
-        driver::JobResult::NotFound => say(&format!("내 목록에서 찾지 못한 곡\n{name} · 다시 인식해 보세요"), Badge::None, Some(3.0)),
+        driver::JobResult::NotFound => say(&format!("내 목록에서 찾지 못한 곡\n{name}, 다시 인식해 보세요"), Badge::None, Some(3.0)),
         driver::JobResult::NeedScan => say(&format!("{}\n{hk} → {}", popup::SCAN_REQUIRED, popup::START_SCAN), Badge::None, Some(3.0)),
         driver::JobResult::ListMismatch => {
             stale.store(true, Ordering::Relaxed);
@@ -446,8 +446,8 @@ fn on_pick(a: &mut App, id: u32, chart: Option<(dmpicker_search::Mode, dmpicker_
     });
 }
 
-/// 단계별 인식 알림 문구, `hk`는 멈추는 단축키 이름
-fn scan_status(s: driver::ScanStage, hk: &str) -> String {
+/// 단계별 인식 알림 문구
+fn scan_status(s: driver::ScanStage) -> String {
     let head = match s {
         driver::ScanStage::Sorting => "곡 제목순 정렬 확인 중".to_string(),
         // 내림, 끝을 찾기 전엔 100 %가 안 나오게
@@ -456,17 +456,17 @@ fn scan_status(s: driver::ScanStage, hk: &str) -> String {
         driver::ScanStage::Rechecking(done, of) => format!("다시 확인 중 {done}/{of}"),
         driver::ScanStage::Checking(done, of) => format!("새 곡 자리 확인 중 {done}/{of}"),
     };
-    format!("{head}\n{}", driver::reading_note(hk))
+    format!("{head}\n{}", driver::READING_NOTE)
 }
 
 fn on_scan(a: &mut App) {
     let Some(ctx) = hand_over(a) else { return };
-    let (stale, hk) = (a.stale.clone(), a.popup.hotkey.label());
-    a.toast.show(&scan_status(driver::ScanStage::Reading(0.0), &hk), Badge::Progress(0.0), None);
+    let stale = a.stale.clone();
+    a.toast.show(&scan_status(driver::ScanStage::Reading(0.0)), Badge::Progress(0.0), None);
     spawn_job(a, move |cancel, say| {
         // 화면과 안 맞던 목록은 자리 몇 군데만 봐선 못 고침
         let whole = stale.load(Ordering::Relaxed);
-        let r = driver::run_scan(&ctx, whole, cancel, |s| say(&scan_status(s, &hk), Badge::Progress(s.fill()), None));
+        let r = driver::run_scan(&ctx, whole, cancel, |s| say(&scan_status(s), Badge::Progress(s.fill()), None));
         match r {
             driver::JobResult::Scanned { entries, unknown, secs, added } => {
                 stale.store(false, Ordering::Relaxed);
