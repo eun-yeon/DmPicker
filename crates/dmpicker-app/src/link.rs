@@ -3,7 +3,6 @@
 
 use windows::core::Result;
 use windows::Win32::Graphics::Direct2D::Common::D2D_RECT_F;
-use windows::Win32::Graphics::Direct2D::D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT;
 use windows::Win32::UI::Input::KeyboardAndMouse::*;
 
 use crate::gfx::{self, BEARING, FAINT, TEXT};
@@ -151,11 +150,11 @@ impl Look {
             let first = self.row(i)[0];
             let right = buttons.iter().find(|b| b.0 == first).map_or(sheet.right, |b| b.1.left) - p.px(12.0);
             let width = (right - x).max(0.0);
-            let l = g.layout(LABELS[i], &p.f.item_bold, width, p.px(20.0))?;
+            // 설정 줄 제목과 같은 자리, 위쪽 맞춤으로 그리면 100, 125, 175 %에서 1px 올라감
+            p.text_line(LABELS[i], &p.f.item_bold, (sheet.top + p.px(top - 2.0), p.px(20.0)), &g.brush(TEXT)?, (x + BEARING, right))?;
             note.show(&self.notes[i], self.busy && i == 0, 0, frame);
             let pen = Pen { g, font: &p.f.sub, scale: p.s, tones: &[FAINT], width, align: Align::Left };
             unsafe {
-                g.dc.DrawTextLayout(gfx::pt(x, sheet.top + p.px(top)), &l, &g.brush(TEXT)?, D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT);
                 note.draw(&pen, gfx::pt(x, sheet.top + p.px(top + 20.0)))?;
             }
         }
