@@ -5481,6 +5481,13 @@ impl Popup {
 
     /// 같은 줄을 다시 선택, 없으면 첫 줄, 스크롤은 선택 줄이 보이게만 맞춤
     fn restore_row(&mut self, row: Row, scroll: usize) {
+        if self.view == View::Filter {
+            // 필터 시트엔 줄이 없어서 뒤에 남은 결과에서 찾음
+            self.selected = self.results.iter().position(|r| *r == row).unwrap_or(0);
+            self.scroll = scroll.min(self.selected);
+            self.scroll_s.snap(self.scroll as f32 * self.px(lay::ROW_H));
+            return;
+        }
         // 사본 없이 응답을 기다리는 플레이리스트는 줄이 아직 없어서 응답이 오면 다시 고름
         if self.view == View::Results {
             if let Some(p) = self.playlist.as_mut().filter(|p| p.data.is_none()) {

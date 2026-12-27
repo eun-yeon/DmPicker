@@ -121,10 +121,7 @@ impl Popup {
             self.roll_edit.as_mut().unwrap().scope = scope;
             self.fill_rolls();
         }
-        if self.view == View::Filter {
-            self.selected = selected.and_then(|row| self.results.iter().position(|r| *r == row)).unwrap_or(0);
-            self.scroll = scroll.min(self.selected);
-        } else if self.listing() {
+        if self.view == View::Filter || self.listing() {
             self.refill_rows(selected.map(|row| (row, scroll)));
         }
         self.retarget_panel();
