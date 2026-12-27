@@ -66,10 +66,6 @@ const CLOSE_LIT: D2D1_COLOR_F = D2D1_COLOR_F { r: 196.0 / 255.0, g: 43.0 / 255.0
 const TITLE_X: f32 = lay::PAD * 2.0 + CELL * 3.0 + CELL_GAP * 2.0;
 /// 목록 위에 떠 있는 검색바, 양옆과 아래가 16
 const FIELD_H: f32 = 40.0;
-/// 검색바 뒤로 지나가는 줄을 흐리는 정도
-const FIELD_BLUR: f32 = 12.0;
-/// 검색바 판 밑에 까는 흰색, 없으면 맑아지는 아래도 창 바탕보다 어두워서 파인 것처럼 보임
-const FIELD_BACK: f32 = 0.20;
 /// 검색바 위에 다 보이는 줄 수, 다음 줄부터는 검색바 뒤로 지나감
 const ROWS: usize = 8;
 /// 휠 한 칸이 한 줄이라 어디서 멈춰도 제목 줄 아래와 검색바 위의 여백이 같음
@@ -1725,17 +1721,14 @@ impl Window {
         let dc = &p.g.dc;
         let over = if let Some(Hit::Filter(part)) = self.over() { Some(part) } else { None };
         let rows = gfx::record(dc, || self.draw_rows(p, res))?.cast()?;
-        let field = |shape: ID2D1Geometry, light: (f32, f32)| -> Result<Field> {
-            Ok(Field { tone: gfx::soft_plate(p.g, &shape, light, p.s)?, shape, light })
-        };
         let r = self.field();
-        let field_bar = field(blob, (r.top, r.bottom))?;
+        let field_bar = (blob, (r.top, r.bottom));
         if self.on_plays() {
             return Ok(Layers { rows, bar: field_bar, button: None, picks: None, panels: Default::default() });
         }
         let button = if apart {
             let (x, y, rx, ry) = self.filter.beads.shape(0, true, p.s);
-            Some(field(p.g.factory.CreateEllipseGeometry(&gfx::ellipse(x, y, rx, ry))?.cast()?, (y - ry, y + ry))?)
+            Some((p.g.factory.CreateEllipseGeometry(&gfx::ellipse(x, y, rx, ry))?.cast()?, (y - ry, y + ry)))
         } else {
             None
         };
@@ -1767,21 +1760,12 @@ impl Window {
         let out = p.px(lay::INSET);
         let area = rect(whole.left - out, whole.top - out, whole.right + out, whole.bottom + out);
         let still = windows_numerics::Matrix3x2::identity();
-        let plate = |Field { shape, tone, light: (top, bottom) }: &Field, at: &windows_numerics::Matrix3x2| -> Result<()> {
+        let plate = |(shape, light): &Field| -> Result<()> {
             unsafe {
-                // 흐린 그림은 빈 데가 투명해서 먼저 덮지 않으면 뒤 글이 또렷하게 겹침
                 dc.FillGeometry(shape, &g.brush(TINT)?, None);
-                dc.FillGeometry(shape, &g.brush(white(FIELD_BACK))?, None);
-                dc.PushLayer(&D2D1_LAYER_PARAMETERS1 { contentBounds: area, ..gfx::layer(1.0, Some(shape)) }, None);
-                // 바가 줄어들어도 뒤에 비치는 줄은 제자리
-                dc.SetTransform(&still);
-                dc.DrawImage(&gfx::blurred(dc, &l.rows, FIELD_BLUR * p.s)?.GetOutput()?, None, None, D2D1_INTERPOLATION_MODE_LINEAR, D2D1_COMPOSITE_MODE_SOURCE_OVER);
-                dc.SetTransform(at);
-                dc.PopLayer();
-                dc.DrawImage(tone, None, None, D2D1_INTERPOLATION_MODE_LINEAR, D2D1_COMPOSITE_MODE_SOURCE_OVER);
+                dc.FillGeometry(shape, &g.brush(white(FILL_FRAME))?, None);
             }
-            gfx::draw_line(g, shape, &g.plate_rim(*top, *bottom, 1.0, p.s)?);
-            Ok(())
+            gfx::draw_rim(g, shape, *light)
         };
         let button = || -> Result<()> {
             if self.page == Page::Recent {
@@ -1792,7 +1776,7 @@ impl Window {
         let rise = self.rise();
         let alpha = rise.alpha();
         if let Some(circle) = &l.button {
-            plate(circle, &still)?;
+            plate(circle)?;
             button()?;
         }
         if alpha == 0.0 {
@@ -1804,7 +1788,7 @@ impl Window {
             unsafe { dc.PushLayer(&D2D1_LAYER_PARAMETERS1 { contentBounds: area, ..gfx::layer(alpha, None) }, None) };
         }
         unsafe { dc.SetTransform(&at) };
-        plate(&l.bar, &at)?;
+        plate(&l.bar)?;
         if l.button.is_none() {
             button()?;
         }
@@ -2247,12 +2231,8 @@ struct Layers {
     panels: [Option<Panel>; 1 + Flyout::ALL.len()],
 }
 
-/// 목록 위에 떠 있는 판, `tone`은 모양대로 칠한 그림 ([`gfx::soft_plate`]), `light`는 테두리 선의 위와 아래
-struct Field {
-    shape: ID2D1Geometry,
-    tone: ID2D1Image,
-    light: (f32, f32),
-}
+/// 목록 위에 떠 있는 판의 모양과 테두리 선의 위와 아래
+type Field = (ID2D1Geometry, (f32, f32));
 
 /// 그림과 불투명도
 pub(crate) type Panel = (ID2D1Image, f32);

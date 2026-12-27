@@ -41,12 +41,12 @@ pub const FILL_STRONG: f32 = 0.20;
 /// 클라이언트 창과 트레이 메뉴 바탕
 /// 무채색이 아니면 넓게 깔았을 때 남색으로 보임
 pub const TINT: D2D1_COLOR_F = D2D1_COLOR_F { r: 0.0745, g: 0.0745, b: 0.0745, a: 1.0 }; // #131313
-/// 클라이언트 창의 제목 줄과 메뉴, 내용 바탕보다 이만큼 밝음
+/// 클라이언트 창의 제목 줄과 메뉴와 검색바, 내용 바탕보다 이만큼 밝음
 /// 3 %는 어두운 쪽이 눌리는 모니터에서 내용과 거의 같은 색으로 보임
 pub const FILL_FRAME: f32 = 0.08;
 /// 창 메뉴 위에 뜨는 메뉴와 달력, 그보다 한 단계 더 밝음
 pub const FILL_OVER: f32 = FILL_FRAME * 2.0;
-/// 게임 위 판 (바와 알림)과 앱 창 검색바: 위는 검고 높이의 이 비율부터 맑아져 아래 끝에서 [`CLEAR`]만큼 뒤가 비침
+/// 게임 위 판 (바와 알림): 위는 검고 높이의 이 비율부터 맑아져 아래 끝에서 [`CLEAR`]만큼 뒤가 비침
 const CLEAR_FROM: f32 = 0.45;
 const CLEAR_CURVE: f32 = 1.6;
 const CLEAR: f32 = 0.75;
@@ -706,21 +706,6 @@ impl SoftPlate {
         set_input_image(&self.edge, 0, whole);
         set_input_image(&self.plate, 0, tone);
     }
-}
-
-/// `shape`를 게임 위 바와 같은 색으로 칠한 그림, 그리기 전에 따로 기록함
-/// 겹쳐 바꾸는 동안 옛 화면이 이 그림을 들고 있어서 효과를 돌려쓰면 옛 판 모양까지 바뀜
-pub fn soft_plate(g: &Gfx, shape: &ID2D1Geometry, (top, bottom): (f32, f32), s: f32) -> Result<ID2D1Image> {
-    let paint = |ink: ID2D1Brush| unsafe {
-        record(&g.dc, || {
-            g.dc.FillGeometry(shape, &ink, None);
-            Ok(())
-        })?
-        .cast()
-    };
-    let fx = SoftPlate::new(g, s)?;
-    fx.feed(&paint(g.brush(white(1.0))?.into())?, &paint(g.plate_ink(false, top, bottom, 1.0, s)?)?);
-    unsafe { fx.plate.GetOutput() }
 }
 
 /// 게임 위 판의 그림자와 바탕, 입력은 판 모양 (`PlateFx::feed`)
