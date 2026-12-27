@@ -24,7 +24,7 @@ use crate::scene::Scene;
 const ROLL_SECS: f32 = 0.5;
 const OPEN_SECS: f32 = 0.3;
 /// 줄이 빠지고 들어오는 곡선, 느리게 출발해 느리게 멈춤
-const SWAP_EASE: Ease = Ease(0.42, 0.0, 0.58, 1.0);
+pub(crate) const SWAP_EASE: Ease = Ease(0.42, 0.0, 0.58, 1.0);
 /// 빛 띠가 글을 한 번 훑는 시간 (초)
 pub const LIT_SECS: f32 = 2.0;
 /// 구르는 거리를 끊는 단위 (px), 이보다 작은 차이는 안 보여서 느려진 뒤엔 같은 프레임을 다시 안 그림

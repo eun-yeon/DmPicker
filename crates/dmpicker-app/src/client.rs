@@ -29,7 +29,7 @@ use crate::anim::{Ease, Spring, Tween};
 use crate::gfx::{self, alpha_step, rect, rounded, rrect, white, with_alpha, Gfx, Retarget, BEARING, DISABLED, FAINT, FILL_FRAME, FILL_HOVER, FILL_SELECTED, SUB, TEXT, TINT};
 use crate::icons::Icon;
 use crate::kind_menu;
-use crate::live_text::{self, Align, LiveText, Pen, LIT_SECS, SWAP};
+use crate::live_text::{self, Align, LiveText, Pen, LIT_SECS, SWAP, SWAP_EASE};
 use crate::pick_bar;
 use crate::played::{self, Played};
 use crate::popup::{self, lay, Badges, Crossfade, Fonts, Paint, Popup, SegThumb, Toggle, ToggleMotion};
@@ -39,7 +39,7 @@ use crate::scroll::{Scroll, Span};
 use crate::side::{Band, List, Row, RowLook, RowState, Search};
 use crate::song_page::{self, Sheet, SongPage, Songs};
 use crate::swipe::Swipe;
-use crate::update::VersionLine;
+use crate::update::{self, DataNotice, VersionLine};
 use crate::upload::Chart;
 use crate::{auto_record, day, link, shots, side, sys, tier, tray, varchive, After, App, APP_NAME};
 
@@ -71,6 +71,9 @@ const ROWS: usize = 8;
 /// 휠 한 칸이 한 줄이라 어디서 멈춰도 제목 줄 아래와 검색바 위의 여백이 같음
 const LIST_H: f32 = lay::ROW_H * ROWS as f32 + lay::PAD * 2.0 + FIELD_H + lay::INSET;
 const H: f32 = BAR_H + LIST_H;
+/// 곡 데이터 안내의 글 두 줄, 검색창 안내 카드처럼 제목 18과 설명 14 사이가 4
+const NOTICE_SUB: f32 = 22.0;
+const NOTICE_H: f32 = 36.0;
 /// 최근 플레이의 손잡이로 고르는 칸
 const TABS: [&str; 2] = ["버서스, 래더", "프리스타일, 프리 매치, 팀 매치"];
 const PLAYS: usize = 1;
@@ -254,6 +257,8 @@ enum Hit {
     /// 버전 줄의 버튼, 새 버전이 나왔으면 릴리즈 페이지
     Version(bool),
     Link(link::Button),
+    /// 곡 데이터 안내의 버튼
+    Notice,
 }
 
 /// 화면에 보이는 것, 달라졌을 때만 다시 그림
@@ -265,6 +270,8 @@ struct Look {
     kinds: [bool; auto_record::Kind::ALL.len()],
     link: link::Look,
     version: VersionLine,
+    /// 곡 데이터가 아직 없는 까닭
+    notice: Option<DataNotice>,
     /// 왼쪽 메뉴를 접음
     folded: bool,
 }
@@ -274,6 +281,8 @@ struct Live {
     switches: [LiveText; SWITCHES.len()],
     link: [LiveText; 2],
     version: LiveText,
+    /// 곡 데이터 안내의 제목
+    notice: LiveText,
     /// 필터 메뉴의 등록한 수
     count: LiveText,
     /// 고른 수
@@ -287,7 +296,7 @@ struct Live {
 impl Live {
     fn all(&mut self) -> impl Iterator<Item = &mut LiveText> {
         let rows = self.played.iter_mut().chain(self.agos.values_mut());
-        self.switches.iter_mut().chain(&mut self.link).chain([&mut self.version, &mut self.count, &mut self.picked]).chain(rows)
+        self.switches.iter_mut().chain(&mut self.link).chain([&mut self.version, &mut self.notice, &mut self.count, &mut self.picked]).chain(rows)
     }
 }
 
@@ -306,6 +315,10 @@ pub(crate) struct Window {
     pub hwnd: HWND,
     res: Option<Res>,
     look: Look,
+    /// 빈 자리에 지금 보이는 안내, `look.notice`가 바뀌면 다 사라진 뒤에 따라감
+    notice: Option<DataNotice>,
+    /// 빈 자리 글이 보이는 정도와 비켜난 높이 (DIP)
+    bare: [Tween; 2],
     list: List,
     made: Made,
     played: PlayedView,
@@ -395,6 +408,8 @@ impl Window {
             hwnd,
             res: None,
             look: Look::default(),
+            notice: None,
+            bare: [Tween::new(1.0), Tween::new(0.0)],
             list: List::new(),
             made: Made::default(),
             played: PlayedView::new(),
@@ -425,6 +440,7 @@ impl Window {
                 switches: std::array::from_fn(|_| LiveText::new(SWAP)),
                 link: std::array::from_fn(|_| LiveText::new(SWAP)),
                 version: LiveText::new(SWAP).own_widths(),
+                notice: LiveText::new(SWAP),
                 count: LiveText::new(SWAP),
                 picked: LiveText::new(SWAP),
                 played: std::array::from_fn(|_| LiveText::new(SWAP)),
@@ -515,6 +531,7 @@ impl Window {
                 for spring in [&mut self.nav, &mut self.menu, &mut self.line] {
                     spring.snap(spring.target);
                 }
+                self.settle_notice();
                 self.groups.snap((self.page == Page::Settings) as u8 as f32);
                 self.played.tabs.snap(self.played.tab as f32);
                 for i in 0..self.inks.len() {
@@ -604,6 +621,7 @@ impl Window {
             || [&self.nav, &self.menu, &self.line].iter().any(|s| !s.settled_to(1e-3))
             || self.toggles.iter().any(|t| !t.done())
             || self.kinds.moving()
+            || self.telling()
             || self.tips.iter().any(|t| !t.done())
             // 최소화한 동안엔 빛 띠를 안 그림, 되돌리면 (WM_SIZE) 이어짐
             || self.live.borrow_mut().all().any(|t| t.moving(self.frame)) && !unsafe { IsIconic(self.hwnd) }.as_bool()
@@ -1033,6 +1051,67 @@ impl Window {
         rect(right - self.px(lay::BUTTON_W), top, right, top + self.px(lay::BUTTON_H))
     }
 
+    /// 보일 기록이 없음, 접힌 줄은 안 보이게 되고도 잠깐 목록에 남음
+    fn is_bare(&self) -> bool {
+        if self.on_matches() {
+            return self.played.matches.is_empty();
+        }
+        let list = self.listed().0;
+        (self.recent_shown() || self.on_plays()) && list.rows() == 0 && visible(list, self.list_rect(), self.scale).next().is_none()
+    }
+
+    /// 곡 데이터 안내가 나올 수 있는 자리, 검색으로 안 나온 건 데이터가 없어서가 아님
+    fn has_notice(&self) -> bool {
+        self.is_bare() && (self.on_matches() || !self.rise().on)
+    }
+
+    /// 안내가 바뀌는 중
+    fn telling(&self) -> bool {
+        self.notice != self.look.notice || self.bare.iter().any(|t| !t.done())
+    }
+
+    fn settle_notice(&mut self) {
+        self.notice = self.look.notice;
+        self.bare[0].snap(1.0);
+        self.bare[1].snap(0.0);
+    }
+
+    /// 안내마다 높이가 달라 섞으면 글이 겹쳐서, 옛 안내가 다 빠진 뒤 새 안내가 들어옴
+    fn step_notice(&mut self) {
+        if !self.has_notice() {
+            return self.settle_notice();
+        }
+        let [shown, lift] = &mut self.bare;
+        let go = |t: &mut Tween, to| t.go(to, SWAP.secs, SWAP_EASE);
+        if shown.target() == 0.0 {
+            if shown.done() {
+                self.notice = self.look.notice;
+                lift.snap(SWAP.rise);
+                go(shown, 1.0);
+                go(lift, 0.0);
+            }
+        } else if self.notice != self.look.notice {
+            go(shown, 0.0);
+            go(lift, -SWAP.rise);
+        }
+    }
+
+    /// 안내의 버튼, 사라지는 중이거나 반도 안 나타났으면 없음
+    fn notice_button(&self) -> Option<D2D_RECT_F> {
+        let [shown, _] = &self.bare;
+        let notice = self.notice.filter(|_| self.has_notice() && shown.target() == 1.0 && shown.value() >= 0.5)?;
+        self.notice_place(notice).1
+    }
+
+    /// 안내 글의 위쪽과 버튼 자리 (px), 둘을 한 덩어리로 빈 자리 가운데에 둠
+    fn notice_place(&self, notice: DataNotice) -> (f32, Option<D2D_RECT_F>) {
+        let (area, below, w) = (self.list_rect(), NOTICE_H + lay::INSET, self.px(lay::CARD_BTN_W));
+        let button = notice.text().2.is_some();
+        let top = ((area.top + area.bottom - self.px(if button { below + lay::BUTTON_H } else { NOTICE_H })) / 2.0).round();
+        let (x, y) = (((area.left + area.right - w) / 2.0).round(), top + self.px(below));
+        (top, button.then(|| rect(x, y, x + w, y + self.px(lay::BUTTON_H))))
+    }
+
     /// 그 아래 연결 줄, 성과 등록 창의 연결 시트를 이 창의 줄 간격으로 씀
     fn sheet(&self) -> D2D_RECT_F {
         rect(self.menu_w(), self.px(BAR_H + lay::ROW_H), self.px(W), self.px(H))
@@ -1102,6 +1181,8 @@ impl Window {
             return Some(if self.choosing { Hit::Group(filter::row_at(menu, at.1, GROUPS.len(), self.scale)) } else { Hit::Chooser });
         }
         let recent = self.on_recent();
+        // 메뉴가 떠 있거나 고른 줄이 있을 때 누르면 그것부터 닫거나 풀고 끝남
+        let first = self.filter.open || self.choosing || self.has_picks();
         if let Some(part) = self.filter.hit(at, self.full_field(), self.scale).filter(|_| recent && (self.rise.on || self.alone)) {
             return Some(Hit::Filter(part));
         }
@@ -1119,9 +1200,10 @@ impl Window {
         if self.scroll().is_some_and(|scroll| scroll.over(at)) {
             return Some(Hit::Scroll);
         }
+        if !first && self.notice_button().is_some_and(inside) {
+            return Some(Hit::Notice);
+        }
         if recent {
-            // 메뉴가 떠 있거나 고른 줄이 있을 때 누르면 그것부터 닫거나 풀고 끝남
-            let first = self.filter.open || self.choosing || self.has_picks();
             return self.row_at(at).filter(|_| !first).map(|i| Hit::Row(self.list.items[i].id));
         }
         if let Some(song) = self.songs.open() {
@@ -1434,7 +1516,7 @@ impl Window {
         self.last = now;
         // 가만히 있는 커서 밑으로 메뉴나 다른 줄이 오거나, 왼쪽 메뉴를 접어 내용이 밀려날 수 있음, 이번에 멈춰도 멈춘 자리로 다시 봄
         let moving = self.rising() || self.recent_shown() && (self.filter.moving() || self.picks.moving() || self.list.moving()) || self.songs.moving() || self.kinds.moving()
-            || matches!(self.hover, Some(Hit::Group(_) | Hit::Chooser)) || !self.menu.settled_to(1e-3);
+            || matches!(self.hover, Some(Hit::Group(_) | Hit::Chooser)) || !self.menu.settled_to(1e-3) || self.telling();
         self.lay_bars();
         self.list.step(dt);
         self.played.step(dt);
@@ -1444,9 +1526,10 @@ impl Window {
         filter::fade(&mut self.groups, self.page == Page::Settings);
         filter::fade(&mut self.chooser, self.choosing);
         // 다 나타나거나 사라진 모습까지 그림, 커서를 다시 본 뒤에 재면 그 사이 끝나서 옛 호버가 남을 수 있음
-        let fading = self.rising() || !self.groups.done() || !self.chooser.done() || self.songs.moving();
+        let fading = self.rising() || self.telling() || !self.groups.done() || !self.chooser.done() || self.songs.moving();
         self.songs.step(dt);
         self.kinds.step();
+        self.step_notice();
         if self.recent_shown() {
             self.rise.step(dt);
             if self.rise.past(popup::BEAD_STAGGER.as_secs_f32()) {
@@ -1551,18 +1634,19 @@ impl Window {
             let (page, parts) = {
                 let _home = Retarget(dc, dc.GetTarget()?);
                 // 기록하는 중엔 또 기록할 수 없어서 줄부터 따로
+                let bare = if self.is_bare() { Some(self.record_bare(&p)?) } else { None };
                 let layers = match blob {
-                    Some(blob) => Some(self.layers(&p, res, blob, apart)?),
+                    Some(blob) => Some(self.layers(&p, res, bare.as_ref(), blob, apart)?),
                     None => None,
                 };
-                let matches = if self.on_matches() { Some(gfx::record(dc, || self.draw_matches(&p, res))?.cast()?) } else { None };
+                let matches = if self.on_matches() { Some(gfx::record(dc, || self.draw_matches(&p, res, bare.as_ref()))?.cast()?) } else { None };
                 let sheets = self.songs.sheets(&p, layers.as_ref().map(|l| || self.draw_list(&p, l)), |song| self.draw_song(&p, res, song))?;
                 let over = if let Some(Hit::Kinds(part)) = self.over() { Some(part) } else { None };
                 let kinds = record_panel(&p, self.kinds.panel(self.switch_rect(AUTO), s), || self.kinds.draw(&p, over))?;
                 let chooser = record_panel(&p, self.chooser_rect().map(|r| (r, self.chooser.value())), || self.draw_chooser(&p))?;
                 let list = gfx::record(dc, || {
                     self.draw_page(&p, &sheets, matches.as_ref())?;
-                    [kinds, chooser].iter().flatten().for_each(|panel| show_panel(&p, panel, 0.0));
+                    [kinds, chooser].iter().flatten().for_each(|panel| show_panel(&p, panel, gfx::pt(0.0, 0.0)));
                     Ok(())
                 })?;
                 self.swap.compose(g, list)?
@@ -1717,10 +1801,10 @@ impl Window {
         Ok(())
     }
 
-    unsafe fn layers(&self, p: &Paint, res: &Res, blob: ID2D1Geometry, apart: bool) -> Result<Layers> {
+    unsafe fn layers(&self, p: &Paint, res: &Res, bare: Option<&Bare>, blob: ID2D1Geometry, apart: bool) -> Result<Layers> {
         let dc = &p.g.dc;
         let over = if let Some(Hit::Filter(part)) = self.over() { Some(part) } else { None };
-        let rows = gfx::record(dc, || self.draw_rows(p, res))?.cast()?;
+        let rows = gfx::record(dc, || self.draw_rows(p, res, bare))?.cast()?;
         let r = self.field();
         let field_bar = (blob, (r.top, r.bottom));
         if self.on_plays() {
@@ -1798,7 +1882,7 @@ impl Window {
         let fit = |caret_x, end, room| popup::fit_scroll(text_scroll.get(), caret_x, end, room);
         let moved = p.draw_input(r, self.field_text(), side::SEARCH_HINT, (&search.edit, &search.preedit), caret, fit)?;
         text_scroll.set(moved);
-        l.picks.iter().for_each(|panel| show_panel(p, panel, 0.0));
+        l.picks.iter().for_each(|panel| show_panel(p, panel, gfx::pt(0.0, 0.0)));
         unsafe { dc.SetTransform(&still) };
         if alpha < 1.0 {
             unsafe { dc.PopLayer() };
@@ -1874,7 +1958,7 @@ impl Window {
             let r = self.button_at(top);
             let VersionLine { note, checking, newer } = &self.look.version;
             label("버전", &mut live.version, (note, *checking), top, r.left)?;
-            let name = if *newer { "릴리즈 페이지" } else { "업데이트 확인" };
+            let name = if *newer { update::RELEASE } else { "업데이트 확인" };
             popup::draw_button(g, &f.item, r, name, self.lit(Hit::Version(*newer)), p.s)?;
         }
         for i in self.switches() {
@@ -1900,7 +1984,7 @@ impl Window {
         }
         // 비켜나며 번지는 동안 왼쪽 메뉴를 넘어가지 않게 함
         unsafe { g.dc.PushAxisAlignedClip(&self.list_rect(), D2D1_ANTIALIAS_MODE_ALIASED) };
-        sheets.iter().for_each(|(panel, away)| show_panel(p, panel, *away));
+        sheets.iter().for_each(|(panel, away)| show_panel(p, panel, gfx::pt(*away, 0.0)));
         unsafe { g.dc.PopAxisAlignedClip() };
         Ok(())
     }
@@ -1921,7 +2005,7 @@ impl Window {
         // 줄은 떠 있는 검색바 뒤를 지나 창 아래 끝까지 이어짐, 끝을 흐리면 바 밑에서 끊겨 보임
         self.draw_scrolled(p, &l.rows, &self.listed().0.scroll)?;
         self.draw_field(p, l)?;
-        l.panels.iter().flatten().for_each(|panel| show_panel(p, panel, 0.0));
+        l.panels.iter().flatten().for_each(|panel| show_panel(p, panel, gfx::pt(0.0, 0.0)));
         Ok(())
     }
 
@@ -1929,22 +2013,39 @@ impl Window {
         rect(self.menu_w(), self.px(self.content_top()), self.px(W), self.px(H))
     }
 
-    fn draw_rows(&self, p: &Paint, res: &Res) -> Result<()> {
+    /// 기록이 없는 까닭
+    fn empty_text(&self) -> &str {
+        if self.on_matches() {
+            if self.tabbed() { "플레이한 판 없음" } else { "설정에서 최근 플레이를 켜면 사용 가능" }
+        } else if self.on_plays() {
+            if self.played.rise.on { popup::NO_MATCH } else { "플레이한 곡 없음" }
+        } else if let (why, None) = self.look.switches[AUTO] {
+            why
+        } else if self.rise.on {
+            popup::NO_MATCH
+        } else if !self.alone || self.filter.filter.day.is_some() {
+            auto_record::NO_UPLOADS
+        } else {
+            "오늘 등록한 기록 없음"
+        }
+    }
+
+    /// 빈 자리의 글, 바뀌는 동안 비켜난 만큼 흐리게
+    unsafe fn record_bare(&self, p: &Paint) -> Result<Bare> {
+        let [shown, lift] = &self.bare;
+        // 곡선 끝값은 1에 아주 조금 못 미쳐서 다 들어와도 살짝 번짐
+        let at = if shown.done() { shown.target() } else { shown.value() };
+        let image = popup::soften(p.g, SWAP.blur * (1.0 - at) * p.s, || match self.notice.filter(|_| self.has_notice()) {
+            Some(notice) => self.draw_notice(p, notice),
+            None => popup::draw_centered(p.g, &p.f.item, self.list_rect(), self.empty_text(), SUB),
+        })?;
+        Ok(((image, alpha_step(at)), if lift.done() { 0.0 } else { lift.value() * p.s }))
+    }
+
+    fn draw_rows(&self, p: &Paint, res: &Res, bare: Option<&Bare>) -> Result<()> {
         let (g, area, list) = (p.g, self.list_rect(), self.listed().0);
-        // 접힌 줄은 안 보이게 되고도 잠깐 목록에 남음
-        if list.rows() == 0 && visible(list, area, p.s).next().is_none() {
-            let empty = if self.on_plays() {
-                if self.played.rise.on { popup::NO_MATCH } else { "플레이한 곡 없음" }
-            } else if let (why, None) = self.look.switches[AUTO] {
-                why
-            } else if self.rise.on {
-                popup::NO_MATCH
-            } else if !self.alone || self.filter.filter.day.is_some() {
-                auto_record::NO_UPLOADS
-            } else {
-                "오늘 등록한 기록 없음"
-            };
-            popup::draw_centered(g, &p.f.item, area, empty, SUB)?;
+        if let Some((panel, lift)) = bare {
+            show_panel(p, panel, gfx::pt(0.0, *lift));
         }
         // 이어서 고른 줄은 한 덩어리, 접히며 흐려지는 줄이 섞여도 남는 줄의 강조는 그대로
         let mut picks: Vec<(Band, f32)> = Vec::new();
@@ -1988,6 +2089,21 @@ impl Window {
         Ok(())
     }
 
+    fn draw_notice(&self, p: &Paint, notice: DataNotice) -> Result<()> {
+        let (g, f, area) = (p.g, p.f, self.list_rect());
+        let ((title, note, button), (top, place)) = (notice.text(), self.notice_place(notice));
+        let live = &mut self.live.borrow_mut().notice;
+        // 게임 중엔 빛 띠 때문에 창을 계속 다시 그리지 않음
+        live.put(title, notice == DataNotice::Loading && !self.resting, 0, self.frame);
+        let pen = Pen { g, font: &f.title, scale: p.s, tones: &[TEXT], width: area.right - area.left, align: Align::Center };
+        unsafe { live.draw(&pen, gfx::pt(area.left, top))? };
+        popup::draw_centered(g, &f.sub, rect(area.left, top + p.px(NOTICE_SUB), area.right, top + p.px(NOTICE_H)), note, SUB)?;
+        if let (Some(name), Some(r)) = (button, place) {
+            popup::draw_button(g, &f.item_bold, r, name, self.lit(Hit::Notice), p.s)?;
+        }
+        Ok(())
+    }
+
     /// 최근 플레이의 손잡이, 쌓인 수는 이름 뒤에 작게
     fn draw_tabs(&self, p: &Paint, counts: &mut [LiveText; TABS.len()]) -> Result<()> {
         let (g, f, r, view) = (p.g, p.f, self.tabs_rect(), &self.played);
@@ -2013,11 +2129,10 @@ impl Window {
         draw(ago)
     }
 
-    fn draw_matches(&self, p: &Paint, res: &Res) -> Result<()> {
-        let (g, f, area) = (p.g, p.f, self.list_rect());
-        if self.played.matches.is_empty() {
-            let empty = if self.tabbed() { "플레이한 판 없음" } else { "설정에서 최근 플레이를 켜면 사용 가능" };
-            return popup::draw_centered(g, &f.item, area, empty, SUB);
+    fn draw_matches(&self, p: &Paint, res: &Res, bare: Option<&Bare>) -> Result<()> {
+        let (g, area) = (p.g, self.list_rect());
+        if let Some((panel, lift)) = bare {
+            show_panel(p, panel, gfx::pt(0.0, *lift));
         }
         for (m, y) in self.seen_matches() {
             let alpha = self.match_alpha(y);
@@ -2234,6 +2349,9 @@ struct Layers {
 /// 목록 위에 떠 있는 판의 모양과 테두리 선의 위와 아래
 type Field = (ID2D1Geometry, (f32, f32));
 
+/// 빈 자리의 글과 아래로 비켜난 거리
+type Bare = (Panel, f32);
+
 /// 그림과 불투명도
 pub(crate) type Panel = (ID2D1Image, f32);
 
@@ -2248,8 +2366,8 @@ unsafe fn record_panel(p: &Paint, shown: Option<(D2D_RECT_F, f32)>, draw: impl F
     Ok(Some((image.cast()?, alpha)))
 }
 
-/// 옆으로 `away`만큼 비켜서
-fn show_panel(p: &Paint, (image, alpha): &Panel, away: f32) {
+/// 제자리에서 `away`만큼 비켜서
+fn show_panel(p: &Paint, (image, alpha): &Panel, away: windows_numerics::Vector2) {
     let dc = &p.g.dc;
     // 목록의 빛과 등급은 멈춘 화면에서도 움직여서 다 보일 땐 레이어를 안 씀
     let faded = *alpha < 1.0;
@@ -2257,7 +2375,7 @@ fn show_panel(p: &Paint, (image, alpha): &Panel, away: f32) {
         if faded {
             dc.PushLayer(&gfx::layer(*alpha, None), None);
         }
-        dc.DrawImage(image, Some(&gfx::pt(away, 0.0)), None, D2D1_INTERPOLATION_MODE_LINEAR, D2D1_COMPOSITE_MODE_SOURCE_OVER);
+        dc.DrawImage(image, Some(&away), None, D2D1_INTERPOLATION_MODE_LINEAR, D2D1_COMPOSITE_MODE_SOURCE_OVER);
         if faded {
             dc.PopLayer();
         }
@@ -2321,6 +2439,7 @@ fn refresh(a: &mut App) {
         kinds: popup.auto_kinds,
         link: link::Look::new(popup),
         version: a.updates.version_line(),
+        notice: a.updates.data_notice,
         folded: popup.menu_folded,
     };
     a.client.update(look);
@@ -2530,6 +2649,8 @@ fn press(a: &mut App, hit: Hit) -> Option<After> {
             crate::start_update(a);
         }
         Hit::Link(button) => return crate::press_link(a, button, a.client.hwnd),
+        Hit::Notice if a.client.look.notice == Some(DataNotice::Outdated) => return Some(After::Open(a.updates.release_url())),
+        Hit::Notice => crate::retry_data(a),
     }
     None
 }
@@ -2667,7 +2788,7 @@ pub(crate) fn message(a: &mut App, msg: u32, wp: WPARAM, lp: LPARAM) -> (Option<
         WM_LBUTTONDOWN | WM_LBUTTONDBLCLK | WM_LBUTTONUP if w.swipe.is_some() => {}
         // 연결하면 붙여넣기 자리에 연결 해제가 와서 두 번 누르면 바로 풀림, 마이페이지와 폴더와 릴리즈 페이지와 평면 채보는 두 번 열림
         // 필터를 고르면 메뉴가 닫히고 그 뒤에 있던 줄이 옴
-        WM_LBUTTONDBLCLK if w.fleeting || matches!(w.hit(sys::mouse_at(lp)), Some(Hit::Row(_) | Hit::Link(_) | Hit::MyPage | Hit::Folder | Hit::Version(_) | Hit::Song(song_page::Part::Flat))) => {}
+        WM_LBUTTONDBLCLK if w.fleeting || matches!(w.hit(sys::mouse_at(lp)), Some(Hit::Row(_) | Hit::Link(_) | Hit::MyPage | Hit::Folder | Hit::Version(_) | Hit::Notice | Hit::Song(song_page::Part::Flat))) => {}
         WM_LBUTTONDOWN | WM_LBUTTONDBLCLK => {
             w.wake();
             w.down = w.hit(sys::mouse_at(lp)).filter(|&h| h != Hit::Account || !a.menu.just_left());

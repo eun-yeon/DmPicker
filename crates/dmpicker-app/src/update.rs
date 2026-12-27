@@ -330,6 +330,19 @@ pub enum DataNotice {
     Outdated,
 }
 
+impl DataNotice {
+    /// 제목, 설명, 버튼, 검색창과 앱 창에 같은 말이 나옴
+    pub fn text(self) -> (&'static str, &'static str, Option<&'static str>) {
+        match self {
+            Self::Loading => ("곡 데이터 받는 중", "잠시만 기다려 주세요", None),
+            Self::Failed => ("곡 데이터를 받을 수 없음", crate::http::CHECK_INTERNET, Some("다시 시도")),
+            Self::Outdated => ("업데이트 필요", OUTDATED_TEXT, Some(RELEASE)),
+        }
+    }
+}
+
+/// 새 버전을 받는 곳을 여는 버튼
+pub const RELEASE: &str = "릴리즈 페이지";
 /// 새 데이터 형식을 못 읽을 때의 새 버전 안내
 pub const OUTDATED_TEXT: &str = "새 곡 데이터를 읽으려면 새 버전이 필요해요";
 

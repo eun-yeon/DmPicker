@@ -494,12 +494,7 @@ fn on_action(a: &mut App, act: Action) -> Option<After> {
         Action::Pick(id, chart) => on_pick(a, id, chart, None),
         Action::PlaylistPick(id, pattern) => on_pick(a, pattern.title, Some((pattern.mode, pattern.diff)), Some(id)),
         Action::Scan => on_scan(a),
-        Action::Retry => {
-            let busy = jobs_busy(a);
-            let refs = a.refs.clone();
-            a.updates.retry(busy, refs);
-            sync_notices(a);
-        }
+        Action::Retry => retry_data(a),
         // 브라우저가 포커스를 가져가면 검색창은 평소처럼 닫힘
         Action::Release => {
             after = Some(After::Open(a.updates.release_url()));
@@ -642,6 +637,14 @@ fn sync_notices(a: &mut App) {
             eprintln!("render error: {e:?}");
         }
     }
+}
+
+/// 곡 데이터 안내의 다시 시도
+fn retry_data(a: &mut App) {
+    let busy = jobs_busy(a);
+    let refs = a.refs.clone();
+    a.updates.retry(busy, refs);
+    sync_notices(a);
 }
 
 /// 앱 시작의 첫 확인과 앱 창에서 누른 확인

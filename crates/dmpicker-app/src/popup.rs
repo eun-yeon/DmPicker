@@ -32,7 +32,7 @@ use crate::link;
 use crate::playlist::{self, Entry, Failure, Library, Pattern, Playlist, Recent, Reply};
 use crate::scroll::{Scroll, Span};
 use crate::sys;
-use crate::update::{DataNotice, OUTDATED_TEXT};
+use crate::update::DataNotice;
 use crate::{record_filter, varchive};
 
 mod filter;
@@ -2588,14 +2588,13 @@ impl Popup {
 
     /// 카드의 (제목, 설명, 버튼), 버튼이 없으면 글만
     fn card_text(&self, card: Card) -> (&'static str, &str, Option<&'static str>) {
-        let release = Some("릴리즈 페이지");
         match card {
-            Card::Loading => ("곡 데이터 받는 중", "잠시만 기다려 주세요", None),
-            Card::Failed => ("곡 데이터를 받을 수 없음", crate::http::CHECK_INTERNET, Some("다시 시도")),
-            Card::Outdated => ("업데이트 필요", OUTDATED_TEXT, release),
+            Card::Loading => DataNotice::Loading.text(),
+            Card::Failed => DataNotice::Failed.text(),
+            Card::Outdated => DataNotice::Outdated.text(),
             Card::Scan => (SCAN_REQUIRED, crate::driver::READ_NOTE, Some(START_SCAN)),
             Card::Stale => (LIST_MISMATCH, "계정이나 DLC가 바뀌었다면 다시 읽어 주세요", Some(RESCAN)),
-            Card::Update => ("업데이트 가능", self.version_notice.as_ref().map(|(text, _)| text.as_str()).unwrap_or_default(), release),
+            Card::Update => ("업데이트 가능", self.version_notice.as_ref().map(|(text, _)| text.as_str()).unwrap_or_default(), Some(crate::update::RELEASE)),
         }
     }
 
