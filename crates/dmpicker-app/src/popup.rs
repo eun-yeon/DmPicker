@@ -222,7 +222,7 @@ pub(crate) mod lay {
     /// 키워드 칩, 줄 사이·칩 사이가 같음
     pub const CHIP_H: f32 = 28.0;
     pub const CHIP_GAP: f32 = 6.0;
-    pub const COND_W: f32 = 52.0; // 글은 가운데, 오른쪽 끝이 16 정렬선
+    pub const COND_W: f32 = 52.0; // 오른쪽 여백 8까지
     /// 필터 시트: 맨 아래 기록 상태 세그먼트 (254..286) 아래 16
     pub const FILTER_H: f32 = 302.0;
     /// 결과 줄 배지, 재킷 오른쪽 아래에 걸침 (배지 오른쪽은 재킷 오른쪽 + 6, 아래는 재킷 아래 + 4)
@@ -3029,11 +3029,12 @@ impl Popup {
         self.rows_of(self.sheet_now())
     }
 
+    /// 채보 글 자리, 글은 `4B`처럼 짧아도 오른쪽 끝(16 정렬선)에 맞춤
     fn cond_rect(&self) -> D2D_RECT_F {
         let bar = self.bar_rect();
         let cy = (bar.top + bar.bottom) / 2.0;
-        let right = bar.right - self.px(8.0);
-        rect(right - self.px(lay::COND_W), cy - self.px(15.0), right, cy + self.px(15.0))
+        let right = bar.right - self.px(lay::INSET);
+        rect(right - self.px(lay::COND_W - lay::PAD), cy - self.px(15.0), right, cy + self.px(15.0))
     }
 
     /// 바에 채보 "4B · HD"가 보임, 키워드·프리셋 이름 입력 중·뽑은 기록과 결과 화면의 플레이리스트 주소엔 안 보임
@@ -7111,7 +7112,7 @@ impl Popup {
             cl.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER)?;
             let mut m = DWRITE_TEXT_METRICS::default();
             cl.GetMetrics(&mut m)?;
-            let text_x = (cr.left + cr.right) / 2.0 - m.width / 2.0;
+            let text_x = cr.right - m.width;
             // 줄이는 동안 글자를 픽셀 줄에 맞추면 기준점과 따로 놀아 0.5 px쯤 아래로 밀림
             // 안 맞추되 맞춰 그렸을 때의 기준선 자리에서 시작해서 처음에 안 튐
             let (top, opt) = if scaled {
