@@ -13,11 +13,13 @@ pub(super) fn max_combo(frame: &Rgb, x: i32) -> Option<bool> {
     let tones: [fn(&[u8]) -> u8; 2] = [|p| p[0].saturating_sub(p[1]), |p| p[0]];
     tones.iter().find_map(|&tone| {
         let im = lift(&im, tone);
-        let digit = |j| read_near(im.view(), Rect::new(135 - j * 26, 2, 26, 44), 2, 0.88, 0.08);
-        Some(match digit(0)? {
+        let digit = |j, min| read_near(im.view(), Rect::new(135 - j * 26, 2, 26, 44), 2, min, 0.08);
+        // 커서가 살짝 덮은 0은 3과 0.91까지 닮고, 안 가려진 숫자는 0.96 이상
+        let clear = |j| digit(j, 0.93).map(|_| false);
+        Some(match digit(0, 0.88)? {
             0 if badge(frame, x) => Some(true),
-            0 => digit(1).map(|_| false),
-            _ => Some(false),
+            0 => clear(1),
+            _ => clear(0).filter(|_| !badge(frame, x)),
         })
     })?
 }
