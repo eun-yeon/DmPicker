@@ -10,12 +10,15 @@ use std::time::{Duration, Instant};
 
 use dmpicker_engine::capture::{self, CaptureMethod, Hwnd};
 use dmpicker_engine::input::{self, Key as EKey, PopupKey};
+use dmpicker_engine::music_data::cursor_rect;
 use dmpicker_engine::proof::Place;
 use dmpicker_engine::state::{classify, jacket_place, layout_kind};
-use dmpicker_engine::{features, read_window, room, sort, tabs, Candidate, Feature, ListGeom, RefSet, RowRead, ScreenKind, FEAT_LEN, NROWS, RANDOM_ID, SEL_ROW};
+use dmpicker_engine::{features, read_window, room, sort, tabs, Candidate, Feature, ListGeom, Rect, RefSet, RowRead, ScreenKind, FEAT_LEN, NROWS, RANDOM_ID, SEL_ROW};
 use dmpicker_nav::{order_key, Abort, ButtonMode, Entry, GameIo, Key as NKey, ListModel, NavConfig, NavError, Navigator, Observation, OrderKey, TimingTuner};
 use dmpicker_search::Diff;
+use windows::Win32::Foundation::POINT;
 use windows::Win32::UI::Shell::{SHQueryUserNotificationState, QUNS_RUNNING_D3D_FULL_SCREEN};
+use windows::Win32::UI::WindowsAndMessaging::GetCursorPos;
 
 use crate::hands::Hands;
 use crate::hotkey::Hotkey;
@@ -3020,7 +3023,7 @@ fn pick_job(ctx: &Ctx, song: u32, mode: ButtonMode, diff: usize, cancel: &Atomic
                     }
                 };
                 // 이동은 목록 자리만 맞춤, 보유 곡이 바뀌었거나 목록이 틀리면 다른 곡일 수 있음
-                let arrived = arrived_at(&screen, &ctx.jackets, song, cancel);
+                let arrived = arrived_at(&screen, ctx, &learned, song, cancel);
                 if cancel.load(Ordering::Relaxed) {
                     return JobResult::Cancelled;
                 }
@@ -3082,10 +3085,10 @@ fn read_slots(screen: &Screen, cancel: &AtomicBool, moved: Option<Instant>) -> R
 }
 
 /// 멈춘 화면에서 선택한 곡이 `song`의 원본 재킷과 맞는지, 화면이나 재킷 자리를 못 찾아도 false
-fn arrived_at(screen: &Screen, jackets: &Path, song: u32, cancel: &AtomicBool) -> Result<bool, Abort> {
-    let mut prover = Prover::strict(jackets);
+fn arrived_at(screen: &Screen, ctx: &Ctx, learned: &Learned, song: u32, cancel: &AtomicBool) -> Result<bool, Abort> {
+    let mut prover = Prover::strict(&ctx.jackets);
     let mut shows = |img: &dmpicker_engine::Rgb, geom: ListGeom| {
-        jacket_place(&geom, SEL_ROW).is_some_and(|(b, place)| prover.vouch(song, place, img.sub(b)))
+        shows_song(img, &geom, song, game_cursor(screen.game), &mut prover, learned, &ctx.refs)
     };
     // 버튼 모드와 난이도를 맞추는 동안 목록은 이미 멈춰 있어서 보통 한 장으로 끝남
     let img = screen.grab()?;
@@ -3094,6 +3097,30 @@ fn arrived_at(screen: &Screen, jackets: &Path, song: u32, cancel: &AtomicBool) -
         return Ok(true);
     }
     Ok(screen.settled(cancel, Duration::from_millis(1200))?.is_some_and(|(img, geom)| shows(&img, geom)))
+}
+
+/// 고른 줄이 그 곡인지 재킷으로 봄
+/// 검색 결과를 마우스로 누르면 게임이 그 자리에 커서를 그려 재킷을 덮기도 함
+/// 그땐 고른 줄이 딴 곡이나 LOCKED로 읽히지 않고, 화면의 줄들이 저장 목록에서 그 곡 자리와 맞는지 봄
+fn shows_song(img: &dmpicker_engine::Rgb, geom: &ListGeom, song: u32, cursor: Option<Rect>, prover: &mut Prover, learned: &Learned, refs: &RefSet) -> bool {
+    let Some((b, place)) = jacket_place(geom, SEL_ROW) else { return false };
+    if prover.vouch(song, place, img.sub(b)) {
+        return true;
+    }
+    if cursor.is_none_or(|c| c.intersect(&b).is_none()) {
+        return false;
+    }
+    let rows = read_window(img, geom, refs);
+    let other = rows[SEL_ROW].padlock || rows[SEL_ROW].sure && rows[SEL_ROW].top_id() != Some(song);
+    !other && locate(&match_table(&rows, learned)).0.is_some_and(|at| learned.entries[at].id == Some(song))
+}
+
+/// 게임이 그린 커서가 덮는 자리, 찍은 화면 기준
+fn game_cursor(game: Hwnd) -> Option<Rect> {
+    let frame = capture::frame_rect_screen(game)?;
+    let mut p = POINT::default();
+    unsafe { GetCursorPos(&mut p) }.ok()?;
+    Some(cursor_rect(frame.h, p.x - frame.x, p.y - frame.y))
 }
 
 /// 목록이 멈춘 뒤 화면의 버튼 모드 (4, 5, 6, 8)와 같은 화면에서 고른 난이도

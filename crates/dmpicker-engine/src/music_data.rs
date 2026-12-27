@@ -68,6 +68,12 @@ pub fn pointer_rect(frame: Rect) -> Rect {
 // 1440p에서 커서 그림 80×114px에 여유를 둔 크기
 const CURSOR: [i32; 2] = [90, 130];
 
+/// 포인터가 `(x, y)`에 있을 때 게임이 그린 커서가 덮는 자리, `height`는 게임 화면 높이
+pub fn cursor_rect(height: i32, x: i32, y: i32) -> Rect {
+    let [w, h] = CURSOR.map(|v| (v as f32 * height as f32 / REF_H).round() as i32);
+    Rect::new(x, y, w, h)
+}
+
 /// 마우스를 올리기만 해도 곡이 바뀌는 오른쪽 목록
 /// 1440p에서 잰 범위는 (1195, 90)부터 (1655, 880)까지, 사방으로 조금 넉넉하게 잡음
 pub fn list_rect(frame: Rect) -> Rect {
