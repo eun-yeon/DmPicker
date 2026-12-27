@@ -1,6 +1,6 @@
 //! 곡 데이터 선택과 백그라운드 갱신
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc};
@@ -84,11 +84,12 @@ fn load_startup(root: &Path, bundled: &Path, prepare: bool) -> Startup {
     let loaded = store::choose_generation(&data, blocked.as_deref(), |candidate| {
         let marked = state.begin_loading(&state_path, &candidate.name)?;
         let result = (|| {
-            let generation = candidate.load()?;
-            let refs = if prepare {
-                Some(initial_refs(&generation)?)
+            let (generation, refs) = if prepare {
+                let generation = candidate.load()?;
+                let refs = initial_refs(&generation)?;
+                (generation, Some(refs))
             } else {
-                None
+                (store::read_generation_metadata(&candidate.path)?, None)
             };
             let catalog = feed_catalog(&generation)?;
             let snapshot = Snapshot::from_data(&generation.core, &generation.dynamic);
@@ -119,7 +120,7 @@ fn load_startup(root: &Path, bundled: &Path, prepare: bool) -> Startup {
             .find(|other| {
                 other != &name
                     && blocked.as_ref() != Some(other)
-                    && store::read_generation(&data.join(other)).is_ok()
+                    && store::read_generation_metadata(&data.join(other)).is_ok()
             });
         match Pointer::new(&name, previous.as_deref()).and_then(|pointer| store::write_pointer(&data, &pointer)) {
             Ok(permit) => {
@@ -261,18 +262,6 @@ pub struct Ready {
     pub refs: Arc<RefSet>,
     pub titles: Arc<HashMap<u32, String>>,
     pub summary: Summary,
-}
-
-impl Ready {
-    pub fn changed_jackets(&self, old: &Active) -> HashSet<u32> {
-        old.snapshot
-            .songs
-            .keys()
-            .chain(self.active.snapshot.songs.keys())
-            .copied()
-            .filter(|id| old.snapshot.songs.get(id) != self.active.snapshot.songs.get(id))
-            .collect()
-    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -818,6 +807,8 @@ impl Updater {
         let previous = self.active.name();
         if let Some(generation) = &active.generation {
             self.status_text = success_text(&generation.manifest.published_at, summary);
+        } else {
+            self.status_text.clear();
         }
         self.active = active.clone();
         if self.baseline.songs.is_empty() {

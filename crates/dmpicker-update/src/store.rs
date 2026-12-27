@@ -169,6 +169,13 @@ pub struct Generation {
 
 /// 저장된 JSON과 재킷을 다시 검증, 특징 캐시는 호출부에서 확인
 pub fn read_generation(path: &Path) -> Result<Generation> {
+    let generation = read_generation_metadata(path)?;
+    validate_jacket_files(path, &generation.core)?;
+    Ok(generation)
+}
+
+/// 미리 보기와 예비 선택에서는 실제로 쓸 때까지 재킷 파일 검사를 미룸
+pub fn read_generation_metadata(path: &Path) -> Result<Generation> {
     let complete = read_limited(&path.join(COMPLETE), 64)?;
     let generation = read_data(path)?;
     if complete != generation.manifest_hash.as_bytes() {
@@ -224,7 +231,6 @@ fn read_data(path: &Path) -> Result<Generation> {
         &core,
     )?;
     validate_set_hash(&manifest, &core)?;
-    validate_jacket_files(path, &core)?;
     Ok(Generation {
         path: path.into(),
         manifest,
@@ -289,7 +295,8 @@ impl Candidate {
 /// pointer.json, pointer.bak, COMPLETE 시각 최신순으로 처음 열리는 세대
 /// 열 수 있는 세대가 없으면 `None`
 /// 중단됐던 세대는 다른 후보를 모두 실패한 뒤 시도
-/// `load`에서 loading 표식을 남기고 `Candidate::load`와 준비까지 마쳐야 함
+/// 중단된 후보를 구분하려고 `load`에서 loading 표식을 남김
+/// 실제로 쓸 세대는 `Candidate::load`와 준비까지 마쳐야 함
 pub fn choose_generation<T>(
     root: &Path,
     blocked: Option<&str>,
@@ -389,6 +396,7 @@ impl Staging {
         prepare: impl FnOnce(&Generation) -> Result<T>,
     ) -> Result<(Generation, T)> {
         let mut generation = read_data(&self.path)?;
+        validate_jacket_files(&self.path, &generation.core)?;
         let target = self
             .root
             .join(generation_name(&generation.manifest.release_tag));

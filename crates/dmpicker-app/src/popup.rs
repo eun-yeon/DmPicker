@@ -2381,7 +2381,7 @@ impl Popup {
 
     /// 닫힌 동안 새 목록으로 교체, 인덱스로 남긴 선택은 곡 id로 다시 찾음
     /// 고를 수 있는 곡 (`owned`)은 비우고 다음 열기 (`show`)에서 새로 받음
-    pub fn replace_catalog(&mut self, next: Catalog, changed_jackets: &HashSet<u32>) -> std::result::Result<(), Box<Catalog>> {
+    pub fn replace_catalog(&mut self, next: Catalog) -> std::result::Result<(), Box<Catalog>> {
         if self.visible {
             return Err(Box::new(next));
         }
@@ -2425,7 +2425,6 @@ impl Popup {
         self.sheet_swap.reset();
         self.list_swap.reset();
         self.hover = Hit::None;
-        self.jackets.retain(|id, _| !changed_jackets.contains(id));
         Ok(())
     }
 
@@ -2435,7 +2434,6 @@ impl Popup {
         self.restore_roll_query();
         self.swap_catalog(next, owned);
         self.kept_row = None;
-        self.jackets.clear();
         // 히스토리·검색 제외 시트 뒤에 숨은 원래 검색도 돌아갈 때 새 목록으로 다시 찾음
         if let Some(saved) = &mut self.list_edit {
             saved.searched.clear();
@@ -2451,12 +2449,19 @@ impl Popup {
     }
 
     /// 곡 목록을 바꿈, 뽑은 기록은 곡 번호가 바뀌어도 새 목록에서 곡 id로 다시 찾음
-    /// 새 목록에 없는 곡은 최근 기록에서 뺌, 플레이리스트는 그대로
+    /// 빈 목록으로는 사라진 곡을 알 수 없어 기록 정리를 미룸
     fn swap_catalog(&mut self, mut next: Catalog, owned: Option<HashSet<u32>>) {
         let rolls = self.rolls_pending.take().unwrap_or_else(|| self.rolls.json(|row| self.roll_key(row)));
         next.inherit(&mut self.catalog);
         self.catalog = next;
         self.owned = owned;
+        // 미리 보기에서 못 읽은 재킷도 캐시에 남아 있음
+        self.jackets.clear();
+        if self.catalog.songs.is_empty() {
+            self.rolls_pending = Some(rolls);
+            self.rolls = Rolls::default();
+            return;
+        }
         self.rolls = Rolls::from_json(&rolls, |item| self.roll_row(item));
         let ids: HashSet<_> = self.catalog.songs.iter().map(|song| song.id).collect();
         self.library.recent.retain(|entry| match entry {

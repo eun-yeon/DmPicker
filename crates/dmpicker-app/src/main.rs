@@ -588,11 +588,10 @@ fn apply_ready(a: &mut App) {
     let busy = jobs_busy(a);
     let Some(fill) = apply_mode(had_data, a.popup.visible || a.side.model.visible(), a.popup.is_open(), busy) else { return; };
     let Some(ready) = a.updates.take_ready() else { return; };
-    let changed = ready.changed_jackets(&a.updates.active);
     let update::Ready { catalog, active, refs, titles, summary } = ready;
     let fill_with = if fill {
         Some(catalog)
-    } else if let Err(catalog) = a.popup.replace_catalog(catalog, &changed) {
+    } else if let Err(catalog) = a.popup.replace_catalog(catalog) {
         a.updates.keep_ready(update::Ready { catalog: *catalog, active, refs, titles, summary });
         return;
     } else {
