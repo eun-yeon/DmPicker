@@ -1049,6 +1049,8 @@ const INK_ROW: usize = 4;
 const EMPTY_TEXT: &str = "아직 기록 없음";
 /// 보기마다 줄이 없을 때 목록 자리 문구
 const VIEW_EMPTY: [&str; 3] = [EMPTY_TEXT, "신규 기록 없음", "오른 기록 없음"];
+/// 등록 중 검색바·탭·버튼을 묶음째 흐리는 값, 안내 글이 고를 수 없는 글자만큼은 보임 (0.55 x 0.6 = 0.33)
+const UPLOADING_A: f32 = 0.6;
 pub(crate) const SEARCH_HINT: &str = "곡 제목으로 찾기";
 /// 보기 전환 자리의 연결 버튼, 토큰이 없을 때와 있어도 못 쓸 때, 두 글의 폭이 같음
 const CONNECT: [&str; 2] = ["토큰 연결", "연결 확인"];
@@ -1858,12 +1860,14 @@ struct HeadButton {
     bulk_w: f32,
     /// 전체 선택 (참)·해제 버튼, 할 게 없으면 None
     bulk: Option<bool>,
+    /// 전체 선택·해제와 등록 버튼, 누를 수 있으면 1
+    on: [Tween; 2],
     alpha: Tween,
 }
 
 impl HeadButton {
     fn new() -> Self {
-        Self { cmd: None, bulk: None, bulk_w: 0.0, label: String::new(), w: Spring::new(0.0, popup::PANEL_SPRING.0, popup::PANEL_SPRING.1), alpha: Tween::new(0.0) }
+        Self { cmd: None, bulk: None, bulk_w: 0.0, label: String::new(), w: Spring::new(0.0, popup::PANEL_SPRING.0, popup::PANEL_SPRING.1), on: [Tween::new(1.0), Tween::new(1.0)], alpha: Tween::new(0.0) }
     }
 
     fn sync(&mut self, model: &Model, header: &Header, snap: bool, measure: impl Fn(&str) -> f32) {
@@ -1884,7 +1888,19 @@ impl HeadButton {
             }
             self.w.target = w;
         }
-        let target = if visible { 1.0 } else if matches!(model.phase, Phase::Uploading { .. }) { DISABLED.a } else { 0.0 };
+        let target = if visible { 1.0 } else if matches!(model.phase, Phase::Uploading { .. }) { UPLOADING_A } else { 0.0 };
+        if visible {
+            // 등록이 끝나 묶음이 밝아지는 동안엔 꺼지는 버튼도 같이 이어 감, 바로 끄면 한순간 더 어두워졌다 밝아짐
+            let fading = !snap && self.alpha.value() > 0.0 && (self.alpha.target() != target || !self.alpha.done());
+            let usable = [self.bulk.is_some() && model.can_select(), self.cmd.is_some()];
+            for (on, usable) in self.on.iter_mut().zip(usable) {
+                if fading {
+                    on.go(usable as u8 as f32, motion::FADE_IN.0, motion::FADE_IN.1);
+                } else {
+                    on.snap(usable as u8 as f32);
+                }
+            }
+        }
         if snap {
             self.alpha.snap(target);
         } else {
@@ -1897,7 +1913,7 @@ impl HeadButton {
     }
 
     fn moving(&self) -> bool {
-        !self.alpha.done() || !self.w.settled()
+        !self.alpha.done() || !self.w.settled() || self.on.iter().any(|t| !t.done())
     }
 }
 
@@ -2438,7 +2454,10 @@ impl Window {
         self.contents.reset();
         self.detail = Detail::new(self.scale);
         self.head = BadgeMotion::new();
-        self.button = HeadButton::new();
+        // 등록 중엔 글과 폭을 새로 못 받음, 다른 창에 갔다 오면 하던 것 그대로 씀
+        if !matches!(self.model.phase, Phase::Uploading { .. }) {
+            self.button = HeadButton::new();
+        }
         self.searched.clone_from(&self.model.search.searched);
         self.viewed = self.model.view;
         self.text_scroll.set(0.0);
@@ -2630,7 +2649,7 @@ impl Window {
         if matches!(self.model.phase, Phase::Uploading { done, .. } if done == 0 || opening) && self.sweep.is_none() {
             self.start_sweep();
         }
-        let tabs = if matches!(self.model.phase, Phase::Uploading { .. }) { DISABLED.a } else { 1.0 };
+        let tabs = if matches!(self.model.phase, Phase::Uploading { .. }) { UPLOADING_A } else { 1.0 };
         if opening {
             self.tab_alpha.snap(tabs);
         } else {
@@ -3340,23 +3359,21 @@ impl Window {
             let drawn = popup::draw_refresh_button(g, rescan, Some(lit == Some(Command::Rescan)), p.s).and_then(|()| {
                 let bulk = self.bulk_rect();
                 let label = if self.button.bulk == Some(true) { SELECT_ALL } else { EXCLUDE_ALL };
-                if self.button.bulk.is_some() && self.model.can_select() {
-                    popup::draw_button(g, &p.f.item_bold, bulk, label, matches!(lit, Some(Command::ToggleAll(_))), p.s)?;
-                } else {
-                    popup::draw_button_off(g, &p.f.item_bold, bulk, label, p.s)?;
-                }
-                let ink = match self.button.cmd {
-                    // 글이 서서히 바뀌면 옛 글이 보이는 사이에 눌러 등록이 시작될 수 있어서 바로 바꿈
-                    Some(Command::Refresh) => return popup::draw_button(g, &p.f.item_bold, button, &self.button.label, lit == Some(Command::Refresh), p.s),
-                    Some(cmd) => {
-                        popup::draw_button_fill(g, button, lit == Some(cmd), p.s)?;
-                        TEXT
-                    }
-                    None => {
-                        popup::draw_button_off_fill(g, button, p.s)?;
-                        DISABLED
-                    }
+                // 버튼 채움을 그리고 글자색을 돌려줌
+                let fill = |r: D2D_RECT_F, on: &Tween, lit: bool| -> WinResult<_> {
+                    let on = alpha_step(on.value());
+                    let a = FILL_TRACK + (if lit { FILL_STRONG } else { FILL_SELECTED } - FILL_TRACK) * on;
+                    unsafe { g.dc.FillRoundedRectangle(&rounded(r, (lay::BUTTON_R * p.s).round()), &g.brush(white(a))?) };
+                    Ok(white(DISABLED.a + (TEXT.a - DISABLED.a) * on))
                 };
+                let [bulk_on, cmd_on] = &self.button.on;
+                let ink = fill(bulk, bulk_on, matches!(lit, Some(Command::ToggleAll(_))))?;
+                popup::draw_centered(g, &p.f.item_bold, bulk, label, ink)?;
+                // 글이 서서히 바뀌면 옛 글이 보이는 사이에 눌러 등록이 시작될 수 있어서 바로 바꿈
+                if self.button.cmd == Some(Command::Refresh) {
+                    return popup::draw_button(g, &p.f.item_bold, button, &self.button.label, lit == Some(Command::Refresh), p.s);
+                }
+                let ink = fill(button, cmd_on, lit.is_some() && lit == self.button.cmd)?;
                 // 색 번호까지 바꾸면 0개와 1개 사이에서 숫자가 안 구르고 글 전체가 사라졌다 나타남
                 let line = &mut self.head_live.borrow_mut()[2];
                 line.show(&self.button.label, false, 0, self.frame_no);
