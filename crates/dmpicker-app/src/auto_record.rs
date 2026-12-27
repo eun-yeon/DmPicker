@@ -1358,6 +1358,10 @@ fn received(a: &mut App, mut item: Entry, entry: upload::Entry, reply: Reply) {
     let account = a.auto.account;
     if matches!(reply, Err(Problem::AccountMismatch)) {
         crate::recheck_account(a);
+        // 파일이 다른 회원 것이면 여기서 연결이 끊겨 아래로 안 감, 말없이 멈추면 안 됨
+        if a.auto.account != account {
+            a.auto.notices.extend(notice(&entry, &reply).map(|(text, badge)| (Instant::now(), text, badge, entry.clone())));
+        }
     }
     if a.auto.account == account {
         // 답이 늦는 사이 받은 조회에 이미 있으면 등록된 것
@@ -1403,6 +1407,8 @@ pub fn receive_seen(a: &mut App) {
 }
 
 pub fn receive(a: &mut App) {
+    // 답을 받다가 연결이 끊기면 감시도 없어져서 그 알림을 띄워도 되는지 모름
+    let clear = a.auto.monitor.as_ref().is_some_and(|m| m.control.visible.load(Ordering::Relaxed));
     // 먼저 시작한 조회나 성과 등록이 사본을 교체한 뒤에 한 칸만 반영
     if !a.popup.records.loading && !a.side.model.busy() {
         if let Some((entry, (latest, reply, _))) = a.auto.sending.as_ref().and_then(|s| s.rx.try_recv().ok()) {
@@ -1443,7 +1449,7 @@ pub fn receive(a: &mut App) {
         return;
     }
     // 게임이 앞에 없으면 플레이를 가릴 일이 없어 게임 화면이 바뀌길 안 기다림
-    let visible = !crate::game_front() || a.auto.monitor.as_ref().is_some_and(|m| m.control.visible.load(Ordering::Relaxed));
+    let visible = !crate::game_front() || a.auto.monitor.as_ref().map_or(clear, |m| m.control.visible.load(Ordering::Relaxed));
     if let Some((text, badge, entry)) = a.auto.next_notice(now, visible) {
         // 실패 알림에는 곡만
         let sent = badge == Badge::Done;
