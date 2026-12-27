@@ -1386,7 +1386,7 @@ fn records_changed(a: &mut App) {
 
 fn received(a: &mut App, mut item: Entry, entry: upload::Entry, reply: Reply) {
     if matches!(reply, Ok(Outcome::Success(true))) && a.popup.screenshots {
-        save_shot(a, std::mem::take(&mut item.shot), &entry, item.at);
+        shots::save(std::mem::take(&mut item.shot), entry.judge, item.at, a.auto.unsaved.clone());
     }
     // 파일을 잠깐 못 읽은 것까지 연결 해제로 치면 기다리던 기록이 사라지고 자동 등록도 꺼진 채 남음
     let account = a.auto.account;
@@ -1424,11 +1424,6 @@ fn received(a: &mut App, mut item: Entry, entry: upload::Entry, reply: Reply) {
             }
         }
     }
-}
-
-fn save_shot(a: &App, shot: Shot, entry: &upload::Entry, at: u64) {
-    let title = a.popup.song_name(entry.chart.song);
-    shots::save(shot, entry, &title, sys::local_day(at).unwrap_or_default(), a.auto.unsaved.clone());
 }
 
 /// 완료창에 뜬 곡을 최근 플레이에 넣음 (주기 타이머에서 부름)

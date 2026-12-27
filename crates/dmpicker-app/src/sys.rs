@@ -459,6 +459,12 @@ pub fn local_day(secs: u64) -> Option<i32> {
     Some(crate::day::number((local.wYear.into(), local.wMonth.into(), local.wDay.into())))
 }
 
+/// 유닉스 초를 이 PC 시간대의 "20261219201530"으로
+pub fn local_stamp(secs: u64) -> Option<String> {
+    let t = local_time(&filetime(secs)?)?;
+    Some(format!("{:04}{:02}{:02}{:02}{:02}{:02}", t.wYear, t.wMonth, t.wDay, t.wHour, t.wMinute, t.wSecond))
+}
+
 /// 유닉스 초를 이 PC 시간대의 "12월 19일 20:15"로
 pub fn local_label(secs: u64) -> Option<String> {
     let local = local_time(&filetime(secs)?)?;

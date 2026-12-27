@@ -15,7 +15,6 @@ use image::{ExtendedColorType, ImageEncoder};
 use windows::Win32::System::Com::CoTaskMemFree;
 use windows::Win32::UI::Shell::{FOLDERID_Pictures, SHGetKnownFolderPath, KF_FLAG_CREATE};
 
-use crate::upload::Entry;
 use crate::{day, sys, APP_NAME};
 
 /// 기록과 같이 다니는 PNG, 못 찍었으면 None
@@ -60,9 +59,9 @@ fn encode(frame: &Rgb) -> Option<Vec<u8>> {
     Some(png)
 }
 
-/// `day`는 친 날, 저장하지 못하면 `failed`를 켬
-pub fn save(shot: Shot, entry: &Entry, title: &str, day: i32, failed: Arc<AtomicBool>) {
-    let (dir, name) = (folder(entry.judge, day), name(title, entry));
+/// `at`은 기록을 읽은 때, 저장하지 못하면 `failed`를 켬
+pub fn save(shot: Shot, judge: Judge, at: u64, failed: Arc<AtomicBool>) {
+    let (dir, name) = (folder(judge, sys::local_day(at).unwrap_or_default()), sys::local_stamp(at).unwrap_or_default());
     start(move || {
         let Some(png) = shot.png() else { return };
         let saved = pictures().and_then(|root| write(&root.join(dir), &name, &png));
@@ -94,18 +93,7 @@ fn folder(judge: Judge, day: i32) -> PathBuf {
     }
 }
 
-/// "OBLIVION - 4B SC - 98.56%"
-fn name(title: &str, entry: &Entry) -> String {
-    // 파일 이름에 못 쓰는 글자는 모양이 같은 전각으로
-    let title: String = title.chars().map(|c| match c {
-        '"' | '*' | '/' | ':' | '<' | '>' | '?' | '\\' | '|' => char::from_u32(c as u32 + 0xFEE0).unwrap_or(' '),
-        c if c.is_control() => ' ',
-        c => c,
-    }).collect();
-    format!("{} - {} {} - {}", title.trim(), entry.chart.mode.label(), entry.chart.diff.label(), entry.record().rate_text())
-}
-
-/// 맥스 콤보만 새로 나면 같은 날 같은 이름이 또 나와서 번호를 붙임
+/// 시계가 뒤로 맞춰져 같은 이름이 또 나와도 앞 사진을 안 덮게 번호를 붙임
 fn write(dir: &Path, name: &str, png: &[u8]) -> io::Result<()> {
     let mut path = dir.join(format!("{name}.png"));
     let mut n = 1;

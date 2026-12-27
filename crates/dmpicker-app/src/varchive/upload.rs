@@ -114,10 +114,6 @@ impl Entry {
         [self.previous.as_ref().and_then(Record::badge), self.merged().badge()]
     }
 
-    pub(crate) fn record(&self) -> Record {
-        Record::from_rate(self.rate, self.max_combo)
-    }
-
     pub(crate) fn apply(&self, cache: &mut Cache) {
         let Chart { song, mode, diff } = self.chart;
         let Some(snapshot) = &mut cache.modes[mode.index()] else { return };
