@@ -76,7 +76,7 @@ const ROWS: usize = 8;
 const LIST_H: f32 = lay::ROW_H * ROWS as f32 + lay::PAD * 2.0 + FIELD_H + lay::INSET;
 const H: f32 = BAR_H + LIST_H;
 /// 최근 플레이의 손잡이로 고르는 칸
-const TABS: [&str; 2] = ["버서스와 래더", "프리스타일과 프리매치"];
+const TABS: [&str; 2] = ["버서스, 래더", "프리스타일, 프리 매치, 팀 매치"];
 const PLAYS: usize = 1;
 const TABS_TOP: f32 = BAR_H + lay::INSET;
 /// 손잡이 아래에서 시작하는 내용, 제목 줄에서 딱 한 줄 내려와서 검색바 위에 최근 등록보다 한 줄 적게 보임

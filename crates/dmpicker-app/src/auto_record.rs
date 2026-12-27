@@ -59,9 +59,9 @@ impl Kind {
     pub fn name(self) -> &'static str {
         match self {
             Self::Freestyle => "프리스타일",
-            Self::OpenMatch => "프리매치",
+            Self::OpenMatch => "프리 매치",
             Self::TeamMatch => "팀 매치",
-            Self::Versus => "버서스와 래더",
+            Self::Versus => "버서스, 래더",
         }
     }
 }
