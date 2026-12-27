@@ -2,8 +2,6 @@
 
 use super::*;
 
-const LIFT_SCALE: f32 = 1.02;
-
 /// 누른 줄, 떼기 전엔 고를지 끌지 모름
 pub(super) struct Grab {
     row: Row,
@@ -23,21 +21,19 @@ pub(super) struct Reorder {
     late: Spring,
     /// 줄마다 제자리에서 비켜난 거리
     shift: Vec<Spring>,
-    lift: Tween,
     /// 지난 걸음에 옮긴 줄이 보이던 높이
     top: f32,
 }
 
 impl Reorder {
     pub fn moving(&self) -> bool {
-        !self.lift.done() || !self.late.settled() || self.shift.iter().any(|s| !s.settled())
+        !self.late.settled() || self.shift.iter().any(|s| !s.settled())
     }
 
     fn let_go(&mut self) {
         self.hold = None;
         self.late.snap(0.0);
         self.shift[self.at].target = 0.0;
-        self.lift.go(1.0, QUICK_SECS, QUICK_EASE);
     }
 }
 
@@ -92,13 +88,12 @@ impl Popup {
         let Some(grab) = self.row_down.take() else { return };
         let top = self.row_top(at);
         // 앞서 놓은 줄들이 아직 가는 중이면 이어받음
-        let (shift, mut lift) = match self.reorder.take() {
-            Some(r) => (r.shift, if r.at == at { r.lift } else { Tween::new(1.0) }),
-            None => (vec![Spring::new(0.0, PANEL_SPRING.0, PANEL_SPRING.1); self.history.len()], Tween::new(1.0)),
+        let shift = match self.reorder.take() {
+            Some(r) => r.shift,
+            None => vec![Spring::new(0.0, PANEL_SPRING.0, PANEL_SPRING.1); self.history.len()],
         };
-        lift.go(LIFT_SCALE, QUICK_SECS, QUICK_EASE);
         let late = Spring::new(0.0, PANEL_SPRING.0, PANEL_SPRING.1);
-        self.reorder = Some(Reorder { from: at, at, hold: Some((grab.inside, y)), late, shift, lift, top });
+        self.reorder = Some(Reorder { from: at, at, hold: Some((grab.inside, y)), late, shift, top });
         self.hover = Hit::Inside;
         let late = top + self.scroll_s.value - self.held_top().unwrap_or_default();
         if let Some(r) = &mut self.reorder {
@@ -260,7 +255,8 @@ impl Popup {
         let top = self.row_top(at);
         let Some(r) = &mut self.reorder else { return };
         let by = top - std::mem::replace(&mut r.top, top);
-        let done = r.hold.is_none() && !r.moving();
+        // 목록이 미끄러지는 중에 끝내면 강조가 줄과 따로 움직임
+        let done = r.hold.is_none() && !r.moving() && self.scroll_s.settled();
         // 강조는 줄이 간 만큼 같이 가고 떨어져 있던 거리는 제 스프링으로 좁힘
         if self.selected == at {
             self.sel_y.value += by;
@@ -279,16 +275,12 @@ impl Popup {
     }
 
     /// 선택 강조와 줄 목록, `draw(k, y)`는 위쪽이 `y`인 `shown[k]`번째 줄
-    /// 들어 올린 줄은 강조까지 한 덩어리로 키움, 비쳐서 글이 겹치지 않게 다른 줄은 그 자리를 비우고 그림
+    /// 들어 올린 줄은 강조까지 맨 위에 그림, 비쳐서 글이 겹치지 않게 다른 줄은 그 자리를 비우고 그림
     pub(super) fn draw_rows(&self, panel: D2D_RECT_F, height: f32, shown: &[usize], draw: impl Fn(usize, f32) -> Result<()>) -> Result<()> {
         let g = self.gfx.as_ref().unwrap();
         let dc = &g.dc;
         let (top, row_h) = (self.panel_top() + self.list_top(self.sheet), self.px(lay::ROW_H));
-        let lifted = self.reorder.as_ref().filter(|_| self.sheet == Sheet::History).map(|r| {
-            let (y, k) = (top + self.row_top(r.at), r.lift.value());
-            let grow = row_h * (k - 1.0) / 2.0;
-            (r.at, k, y, rect(panel.left, y - grow, panel.right, y + row_h + grow))
-        });
+        let lifted = self.reorder.as_ref().filter(|_| self.sheet == Sheet::History).map(|r| (r.at, top + self.row_top(r.at)));
         // 한 줄 높이, 모서리가 패널과 동심 (반지름 = PANEL_R - PAD)
         // 고를 수 없는 줄엔 없음, 막대로 그런 줄만 있는 자리를 지나는 동안에도
         let highlight = || -> Result<()> {
@@ -300,7 +292,7 @@ impl Popup {
             }
             Ok(())
         };
-        let selected = lifted.is_some_and(|(at, ..)| at == self.selected);
+        let selected = lifted.is_some_and(|(at, _)| at == self.selected);
         if !selected {
             highlight()?;
         }
@@ -309,9 +301,9 @@ impl Popup {
             for (k, &i) in shown.iter().enumerate() {
                 let y = top + self.row_top(i);
                 match lifted {
-                    Some((at, ..)) if at == i => {}
-                    Some((_, _, at_y, gap)) if y < gap.bottom && y + row_h > gap.top => {
-                        let (from, to) = if y < at_y { (y, gap.top.max(y)) } else { (gap.bottom.min(y + row_h), y + row_h) };
+                    Some((at, _)) if at == i => {}
+                    Some((_, gap)) if (y - gap).abs() < row_h => {
+                        let (from, to) = if y < gap { (y, gap) } else { (gap + row_h, y + row_h) };
                         unsafe { dc.PushAxisAlignedClip(&rect(panel.left, from, panel.right, to), D2D1_ANTIALIAS_MODE_ALIASED) };
                         let drawn = draw(k, y);
                         unsafe { dc.PopAxisAlignedClip() };
@@ -320,18 +312,12 @@ impl Popup {
                     _ => draw(k, y)?,
                 }
             }
-            let Some((at, k, y, _)) = lifted else { return Ok(()) };
+            let Some((at, y)) = lifted else { return Ok(()) };
             let Some(i) = shown.iter().position(|&i| i == at) else { return Ok(()) };
-            let (cx, cy) = ((panel.left + panel.right) / 2.0, y + row_h / 2.0);
-            let grow = windows_numerics::Matrix3x2 { M11: k, M12: 0.0, M21: 0.0, M22: k, M31: cx * (1.0 - k), M32: cy * (1.0 - k) };
-            let mut xf = windows_numerics::Matrix3x2::identity();
-            unsafe {
-                dc.GetTransform(&mut xf);
-                dc.SetTransform(&(grow * xf));
+            if selected {
+                highlight()?;
             }
-            let drawn = if selected { highlight() } else { Ok(()) }.and_then(|()| draw(i, y));
-            unsafe { dc.SetTransform(&xf) };
-            drawn
+            draw(i, y)
         })();
         unsafe { dc.PopAxisAlignedClip() };
         result
