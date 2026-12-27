@@ -84,6 +84,14 @@ pub(super) fn small_text(im: &Rgb) -> Option<usize> {
     inner(lift(im, value), (60, 11), &samples()[1], 0.78)
 }
 
+/// 버튼 수가 색으로 칠해진 칸
+pub(super) fn colored(digit: &Rgb, text: &Rgb) -> Option<(u8, Difficulty)> {
+    let button = inner(lift(digit, value), (34, 44), &samples()[0], 0.82)?;
+    // 캐릭터 커서에 덮인 HARD가 SC와 0.83까지 닮음, 멀쩡한 글자는 0.88 이상
+    let diff = inner(lift(text, value), (60, 11), &samples()[1], 0.86)?;
+    Some((BUTTONS[button], Difficulty::ALL[diff]))
+}
+
 fn inner(im: Rgb, size: (usize, usize), samples: &[Vec<f32>; 4], floor: f32) -> Option<usize> {
     only(around(im.view(), Rect::new(0, 0, im.width as i32 - 4, im.height as i32 - 4), size, samples), floor)
 }

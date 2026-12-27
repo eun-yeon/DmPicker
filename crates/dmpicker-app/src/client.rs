@@ -266,7 +266,7 @@ struct Look {
     nickname: String,
     /// 설명과 값, 지금 못 쓰면 값이 None
     switches: [(&'static str, Option<bool>); SWITCHES.len()],
-    kinds: [bool; 3],
+    kinds: [bool; auto_record::Kind::ALL.len()],
     link: link::Look,
     version: VersionLine,
     /// 왼쪽 메뉴를 접음

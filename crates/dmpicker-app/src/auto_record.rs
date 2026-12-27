@@ -12,7 +12,7 @@ use std::time::{Duration, Instant};
 use dmpicker_engine::capture::{self, CaptureMethod};
 use dmpicker_engine::proof::{Place, Shrink, COVERED};
 use dmpicker_engine::result::versus::{self, Judge};
-use dmpicker_engine::result::{self, ban, Pattern, Record, Screen};
+use dmpicker_engine::result::{self, ban, team, Pattern, Record, Screen};
 use dmpicker_engine::{best, input, state, ListGeom, Rect, RefSet, Rgb, RgbView, SEL_ROW};
 use dmpicker_search::{Diff, Mode};
 use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_LBUTTON};
@@ -33,22 +33,25 @@ pub(crate) const NO_UPLOADS: &str = "등록한 기록 없음";
 pub(crate) const NEEDS_LINK: &str = "V-Archive 연결 후 사용 가능";
 
 /// 자동 등록을 따로 켜고 끄는 종류
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Kind {
+    #[default]
     Freestyle,
     OpenMatch,
+    TeamMatch,
     /// 래더도 화면이 같음
     Versus,
 }
 
 impl Kind {
-    pub const ALL: [Self; 3] = [Self::Freestyle, Self::OpenMatch, Self::Versus];
+    pub const ALL: [Self; 4] = [Self::Freestyle, Self::OpenMatch, Self::TeamMatch, Self::Versus];
 
     /// 설정 파일에 적는 이름
     pub fn key(self) -> &'static str {
         match self {
             Self::Freestyle => "freestyle",
             Self::OpenMatch => "open_match",
+            Self::TeamMatch => "team_match",
             Self::Versus => "versus",
         }
     }
@@ -57,6 +60,7 @@ impl Kind {
         match self {
             Self::Freestyle => "프리스타일",
             Self::OpenMatch => "프리매치",
+            Self::TeamMatch => "팀 매치",
             Self::Versus => "버서스와 래더",
         }
     }
@@ -89,6 +93,8 @@ impl Entry {
 #[derive(Default)]
 struct Watch {
     online: bool,
+    /// 곡까지 읽은 마지막 완료창의 종류, 방 화면만으로는 프리 매치와 팀 매치가 구별 안 됨
+    kind: Kind,
     /// 떠 있는 완료창의 곡과 그 기록을 적었는지
     shown: Option<Pattern>,
     written: bool,
@@ -96,20 +102,16 @@ struct Watch {
     new: Option<Pattern>,
     /// 적기 전에 넘긴 곡, 돌아온 선곡 화면에서 봄
     missed: Option<Pattern>,
-    /// 선곡 화면이나 프리 매치 결과에서 직전에 읽은 기록
+    /// 선곡 화면이나 온라인 결과에서 직전에 읽은 기록
     seen: Option<Record>,
 }
 
 impl Watch {
     fn enter(&mut self, screen: Screen) {
-        let online = matches!(screen, Screen::Match | Screen::Room);
+        let online = matches!(screen, Screen::Match | Screen::Team | Screen::Room);
         if screen != Screen::Other && self.online != online {
             *self = Self { online, ..Self::default() };
         }
-    }
-
-    fn kind(&self) -> Kind {
-        if self.online { Kind::OpenMatch } else { Kind::Freestyle }
     }
 
     fn gap(&mut self) {
@@ -118,13 +120,18 @@ impl Watch {
         }
     }
 
-    fn result(&mut self, pattern: Pattern, record: Option<Record>) -> Option<Entry> {
+    fn result(&mut self, screen: Screen, pattern: Pattern, record: Option<Record>) -> Option<Entry> {
+        self.kind = match screen {
+            Screen::Match => Kind::OpenMatch,
+            Screen::Team => Kind::TeamMatch,
+            _ => Kind::Freestyle,
+        };
         let last = self.shown.replace(pattern);
         if last != Some(pattern) {
             self.new = Some(pattern);
         }
         if self.online {
-            // 프리 매치는 판정 합계가 없어 같은 패턴과 기록이 두 장 연속으로 맞아야 함
+            // 온라인 결과엔 판정 합계가 없어 같은 패턴과 기록이 두 장 연속으로 맞아야 함
             let previous = std::mem::replace(&mut self.seen, record);
             self.missed = None;
             if last != Some(pattern) || previous != record {
@@ -133,7 +140,7 @@ impl Watch {
         }
         let record = record?;
         self.written = true;
-        Some(Entry::new(self.kind(), pattern, Judge::Standard, record, "result"))
+        Some(Entry::new(self.kind, pattern, Judge::Standard, record, "result"))
     }
 
     /// 막 뜬 완료창의 곡, 등록을 안 하면 (`register`) 더 읽을 게 없어서 적은 걸로 침
@@ -155,9 +162,19 @@ impl Watch {
         self.missed.is_some()
     }
 
-    fn away(&mut self) {
+    /// 완료창이 안 보임, `recent`는 본 지 얼마 안 됐는지
+    fn away(&mut self, recent: bool) {
+        // 적은 온라인 결과를 커서나 레벨 업 창이 잠깐 가려도 다시 적지 않게 기억함
+        if self.online && self.written && recent {
+            return;
+        }
         self.passed();
         self.seen = None;
+    }
+
+    /// 본 기록만 잊음, 방에 있던 것까지 잊으면 바로 이어진 팀 매치 결과를 못 찾음
+    fn forget(&mut self) {
+        *self = Self { online: self.online, ..Self::default() };
     }
 
     fn list(&mut self, pattern: Pattern, best: Option<Record>) -> Option<Entry> {
@@ -168,7 +185,8 @@ impl Watch {
             return None;
         }
         // 다 봤거나 친 곡에서 커서를 옮김
-        let kind = std::mem::take(self).kind();
+        let kind = self.kind;
+        self.forget();
         best.filter(|r| played && r.rate != 0).map(|record| Entry::new(kind, pattern, Judge::Standard, record, LIST))
     }
 }
@@ -204,11 +222,11 @@ impl Reader {
 
     fn played(&mut self, frame: &Rgb) -> Option<Pattern> {
         let pattern = result::played(frame, &self.refs)?;
-        self.check_header(frame, pattern)
+        self.check_header(Screen::Result, frame, pattern)
     }
 
-    fn check_header(&mut self, frame: &Rgb, pattern: Pattern) -> Option<Pattern> {
-        let (rect, place) = result::jacket_place(frame.rect());
+    fn check_header(&mut self, screen: Screen, frame: &Rgb, pattern: Pattern) -> Option<Pattern> {
+        let (rect, place) = result::jacket_place(frame.rect(), screen);
         self.vouch(pattern, place, frame.sub(rect))
     }
 
@@ -228,9 +246,10 @@ impl Reader {
     fn finished(&mut self, screen: Screen, frame: &Rgb) -> Option<Pattern> {
         let pattern = match screen {
             Screen::Match => result::match_played(frame, &self.refs)?.0,
+            Screen::Team => result::team_played(frame, &self.refs)?.0,
             _ => return self.played(frame),
         };
-        self.check_header(frame, pattern)
+        self.check_header(screen, frame, pattern)
     }
 
     fn round(&mut self, im: &Rgb) -> Option<versus::Round> {
@@ -243,7 +262,9 @@ impl Reader {
             Screen::Result => self.played(frame).map(|p| (p, result::read_result(frame))),
             Screen::List => self.selected(frame).map(|p| (p, best::read_best(frame))),
             Screen::Match => result::match_result(frame, &self.refs)
-                .and_then(|(p, record)| Some((self.check_header(frame, p)?, record))),
+                .and_then(|(p, record)| Some((self.check_header(screen, frame, p)?, record))),
+            Screen::Team => result::team_result(frame, &self.refs)
+                .and_then(|(p, record)| Some((self.check_header(screen, frame, p)?, record))),
             Screen::Room => result::room(frame, &self.refs)
                 .and_then(|(p, geom, record)| Some((self.check_row(frame, p, geom)?, record))),
             Screen::Other => return None,
@@ -252,8 +273,8 @@ impl Reader {
             watch.gap();
             return None;
         };
-        if matches!(screen, Screen::Result | Screen::Match) {
-            watch.result(pattern, record)
+        if matches!(screen, Screen::Result | Screen::Match | Screen::Team) {
+            watch.result(screen, pattern, record)
         } else {
             watch.list(pattern, record)
         }
@@ -350,11 +371,13 @@ fn result_shot(mut frame: Rgb, screen: Screen, record: Record, refs: Arc<RefSet>
     Shot::of(move || {
         let read = |f: &Rgb| match screen {
             Screen::Match => result::match_result(f, &refs)?.1,
+            Screen::Team => result::team_result(f, &refs)?.1,
             _ => result::read_result(f),
         };
-        let glow = result::glow(&frame)?;
+        let shine = if screen == Screen::Team { team::glow } else { result::glow };
+        let glow = shine(&frame)?;
         // 필터를 켠 화면은 흰 글자도 어두워서 처음 화면과 견줌
-        let later = later().filter(|f| result::glow(f) > Some(glow - 0.02) && read(f) == Some(record));
+        let later = later().filter(|f| shine(f) > Some(glow - 0.02) && read(f) == Some(record));
         Some(later.unwrap_or_else(|| {
             versus::brighten(&mut frame, glow);
             frame
@@ -619,7 +642,7 @@ struct Control {
     /// 등록할 기록을 찾음, 꺼져 있으면 앞에 있는 게임의 완료창에서 곡만 봄
     register: bool,
     /// 기록과 함께 화면도 찍는 종류
-    shots: [AtomicBool; 3],
+    shots: [AtomicBool; Kind::ALL.len()],
     /// 새 곡 데이터의 재킷 특징과 폴더
     moved: Mutex<Option<(Arc<RefSet>, PathBuf)>>,
 }
@@ -639,7 +662,8 @@ fn again(register: bool, shown: Duration) -> Duration {
 /// `seen`은 완료창이 뜨면 바로, 기록을 읽기 전에 넘긴 판도 알림
 fn monitor(mut reader: Reader, control: &Control, mut emit: impl FnMut(Entry) -> io::Result<()>, mut seen: impl FnMut(Pattern)) -> io::Result<()> {
     const SOON: Duration = Duration::from_secs(5);
-    let mut watch = Watch::default();
+    // 이미 떠 있는 팀 매치 결과도 봐야 함, 혼자 치는 중이었으면 선곡 화면이나 완료창에서 풀림
+    let mut watch = Watch { online: true, ..Watch::default() };
     let mut duel = Versus::default();
     let mut delay = Duration::ZERO;
     // 완료창을 본 뒤 잠깐은 자주 봄
@@ -674,7 +698,12 @@ fn monitor(mut reader: Reader, control: &Control, mut emit: impl FnMut(Entry) ->
         let view = match control.register || front {
             // 창에서 찍을 때마다 게임이 한 프레임 늦어서, 라운드 판을 보던 중이면 판부터 찍음
             true => {
-                let first = |area| duel.live.map_or_else(|| result::probe_rect(area), |x| versus::panel_rect(area, x));
+                let first = |area| match duel.live {
+                    Some(x) => versus::panel_rect(area, x),
+                    // 온라인 결과는 조각 셋을 봐야 알아서 한 장에 담음
+                    None if watch.online => result::probe_rect(area).union(&result::power_rect(area)).union(&team::edge_rect(area)),
+                    None => result::probe_rect(area),
+                };
                 if covered { View::beneath(game, first) } else { View::open(game, first) }
             }
             false => None,
@@ -694,16 +723,21 @@ fn monitor(mut reader: Reader, control: &Control, mut emit: impl FnMut(Entry) ->
             away_at = Instant::now();
             continue;
         };
-        let screen = result::detect(view.area, probe.view(), || view.part(result::power_rect));
+        let screen = result::detect(view.area, probe.view(), || view.part(result::power_rect), || {
+            // 방을 거쳐야 나오는 화면이라 온라인이 아니면 조각을 더 찍지 않음
+            // 버서스 점수표 위로 판정 띠가 들어올 때 내 줄처럼 보임, 여기서 걸리면 읽어 둔 판을 버림
+            (watch.online && duel.at.is_none()).then(|| view.part(team::edge_rect)).flatten()
+        });
         if screen != Screen::Other {
             duel = Versus::default();
         }
         watch.enter(screen);
         control.visible.store(screen != Screen::Other, Ordering::Relaxed);
-        opened = matches!(screen, Screen::Result | Screen::Match).then(|| opened.unwrap_or_else(Instant::now));
+        opened = matches!(screen, Screen::Result | Screen::Match | Screen::Team).then(|| opened.unwrap_or_else(Instant::now));
         match screen {
             Screen::Other => {
-                watch.away();
+                // 한 판은 30초보다 길어서 그 뒤에 뜬 결과는 방 화면을 놓쳤어도 다음 판임
+                watch.away(result_at.is_some_and(|t| t.elapsed() <= Duration::from_secs(30)));
                 away_at = Instant::now();
                 if control.register {
                     if let Some(entry) = duel.observe(&mut reader, view, control, Instant::now(), shoot_in) {
@@ -714,7 +748,7 @@ fn monitor(mut reader: Reader, control: &Control, mut emit: impl FnMut(Entry) ->
                 delay = Duration::from_millis(if duel.waiting() { 150 } else if soon { 300 } else { 500 });
                 continue;
             }
-            Screen::Result | Screen::Match => {
+            Screen::Result | Screen::Match | Screen::Team => {
                 result_at = Some(Instant::now());
                 away_at = Instant::now();
                 if watch.written {
@@ -727,7 +761,7 @@ fn monitor(mut reader: Reader, control: &Control, mut emit: impl FnMut(Entry) ->
                     continue;
                 }
                 if away_at.elapsed() > SOON {
-                    watch = Watch::default();
+                    watch.forget();
                     continue;
                 }
                 delay = Duration::from_millis(150);
@@ -740,14 +774,14 @@ fn monitor(mut reader: Reader, control: &Control, mut emit: impl FnMut(Entry) ->
         let entry = if control.register {
             reader.read(&mut watch, screen, &frame)
         } else {
-            reader.finished(screen, &frame).and_then(|pattern| watch.result(pattern, None))
+            reader.finished(screen, &frame).and_then(|pattern| watch.result(screen, pattern, None))
         };
         if let Some(pattern) = watch.news(control.register) {
             seen(pattern);
         }
         if let Some(mut entry) = entry {
             // 선곡 화면에서 읽었으면 완료창은 이미 지나감
-            if control.shoots(entry.kind) && matches!(screen, Screen::Result | Screen::Match) {
+            if control.shoots(entry.kind) && matches!(screen, Screen::Result | Screen::Match | Screen::Team) {
                 entry.shot = result_shot(frame, screen, entry.record, reader.refs.clone(), || shoot_in(1));
             }
             emit(entry)?;
@@ -1087,7 +1121,7 @@ impl Jobs {
 
     /// 끈 종류는 기다리던 기록도 버림
     /// 보내는 중인 건 등록되면 사본에도 넣어야 해서 답까지 받음
-    fn keep(&mut self, kinds: [bool; 3]) {
+    fn keep(&mut self, kinds: [bool; Kind::ALL.len()]) {
         let on = |item: &Entry| kinds[item.kind as usize];
         self.pending.retain(on);
         self.batch.retain(on);

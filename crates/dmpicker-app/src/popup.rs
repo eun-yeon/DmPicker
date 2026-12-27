@@ -1862,7 +1862,7 @@ pub struct Popup {
     pub glass: bool,
     pub auto_record: bool,
     /// 자동 등록할 종류 (`auto_record::Kind` 차례)
-    pub auto_kinds: [bool; 3],
+    pub auto_kinds: [bool; crate::auto_record::Kind::ALL.len()],
     /// 윈도우 11이라 켤 수 있음 (`sys::glass_supported`)
     glass_ok: bool,
     /// 열 때 읽은 `sys::glass_paused`, 그동안은 설정이 켜져 있어도 판만 그림
@@ -2265,7 +2265,7 @@ impl Popup {
             show_dlc: false,
             glass: true,
             auto_record: false,
-            auto_kinds: [true; 3],
+            auto_kinds: [true; crate::auto_record::Kind::ALL.len()],
             glass_ok: sys::glass_supported(),
             glass_paused: None,
             glass_failed: false,

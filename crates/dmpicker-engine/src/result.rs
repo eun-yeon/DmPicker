@@ -3,6 +3,7 @@
 pub mod ban;
 mod column;
 mod header;
+pub mod team;
 pub mod versus;
 
 use std::sync::OnceLock;
@@ -36,6 +37,8 @@ pub enum Screen {
     Result,
     Room,
     Match,
+    /// 팀 매치 결과
+    Team,
     Other,
 }
 
@@ -170,14 +173,15 @@ fn my_column(frame: Rect, strip: RgbView<'_>) -> Option<i32> {
 }
 
 fn open_match(frame: Rect, probe: RgbView<'_>) -> bool {
-    // 얇은 글자라 배경이 밝으면 진짜 방도 0.74까지 내려감, 다른 화면은 0.5 아래
+    // 얇은 글자라 배경에 따라 진짜 방도 0.60까지 내려가고, 치는 중 음표가 지나면 다른 화면도 0.62까지 오름
     title(frame, probe, 171, 62, OPEN_MATCH, 0.70)
 }
 
-pub fn detect(frame: Rect, probe: RgbView<'_>, power: impl FnOnce() -> Option<Rgb>) -> Screen {
+pub fn detect(frame: Rect, probe: RgbView<'_>, power: impl FnOnce() -> Option<Rgb>, edge: impl FnOnce() -> Option<Rgb>) -> Screen {
     match screen(frame, probe) {
         Screen::Other if open_match(frame, probe) => Screen::Room,
         Screen::Other if power().is_some_and(|strip| my_column(frame, strip.view()).is_some()) => Screen::Match,
+        Screen::Other if edge().is_some_and(|strip| team::row(frame, strip.view()).is_some()) => Screen::Team,
         other => other,
     }
 }
@@ -195,11 +199,22 @@ pub fn match_result(frame: &Rgb, refs: &RefSet) -> Option<(Pattern, Option<Recor
     Some((pattern, column::record(frame, x)))
 }
 
+pub fn team_result(frame: &Rgb, refs: &RefSet) -> Option<(Pattern, Option<Record>)> {
+    let (pattern, y) = team_played(frame, refs)?;
+    Some((pattern, team::record(frame, y)))
+}
+
+/// 팀 매치 결과에서 친 곡과 내 줄의 위 끝
+pub fn team_played(frame: &Rgb, refs: &RefSet) -> Option<(Pattern, i32)> {
+    let y = team::row(frame.rect(), frame.sub(team::edge_rect(frame.rect())))?;
+    Some((with_jacket(frame.sub(jacket_place(frame.rect(), Screen::Team).0), refs, team::pattern(frame, y)?)?, y))
+}
+
 /// 프리 매치 결과에서 친 곡과 내 칸이 시작하는 자리
 pub fn match_played(frame: &Rgb, refs: &RefSet) -> Option<(Pattern, i32)> {
     // 작은 조각을 본 뒤 화면이 바뀔 수 있어 점수와 같은 장에서 내 칸을 찾음
     let x = my_column(frame.rect(), frame.sub(power_rect(frame.rect())))?;
-    Some((with_jacket(frame.sub(jacket_place(frame.rect()).0), refs, header::band(frame, x)?)?, x))
+    Some((with_jacket(frame.sub(jacket_place(frame.rect(), Screen::Match).0), refs, header::band(frame, x)?)?, x))
 }
 
 pub fn selected(frame: &Rgb, refs: &RefSet) -> Option<(Pattern, ListGeom)> {
@@ -387,17 +402,18 @@ fn verified(counts: &[u32; 12], score: u32, penalty: u64) -> Option<Record> {
     (lost == penalty).then_some(Record { score, rate: score / 100, max_combo })
 }
 
-/// 위쪽 띠의 재킷 칸과 그 안에서 재킷이 놓인 자리
-pub fn jacket_place(frame: Rect) -> (Rect, Place) {
+/// 결과 화면 `screen`의 재킷 칸과 그 안에서 재킷이 놓인 자리
+pub fn jacket_place(frame: Rect, screen: Screen) -> (Rect, Place) {
+    let (x, y, size) = if screen == Screen::Team { (1600, 107, 120) } else { (940, 19, 80) };
     let s = frame.h as f32 / REF_H;
-    let r = scaled(frame, 940, 19, 80, 80);
-    let left = frame.x as f32 + (frame.w as f32 - DESIGN_W * s) / 2.0 + 940.0 * s;
-    (r, Place { width: r.w as usize, size: 80.0 * s, left: left - r.x as f32 })
+    let r = scaled(frame, x, y, size, size);
+    let left = frame.x as f32 + (frame.w as f32 - DESIGN_W * s) / 2.0 + x as f32 * s;
+    (r, Place { width: r.w as usize, size: size as f32 * s, left: left - r.x as f32 })
 }
 
 /// 완료창에서 친 곡, 점수가 다 올라가기 전에도 보임
 pub fn played(frame: &Rgb, refs: &RefSet) -> Option<Pattern> {
-    with_jacket(frame.sub(jacket_place(frame.rect()).0), refs, header::pattern(frame)?)
+    with_jacket(frame.sub(jacket_place(frame.rect(), Screen::Result).0), refs, header::pattern(frame)?)
 }
 
 fn with_jacket(crop: RgbView<'_>, refs: &RefSet, (button, diff): (u8, Difficulty)) -> Option<Pattern> {
