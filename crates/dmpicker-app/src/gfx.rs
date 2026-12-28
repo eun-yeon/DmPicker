@@ -88,9 +88,48 @@ static UI_FONTS: [&[u8]; 4] = [
     include_bytes!("../assets/fonts/Floor.woff2"),
 ];
 
+type Pending<T> = Option<std::thread::JoinHandle<Result<T>>>;
+
 thread_local! {
+    static FIRST_DEVICE: std::cell::Cell<Pending<ID3D11Device>> = const { std::cell::Cell::new(None) };
+    static FIRST_FONTS: std::cell::Cell<Pending<IDWriteFontCollection>> = const { std::cell::Cell::new(None) };
     // 검색창과 알림이 같이 씀, 압축은 처음 한 번만 풂
     static UI_COLLECTION: std::cell::OnceCell<Option<IDWriteFontCollection>> = const { std::cell::OnceCell::new() };
+}
+
+fn create_device() -> Result<ID3D11Device> {
+    let mut d3d: Option<ID3D11Device> = None;
+    unsafe {
+        D3D11CreateDevice(
+            None,
+            D3D_DRIVER_TYPE_HARDWARE,
+            Default::default(),
+            // 드라이버 보조 스레드를 막음, NVIDIA와 Intel에서 재 보니 프레임 간격은 같고 그리기 CPU가 3~4할 줄어듦
+            D3D11_CREATE_DEVICE_BGRA_SUPPORT | D3D11_CREATE_DEVICE_PREVENT_INTERNAL_THREADING_OPTIMIZATIONS,
+            None,
+            D3D11_SDK_VERSION,
+            Some(&mut d3d),
+            None,
+            None,
+        )?;
+    }
+    Ok(d3d.unwrap())
+}
+
+/// 창이 뜨기까지 오래 걸리는 둘을 곡 목록 읽는 동안 만들어 둠, 실패하면 첫 창이 그 자리에서 다시 만듦
+pub fn prepare_graphics() {
+    FIRST_DEVICE.set(std::thread::Builder::new().spawn(create_device).ok());
+    FIRST_FONTS.set(std::thread::Builder::new().spawn(|| {
+        let dwrite: IDWriteFactory = unsafe { DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED) }?;
+        load_ui_fonts(&dwrite)
+    }).ok());
+}
+
+fn prepared<T>(job: Pending<T>, make: impl FnOnce() -> Result<T>) -> Result<T> {
+    match job.and_then(|h| h.join().ok()) {
+        Some(Ok(value)) => Ok(value),
+        _ => make(),
+    }
 }
 
 pub struct Gfx {
@@ -161,20 +200,7 @@ impl Gfx {
     pub fn new(hwnd: HWND, width: u32, height: u32, max_fps: u32, effects: Option<(u32, bool)>) -> Result<Self> {
         let (shine_height, glass) = effects.unwrap_or_default();
         unsafe {
-            let mut d3d: Option<ID3D11Device> = None;
-            D3D11CreateDevice(
-                None,
-                D3D_DRIVER_TYPE_HARDWARE,
-                Default::default(),
-                // 드라이버 보조 스레드를 막음, NVIDIA와 Intel에서 재 보니 프레임 간격은 같고 그리기 CPU가 3~4할 줄어듦
-                D3D11_CREATE_DEVICE_BGRA_SUPPORT | D3D11_CREATE_DEVICE_PREVENT_INTERNAL_THREADING_OPTIMIZATIONS,
-                None,
-                D3D11_SDK_VERSION,
-                Some(&mut d3d),
-                None,
-                None,
-            )?;
-            let d3d = d3d.unwrap();
+            let d3d = prepared(FIRST_DEVICE.take(), create_device)?;
             let dxgi_device: IDXGIDevice = d3d.cast()?;
             // 대기 프레임 1개, Present가 화면을 기다려서 각 프레임이 실제로 보일 vblank 기준으로 계산됨
             // 애니메이션을 시작할 때 쌓인 프레임이 몰려 나가지 않음
@@ -223,7 +249,7 @@ impl Gfx {
 
             let dwrite: IDWriteFactory = DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED)?;
             let ui_fonts = UI_COLLECTION.with(|c| {
-                c.get_or_init(|| load_ui_fonts(&dwrite).inspect_err(|e| eprintln!("ui font load failed: {e:?}")).ok()).clone()
+                c.get_or_init(|| prepared(FIRST_FONTS.take(), || load_ui_fonts(&dwrite)).inspect_err(|e| eprintln!("ui font load failed: {e:?}")).ok()).clone()
             });
             let clear: Vec<_> = (0..=12)
                 .map(|i| i as f32 / 12.0)

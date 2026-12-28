@@ -1108,6 +1108,7 @@ fn main() -> Result<()> {
                 return Ok(());
             }
         };
+        gfx::prepare_graphics();
         let mut startup = update::preview(&store_dir(), &dir);
         startup.catalog.load_keywords(store_dir().join("keywords.json"));
         println!("catalog: {} songs", startup.catalog.songs.len());
