@@ -14,8 +14,8 @@ use windows::Win32::Graphics::Direct2D::Common::{
     D2D1_COLOR_F, D2D1_COMPOSITE_MODE_SOURCE_OVER, D2D1_FIGURE_BEGIN_FILLED, D2D1_FIGURE_END_CLOSED, D2D1_FILL_MODE_WINDING, D2D_RECT_F,
 };
 use windows::Win32::Graphics::Direct2D::{
-    ID2D1Bitmap1, ID2D1Factory1, ID2D1Geometry, ID2D1Image, ID2D1PathGeometry1, ID2D1SolidColorBrush, D2D1_ANTIALIAS_MODE_ALIASED,
-    D2D1_DRAW_TEXT_OPTIONS_NONE, D2D1_INTERPOLATION_MODE_LINEAR, D2D1_LAYER_PARAMETERS1,
+    ID2D1Bitmap1, ID2D1CommandList, ID2D1Factory1, ID2D1Geometry, ID2D1Image, ID2D1PathGeometry1, ID2D1SolidColorBrush, D2D1_ANTIALIAS_MODE_ALIASED,
+    D2D1_DRAW_TEXT_OPTIONS_NONE, D2D1_INTERPOLATION_MODE_LINEAR, D2D1_INTERPOLATION_MODE_NEAREST_NEIGHBOR, D2D1_LAYER_PARAMETERS1,
 };
 use windows::Win32::Graphics::Dwm::{DwmExtendFrameIntoClientArea, DwmSetWindowAttribute, DWMWA_USE_IMMERSIVE_DARK_MODE};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
@@ -26,6 +26,7 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 use windows::Win32::UI::WindowsAndMessaging::*;
 
 use crate::anim::{Ease, Spring, Tween};
+use crate::beam::Glow;
 use crate::gfx::{self, alpha_step, rect, rounded, rrect, white, with_alpha, Gfx, Retarget, BEARING, DISABLED, FAINT, FILL_FRAME, FILL_HOVER, FILL_SELECTED, SUB, TEXT, TINT};
 use crate::icons::Icon;
 use crate::kind_menu;
@@ -179,6 +180,7 @@ enum Switch {
     BanPick,
     Played,
     Broadcast,
+    Animate,
     LowToast,
     Autostart,
     CloseToTray,
@@ -192,6 +194,7 @@ impl Switch {
             Self::BanPick => "밴 화면에 상수 표시",
             Self::Played => played::NAME,
             Self::Broadcast => "방송 모드",
+            Self::Animate => "앱 애니메이션",
             Self::LowToast => "알림 아래에 표시",
             Self::Autostart => tray::AUTOSTART,
             Self::CloseToTray => "시스템 트레이 최소화",
@@ -202,15 +205,16 @@ impl Switch {
         match self {
             Self::Popup(toggle) => toggle.tip(),
             Self::Broadcast => Some("V-Archive 닉네임과 계정 파일 이름을 가림"),
+            Self::Animate => Some("저사양 PC가 아니면 끄지 않아도 됨"),
             Self::Screenshots | Self::BanPick | Self::Played | Self::LowToast | Self::Autostart | Self::CloseToTray => None,
         }
     }
 }
 
 /// 설정 화면 차례, 검색창 설정과 같고 여기에만 있는 건 그 아래
-const SWITCHES: [Switch; 11] = [
+const SWITCHES: [Switch; 12] = [
     Switch::Popup(Toggle::KeepQuery), Switch::Popup(Toggle::ShowDlc), Switch::Popup(Toggle::Glass), Switch::Popup(Toggle::AutoRecord),
-    Switch::Screenshots, Switch::BanPick, Switch::Played, Switch::Broadcast, Switch::LowToast, Switch::Autostart, Switch::CloseToTray,
+    Switch::Screenshots, Switch::BanPick, Switch::Played, Switch::Broadcast, Switch::Animate, Switch::LowToast, Switch::Autostart, Switch::CloseToTray,
 ];
 /// 종류를 고르는 버튼이 붙은 줄
 const AUTO: usize = Toggle::AutoRecord as usize;
@@ -311,9 +315,37 @@ struct Res {
     scale: f32,
 }
 
+/// 판정 이름의 기준선에서 글자 위까지 (DIP)
+const NAME_H: f32 = 14.0;
+
+/// 다 멈춘 창에서도 계속 움직이는 그림, 자리 (px)와 불투명도
+struct Mover {
+    what: Moving,
+    at: (f32, f32),
+    alpha: f32,
+}
+
+enum Moving {
+    /// 도는 티어 그림 (`tier::art`)
+    Tier(usize),
+    /// 빛 띠가 지나가는 판정 이름, 자리는 왼쪽과 옆 글의 기준선
+    Name(Glow),
+}
+
+/// 멈춘 창에서 `Mover`를 뺀 그림
+struct Still {
+    under: ID2D1Bitmap1,
+    /// 줄을 덮는 검색바와 그 자리
+    over: (ID2D1Bitmap1, D2D_RECT_F),
+}
+
 pub(crate) struct Window {
     pub hwnd: HWND,
     res: Option<Res>,
+    /// 마지막으로 다 그린 모습, 다시 그리면 버림
+    still: Option<Still>,
+    /// 마지막으로 그린 줄에서 보이는 것
+    movers: RefCell<Vec<Mover>>,
     look: Look,
     /// 빈 자리에 지금 보이는 안내, `look.notice`가 바뀌면 다 사라진 뒤에 따라감
     notice: Option<DataNotice>,
@@ -370,15 +402,12 @@ pub(crate) struct Window {
     down: Option<Hit>,
     /// 마지막으로 누른 게 선택 막대나 곡 줄, 이어서 온 두 번째 누름은 그새 바뀐 버튼이나 막대가 들어간 검색바, 새로 열린 곡 화면에 떨어져서 버림
     fleeting: bool,
-    /// 판정 이름을 지나가는 빛 띠 (초), 게임이 앞에 있으면 (`resting`) 다 지나간 자리에서 쉼
+    /// 판정 이름을 지나가는 빛 띠 (초), `resting`이면 다 지나간 자리에서 쉼
     band: f32,
+    /// 앱 애니메이션을 껐고 게임이 앞에 있음
     resting: bool,
-    /// 판정 이름이 있는 줄이 보임
-    judged: Cell<bool>,
     /// 티어 그림이 도는 시계 (초), 승급이 여럿이어도 같이 돌게 하나만 둠, 빛 띠처럼 한 바퀴를 마치고 쉼
     turn: f32,
-    /// 도는 티어 그림이 보임
-    turning: Cell<bool>,
     shown: bool,
     /// 제목 줄을 잡고 옮기는 중
     dragging: bool,
@@ -407,6 +436,8 @@ impl Window {
         Ok(Self {
             hwnd,
             res: None,
+            still: None,
+            movers: RefCell::default(),
             look: Look::default(),
             notice: None,
             bare: [Tween::new(1.0), Tween::new(0.0)],
@@ -456,9 +487,7 @@ impl Window {
             fleeting: false,
             band: 0.0,
             resting: false,
-            judged: Cell::new(false),
             turn: 0.0,
-            turning: Cell::new(false),
             shown: false,
             dragging: false,
             active: true,
@@ -577,8 +606,8 @@ impl Window {
 
     /// 섞던 그림과 번지던 글도 옛 장치 것이라 같이 버림
     fn drop_res(&mut self) {
-        self.judged.set(false);
-        self.turning.set(false);
+        self.still = None;
+        self.movers.get_mut().clear();
         self.swap.reset();
         self.filter.beads.drop_path();
         self.live.get_mut().all().for_each(LiveText::unbind);
@@ -611,8 +640,8 @@ impl Window {
     }
 
     pub fn animating(&self) -> bool {
-        let passing = |seen: &Cell<bool>, at: f32| seen.get() && (!self.resting || at > 0.0);
-        self.shown && (self.moving() || (passing(&self.judged, self.band) || passing(&self.turning, self.turn)) && !unsafe { IsIconic(self.hwnd) }.as_bool())
+        let passing = |m: &Mover| !self.resting || match m.what { Moving::Tier(_) => self.turn, Moving::Name(_) => self.band } > 0.0;
+        self.shown && (self.moving() || self.movers.borrow().iter().any(passing) && !unsafe { IsIconic(self.hwnd) }.as_bool())
     }
 
     /// 판정 이름의 빛 띠와 도는 티어 말고 움직이는 게 있음
@@ -628,23 +657,31 @@ impl Window {
     }
 
     /// 움직이는 동안 프레임마다 부름
-    /// 빛 띠나 티어만 움직일 땐 두 번에 한 번, 그것도 띠가 글 위에 있거나 티어 칸이 바뀔 때만 그림, 창 전체를 다시 그리는 값이 커서
+    /// 빛 띠나 티어만 움직일 땐 두 번에 한 번, 그것도 띠가 글 위에 있거나 티어 칸이 바뀔 때만 그림
     pub fn step(&mut self) {
         if !self.moving() {
-            let dt = self.last.elapsed();
-            if dt < Duration::from_millis(12) {
+            let now = Instant::now();
+            if now - self.last < Duration::from_millis(12) {
                 return;
             }
             let was = (self.band, self.turn);
-            self.pass(dt.as_secs_f32());
-            let lit = self.judged.get() && [was.0, self.band].into_iter().any(|t| live_text::band_seen(t / LIT_SECS));
-            if !lit && !(self.turning.get() && tier::frame(was.1) != tier::frame(self.turn)) {
-                self.last = Instant::now();
+            self.pass(self.lapse(now));
+            let lit = [was.0, self.band].into_iter().any(|t| live_text::band_seen(t / LIT_SECS));
+            let turned = tier::frame(was.1) != tier::frame(self.turn);
+            let changed = self.movers.borrow().iter().any(|m| match m.what { Moving::Tier(_) => turned, Moving::Name(_) => lit });
+            if !changed || self.paint_movers() {
+                self.last = now;
                 return;
             }
             (self.band, self.turn) = was;
         }
         self.paint();
+    }
+
+    /// 앞 프레임부터 `now`까지 (초)
+    /// 막대가 사라질 때가 지나면 `wake`가 쉰 시간을 못 빼서, 오래 쉬었으면 한 프레임으로 침
+    fn lapse(&self, now: Instant) -> f32 {
+        Some((now - self.last).as_secs_f32()).filter(|&dt| dt < 0.1).unwrap_or(1.0 / gfx::TOAST_MAX_FPS as f32)
     }
 
     fn pass(&mut self, dt: f32) {
@@ -1510,9 +1547,9 @@ impl Window {
     // ---------------------------------------------------------------- 그리기
 
     fn paint(&mut self) {
+        self.still = None;
         let now = Instant::now();
-        // 막대가 사라질 때가 지나면 `wake`가 쉰 시간을 못 빼서, 오래 쉬었으면 한 프레임으로 침
-        let dt = Some((now - self.last).as_secs_f32()).filter(|&dt| dt < 0.1).unwrap_or(1.0 / gfx::TOAST_MAX_FPS as f32);
+        let dt = self.lapse(now);
         self.last = now;
         // 가만히 있는 커서 밑으로 메뉴나 다른 줄이 오거나, 왼쪽 메뉴를 접어 내용이 밀려날 수 있음, 이번에 멈춰도 멈춘 자리로 다시 봄
         let moving = self.rising() || self.recent_shown() && (self.filter.moving() || self.picks.moving() || self.list.moving()) || self.songs.moving() || self.kinds.moving()
@@ -1594,7 +1631,6 @@ impl Window {
             let list = self.listed().0;
             visible(list, area, s).map(|b| list.items[b.index].look.song).chain(self.songs.ids()).collect()
         };
-        let tabbed = self.tabbed();
         if let Some(res) = &mut self.res {
             if res.jackets.len() > ROWS * 8 {
                 res.jackets.retain(|id, _| songs.contains(id));
@@ -1606,9 +1642,34 @@ impl Window {
                 res.tiers.entry(art).or_insert_with(|| tier::load(&res.gfx, art));
             }
         }
+        let blob = self.lay_field()?;
         let Some(res) = &self.res else { return Ok(()) };
-        self.judged.set(false);
-        self.turning.set(false);
+        let p = Paint { g: &res.gfx, f: &res.fonts, s };
+        let (g, dc) = (p.g, &p.g.dc);
+        unsafe {
+            // 번지며 바뀌는 글은 기록을 시작하기 전에 미리 그려 둠
+            for t in self.live.borrow_mut().all() {
+                t.prepare(g)?;
+            }
+            let (page, parts) = {
+                let _home = Retarget(dc, dc.GetTarget()?);
+                self.swap.compose(g, self.record_page(&p, res, blob, true)?.0)?
+            };
+            // 벗어났다 다시 들어온 줄이 그새 바뀐 만큼 굴러 나오지 않게 안 보이면 버림
+            self.live.borrow_mut().agos.retain(|_, ago| ago.drawn_at(self.frame));
+            self.swap.last = parts;
+            self.swap.retire();
+            let d = gfx::Drawing::begin(dc, &windows_numerics::Matrix3x2::identity());
+            self.draw_window(&p, &page)?;
+            d.end()?;
+            g.present()
+        }
+    }
+
+    /// 글 폭을 잰 뒤의 검색바 모양, 필터 버튼이 바에서 떨어져 있으면 true
+    fn lay_field(&mut self) -> Result<Option<(ID2D1Geometry, bool)>> {
+        let (tabbed, s) = (self.tabbed(), self.scale);
+        let Some(res) = &self.res else { return Ok(None) };
         let p = Paint { g: &res.gfx, f: &res.fonts, s };
         self.picks.lay(&p)?;
         if tabbed {
@@ -1618,55 +1679,124 @@ impl Window {
         // 먼저 있던 버튼은 제자리에 따로 그리고 바만 뜨고 사라짐, 한 모양이면 버튼까지 같이 커지고 흐려짐
         // 사라지기 시작한 장은 여기선 아직 1이어도 그릴 땐 흐려져 있을 수 있음
         let apart = self.alone && self.recent_shown() && (!self.rise.on || self.rise.alpha() < 1.0);
-        let blob = if self.recent_shown() {
-            Some(self.filter.beads.geometry_with(p.g, bar, picks, !apart, s)?.cast()?)
+        Ok(if self.recent_shown() {
+            Some((self.filter.beads.geometry_with(p.g, bar, picks, !apart, s)?.cast()?, apart))
         } else if self.on_plays() {
-            Some(unsafe { p.g.factory.CreateRoundedRectangleGeometry(&rounded(bar, (bar.bottom - bar.top) / 2.0))? }.cast()?)
+            Some((unsafe { p.g.factory.CreateRoundedRectangleGeometry(&rounded(bar, (bar.bottom - bar.top) / 2.0))? }.cast()?, apart))
         } else {
             None
+        })
+    }
+
+    /// 내용을 기록함, `whole`이 아니면 `Mover`를 빼고 검색바는 따로
+    unsafe fn record_page(&self, p: &Paint, res: &Res, blob: Option<(ID2D1Geometry, bool)>, whole: bool) -> Result<(ID2D1CommandList, Option<ID2D1CommandList>)> {
+        let (dc, s) = (&p.g.dc, p.s);
+        self.movers.borrow_mut().clear();
+        // 기록하는 중엔 또 기록할 수 없어서 줄부터 따로
+        let bare = if self.is_bare() { Some(self.record_bare(p)?) } else { None };
+        let layers = match blob {
+            Some(blob) => Some(self.layers(p, res, bare.as_ref(), blob, whole)?),
+            None => None,
         };
+        let matches = if self.on_matches() { Some(gfx::record(dc, || self.draw_matches(p, res, bare.as_ref()))?.cast()?) } else { None };
+        let sheets = self.songs.sheets(p, layers.as_ref().map(|l| || self.draw_list(p, l, whole)), |song| self.draw_song(p, res, song))?;
+        let over = if let Some(Hit::Kinds(part)) = self.over() { Some(part) } else { None };
+        let kinds = record_panel(p, self.kinds.panel(self.switch_rect(AUTO), s), || self.kinds.draw(p, over))?;
+        let chooser = record_panel(p, self.chooser_rect().map(|r| (r, self.chooser.value())), || self.draw_chooser(p))?;
+        let page = gfx::record(dc, || {
+            self.draw_page(p, &sheets, matches.as_ref())?;
+            [kinds, chooser].iter().flatten().for_each(|panel| show_panel(p, panel, gfx::pt(0.0, 0.0)));
+            Ok(())
+        })?;
+        let field = match &layers {
+            Some(l) if !whole => Some(gfx::record(dc, || self.draw_field(p, l))?),
+            _ => None,
+        };
+        Ok((page, field))
+    }
+
+    fn draw_window(&self, p: &Paint, page: &ID2D1Image) -> Result<()> {
         let (g, dc) = (p.g, &p.g.dc);
         unsafe {
-            // 번지며 바뀌는 글은 기록을 시작하기 전에 미리 그려 둠
-            for t in self.live.borrow_mut().all() {
-                t.prepare(g)?;
-            }
-            let (page, parts) = {
-                let _home = Retarget(dc, dc.GetTarget()?);
-                // 기록하는 중엔 또 기록할 수 없어서 줄부터 따로
-                let bare = if self.is_bare() { Some(self.record_bare(&p)?) } else { None };
-                let layers = match blob {
-                    Some(blob) => Some(self.layers(&p, res, bare.as_ref(), blob, apart)?),
-                    None => None,
-                };
-                let matches = if self.on_matches() { Some(gfx::record(dc, || self.draw_matches(&p, res, bare.as_ref()))?.cast()?) } else { None };
-                let sheets = self.songs.sheets(&p, layers.as_ref().map(|l| || self.draw_list(&p, l)), |song| self.draw_song(&p, res, song))?;
-                let over = if let Some(Hit::Kinds(part)) = self.over() { Some(part) } else { None };
-                let kinds = record_panel(&p, self.kinds.panel(self.switch_rect(AUTO), s), || self.kinds.draw(&p, over))?;
-                let chooser = record_panel(&p, self.chooser_rect().map(|r| (r, self.chooser.value())), || self.draw_chooser(&p))?;
-                let list = gfx::record(dc, || {
-                    self.draw_page(&p, &sheets, matches.as_ref())?;
-                    [kinds, chooser].iter().flatten().for_each(|panel| show_panel(&p, panel, gfx::pt(0.0, 0.0)));
-                    Ok(())
-                })?;
-                self.swap.compose(g, list)?
-            };
-            // 벗어났다 다시 들어온 줄이 그새 바뀐 만큼 굴러 나오지 않게 안 보이면 버림
-            self.live.borrow_mut().agos.retain(|_, ago| ago.drawn_at(self.frame));
-            self.swap.last = parts;
-            self.swap.retire();
-            let d = gfx::Drawing::begin(dc, &windows_numerics::Matrix3x2::identity());
             dc.Clear(Some(&TINT));
             // 제목 줄과 메뉴가 한 판, 내용은 그보다 어둡게 들어감
             let (bar, frame) = (self.px(BAR_H), g.brush(white(FILL_FRAME))?);
             dc.FillRectangle(&rect(0.0, 0.0, g.size.0, bar), &frame);
             dc.FillRectangle(&rect(0.0, bar, self.menu_w(), g.size.1), &frame);
             dc.FillRectangle(&rect(0.0, bar - self.px(1.0), g.size.0, bar), &g.brush(white(FILL_HOVER))?);
-            self.draw_menu(&p)?;
-            dc.DrawImage(&page, None, None, D2D1_INTERPOLATION_MODE_LINEAR, D2D1_COMPOSITE_MODE_SOURCE_OVER);
-            self.draw_bar(&p)?;
+            self.draw_menu(p)?;
+            dc.DrawImage(page, None, None, D2D1_INTERPOLATION_MODE_LINEAR, D2D1_COMPOSITE_MODE_SOURCE_OVER);
+            self.draw_bar(p)
+        }
+    }
+
+    /// `Mover`만 움직인 프레임, 창 전체를 다시 그리면 CPU를 두 배 넘게 씀
+    /// 저장한 그림을 못 쓰면 false, 부른 쪽이 다 그림
+    fn paint_movers(&mut self) -> bool {
+        if self.still.is_none() {
+            self.still = self.keep_still().unwrap_or_default();
+        }
+        let (Some(still), Some(res)) = (&self.still, &self.res) else { return false };
+        let p = Paint { g: &res.gfx, f: &res.fonts, s: res.scale };
+        let (g, dc) = (p.g, &p.g.dc);
+        let draw = || unsafe {
+            let movers = {
+                let _home = Retarget(dc, dc.GetTarget()?);
+                gfx::record(dc, || self.movers.borrow().iter().try_for_each(|m| self.draw_mover(&p, res, m)))?
+            };
+            let d = gfx::Drawing::begin(dc, &windows_numerics::Matrix3x2::identity());
+            let lay = |image: &ID2D1Bitmap1, at: Option<*const D2D_RECT_F>| dc.DrawBitmap(image, at, 1.0, D2D1_INTERPOLATION_MODE_NEAREST_NEIGHBOR, None, None);
+            lay(&still.under, None);
+            popup::draw_scrolled(dc, &movers.cast()?, self.list_rect(), (p.px(lay::PAD), 0.0))?;
+            lay(&still.over.0, Some(&still.over.1));
             d.end()?;
             g.present()
+        };
+        draw().is_ok()
+    }
+
+    /// 목록 위에 메뉴가 떠 있으면 `Mover`가 그 위로 올라와서 None
+    fn keep_still(&mut self) -> Result<Option<Still>> {
+        let (bar, s) = (self.full_field(), self.scale);
+        if self.chooser_rect().is_some() || self.filter.menu(bar, s).is_some() || Flyout::ALL.iter().any(|&f| self.filter.beside(f, bar, s).is_some()) {
+            return Ok(None);
+        }
+        // 목록 위쪽 흐려지는 띠에서 줄 강조에 덧그리면 섞는 순서가 달라 조금 밝아짐
+        let faint = self.list_rect().top + self.px(lay::PAD);
+        let high = |m: &Mover| if matches!(m.what, Moving::Name(_)) { m.at.1 - self.px(NAME_H) } else { m.at.1 };
+        if (self.has_picks() || matches!(self.hover, Some(Hit::Row(_)))) && self.movers.borrow().iter().any(|m| high(m) < faint) {
+            return Ok(None);
+        }
+        let blob = self.lay_field()?;
+        let Some(res) = &self.res else { return Ok(None) };
+        let p = Paint { g: &res.gfx, f: &res.fonts, s: res.scale };
+        let (g, dc) = (p.g, &p.g.dc);
+        let (page, field) = unsafe {
+            let _home = Retarget(dc, dc.GetTarget()?);
+            self.record_page(&p, res, blob, false)?
+        };
+        let Some(field) = field else { return Ok(None) };
+        let page = page.cast()?;
+        let Some(under) = g.cache_bitmap(g.size, || self.draw_window(&p, &page))? else { return Ok(None) };
+        // 테두리가 자리 밖으로 조금 나감
+        let out = p.px(lay::INSET);
+        let at = rect((bar.left - out).floor(), (bar.top - out).floor(), (bar.right + out).ceil(), (bar.bottom + out).ceil());
+        let over = g.cache_bitmap((at.right - at.left, at.bottom - at.top), || {
+            unsafe { dc.DrawImage(&field, Some(&gfx::pt(-at.left, -at.top)), None, D2D1_INTERPOLATION_MODE_LINEAR, D2D1_COMPOSITE_MODE_SOURCE_OVER) };
+            Ok(())
+        })?;
+        Ok(over.map(|over| Still { under, over: (over, at) }))
+    }
+
+    fn draw_mover(&self, p: &Paint, res: &Res, m: &Mover) -> Result<()> {
+        match m.what {
+            Moving::Tier(art) => {
+                if let Some(Some(sheet)) = res.tiers.get(&art) {
+                    tier::draw(p.g, sheet, tier::frame(self.turn), m.at, p.px(tier::SIZE), m.alpha);
+                }
+                Ok(())
+            }
+            Moving::Name(judge) => side::draw_judge(p, judge, m.at, m.alpha, self.band / LIT_SECS),
         }
     }
 
@@ -1801,10 +1931,10 @@ impl Window {
         Ok(())
     }
 
-    unsafe fn layers(&self, p: &Paint, res: &Res, bare: Option<&Bare>, blob: ID2D1Geometry, apart: bool) -> Result<Layers> {
+    unsafe fn layers(&self, p: &Paint, res: &Res, bare: Option<&Bare>, (blob, apart): (ID2D1Geometry, bool), whole: bool) -> Result<Layers> {
         let dc = &p.g.dc;
         let over = if let Some(Hit::Filter(part)) = self.over() { Some(part) } else { None };
-        let rows = gfx::record(dc, || self.draw_rows(p, res, bare))?.cast()?;
+        let rows = gfx::record(dc, || self.draw_rows(p, res, bare, whole))?.cast()?;
         let r = self.field();
         let field_bar = (blob, (r.top, r.bottom));
         if self.on_plays() {
@@ -2001,9 +2131,12 @@ impl Window {
         scroll.draw(p.g)
     }
 
-    fn draw_list(&self, p: &Paint, l: &Layers) -> Result<()> {
+    fn draw_list(&self, p: &Paint, l: &Layers, whole: bool) -> Result<()> {
         // 줄은 떠 있는 검색바 뒤를 지나 창 아래 끝까지 이어짐, 끝을 흐리면 바 밑에서 끊겨 보임
         self.draw_scrolled(p, &l.rows, &self.listed().0.scroll)?;
+        if !whole {
+            return Ok(());
+        }
         self.draw_field(p, l)?;
         l.panels.iter().flatten().for_each(|panel| show_panel(p, panel, gfx::pt(0.0, 0.0)));
         Ok(())
@@ -2042,7 +2175,8 @@ impl Window {
         Ok(((image, alpha_step(at)), if lift.done() { 0.0 } else { lift.value() * p.s }))
     }
 
-    fn draw_rows(&self, p: &Paint, res: &Res, bare: Option<&Bare>) -> Result<()> {
+    /// `whole`이 아니면 `Mover`는 자리만 적어 둠
+    fn draw_rows(&self, p: &Paint, res: &Res, bare: Option<&Bare>, whole: bool) -> Result<()> {
         let (g, area, list) = (p.g, self.list_rect(), self.listed().0);
         if let Some((panel, lift)) = bare {
             show_panel(p, panel, gfx::pt(0.0, *lift));
@@ -2072,18 +2206,25 @@ impl Window {
             }
             let row = &it.look;
             let jacket = res.jackets.get(&row.song).and_then(Option::as_ref);
-            self.judged.set(self.judged.get() || row.judge.is_some());
-            // 재킷이 위 글과 같은 세로선에 오게 줄 강조 여백만큼 왼쪽에서 시작
-            let look = (alpha_step(it.alpha()), self.band / LIT_SECS);
-            let emblem = row.art().and_then(|art| res.tiers.get(&art)?.as_ref()).map(|sheet| (sheet, tier::frame(self.turn)));
+            let alpha = alpha_step(it.alpha());
+            let emblem = row.art().filter(|art| matches!(res.tiers.get(art), Some(Some(_))));
             // 그림이 위아래로 가려졌으면 곡 줄이 보여도 안 돌림
             let seen = b.y > area.top && b.y - p.px(lay::ROW_H) < area.bottom;
-            self.turning.set(self.turning.get() || seen && emblem.is_some());
+            // 재킷이 위 글과 같은 세로선에 오게 줄 강조 여백만큼 왼쪽에서 시작
             let (left, right) = (area.left + p.px(lay::PAD), area.right - p.px(lay::INSET));
             b.clipped(&g.dc, (area.left, area.right), || {
-                let draw = |ago: Option<&mut LiveText>| side::draw_row_live(p, (jacket, res.badges.as_ref()), (left, b.y, right), row, look, ago.map(|ago| (ago, self.frame)));
-                if self.on_plays() { self.draw_ago((it.id as u64, Some(it.chart())), |ago| draw(Some(ago)))? } else { draw(None)? }
-                side::draw_feats(p, emblem, left, b.y, right, row, it.feats_alpha())
+                let draw = |ago: Option<&mut LiveText>| side::draw_row_live(p, (jacket, res.badges.as_ref()), (left, b.y, right), row, alpha, ago.map(|ago| (ago, self.frame)));
+                let name = if self.on_plays() { self.draw_ago((it.id as u64, Some(it.chart())), |ago| draw(Some(ago)))? } else { draw(None)? };
+                side::draw_feats(p, emblem.is_some(), left, b.y, right, row, it.feats_alpha())?;
+                let name = row.judge.map(|judge| Mover { what: Moving::Name(judge), at: name, alpha });
+                let emblem = emblem.filter(|_| seen).map(|art| Mover { what: Moving::Tier(art), at: side::emblem_at(p, left, b.y), alpha: it.feats_alpha() });
+                for m in name.into_iter().chain(emblem) {
+                    if whole {
+                        self.draw_mover(p, res, &m)?;
+                    }
+                    self.movers.borrow_mut().push(m);
+                }
+                Ok(())
             })?;
         }
         Ok(())
@@ -2093,7 +2234,7 @@ impl Window {
         let (g, f, area) = (p.g, p.f, self.list_rect());
         let ((title, note, button), (top, place)) = (notice.text(), self.notice_place(notice));
         let live = &mut self.live.borrow_mut().notice;
-        // 게임 중엔 빛 띠 때문에 창을 계속 다시 그리지 않음
+        // 쉴 땐 빛 띠 때문에 창을 계속 다시 그리지 않음
         live.put(title, notice == DataNotice::Loading && !self.resting, 0, self.frame);
         let pen = Pen { g, font: &f.title, scale: p.s, tones: &[TEXT], width: area.right - area.left, align: Align::Center };
         unsafe { live.draw(&pen, gfx::pt(area.left, top))? };
@@ -2119,10 +2260,10 @@ impl Window {
     }
 
     /// 최근 플레이의 지난 시간 글, 분이 바뀌면 숫자만 구름
-    fn draw_ago(&self, row: (u64, Option<Chart>), draw: impl FnOnce(&mut LiveText) -> Result<()>) -> Result<()> {
+    fn draw_ago<T>(&self, row: (u64, Option<Chart>), draw: impl FnOnce(&mut LiveText) -> Result<T>) -> Result<T> {
         let mut live = self.live.borrow_mut();
         let ago = live.agos.entry(row).or_insert_with(|| LiveText::new(SWAP).own_widths());
-        // 게임 중엔 창을 여러 번 그리지 않게 글만 바로 바꿈
+        // 쉴 땐 창을 여러 번 그리지 않게 글만 바로 바꿈
         if self.resting {
             ago.still();
         }
@@ -2176,7 +2317,7 @@ fn draw_match(p: &Paint, res: &Res, m: &MatchLook, y: f32, area: D2D_RECT_F, (ag
 fn draw_pick(p: &Paint, res: &Res, look: Option<&RowLook>, banned: bool, (left, y, right): (f32, f32, f32)) -> Result<()> {
     let (g, slot, a) = (p.g, popup::jacket_slot(p.s, left, y), if banned { DISABLED.a } else { 1.0 });
     if let Some(look) = look {
-        side::draw_row(p, (res.jackets.get(&look.song).and_then(Option::as_ref), None), left, y, right, look, (a, 0.0))?;
+        side::draw_row(p, (res.jackets.get(&look.song).and_then(Option::as_ref), None), left, y, right, look, a)?;
     } else {
         popup::draw_cover(g, None, &slot, a)?;
         let ink = g.brush(white(alpha_step(FAINT.a * a)))?;
@@ -2429,6 +2570,7 @@ fn refresh(a: &mut App) {
         Switch::BanPick => ("버서스와 래더에서 곡마다 행이봇 상수를 표시", Some(popup.ban_pick)),
         Switch::Played => ("친 곡과 버서스에서 나온 곡을 기록", Some(popup.played)),
         Switch::Broadcast => ("화면에 보이는 계정 정보를 가림", Some(popup.broadcast)),
+        Switch::Animate => ("플레이 중에도 앱 창의 움직임을 계속 재생", Some(popup.animate)),
         Switch::LowToast => ("알림을 게임 화면 아래쪽에 표시", Some(popup.low_toast)),
         Switch::Autostart => ("로그인하면 트레이에서 바로 시작", Some(tray::autostart_on())),
         Switch::CloseToTray => ("창을 닫아도 트레이에서 계속 실행", Some(popup.close_to_tray)),
@@ -2449,7 +2591,7 @@ fn refresh(a: &mut App) {
             a.client.wake();
         }
     }
-    let resting = crate::game_front();
+    let resting = !a.popup.animate && crate::game_front();
     if a.client.resting != resting {
         a.client.wake();
         a.client.resting = resting;
@@ -2482,6 +2624,11 @@ fn refresh(a: &mut App) {
         let still = c.made.member == member && !c.find.refind;
         let midnight = c.made.today != today && made.filter.day.is_none();
         let same = still && c.made.filter == made.filter && !midnight;
+        let watched = still && c.on_screen() && c.on_recent();
+        // 줄을 비우기 전에, 겹쳐 사라질 옛 화면의 티어가 마지막으로 다 그린 때로 되돌아가지 않게 함
+        if midnight && watched && c.still.is_some() {
+            c.paint();
+        }
         // 층수나 특성이 바뀌면 쓸던 사이에 줄이 끼거나 빠질 수 있음
         if !same || moved {
             c.end_swipe();
@@ -2502,7 +2649,6 @@ fn refresh(a: &mut App) {
         c.find.refind = false;
         c.filter.today = today;
         c.filter.count = shown().filter(|d| d.failed.is_none()).count();
-        let watched = still && c.on_screen() && c.on_recent();
         if midnight {
             // 열린 메뉴도 옛 화면에 담겨 목록과 같이 겹쳐 사라짐
             c.filter.reset();
@@ -2630,6 +2776,7 @@ fn press(a: &mut App, hit: Hit) -> Option<After> {
                 played::switched(a);
             }
             Switch::Broadcast => flip(a, |p| &mut p.broadcast),
+            Switch::Animate => flip(a, |p| &mut p.animate),
             Switch::LowToast => {
                 flip(a, |p| &mut p.low_toast);
                 a.toast.follow(&a.popup);

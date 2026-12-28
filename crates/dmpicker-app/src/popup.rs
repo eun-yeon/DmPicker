@@ -1892,6 +1892,8 @@ pub struct Popup {
     pub menu_folded: bool,
     /// 방송 모드, 계정 정보를 화면에서 가림 (`varchive::Private`)
     pub broadcast: bool,
+    /// 게임이 앞에 있어도 클라이언트 창의 티어 그림과 빛 띠를 안 멈춤
+    pub animate: bool,
     /// 알림을 게임 화면 아래쪽에 띄움
     pub low_toast: bool,
     /// 클라이언트 창을 닫아도 앱은 안 꺼짐
@@ -2285,6 +2287,7 @@ impl Popup {
             music_tabs: 0,
             menu_folded: false,
             broadcast: false,
+            animate: true,
             low_toast: false,
             close_to_tray: true,
             screenshots: false,

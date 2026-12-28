@@ -3428,7 +3428,7 @@ impl Window {
             }
             let p = res.paint();
             let Some(bmp) = res.gfx.cache_bitmap((width, height), || {
-                draw_row(&p, res.pictures(&it.look), 0.0, 0.0, width - p.px(8.0), &it.look, (1.0, 0.0))
+                draw_row(&p, res.pictures(&it.look), 0.0, 0.0, width - p.px(8.0), &it.look, 1.0)
             })? else { break };
             res.rows.insert(b.index, (it.look.clone(), bmp));
         }
@@ -3473,7 +3473,7 @@ impl Window {
                 }
                 Ok(())
             } else {
-                draw_row(p, res.pictures(&it.look), left, y, right - p.px(8.0), &it.look, (a, 0.0))
+                draw_row(p, res.pictures(&it.look), left, y, right - p.px(8.0), &it.look, a)
             })?;
         }
         self.list.scroll.draw(g)
@@ -4121,13 +4121,14 @@ fn cell_rect(r: D2D_RECT_F, s: f32, mode: usize, diff: usize) -> D2D_RECT_F {
 pub(crate) type Pictures<'a> = (Option<&'a ID2D1Bitmap1>, Option<&'a Badges>);
 
 /// 줄 하나: 재킷, 모드·제목과 이전·새 레이트, 오른쪽 칸에 층수·난이도와 오른 만큼
-/// `left`는 줄 강조 왼쪽, `right`는 오른쪽 칸 오른쪽 끝, 불투명도와 판정 이름을 지나가는 빛 띠 자리
-pub(crate) fn draw_row(p: &Paint, pictures: Pictures, left: f32, y: f32, right: f32, look: &RowLook, light: (f32, f32)) -> WinResult<()> {
-    draw_row_live(p, pictures, (left, y, right), look, light, None)
+/// `left`는 줄 강조 왼쪽, `right`는 오른쪽 칸 오른쪽 끝, `a`는 불투명도
+pub(crate) fn draw_row(p: &Paint, pictures: Pictures, left: f32, y: f32, right: f32, look: &RowLook, a: f32) -> WinResult<()> {
+    draw_row_live(p, pictures, (left, y, right), look, a, None).map(|_| ())
 }
 
 /// `draw_row`와 같고, `end`가 있으면 오른쪽 아래 글을 거기에 그려서 숫자가 바뀔 때 구름 (프레임 번호와 같이)
-pub(crate) fn draw_row_live(p: &Paint, (jacket, badges): Pictures, (left, y, right): (f32, f32, f32), look: &RowLook, (a, band): (f32, f32), end: Option<(&mut LiveText, u64)>) -> WinResult<()> {
+/// 판정 이름은 혼자 계속 움직여서 안 그리고 자리만 돌려줌 (`draw_judge`)
+pub(crate) fn draw_row_live(p: &Paint, (jacket, badges): Pictures, (left, y, right): (f32, f32, f32), look: &RowLook, a: f32, end: Option<(&mut LiveText, u64)>) -> WinResult<(f32, f32)> {
     let (g, live) = (p.g, end);
     let slot = popup::jacket_slot(p.s, left, y);
     popup::draw_cover(g, jacket, &slot, a)?;
@@ -4154,19 +4155,21 @@ pub(crate) fn draw_row_live(p: &Paint, (jacket, badges): Pictures, (left, y, rig
     draw_mark(p, mode, x, (bases.0, &p.f.title), &sub_b)?;
     // 난이도는 기준선이 정수 픽셀에 붙음, 붙은 자리에서 빼야 반올림이 겹쳐 1픽셀 내려앉지 않음
     draw_mark(p, &look.floor, right - chart_w - floor_w, (bases.0.round(), &p.f.item_bold), &faint_b)?;
-    if let Some(judge) = look.judge {
-        let (name, x) = (judge.judge_tag(), end + gap);
-        let lit = live_text::band_brush(g, (x, p.measure(name, &p.f.small)), judge.judge_text(), band)?;
-        unsafe { lit.SetOpacity(a) };
-        draw_mark(p, name, x, (bases.1, &p.f.sub), &lit)?;
-    }
     p.draw_row_end(right, end_w, bases, &look.chart, gain.filter(|_| live.is_none()), (&text_b, &faint_b))?;
     if let Some((live, frame)) = live {
         live.show(&look.gain, false, 0, frame);
         let pen = Pen { g, font: &p.f.sub, scale: p.s, tones: &[white(alpha_step(FAINT.a * a))], width: end_w, align: Align::Right };
         unsafe { live.draw(&pen, gfx::pt(right - end_w, live_text::top_of(g, &p.f.sub, bases.1)?))? };
     }
-    Ok(())
+    Ok((end + gap, bases.1))
+}
+
+/// 레이트 뒤의 판정 이름, `band`는 지나가는 빛 띠 자리
+pub(crate) fn draw_judge(p: &Paint, judge: Glow, (x, base): (f32, f32), a: f32, band: f32) -> WinResult<()> {
+    let name = judge.judge_tag();
+    let lit = live_text::band_brush(p.g, (x, p.measure(name, &p.f.small)), judge.judge_text(), band)?;
+    unsafe { lit.SetOpacity(a) };
+    draw_mark(p, name, x, (base, &p.f.sub), &lit)
 }
 
 /// 모드와 층수와 판정, 옆의 큰 글 `beside`와 대문자 가운데 높이가 같음 (대문자 키는 글자 크기의 0.727)
@@ -4179,21 +4182,24 @@ fn draw_mark(p: &Paint, text: &str, x: f32, (base, beside): (f32, &IDWriteTextFo
     Ok(())
 }
 
-/// 위쪽이 `y`인 곡 줄에 붙는 줄들: 위에 승급 (`emblem`은 그 티어 그림과 지금 칸), 아래에 이룬 것
-pub(crate) fn draw_feats(p: &Paint, emblem: Option<(&ID2D1Bitmap1, usize)>, left: f32, y: f32, right: f32, look: &RowLook, a: f32) -> WinResult<()> {
+/// 위쪽이 `y`인 곡 줄 위에 붙는 승급 줄의 티어 그림 자리
+pub(crate) fn emblem_at(p: &Paint, left: f32, y: f32) -> (f32, f32) {
+    let (r, size) = (popup::jacket_slot(p.s, left, y - p.px(lay::ROW_H)).rect, p.px(tier::SIZE));
+    ((r.left + r.right - size) / 2.0, (r.top + r.bottom - size) / 2.0)
+}
+
+/// 위쪽이 `y`인 곡 줄에 붙는 줄들: 위에 승급, 아래에 이룬 것
+/// 도는 티어 그림이 있으면 (`emblem`) 그 자리 (`emblem_at`)를 비워 둠
+pub(crate) fn draw_feats(p: &Paint, emblem: bool, left: f32, y: f32, right: f32, look: &RowLook, a: f32) -> WinResult<()> {
     let g = p.g;
     let ink = |c: D2D1_COLOR_F| g.brush(white(alpha_step(c.a * a)));
     let (text_b, sub_b, faint_b) = (ink(TEXT)?, ink(SUB)?, ink(FAINT)?);
     let slot = popup::jacket_slot(p.s, left, y - p.px(lay::ROW_H));
     let x = slot.rect.right + p.px(lay::JACKET_GAP);
     if let Some([from, to]) = &look.feats.promotion {
-        let (r, size) = (slot.rect, p.px(tier::SIZE));
-        match emblem {
-            Some((sheet, frame)) => tier::draw(g, sheet, frame, ((r.left + r.right - size) / 2.0, (r.top + r.bottom - size) / 2.0), size, a),
-            None => {
-                unsafe { g.dc.FillRoundedRectangle(&slot, &g.brush(white(alpha_step(FILL_HOVER * a)))?) };
-                popup::draw_centered(g, &p.f.sub, r, "–", white(alpha_step(SUB.a * a)))?;
-            }
+        if !emblem {
+            unsafe { g.dc.FillRoundedRectangle(&slot, &g.brush(white(alpha_step(FILL_HOVER * a)))?) };
+            popup::draw_centered(g, &p.f.sub, slot.rect, "–", white(alpha_step(SUB.a * a)))?;
         }
         let y = (y - p.px(lay::ROW_H)).round();
         let (mode, points) = (look.mode.label(), to.points_text());
