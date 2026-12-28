@@ -1345,10 +1345,10 @@ unsafe fn cross_fade(g: &Gfx, over: &ID2D1Image, under: &ID2D1Image, w: f32) -> 
 }
 
 /// 목록 `rows`를 `area` 위아래 끝에서 `top`, `bottom` px에 걸쳐 흐리게 잘라 그림
-pub(crate) unsafe fn draw_scrolled(dc: &ID2D1DeviceContext, rows: &ID2D1Image, area: D2D_RECT_F, (top, bottom): (f32, f32)) -> Result<()> {
+pub(crate) unsafe fn draw_scrolled(dc: &gfx::DrawContext, rows: &ID2D1Image, area: D2D_RECT_F, (top, bottom): (f32, f32)) -> Result<()> {
     let h = area.bottom - area.top;
     let stops = [(0.0, 0.0), (top / h, 1.0), (1.0 - bottom / h, 1.0), (1.0, 0.0)].map(|(position, a)| D2D1_GRADIENT_STOP { position, color: white(a) });
-    let edge: ID2D1Brush = gfx::gradient(dc, &stops, gfx::pt(0.0, area.top), gfx::pt(0.0, area.bottom))?.into();
+    let edge: ID2D1Brush = dc.gradient(&stops, gfx::pt(0.0, area.top), gfx::pt(0.0, area.bottom))?.into();
     dc.PushLayer(&gfx::fade_layer(area, &edge), None);
     dc.DrawImage(rows, None, None, D2D1_INTERPOLATION_MODE_LINEAR, D2D1_COMPOSITE_MODE_SOURCE_OVER);
     dc.PopLayer();
@@ -7914,7 +7914,7 @@ impl Paint<'_> {
                 let edge = |f: f32| if f > 0.0 { 0.0 } else { 1.0 };
                 let stops = [(0.0, edge(fl)), (fl / w, 1.0), (1.0 - fr / w, 1.0), (1.0, edge(fr))]
                     .map(|(position, a)| D2D1_GRADIENT_STOP { position, color: white(a) });
-                let edge: ID2D1Brush = gfx::gradient(&g.dc, &stops, gfx::pt(field.left, 0.0), gfx::pt(field.right, 0.0))?.into();
+                let edge: ID2D1Brush = g.dc.gradient(&stops, gfx::pt(field.left, 0.0), gfx::pt(field.right, 0.0))?.into();
                 dc.PushLayer(&gfx::fade_layer(field, &edge), None);
                 Some(edge)
             } else {

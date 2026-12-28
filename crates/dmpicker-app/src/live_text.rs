@@ -753,7 +753,7 @@ unsafe fn draw_line(pen: &Pen, line: &Line, at: Vector2, band: Option<f32>, own:
     if !rolls.is_empty() || span.fits && line.numbers().any(Number::moving) {
         let edge = FADE / (WINDOW.1 - WINDOW.0);
         let stops = [(0.0, 0.0), (edge, 1.0), (1.0 - edge, 1.0), (1.0, 0.0)].map(|(position, a)| D2D1_GRADIENT_STOP { position, color: white(a) });
-        veils.push((area, gfx::gradient(dc, &stops, pt(x0, top), pt(x0, bottom))?.cast()?));
+        veils.push((area, dc.gradient(&stops, pt(x0, top), pt(x0, bottom))?.cast()?));
     }
     for (bounds, veil) in &veils {
         dc.PushLayer(&gfx::fade_layer(*bounds, veil), None);
@@ -808,7 +808,7 @@ pub fn band_brush(g: &Gfx, (x, w): (f32, f32), color: D2D1_COLOR_F, t: f32) -> R
         D2D1_COLOR_F { r: mix(color.r, TEXT.r), g: mix(color.g, TEXT.g), b: mix(color.b, TEXT.b), a: mix(color.a, TEXT.a) }
     };
     let stops: Vec<_> = [0.0, lo, mid, hi, 1.0].into_iter().filter(|p| (0.0..=1.0).contains(p)).map(|position| D2D1_GRADIENT_STOP { position, color: at(position) }).collect();
-    gfx::gradient(&g.dc, &stops, pt(x, 0.0), pt(x + w, 0.0))?.cast()
+    g.dc.gradient(&stops, pt(x, 0.0), pt(x + w, 0.0))?.cast()
 }
 
 /// 빛 띠를 비출 글 자리 (px)와 띠가 지나가기 시작한 때

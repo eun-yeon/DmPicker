@@ -132,10 +132,24 @@ fn prepared<T>(job: Pending<T>, make: impl FnOnce() -> Result<T>) -> Result<T> {
     }
 }
 
+pub struct DrawContext {
+    dc: ID2D1DeviceContext,
+    // 같은 판정의 빛 띠는 줄마다 자리가 달라도 색 단계가 같음
+    stops: std::cell::RefCell<std::collections::VecDeque<(Vec<[u32; 5]>, ID2D1GradientStopCollection)>>,
+}
+
+impl std::ops::Deref for DrawContext {
+    type Target = ID2D1DeviceContext;
+
+    fn deref(&self) -> &Self::Target {
+        &self.dc
+    }
+}
+
 pub struct Gfx {
     pub factory: ID2D1Factory1,
     dwrite: IDWriteFactory,
-    pub dc: ID2D1DeviceContext,
+    pub dc: DrawContext,
     /// 못 읽었으면 None, 설치된 글꼴로 대신 그림
     ui_fonts: Option<IDWriteFontCollection>,
     swapchain: IDXGISwapChain1,
@@ -261,7 +275,7 @@ impl Gfx {
                 caret_glow: Default::default(),
                 factory,
                 dwrite,
-                dc,
+                dc: DrawContext { dc, stops: Default::default() },
                 ui_fonts,
                 swapchain,
                 size: (width as f32, height as f32),
@@ -865,7 +879,7 @@ pub fn draw_in_plate(g: &Gfx, content: &ID2D1Image, plate: D2D_RECT_F, radius: f
 /// 아무 모양이나 됨, `top`과 `bottom`은 테두리 빛이 흐르는 범위
 pub fn draw_rim(g: &Gfx, shape: &ID2D1Geometry, (top, bottom): (f32, f32)) -> Result<()> {
     let stops = [(0.0, 0.22), (0.3, 0.10), (1.0, 0.06)].map(|(position, a)| D2D1_GRADIENT_STOP { position, color: white(a) });
-    draw_line(g, shape, &gradient(&g.dc, &stops, pt(0.0, top), pt(0.0, bottom))?.into());
+    draw_line(g, shape, &g.dc.gradient(&stops, pt(0.0, top), pt(0.0, bottom))?.into());
     Ok(())
 }
 
@@ -1017,6 +1031,24 @@ pub fn bitmap_props(alpha: D2D1_ALPHA_MODE, options: D2D1_BITMAP_OPTIONS) -> D2D
         dpiY: 96.0,
         bitmapOptions: options,
         colorContext: std::mem::ManuallyDrop::new(None),
+    }
+}
+
+impl DrawContext {
+    pub fn gradient(&self, stops: &[D2D1_GRADIENT_STOP], from: windows_numerics::Vector2, to: windows_numerics::Vector2) -> Result<ID2D1LinearGradientBrush> {
+        let key = stops.iter().map(|s| [s.position, s.color.r, s.color.g, s.color.b, s.color.a].map(f32::to_bits));
+        let mut kept = self.stops.borrow_mut();
+        let list = if let Some((_, list)) = kept.iter().find(|(k, _)| k.iter().copied().eq(key.clone())) {
+            list
+        } else {
+            let list = stop_list(&self.dc, stops)?;
+            if kept.len() == 8 {
+                kept.pop_front();
+            }
+            kept.push_back((key.collect(), list));
+            &kept.back().unwrap().1
+        };
+        unsafe { self.dc.CreateLinearGradientBrush(&D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES { startPoint: from, endPoint: to }, None, list) }
     }
 }
 
