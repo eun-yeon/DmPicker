@@ -80,7 +80,7 @@ struct Entry {
     /// 읽은 때, 재시도해도 그대로라 친 때로 침
     at: u64,
     shot: Shot,
-    /// 한 번 보냈다 실패함
+    /// 보냈다 실패했거나 보내기 전에 연결이 끊김
     tried: bool,
 }
 
@@ -847,6 +847,8 @@ type Reply = Result<Outcome, Problem>;
 struct Sending {
     rx: Receiver<(upload::Entry, upload::Sent)>,
     item: Option<Entry>,
+    /// 보낼 때 연결돼 있던 회원
+    user: u64,
     /// 새로 받기 전 그 곡의 사본
     before: SongRecords,
 }
@@ -941,6 +943,8 @@ pub struct Jobs {
     pending: VecDeque<Entry>,
     batch: VecDeque<Entry>,
     failed: Vec<Entry>,
+    /// 연결이 끊긴 회원의 못 보낸 기록, 같은 회원을 다시 연결하면 `failed`로 돌아옴
+    kept: BTreeMap<u64, Vec<Entry>>,
     /// 눌러서 다시 보내는 중, 또 실패하면 알림
     asked: bool,
     sending: Option<Sending>,
@@ -965,10 +969,15 @@ impl Jobs {
 
     /// 다시 보낸 기록이나 더 좋은 기록이 답을 받으면 못 보냈던 줄은 지움
     fn clear_failed(&mut self, user: Option<u64>, entry: &upload::Entry) {
+        self.clear_below(user, entry, &entry.merged());
+    }
+
+    /// 못 보낸 줄에서 `best`보다 나은 게 없는 것을 지움
+    fn clear_below(&mut self, user: Option<u64>, entry: &upload::Entry, best: &varchive::Record) {
         let kept = self.done.len();
         self.done.retain(|d| {
             d.failed.is_none() || d.user != user || (d.entry.chart, d.entry.judge) != (entry.chart, entry.judge)
-                || d.entry.improves(&entry.merged())
+                || d.entry.improves(best)
         });
         self.serial += usize::from(self.done.len() < kept);
     }
@@ -983,18 +992,23 @@ impl Jobs {
     /// 사본이 바뀐 뒤 부름, 성과 등록 창 등 다른 길로 올라간 기록은 더 기다리지 않음
     pub fn settle(&mut self, cache: &varchive::Cache) {
         let (mut failed, mut batch) = (std::mem::take(&mut self.failed), std::mem::take(&mut self.batch));
+        let (mut kept, user) = (std::mem::take(&mut self.kept), cache.verified_member());
         let waits = |item: &Entry| !ready(item, cache) || self.candidate(item, cache).is_some();
         failed.retain(waits);
         batch.retain(waits);
-        (self.failed, self.batch) = (failed, batch);
+        // 하드와 맥스는 연결된 회원 것만 견줄 수 있어서 다시 연결할 때 봄
+        if let Some(items) = user.and_then(|user| kept.get_mut(&user)) {
+            items.retain(|item| item.judge != Judge::Standard || waits(item));
+        }
+        (self.failed, self.batch, self.kept) = (failed, batch, kept);
         // 자동 등록을 끄면 기다리던 기록은 버려도 줄은 남아서 줄도 따로 봄
-        let (user, kept) = (cache.verified_member(), self.done.len());
+        let lines = self.done.len();
         self.done.retain(|d| {
             let c = d.entry.chart;
             d.failed.is_none() || user.is_none() || d.user != user || d.entry.judge != Judge::Standard
                 || cache.record(c.song, c.mode, c.diff).is_none_or(|r| d.entry.improves(r))
         });
-        self.serial += usize::from(self.done.len() < kept);
+        self.serial += usize::from(self.done.len() < lines);
     }
 
     /// 성과 등록 창은 자동 등록을 꺼도 쓸 수 있어서 회원을 따로 받음
@@ -1104,19 +1118,43 @@ impl Jobs {
         }
     }
 
-    fn connect(&mut self, account: Option<u64>) {
-        if self.account != account {
-            // 보낸 요청이 끝나야 다음 요청을 시작하되 전 계정의 응답은 무시
-            if let Some(sending) = &mut self.sending {
-                sending.item = None;
-            }
-            self.monitor = None;
-            self.pending.clear();
-            self.batch.clear();
-            self.failed.clear();
-            self.notices.clear();
-            self.account = account;
+    /// 회원이 바뀌었으면 참
+    fn connect(&mut self, account: Option<u64>) -> bool {
+        if self.account == account {
+            return false;
         }
+        self.monitor = None;
+        self.notices.clear();
+        if let Some(user) = self.account {
+            self.put_away(user);
+        }
+        self.account = account;
+        self.failed = account.and_then(|user| self.kept.remove(&user)).unwrap_or_default();
+        true
+    }
+
+    /// 아직 안 보낸 기록도 실패한 것으로 둠, 다시 연결했을 때 저절로 보내면 안 됨
+    fn put_away(&mut self, user: u64) {
+        let mut items = std::mem::take(&mut self.failed);
+        items.extend(self.batch.drain(..).chain(self.pending.drain(..)));
+        for item in items.iter_mut().filter(|item| !item.tried) {
+            item.tried = true;
+            if let Some(entry) = uncompared(item) {
+                self.log(Some(user), varchive::now(), &entry, Some(side::reason(&Problem::Cancelled)));
+            }
+        }
+        self.kept.insert(user, items);
+    }
+
+    /// 자동 등록을 직접 끔, 보낸 요청이 끝나야 다음 요청을 시작하되 답은 무시
+    fn forget(&mut self) {
+        if let Some(sending) = &mut self.sending {
+            sending.item = None;
+        }
+        self.pending.clear();
+        self.batch.clear();
+        self.failed.clear();
+        self.kept.clear();
     }
 
     /// 끈 종류는 기다리던 기록도 버림
@@ -1126,6 +1164,7 @@ impl Jobs {
         self.pending.retain(on);
         self.batch.retain(on);
         self.failed.retain(on);
+        self.kept.values_mut().for_each(|items| items.retain(on));
     }
 
     fn enqueue(&mut self, item: Entry, cache: &varchive::Cache) {
@@ -1137,8 +1176,9 @@ impl Jobs {
 
     /// 더 좋은 기록이 이미 올라간 건 다시 안 보내서 빼고, 같은 채보는 하나로 셈
     fn unsent(&self, cache: &varchive::Cache) -> (usize, bool) {
-        let sending = self.sending.as_ref().and_then(|s| s.item.as_ref());
-        let again: Vec<_> = self.batch.iter().chain(sending).filter(|item| item.tried).collect();
+        let sending = self.sending.as_ref().filter(|s| Some(s.user) == self.account).and_then(|s| s.item.as_ref());
+        // 사본을 기다리는 기록까지 보내는 중으로 치면 다른 기록도 못 누름
+        let again: Vec<_> = self.batch.iter().chain(sending).filter(|item| item.tried && ready(item, cache)).collect();
         let mut charts: Vec<(Pattern, Judge)> = Vec::new();
         for item in self.failed.iter().chain(again.iter().copied()) {
             let key = (item.pattern, item.judge);
@@ -1186,6 +1226,8 @@ impl Jobs {
                     None => continue,
                 }
             };
+            // 다시 연결하면 떠 있던 완료창을 또 읽어서, 되살린 것과 두 번 보내게 됨
+            self.failed.retain(|old| (old.kind, old.pattern, old.judge, old.record) != (new.kind, new.pattern, new.judge, new.record));
             if self.failed.is_empty() {
                 return Some((new, entry, true));
             }
@@ -1204,15 +1246,35 @@ impl Jobs {
         self.notices.pop_front().map(|(_, text, badge, entry)| (text, badge, entry))
     }
 
-    fn finish(&mut self, item: Entry, entry: &upload::Entry, at: Instant, reply: &Reply) {
+    /// 보내는 사이 연결이 끊기거나 다른 회원으로 바뀜
+    /// 지금 사본과 알림은 다른 회원 것일 수 있어서 보낸 회원의 기록과 줄만 고침
+    fn late(&mut self, user: u64, item: Entry, entry: &upload::Entry, reply: Option<&Reply>, latest: Option<&SongRecords>) {
+        match reply {
+            Some(reply @ (Err(_) | Ok(Outcome::Skip(_)))) => self.finish(user, item, entry, Instant::now(), reply),
+            // 서버에 있는 기록보다 안 좋은 건 더 안 기다림
+            _ => {
+                // 안 보냈으면 `entry`의 전 기록이 옛 사본 것이라 새로 받은 기록을 봄
+                let seen = latest.filter(|_| reply.is_none()).and_then(|l| l[entry.chart.diff.index()].clone());
+                let best = seen.unwrap_or_else(|| entry.merged());
+                if let Some(items) = self.kept.get_mut(&user) {
+                    items.retain(|item| (chart(item.pattern), item.judge) != (Some(entry.chart), entry.judge)
+                        || uncompared(item).is_some_and(|e| e.improves(&best)));
+                }
+                self.clear_below(Some(user), entry, &best);
+            }
+        }
+    }
+
+    fn finish(&mut self, user: u64, item: Entry, entry: &upload::Entry, at: Instant, reply: &Reply) {
+        let connected = self.account == Some(user);
         let Some((text, badge)) = notice(entry, reply) else {
             // 등록되고 답만 못 받은 기록은 다시 보내면 갱신이 아니라고 옴
-            self.clear_failed(self.account, entry);
+            self.clear_failed(Some(user), entry);
             return self.already(&item, entry, at);
         };
         // 다시 보내다 또 실패한 건 이미 알렸음, 눌러서 보냈으면 처음 하나만 알림
         // 서버의 거절은 다시 안 보내는 마지막 답이라 늘 알림
-        if reply.is_ok() || !item.tried || std::mem::take(&mut self.asked) {
+        if connected && (reply.is_ok() || !item.tried || std::mem::take(&mut self.asked)) {
             self.notices.push_back((at, text, badge, entry.clone()));
         }
         let why = Some(match reply {
@@ -1222,9 +1284,9 @@ impl Jobs {
             Err(problem) => side::reason(problem),
         });
         if !item.tried {
-            self.log(self.account, varchive::now(), entry, why);
+            self.log(Some(user), varchive::now(), entry, why);
         } else if let Some(line) = self.done.iter_mut().find(|d| {
-            d.failed.is_some() && d.failed != why && d.user == self.account
+            d.failed.is_some() && d.failed != why && d.user == Some(user)
                 && (d.entry.chart, d.entry.judge, d.entry.rate, d.entry.max_combo) == (entry.chart, entry.judge, entry.rate, entry.max_combo)
         }) {
             // 줄을 다시 넣으면 오래된 줄이 방금 친 줄 위로 올라옴
@@ -1233,7 +1295,12 @@ impl Jobs {
         }
         // 서버가 거절한 기록은 다시 보내도 같은 답이라 이유만 남김
         if let Err(problem) = reply {
-            self.failed.push(Entry { tried: true, ..item });
+            let item = Entry { tried: true, ..item };
+            if !connected {
+                self.kept.entry(user).or_default().push(item);
+                return;
+            }
+            self.failed.push(item);
             // 연결이 끊겼거나 서버가 다 거절하면 나머지도 같은 답이라 다음 기록 때로 미룸
             // 방금 친 기록은 알림과 줄이 남게 한 번은 보냄
             // 다른 번호는 그 기록만의 문제일 수 있어서 계속 보냄, 멈추면 맨 앞에서 뒤를 늘 막음
@@ -1274,8 +1341,15 @@ pub fn sync(a: &mut App) {
     // 감시를 새로 시작하면 아직 안 가져온 곡도 같이 버려짐
     receive_seen(a);
     a.popup.sync_auto_record();
-    let account = a.popup.account_no.filter(|_| switch(a) == Some(true));
-    a.auto.connect(account);
+    let on = switch(a);
+    if on == Some(false) {
+        a.auto.forget();
+    }
+    if a.auto.connect(a.popup.account_no.filter(|_| on == Some(true))) {
+        // 끊긴 사이 다른 길로 올라간 기록은 더 안 기다림
+        a.auto.settle(&a.popup.records);
+    }
+    let account = a.auto.account;
     let register = account.is_some() && a.popup.auto_kinds.contains(&true);
     let Some(refs) = a.refs.as_ref().filter(|_| register || a.popup.played) else {
         a.auto.monitor = None;
@@ -1317,7 +1391,7 @@ fn start_next(a: &mut App) {
     let body = upload::single_body(&entry, a.popup.songs());
     let (send, rx) = sys::channel(a.popup.hwnd.0 as isize, READY);
     let before = a.popup.records.song(entry.chart.song, entry.chart.mode);
-    a.auto.sending = Some(Sending { rx, item: Some(item), before });
+    a.auto.sending = Some(Sending { rx, item: Some(item), user, before });
     thread::spawn(move || {
         let account = upload::read_account(&path).map_err(Problem::Account).and_then(|account| {
             if account.user_no != user {
@@ -1384,30 +1458,31 @@ fn records_changed(a: &mut App) {
     music::records_arrived(a);
 }
 
-fn received(a: &mut App, mut item: Entry, entry: upload::Entry, reply: Reply) {
+fn received(a: &mut App, user: u64, mut item: Entry, entry: upload::Entry, reply: Reply) {
     if matches!(reply, Ok(Outcome::Success(true))) && a.popup.screenshots {
         shots::save(std::mem::take(&mut item.shot), entry.judge, item.at, a.auto.unsaved.clone());
     }
-    // 파일을 잠깐 못 읽은 것까지 연결 해제로 치면 기다리던 기록이 사라지고 자동 등록도 꺼진 채 남음
-    let account = a.auto.account;
+    // 파일을 잠깐 못 읽은 것까지 연결 해제로 치면 자동 등록이 꺼진 채 남음
     if matches!(reply, Err(Problem::AccountMismatch)) {
         crate::recheck_account(a);
-        // 파일이 다른 회원 것이면 여기서 연결이 끊겨 아래로 안 감, 말없이 멈추면 안 됨
-        if a.auto.account != account {
+        // 파일이 다른 회원 것이면 여기서 연결이 끊김, 말없이 멈추면 안 됨
+        if a.auto.account != Some(user) {
             a.auto.notices.extend(notice(&entry, &reply).map(|(text, badge)| (Instant::now(), text, badge, entry.clone())));
         }
     }
-    if a.auto.account == account {
+    if a.auto.account != Some(user) {
+        a.auto.late(user, item, &entry, Some(&reply), None);
+    } else {
         // 답이 늦는 사이 받은 조회에 이미 있으면 등록된 것
         if reply.is_err() && ready(&item, &a.popup.records) && a.auto.candidate(&item, &a.popup.records).is_none() {
             a.auto.clear_uploaded(&item);
             a.auto.already(&item, &entry, Instant::now());
         } else {
-            a.auto.finish(item, &entry, Instant::now(), &reply);
-            // 보내는 사이에 끈 종류면 실패해도 다시 안 보냄
-            a.auto.keep(a.popup.auto_kinds);
+            a.auto.finish(user, item, &entry, Instant::now(), &reply);
         }
     }
+    // 보내는 사이에 끈 종류면 실패해도 다시 안 보냄
+    a.auto.keep(a.popup.auto_kinds);
     if let Ok(Outcome::Success(updated)) = reply {
         if updated {
             a.popup.music_uploaded_at = varchive::now();
@@ -1441,14 +1516,22 @@ pub fn receive(a: &mut App) {
     // 먼저 시작한 조회나 성과 등록이 사본을 교체한 뒤에 한 칸만 반영
     if !a.popup.records.loading && !a.side.model.busy() {
         if let Some((entry, (latest, reply, _))) = a.auto.sending.as_ref().and_then(|s| s.rx.try_recv().ok()) {
-            if let Some(Sending { item: Some(item), before, .. }) = a.auto.sending.take() {
+            if let Some(Sending { item: Some(item), user, before, .. }) = a.auto.sending.take() {
                 let Chart { song, mode, .. } = entry.chart;
-                if latest.is_some_and(|latest| a.popup.records.replace_song(song, mode, &before, latest)) {
+                // 계정 파일만 끊겼으면 사본은 아직 그 회원 것
+                if a.popup.records.verified_member() == Some(user)
+                    && latest.clone().is_some_and(|latest| a.popup.records.replace_song(song, mode, &before, latest)) {
                     records_changed(a);
                 }
-                match reply {
-                    Some(reply) => received(a, item, entry, reply),
-                    None => a.auto.already(&item, &entry, Instant::now()),
+                if a.auto.account != Some(user) {
+                    a.auto.late(user, item, &entry, reply.as_ref(), latest.as_ref());
+                    // 답이 늦는 사이 받은 조회에 이미 있으면 등록된 것
+                    a.auto.settle(&a.popup.records);
+                    a.auto.keep(a.popup.auto_kinds);
+                } else if let Some(reply) = reply {
+                    received(a, user, item, entry, reply);
+                } else {
+                    a.auto.already(&item, &entry, Instant::now());
                 }
                 if a.popup.visible {
                     let _ = a.popup.render();
