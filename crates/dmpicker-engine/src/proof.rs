@@ -6,7 +6,7 @@
 
 use std::sync::LazyLock;
 
-use crate::features::{dot, BAND_CELLS, CORNER_CELLS, INSET};
+use crate::features::{dot, BAND_CELLS, CORNER_CELLS, FEAT_SIZE, INSET};
 use crate::img::{apply_horizontal, apply_plane, apply_rgb, apply_vertical, Op1d, RgbView};
 use crate::Rect;
 
@@ -34,9 +34,10 @@ const YS: usize = 8;
 
 /// 즐겨찾기와 CP+ 표시가 붙는 칸은 뺌
 static KEPT: LazyLock<Vec<usize>> = LazyLock::new(|| {
+    let cell = FEAT_SIZE as f32 / N as f32;
     (0..N * N)
         .filter(|i| {
-            let (x, y) = ((i % N) as f32 * 0.75, (i / N) as f32 * 0.75);
+            let (x, y) = ((i % N) as f32 * cell, (i / N) as f32 * cell);
             x + y >= CORNER_CELLS as f32 && !(x < BAND_CELLS.0 as f32 && y >= BAND_CELLS.1 as f32)
         })
         .collect()

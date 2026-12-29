@@ -101,9 +101,10 @@ fn scaled(area: RgbView<'_>, x: i32, y: i32, w: i32, h: i32) -> Rect {
     Rect::new(px(x), px(y), px(w), px(h))
 }
 
-// 점수, 레이트, 콤보 표 사이의 세로 간격과 한 칸 높이
+// 점수, 레이트, 콤보 표 사이의 세로 간격과 한 칸 크기
 const SECTION: i32 = 160;
 const FIRST_COLUMN: i32 = 449;
+const FIELD_W: i32 = 160;
 const FIELD_H: i32 = 29;
 const FIELD_PITCH: i32 = 32;
 // 보조 숫자는 플레이 수·콤보·DJ POWER, 콤보 칸은 오른쪽 MAX 배지 앞까지라 160px 중 100px만 봄
@@ -113,7 +114,7 @@ const COUNT_W: i32 = 100;
 /// 한 패턴의 점수부터 콤보까지, 확인할 때 원본을 잘라 쓸 영역
 pub fn cell_rect(area: RgbView<'_>, mode: usize, diff: usize) -> Rect {
     let [x, y] = cell_origin(mode, diff);
-    scaled(area, x, y, 160, 2 * SECTION + FIELD_H)
+    scaled(area, x, y, FIELD_W, 2 * SECTION + FIELD_H)
 }
 
 // 4B NORMAL 점수 칸 (449, 294), 모드마다 오른쪽 166px, 난이도마다 아래로 32px
@@ -181,7 +182,7 @@ pub fn counts(area: RgbView<'_>) -> Vec<u8> {
         for section in COUNT_SECTIONS {
             let v = area.sub(Rect {
                 y: r.y + ((SECTION * section) as f32 * scale(area)).round() as i32,
-                w: r.w * COUNT_W / 160,
+                w: r.w * COUNT_W / FIELD_W,
                 h: (FIELD_H as f32 * scale(area)).round() as i32,
                 ..r
             });

@@ -2,9 +2,7 @@
 
 use std::fmt;
 
-use crate::{Error, Result, EXE_RELEASE_BASE};
-
-const EXE_BASE: &str = "https://github.com/eun-yeon/DmPicker/releases/download/";
+use crate::{Error, Result, EXE_BASE, EXE_RELEASE_BASE};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd, Hash)]
 pub struct Version {

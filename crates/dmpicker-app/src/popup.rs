@@ -35,6 +35,7 @@ use crate::playlist::{self, Entry, Failure, Library, Pattern, Playlist, Recent, 
 use crate::scroll::{Scroll, Span};
 use crate::sys;
 use crate::update::{DataNotice, Install};
+use crate::varchive::upload::RATE_ARROW;
 use crate::{record_filter, varchive};
 
 mod filter;
@@ -3166,7 +3167,7 @@ impl Popup {
             diff: rect(l, y(138.0), r, y(170.0)),
             list_title: y(192.0),
             rescan: rect(r - self.px(lay::BUTTON_W), y(194.0), r, y(224.0)), // 두 줄 묶음의 가운데
-            exclude: rect(r - self.px(184.0), y(194.0), r - self.px(96.0), y(224.0)),
+            exclude: rect(r - self.px(lay::BUTTON_W * 2.0 + 8.0), y(194.0), r - self.px(lay::BUTTON_W + 8.0), y(224.0)),
             list_note: y(212.0),
             // 단축키도 따로 묶음 (목록에서 24), 버튼은 글 좌우로 14, 다시 인식 버튼보다 좁진 않게
             hotkey_title: y(246.0),
@@ -3314,7 +3315,7 @@ impl Popup {
         let y = |v: f32| top + self.px(v);
         let connected = self.records.connected();
         let (token, refresh) = if connected {
-            (rect(r - self.px(126.0), y(128.0), r - self.px(38.0), y(158.0)), Some(rect(r - self.px(30.0), y(128.0), r, y(158.0))))
+            (rect(r - self.px(lay::BUTTON_H + 8.0 + lay::BUTTON_W), y(128.0), r - self.px(lay::BUTTON_H + 8.0), y(158.0)), Some(rect(r - self.px(lay::BUTTON_H), y(128.0), r, y(158.0))))
         } else {
             (rect(r - self.px(lay::BUTTON_W), y(128.0), r, y(158.0)), None)
         };
@@ -8244,13 +8245,13 @@ const ARROW_PULL: f32 = 2.0;
 /// 배지가 끼어도 화살표 앞뒤가 같은 간격으로 보임, 배지 그림을 못 만들었으면 글만
 /// 줄 끝 x와 글자 기준선 y를 돌려줌
 pub(crate) fn draw_rates(g: &Gfx, font: &IDWriteTextFormat, (text, marks): (&str, [Option<varchive::Badge>; 2]), badges: Option<&Badges>, (x, top): (f32, f32), s: f32, (old_b, new_b, alpha): (&ID2D1Brush, &ID2D1Brush, f32)) -> Result<(f32, f32)> {
-    let (old, new) = text.rsplit_once(" → ").unwrap_or(("", text));
-    let arrow = if old.is_empty() { "" } else { " → " };
+    let (old, new) = text.rsplit_once(RATE_ARROW).unwrap_or(("", text));
+    let arrow = if old.is_empty() { "" } else { RATE_ARROW };
     let (mut x, mut base) = (x, top);
     for (part, brush, mark) in [(old, old_b, marks[0]), (arrow, old_b, None), (new, new_b, marks[1])] {
         let l = g.layout(part, font, 4000.0, 4000.0)?;
         let mut m = DWRITE_TEXT_METRICS::default();
-        if part == " → " && marks[0].is_some() && badges.is_some() {
+        if part == RATE_ARROW && marks[0].is_some() && badges.is_some() {
             x -= (ARROW_PULL * s).round();
         }
         unsafe {

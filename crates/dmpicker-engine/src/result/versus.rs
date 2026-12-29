@@ -47,14 +47,17 @@ pub fn panel_x(probe: RgbView<'_>) -> Option<i32> {
     }
 }
 
+/// 라운드 판을 자르고 읽는 크기 (1440p px), 판 안쪽 자리는 모두 이 크기 기준
+const PANEL: (usize, usize) = (604, 1080);
+
 pub fn panel_rect(frame: Rect, x: i32) -> Rect {
-    scaled(frame, x - 10, 120, 604, 1080)
+    scaled(frame, x - 10, 120, PANEL.0 as i32, PANEL.1 as i32)
 }
 
 /// [`panel_rect`]로 자른 판의 밝기, 한 판이 끝나면 숫자가 멈춘 채 0.5초쯤 걸려 까맣게 어두워짐
 /// 어두워져도 띠의 색 비율은 그대로라 다른 게 비치거나 덮은 것과 갈림
 pub fn glow(im: &Rgb, x: i32) -> Option<f32> {
-    let s = im.height as f32 / 1080.0;
+    let s = im.height as f32 / PANEL.1 as f32;
     let px = |v: i32| (v as f32 * s).round() as i32;
     let v = im.sub(Rect::new(px(if x < 540 { 508 } else { 61 }), px(28), px(30), px(8)));
     let mut sum = [0u32; 3];
@@ -204,12 +207,12 @@ fn number(im: &Rgb, cx: i32, cy: i32, rate: bool) -> Option<u32> {
 
 pub fn panel(im: &Rgb, refs: &RefSet, verify: impl FnOnce(Pattern, Place, RgbView) -> bool) -> Option<Round> {
     let resized;
-    let im = if (im.width, im.height) == (604, 1080) {
+    let im = if (im.width, im.height) == PANEL {
         im
     } else {
         // 띠, 재킷, 버튼과 난이도, 배지, 이름표, 레이트, BREAK 줄만
         const READ: [(usize, usize); 7] = [(26, 100), (102, 220), (230, 276), (771, 810), (822, 885), (907, 968), (1001, 1062)];
-        resized = resize_bands(im.view(), 604, 1080, &READ);
+        resized = resize_bands(im.view(), PANEL.0, PANEL.1, &READ);
         &resized
     };
     let (x, y) = origin(im)?;

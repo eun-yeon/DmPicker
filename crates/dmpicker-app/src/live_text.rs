@@ -21,7 +21,7 @@ use crate::scene::Scene;
 
 /// 숫자가 구르는 시간과 칸이 열리고 닫히는 시간 (초), 곡선은 둘 다 `Ease::OUT`
 /// 느리게 출발하면 연달아 바뀔 때 못 따라가서 늘 두 숫자 사이에 걸쳐 보임
-const ROLL_SECS: f32 = 0.5;
+pub const ROLL_SECS: f32 = 0.5;
 const OPEN_SECS: f32 = 0.3;
 /// 줄이 빠지고 들어오는 곡선, 느리게 출발해 느리게 멈춤
 pub(crate) const SWAP_EASE: Ease = Ease(0.42, 0.0, 0.58, 1.0);

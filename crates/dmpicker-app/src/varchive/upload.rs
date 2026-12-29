@@ -14,6 +14,9 @@ use super::feat::{self, Before, Boards};
 use super::{button, Badge, Cache, Record, SongRecords};
 use crate::http::{FailureKind, RecordClient};
 
+/// 이전 레이트와 새 레이트 사이, 새 값 강조와 배지 자리도 이 글로 앞뒤를 가름
+pub(crate) const RATE_ARROW: &str = " → ";
+
 pub struct Account {
     pub user_no: u64,
     token: String,
@@ -79,9 +82,9 @@ impl Entry {
     pub(crate) fn change_text(&self) -> String {
         let new = self.merged().rate_text();
         match &self.previous {
-            Some(old) => format!("{} → {new}", old.rate_text()),
+            Some(old) => format!("{}{RATE_ARROW}{new}", old.rate_text()),
             None if self.replaces => new,
-            None => format!("0.00% → {new}"),
+            None => format!("0.00%{RATE_ARROW}{new}"),
         }
     }
 

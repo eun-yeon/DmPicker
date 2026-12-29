@@ -774,7 +774,7 @@ const FLOW_MIN: f32 = 1.5;
 const GAPS: (f32, f32) = (0.15, 2.5);
 /// 완료로 넘어가기 전에 마지막 진행 글을 보여 주는 시간 (초), 숫자가 구르는 시간과 같아서 100 %가 멈추면 바로 넘어감
 /// 남은 고리도 이 동안 채움
-const SAID_SECS: f32 = 0.5;
+const SAID_SECS: f32 = live_text::ROLL_SECS;
 /// 진행 링이 다 찬 것으로 보는 채움, 완료면 여기서 체크로 바뀜
 const FULL: f32 = 0.995;
 

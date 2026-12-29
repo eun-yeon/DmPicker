@@ -3,6 +3,9 @@ use std::sync::OnceLock;
 use crate::features::dot;
 use crate::img::{luma_feature, luma_shifts, normalize_luma, Rect, Rgb, RgbView};
 
+// 1440p 점수, 레이트, 콤보 한 칸, 점수와 레이트는 이 크기로 맞춰서 읽음
+const CELL_W: usize = super::FIELD_W as usize;
+const CELL_H: usize = super::FIELD_H as usize;
 // 1440p 칸 기준 숫자 한 자리 견본 폭 12px
 const W: usize = 12;
 // 숫자와 100% 견본 공통 높이 20px
@@ -71,10 +74,10 @@ pub(super) struct Text {
 
 /// 노란 배경이 움직여도 흰 획만 남도록 가장 약한 채널로 봄
 pub(super) fn text(cell: RgbView<'_>) -> Option<Text> {
-    let mut im = if (cell.width, cell.height) == (160, 29) { cell.to_rgb() } else { cell.resize(160, 29) };
+    let mut im = if (cell.width, cell.height) == (CELL_W, CELL_H) { cell.to_rgb() } else { cell.resize(CELL_W, CELL_H) };
     let mut right = 0;
     let mut rows = 0;
-    for row in im.data.chunks_exact_mut(160 * 3) {
+    for row in im.data.chunks_exact_mut(CELL_W * 3) {
         let mut seen = false;
         for (x, p) in row.chunks_exact_mut(3).take(WIDTH).enumerate() {
             let v = p[0].min(p[1]).min(p[2]);
@@ -92,9 +95,9 @@ pub(super) fn text(cell: RgbView<'_>) -> Option<Text> {
         return None;
     }
     // 칸 전체를 한 번만 흐리게 하고 자리마다 잘라 씀
-    let ink = luma_feature(im.sub(Rect::new(0, 0, WIDTH as i32, 29)), WIDTH, 29);
+    let ink = luma_feature(im.sub(Rect::new(0, 0, WIDTH as i32, CELL_H as i32)), WIDTH, CELL_H);
     // 게임은 숫자 간격을 원본 픽셀로 반올림해서 찍음
-    let scale = cell.width as f32 / 160.0;
+    let scale = cell.width as f32 / CELL_W as f32;
     let pitch = (W as f32 * scale).round() / scale;
     Some(Text { right: right as f32, pitch, ink })
 }
@@ -169,8 +172,8 @@ impl Text {
 }
 
 pub(super) fn max_combo(cell: RgbView<'_>) -> Option<bool> {
-    let x = (cell.width * 112 / 160) as i32;
-    let right = (cell.width * 158 / 160) as i32;
+    let x = (cell.width * 112 / CELL_W) as i32;
+    let right = (cell.width * 158 / CELL_W) as i32;
     let badge = cell.sub(Rect::new(x, 0, right - x, cell.height as i32));
     max_badge(badge)
 }

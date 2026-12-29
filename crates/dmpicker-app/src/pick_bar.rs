@@ -16,6 +16,7 @@ use crate::side::{inside, EXCLUDE_ALL, SELECT_ALL};
 
 /// 버튼 글 양옆, 둥근 끝에서 글까지가 왼쪽 고른 수와 같아짐
 const BUTTON_PAD: f32 = lay::INSET - EDGE;
+const DELETE: &str = "삭제";
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Part {
@@ -104,7 +105,7 @@ impl Bar {
             return Ok(());
         }
         let wide = |label: &str| p.measure(label, &p.f.item).ceil() + p.px(BUTTON_PAD) * 2.0;
-        self.widths = [wide("삭제"), wide(SELECT_ALL).max(wide(EXCLUDE_ALL))];
+        self.widths = [wide(DELETE), wide(SELECT_ALL).max(wide(EXCLUDE_ALL))];
         self.count_w.target = unsafe { live_text::width(p.g, &p.f.item, &self.label())? }.ceil();
         if self.count_w.value == 0.0 {
             self.count_w.snap(self.count_w.target);
@@ -181,7 +182,7 @@ impl Bar {
         // 막대가 튀면 글도 같이 밀림, 누르는 자리는 그대로
         let field = rect(field.left, field.top, plate.right, field.bottom);
         let (g, f, width) = (p.g, p.f, self.width(p.s));
-        let labels = ["삭제", if self.all { EXCLUDE_ALL } else { SELECT_ALL }];
+        let labels = [DELETE, if self.all { EXCLUDE_ALL } else { SELECT_ALL }];
         for ((part, r), label) in BUTTONS.into_iter().zip(self.buttons(field, p.s)).zip(labels) {
             let lit = over == Some(part);
             if lit {

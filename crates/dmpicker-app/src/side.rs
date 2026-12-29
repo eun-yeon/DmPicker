@@ -1116,7 +1116,7 @@ impl RowLook {
     pub fn of(row: &Row, title: String, level: Option<u8>, floor: Option<f32>) -> Self {
         let sub = row.rate_text();
         let lit = match row {
-            Row::Score { .. } => sub.rsplit("→ ").next().map_or(0, str::len),
+            Row::Score { .. } => sub.rsplit(upload::RATE_ARROW).next().map_or(0, str::len),
             Row::Review(_) => 0,
         };
         Self {

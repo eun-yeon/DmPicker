@@ -10,6 +10,7 @@ use std::sync::{mpsc, Arc};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use dmpicker_update as feed;
 use windows::core::{w, HSTRING, PCWSTR};
 use windows::Win32::Foundation::{GetLastError, ERROR_ALREADY_EXISTS, HANDLE, WAIT_OBJECT_0, WAIT_TIMEOUT};
 use windows::Win32::System::Threading::*;
@@ -75,7 +76,7 @@ pub fn start(a: &mut App, tray: bool) -> Option<After> {
         progress(0);
         let fail = |e: http::Failure| if e.status == Some(404) { Install::Page } else { Install::Retry };
         let url = release.download_url();
-        let bytes = http::download_progress(&url, 64 * 1024 * 1024, 300, &flag, &progress).map_err(fail)?;
+        let bytes = http::download_progress(&url, feed::MAX_EXE_BYTES, feed::EXE_TIMEOUT_SECS, &flag, &progress).map_err(fail)?;
         let path = folder().join("DmPicker.exe");
         sys::save_file(&path, &bytes).map_err(|_| Install::Page)?;
         if rx.recv() != Ok(true) { return Err(Install::Blocked); }
