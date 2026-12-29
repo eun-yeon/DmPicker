@@ -179,7 +179,7 @@ fn prepare_refs(
         .collect();
     // 재킷이 그대로면 지금 RefSet을 그대로 씀, 레벨만 바뀐 갱신은 다시 계산 안 함
     if jackets == old {
-        if let Some(previous) = previous {
+        if let Some(previous) = previous.filter(|refs| whole(refs, &generation.core)) {
             save_refs(generation, previous);
             return Ok(previous.clone());
         }
@@ -209,6 +209,11 @@ fn save_refs(generation: &Generation, refs: &RefSet) {
     }
 }
 
+/// 곡이 다 들어 있는지, 계산할 때 재킷을 못 연 곡은 빠진 채로 저장됨
+fn whole(refs: &RefSet, core: &feed::Core) -> bool {
+    core.songs.iter().all(|song| refs.contains(song.id))
+}
+
 fn cached_refs(generation: &Generation) -> Option<Arc<RefSet>> {
     let signature = generation.core.feature_signature(FEATURE_VERSION);
     let bytes = store::read_limited(
@@ -218,6 +223,7 @@ fn cached_refs(generation: &Generation) -> Option<Arc<RefSet>> {
     .ok()?;
     RefSet::from_cache_bytes(&bytes, &signature)
         .ok()
+        .filter(|refs| whole(refs, &generation.core))
         .map(Arc::new)
 }
 

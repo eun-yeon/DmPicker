@@ -5,7 +5,7 @@ use std::fs::{self, File, Metadata, OpenOptions};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicBool;
-use std::time::SystemTime;
+use std::time::{Duration, SystemTime};
 
 use serde_json::{json, Value};
 
@@ -408,10 +408,24 @@ impl Staging {
             self.path.join(COMPLETE),
             generation.manifest_hash.as_bytes(),
         )?;
-        fs::rename(&self.path, &target)?;
+        rename_dir(&self.path, &target)?;
         generation.path = target;
         Ok((generation, prepared))
     }
+}
+
+/// 방금 쓴 파일을 다른 프로그램이 훑는 동안엔 폴더 이름이 안 바뀜
+/// 재 보니 0.1초 안에 풀려서 1초까지만 다시 해 봄
+fn rename_dir(from: &Path, to: &Path) -> std::io::Result<()> {
+    for _ in 0..50 {
+        match fs::rename(from, to) {
+            Err(error) if error.kind() == std::io::ErrorKind::PermissionDenied => {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            done => return done,
+        }
+    }
+    fs::rename(from, to)
 }
 
 pub struct CleanupPermit {

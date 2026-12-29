@@ -39,7 +39,7 @@ struct State {
 #[derive(Default)]
 struct Fit {
     shrink: Option<Shrink>,
-    looks: HashMap<SongId, Option<Looks>>,
+    looks: HashMap<SongId, Looks>,
 }
 
 impl Fit {
@@ -53,8 +53,12 @@ impl Fit {
         if self.looks.len() >= KEPT && !self.looks.contains_key(&id) {
             self.looks.clear();
         }
-        let art = self.looks.entry(id).or_insert_with(|| shrink.looks(original(jackets, id)?.view()));
-        shrink.likeness(crop.view(), art.as_ref()?)
+        // 못 연 것은 기억 안 함, 다른 프로그램이 파일을 잠깐 잡았다 놓기도 해서 다음 장면에서 다시 엶
+        if !self.looks.contains_key(&id) {
+            let art = shrink.looks(original(jackets, id)?.view())?;
+            self.looks.insert(id, art);
+        }
+        shrink.likeness(crop.view(), &self.looks[&id])
     }
 }
 
