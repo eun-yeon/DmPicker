@@ -216,6 +216,8 @@ pub struct Library {
     /// 즐겨찾기 파일을 못 읽었음, 덮어쓰면 목록을 잃으니 이번 실행 동안 저장 안 함
     favorites_unreadable: bool,
     memos_unreadable: bool,
+    /// 적은 메모를 파일에 못 씀
+    memos_unsaved: bool,
 }
 
 impl Library {
@@ -272,10 +274,14 @@ impl Library {
         self.memos.get(&(id, mode, diff)).map(String::as_str)
     }
 
-    /// 파일에 못 써도 적은 글은 남겨서 다음 메모를 저장할 때 같이 씀
+    /// 파일에 못 써도 적은 글은 남겨서 다음에 메모를 닫을 때 같이 씀
     pub fn set_memo(&mut self, id: u32, mode: Mode, diff: Diff, text: &str) -> Result<(), &'static str> {
         let text = text.trim();
         if self.memo(id, mode, diff).unwrap_or_default() == text {
+            // 못 썼다고 이미 알려서, 또 실패해도 닫는 건 안 막음
+            if self.memos_unsaved {
+                self.save_memos();
+            }
             return Ok(());
         }
         if text.is_empty() {
@@ -286,7 +292,12 @@ impl Library {
         if self.memos_unreadable {
             return Err("메모 파일을 읽을 수 없어 저장 불가");
         }
-        if self.save_list("memos", memos_json(&self.memos)) { Ok(()) } else { Err("메모 저장 실패") }
+        if self.save_memos() { Ok(()) } else { Err("메모 저장 실패") }
+    }
+
+    fn save_memos(&mut self) -> bool {
+        self.memos_unsaved = !self.save_list("memos", memos_json(&self.memos));
+        !self.memos_unsaved
     }
 
     pub fn is_favorite(&self, id: u32) -> bool {
