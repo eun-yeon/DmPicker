@@ -274,7 +274,7 @@ pub fn records_arrived(a: &mut App) {
     }
     if a.side.model.records_arrived(&a.popup.records) {
         run_reader(a);
-    } else if a.side.model.visible() {
+    } else {
         a.side.render(&a.popup);
     }
 }

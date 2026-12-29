@@ -616,7 +616,7 @@ fn row_matches(row: &RowRead, e: &LEntry) -> bool {
             return true;
         }
     }
-    !e.feat.is_empty() && qdot(&row.feature, &e.feat) >= ALIGN_SIM
+    qdot(&row.feature, &e.feat) >= ALIGN_SIM
 }
 
 /// `m[k][i]`: 화면 `k`번째 줄이 저장 목록 `i`번 칸을 보여줌
@@ -1325,7 +1325,7 @@ fn look_late(prev: &[Seen], rows: &mut Vec<Seen>, again: Vec<Seen>) -> Option<i6
 /// 아직 불확실한 줄이 바로 전에 본 것(`last`)과 같은 곡이고 점수도 안 올랐는지 돌려줌
 /// 가장 나은 인식과 비교하면 1순위가 한 번 바뀐 줄은 계속 바뀐 걸로 보여서 직전 것과 비교함
 fn merge_look(rows: &mut Vec<Seen>, last: &mut Vec<Seen>, again: Vec<Seen>, unsure: impl Fn(&Seen) -> bool) -> bool {
-    if again.len() != rows.len() || !matches!(fit_shift(rows, &again), Ok((0, _))) {
+    if !matches!(fit_shift(rows, &again), Ok((0, _))) {
         *rows = again.clone();
         *last = again;
         return false;
@@ -2417,7 +2417,7 @@ fn read_as(row: &RowRead, e: &LEntry) -> f32 {
         return if row.is_random { 1.0 } else { 0.0 };
     }
     let by_id = e.id.and_then(|id| row.cands.iter().find(|c| c.id == id)).map_or(0.0, |c| c.score);
-    if e.feat.is_empty() { by_id } else { by_id.max(qdot(&row.feature, &e.feat)) }
+    by_id.max(qdot(&row.feature, &e.feat))
 }
 
 /// 줄이 `songs` 중 어느 곡으로든 읽힌 정도

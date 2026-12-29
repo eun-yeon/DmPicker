@@ -151,9 +151,7 @@ impl Popup {
         let Some(row) = self.history.iter().position(|r| *r == Row::Preset(index)) else { return Action::None };
         let had_save = self.history.first() == Some(&Row::PresetSave);
         let scroll = self.scroll;
-        // 이름만 다른 같은 검색이 있었어도 같이 지움
-        let preset = self.presets[index].clone();
-        self.presets.retain(|p| *p != preset);
+        self.presets.remove(index);
         self.fill_history();
         // 맨 위 지금 검색 프리셋을 지우면 그 자리에 저장 줄이, 아래쪽 것을 지우면 맨 위에 생겨 한 줄씩 밀림
         let row = row + usize::from(row > 0 && !had_save && self.history.first() == Some(&Row::PresetSave));

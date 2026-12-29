@@ -563,14 +563,14 @@ pub struct Updater {
 }
 
 impl Updater {
-    pub fn new(root: PathBuf, bundled: PathBuf, startup: &Startup, clean: bool) -> Self {
+    pub fn new(root: PathBuf, startup: &Startup, clean: bool) -> Self {
         let (commands, receive) = mpsc::channel();
         let (send, events) = mpsc::channel();
         let cancel = Arc::new(AtomicBool::new(false));
         let flag = cancel.clone();
         let worker = std::thread::spawn(move || {
             if clean { crate::replace::clean(); }
-            worker(root, bundled, receive, send, flag)
+            worker(root, receive, send, flag)
         });
         Self {
             active: startup.active.clone(),
@@ -626,9 +626,6 @@ impl Updater {
     /// 선곡 화면을 확인하고 검색창이 실제로 열렸을 때 확인 시작
     pub fn opened(&mut self, busy: bool, refs: Option<Arc<RefSet>>) {
         self.exe_notice = exe_notice(&self.state, self.schema_notice);
-        if self.initializing {
-            return;
-        }
         self.begin(CheckOrigin::Search, busy, refs);
     }
 
@@ -965,7 +962,6 @@ fn run_in_background() {
 
 fn worker(
     root: PathBuf,
-    bundled: PathBuf,
     receive: mpsc::Receiver<Command>,
     send: mpsc::Sender<Event>,
     cancel: Arc<AtomicBool>,
@@ -1024,7 +1020,7 @@ fn worker(
                 let _ = send.send(Event::Applied { id, state, result });
             }
             Command::Check(request) => {
-                let event = run_check(&source, &root, &bundled, &cancel, &send, request);
+                let event = run_check(&source, &root, &cancel, &send, request);
                 let _ = send.send(event);
             }
         }
@@ -1035,7 +1031,6 @@ fn worker(
 fn run_check(
     source: &Source,
     root: &Path,
-    bundled: &Path,
     cancel: &AtomicBool,
     events: &mpsc::Sender<Event>,
     request: CheckRequest,
@@ -1071,7 +1066,6 @@ fn run_check(
             cancel,
             events,
             refs: refs.as_ref(),
-            bundled,
         };
         check_data(source, &root.join("data"), &job, &mut state, &active)
     } else {
@@ -1176,32 +1170,6 @@ struct CheckJob<'a> {
     cancel: &'a AtomicBool,
     events: &'a mpsc::Sender<Event>,
     refs: Option<&'a Arc<RefSet>>,
-    bundled: &'a Path,
-}
-
-/// 동봉 재킷이 모두 맞으면 복사, 하나라도 없거나 다르면 zip을 받음
-fn copy_bundled_jackets(
-    staging: &Staging,
-    bundled: &Path,
-    core: &feed::Core,
-    cancel: &AtomicBool,
-) -> feed::Result<bool> {
-    let mut total = 0usize;
-    for song in &core.songs {
-        feed::ensure_running(cancel)?;
-        let Ok(bytes) = store::read_jacket(bundled, song.id, Some(&song.jacket)) else {
-            return Ok(false);
-        };
-        let Some(size) = total
-            .checked_add(bytes.len())
-            .filter(|size| *size <= feed::MAX_ZIP_BYTES)
-        else {
-            return Ok(false);
-        };
-        total = size;
-        staging.write_jacket(song.id, &bytes)?;
-    }
-    Ok(true)
 }
 
 /// 첫 302로 태그를 읽고 바뀐 파일만 받아 준비, 받을 게 없으면 None
@@ -1286,9 +1254,7 @@ fn check_data(
         if let Some(spare) = active.name().and_then(|name| store::spare_generation(root, &name)) {
             staging.link_jackets(&spare, &core, cancel, run_in_background)?;
         }
-        let bundled = active.generation.is_none()
-            && copy_bundled_jackets(&staging, job.bundled, &core, cancel)?;
-        if needs.jackets && !bundled {
+        if needs.jackets {
             let zip = http::download(
                 &source.asset(&tag, feed::JACKETS_FILE)?,
                 feed::MAX_ZIP_BYTES,
@@ -1300,7 +1266,7 @@ fn check_data(
                 feed::ensure_running(cancel)?;
                 staging.write_jacket(jacket.id, jacket.bytes)?;
             }
-        } else if !needs.jackets {
+        } else {
             let previous = active
                 .generation
                 .as_ref()

@@ -1163,8 +1163,8 @@ fn main() -> Result<()> {
             driver::ensure_both(&store_dir(), &|id| titles.get(&id).cloned().unwrap_or_default());
         }
         let refs = startup.refs.clone();
-        let initial_refs = startup.active.has_data().then(|| update::start_initial(store_dir(), dir.clone()));
-        let mut updates = update::Updater::new(store_dir(), dir.clone(), &startup, updated.is_none() && !restored);
+        let initial_refs = startup.active.has_data().then(|| update::start_initial(store_dir(), dir));
+        let mut updates = update::Updater::new(store_dir(), &startup, updated.is_none() && !restored);
         if restored { updates.install = update::Install::Page; }
         let app: &'static RefCell<App> = Box::leak(Box::new(RefCell::new(App {
             popup: Popup::new(hwnd, startup.catalog),

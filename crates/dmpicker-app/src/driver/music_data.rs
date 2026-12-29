@@ -765,8 +765,8 @@ impl Reader<'_> {
             Start::Cycle { mut from_all, up } => {
                 let mut at_top = false;
                 if from_all && !scan.reset_filter {
-                    if pending.is_some() {
-                        if let Some(anchor) = self.resume_block(scan, pending)? {
+                    if let Some(block) = pending {
+                        if let Some(anchor) = self.resume_block(scan, block)? {
                             filter(Position::Resume);
                             return Ok(anchor);
                         }

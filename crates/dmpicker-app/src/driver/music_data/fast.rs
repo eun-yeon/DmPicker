@@ -423,8 +423,7 @@ impl Reader<'_> {
         }
     }
 
-    pub(super) fn resume_block(&mut self, scan: &Scan, pending: Option<Block>) -> Result<Option<Song>, Stop> {
-        let Some(mut block) = pending else { return Ok(None) };
+    pub(super) fn resume_block(&mut self, scan: &Scan, mut block: Block) -> Result<Option<Song>, Stop> {
         let Some(end) = self.checkpoint(false)? else { return Ok(None) };
         if !block.resume_path(scan, &end) {
             return Ok(None);

@@ -295,7 +295,7 @@ impl RefSet {
         for (id, hash) in jackets {
             check_cancel(cancel)?;
             if let Some((old, _)) = previous {
-                if old_hashes.get(&id).copied() == Some(hash) && set.copy_rows(old, id)? {
+                if old_hashes.get(&id).copied() == Some(hash) && set.copy_rows(old, id) {
                     continue;
                 }
             }
@@ -310,49 +310,21 @@ impl RefSet {
         if !set.contains(RANDOM_ID) {
             let old_builtin =
                 previous.filter(|(_, hashes)| !hashes.iter().any(|(id, _)| *id == RANDOM_ID));
-            if !matches!(old_builtin, Some((old, _)) if set.copy_rows(old, RANDOM_ID)?) {
+            if !matches!(old_builtin, Some((old, _)) if set.copy_rows(old, RANDOM_ID)) {
                 set.add_builtin_templates();
             }
         }
         Ok(set)
     }
 
-    fn copy_rows(&mut self, source: &Self, id: SongId) -> io::Result<bool> {
-        let Some(rows) = source.by_id.get(&id) else {
-            return Ok(false);
-        };
-        let count = self
-            .len()
-            .checked_add(rows.len())
-            .ok_or_else(|| invalid_cache("too many feature rows"))?;
-        cache_len(count)?;
-        for row in rows {
-            let row = usize::try_from(*row).map_err(|_| invalid_cache("invalid feature row"))?;
-            let c = row
-                .checked_mul(FEAT_LEN)
-                .ok_or_else(|| invalid_cache("invalid feature row"))?;
-            let g = row
-                .checked_mul(GRAY_LEN)
-                .ok_or_else(|| invalid_cache("invalid feature row"))?;
-            let color: &Feature = source
-                .color
-                .get(
-                    c..c.checked_add(FEAT_LEN)
-                        .ok_or_else(|| invalid_cache("invalid feature row"))?,
-                )
-                .and_then(|values| values.try_into().ok())
-                .ok_or_else(|| invalid_cache("invalid feature row"))?;
-            let gray: &GrayFeature = source
-                .gray
-                .get(
-                    g..g.checked_add(GRAY_LEN)
-                        .ok_or_else(|| invalid_cache("invalid feature row"))?,
-                )
-                .and_then(|values| values.try_into().ok())
-                .ok_or_else(|| invalid_cache("invalid feature row"))?;
-            self.add_features(id, color, gray);
+    /// `source`에 있는 곡이면 그 특징을 그대로 옮기고 참
+    fn copy_rows(&mut self, source: &Self, id: SongId) -> bool {
+        let Some(rows) = source.by_id.get(&id) else { return false };
+        let (colors, grays) = (source.color.as_chunks::<FEAT_LEN>().0, source.gray.as_chunks::<GRAY_LEN>().0);
+        for &row in rows {
+            self.add_features(id, &colors[row as usize], &grays[row as usize]);
         }
-        Ok(!rows.is_empty())
+        true
     }
 
     /// 특징 버전과 재킷 내용 서명이 맞는 캐시를 읽고 내장 재킷을 추가

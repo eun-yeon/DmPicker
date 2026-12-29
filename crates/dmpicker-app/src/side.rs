@@ -1314,7 +1314,7 @@ impl List {
         // 읽는 동안 보이던 줄이 그대로면 새로 붙은 줄만 더함, 곡마다 목록 전체를 다시 짝지으면 줄이 늘수록 느려짐
         // 기록을 다시 받아 앞줄이 달라졌으면 아래에서 보던 곡 자리를 찾아 맞춤
         let shown = model.shown_rows();
-        if reading && self.reading && enter && model.tab == 0 && model.view == 0 && model.search.found.is_none()
+        if reading && self.reading && enter
             && self.items.len() <= shown.len() && self.items.iter().zip(shown).all(|(it, row)| it.row == *row)
         {
             self.items.extend(shown[self.items.len()..].iter().map(|row| Item::new(row, names, false)));
@@ -1414,7 +1414,8 @@ impl List {
             if let Some(i) = model.rows.iter().position(|row| row.chart() == chart) {
                 // 보내는 줄 밑에 세 줄을 남김
                 let target = i.saturating_sub(page.saturating_sub(4)) as f32 * row_h;
-                self.scroll_to(target.min(end), motion::SCROLL);
+                self.scroll.tune(motion::SCROLL);
+                self.scroll.target = target.min(end);
             }
         } else if let Some(i) = anchor.and_then(|c| rows.iter().position(|r| r.chart() == c)) {
             // 보이는 자리 위에서 열린 틈만큼 같은 스프링으로 밀어 줌
@@ -1669,11 +1670,6 @@ impl List {
 
     fn hl_top(&self, row_h: f32) -> Option<f32> {
         Some(self.hover_top(row_h)? + self.hl?.value)
-    }
-
-    fn scroll_to(&mut self, target: f32, spring: (f32, f32)) {
-        self.scroll.tune(spring);
-        self.scroll.target = target;
     }
 
     fn wheel(&mut self, model: &Model, delta: i32, row_h: f32, page: usize) -> bool {

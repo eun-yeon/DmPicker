@@ -1145,8 +1145,7 @@ impl Make<'_> {
         for (name, pick) in POSE {
             let keys = samples(secs, |t| pick(pose(kind, t, w / s)));
             if again && !still(&keys) {
-                let wait = if matches!(kind, Kind::Flow | Kind::Touch) { FLOW_WAIT } else { 0.0 };
-                self.motion(name, secs, &keys, Curve::Linear, wait)?;
+                self.motion(name, secs, &keys, Curve::Linear, FLOW_WAIT)?;
             } else {
                 self.props.InsertScalar(&HSTRING::from(name), keys[0].1)?;
             }
