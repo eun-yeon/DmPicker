@@ -1079,6 +1079,8 @@ fn feat_h(row_h: f32) -> f32 {
 #[derive(Clone, PartialEq, Eq)]
 pub(crate) struct RowLook {
     pub song: SongId,
+    /// 곡 화면을 열 채보, 곡 데이터에 없는 곡도 목록에는 남음
+    pub open: Option<Chart>,
     title: String,
     pub sub: String,
     /// `sub` 끝에서 제목 색으로 그릴 바이트, 새 레이트
@@ -1141,6 +1143,7 @@ impl RowLook {
     pub fn plain(chart: Chart, (title, sub): (String, String), level: Option<u8>, floor: Option<f32>, end: String) -> Self {
         Self {
             song: chart.song,
+            open: None,
             title,
             sub,
             lit: 0,
@@ -1157,7 +1160,7 @@ impl RowLook {
 }
 
 pub(crate) struct Item {
-    /// 최근 등록의 줄 번호 (`auto_record::Done`), 성과 등록 창은 채보로 가려서 안 씀
+    /// 최근 등록의 줄 번호나 플레이 시각, 성과 등록 창은 채보로 가려서 안 씀
     pub id: usize,
     /// 최근 등록에서 고름
     pub picked: bool,
