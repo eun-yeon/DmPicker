@@ -603,22 +603,22 @@ impl StarMotion {
     }
 }
 
-/// 들어오고 빠지는 정도 0 .. 1 (`Handoff`, `cond_shown`)
+/// 들어오고 빠지는 정도 0 .. 1 (`Handoff`, `cond_shown`, 제외 표시)
 /// 열기 스프링이라 0과 1 사이를 0.15초에 지나고 들어올 땐 1을 10 % 넘었다 돌아옴
 /// 도중에 반대로 바꿔도 그 자리·속도에서 이어감
 #[derive(Clone, Copy)]
-struct Presence(Spring);
+pub(crate) struct Presence(Spring);
 
 impl Presence {
-    fn new(v: f32) -> Self {
+    pub(crate) fn new(v: f32) -> Self {
         Self(Spring::new(v, OPEN.0, OPEN.1))
     }
 
-    fn go(&mut self, shown: bool) {
+    pub(crate) fn go(&mut self, shown: bool) {
         self.0.target = shown as u8 as f32;
     }
 
-    fn step(&mut self, dt: f32) {
+    pub(crate) fn step(&mut self, dt: f32) {
         self.0.step(dt);
         // 0 아래로 넘쳐 출렁이는 동안은 안 보여서 거기서 멈춤
         if (self.0.target == 1.0 && self.0.settled_to(ICON_SWAP_REST)) || (self.0.target == 0.0 && self.0.value <= 0.0) {
@@ -626,11 +626,11 @@ impl Presence {
         }
     }
 
-    fn value(&self) -> f32 {
+    pub(crate) fn value(&self) -> f32 {
         self.0.value
     }
 
-    fn moving(&self) -> bool {
+    pub(crate) fn moving(&self) -> bool {
         self.0.value != self.0.target
     }
 

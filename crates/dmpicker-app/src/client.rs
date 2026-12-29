@@ -33,7 +33,7 @@ use crate::kind_menu;
 use crate::live_text::{self, Align, LiveText, Pen, LIT_SECS, SWAP, SWAP_EASE};
 use crate::pick_bar;
 use crate::played::{self, Played};
-use crate::popup::{self, lay, Badges, Crossfade, Fonts, Paint, Popup, SegThumb, Toggle, ToggleMotion, Touch};
+use crate::popup::{self, lay, Badges, Crossfade, Fonts, Paint, Popup, Presence, SegThumb, Toggle, ToggleMotion, Touch};
 use crate::recent_filter::{self as filter, Filter, Flyout, Part};
 use crate::rise::Rise;
 use crate::scroll::{Scroll, Span};
@@ -858,6 +858,7 @@ impl Window {
         self.filter.reset();
         self.rise.rest();
         self.played.rise.rest();
+        self.played.follow_bans(false);
         self.kinds.reset();
         self.choosing = false;
         self.chooser.snap(0.0);
@@ -1639,12 +1640,14 @@ impl Window {
                 view.scroll.tune(popup::SCROLL_SPRING);
                 view.scroll.value += fresh;
             }
-            view.newest = played.matches.front().map(|m| m.at);
             let below = |floor: Option<f32>| (None, floor.map_or_else(String::new, |f| format!("{f:.1}층")));
             view.matches = played.matches.iter().zip(&made.times).map(|(m, ago)| {
                 let row = |i: usize| m.lineup.songs[i].and_then(auto_record::chart).map(|chart| played_row(chart, &songs, below));
                 MatchLook { at: m.at, ago: ago.clone(), mine: m.lineup.mine, songs: std::array::from_fn(|i| (row(i), m.lineup.bans[i])) }
             }).collect();
+            // 앞 판의 시각과 견줘 새 판을 가려서 `newest`보다 먼저
+            view.follow_bans(watched);
+            view.newest = view.matches.first().map(|m| m.at);
         }
         view.made = made;
         // 끄면 비워져서 끝이 당겨짐
@@ -1926,7 +1929,7 @@ impl Window {
                 for (i, (look, banned)) in m.songs.iter().enumerate() {
                     let y = y + p.px(CELL) + row_h * i as f32;
                     if y + row_h > area.top && y < area.bottom {
-                        keep((m.at, i), look.as_ref(), *banned, row_h, 0.0, &|| draw_pick(p, res, look.as_ref(), *banned, (left, 0.0, right)).map(|_| None))?;
+                        keep((m.at, i), look.as_ref(), *banned, row_h, 0.0, &|| draw_pick(p, res, look.as_ref(), Presence::new(*banned as u8 as f32), (left, 0.0, right)).map(|_| None))?;
                     }
                 }
             }
@@ -2631,9 +2634,11 @@ impl Window {
         for (i, (r, id, look, banned)) in self.match_rows(m, y).enumerate() {
             if r.bottom > area.top && r.top < area.bottom {
                 self.hover_row(p, id, r.top, r.bottom, 1.0)?;
-                match res.rolled.borrow().as_ref().and_then(|kept| kept.row((m.at, i), look, banned)) {
+                let ban = if Some(m.at) == self.played.newest { self.played.bans[i] } else { Presence::new(banned as u8 as f32) };
+                // 제외 표시가 나타나는 동안은 구운 그림과 달라서 직접 그림
+                match res.rolled.borrow().as_ref().filter(|_| !ban.moving()).and_then(|kept| kept.row((m.at, i), look, banned)) {
                     Some(baked) => baked.draw(g, area.left, r.top),
-                    None => draw_pick(p, res, look, banned, (left, r.top, right))?,
+                    None => draw_pick(p, res, look, ban, (left, r.top, right))?,
                 }
             }
         }
@@ -2653,8 +2658,9 @@ unsafe fn centered_top(pen: &Pen, (top, h): (f32, f32)) -> Result<f32> {
 }
 
 /// 판의 곡 한 줄, 제외한 곡은 줄을 흐리게 하고 재킷에 제외 표시
-fn draw_pick(p: &Paint, res: &Res, look: Option<&RowLook>, banned: bool, (left, y, right): (f32, f32, f32)) -> Result<()> {
-    let (g, slot, a) = (p.g, popup::jacket_slot(p.s, left, y), if banned { DISABLED.a } else { 1.0 });
+fn draw_pick(p: &Paint, res: &Res, look: Option<&RowLook>, ban: Presence, (left, y, right): (f32, f32, f32)) -> Result<()> {
+    let (scale, alpha, _) = ban.icon_look();
+    let (g, slot, a) = (p.g, popup::jacket_slot(p.s, left, y), 1.0 - (1.0 - DISABLED.a) * alpha);
     if let Some(look) = look {
         side::draw_row(p, (res.jackets.get(&look.song).and_then(Option::as_ref), None), left, y, right, look, a)?;
     } else {
@@ -2662,11 +2668,11 @@ fn draw_pick(p: &Paint, res: &Res, look: Option<&RowLook>, banned: bool, (left, 
         let ink = g.brush(white(alpha_step(FAINT.a * a)))?;
         p.draw_row_text(left, y, right, ("인식 실패", 0.0), "마우스 등에 가려졌거나 새로 나온 곡이에요", None, (&ink, &ink))?;
     }
-    if banned {
-        let (r, k) = (slot.rect, (slot.rect.right - slot.rect.left) / CROSS_VIEW);
+    if alpha > 0.0 {
+        let (r, k) = (slot.rect, (slot.rect.right - slot.rect.left) / CROSS_VIEW * scale);
         unsafe {
             g.dc.SetTransform(&windows_numerics::Matrix3x2 { M11: k, M12: 0.0, M21: 0.0, M22: k, M31: (r.left + r.right) / 2.0, M32: (r.top + r.bottom) / 2.0 });
-            g.dc.FillGeometry(&res.cross, &g.brush(CROSS_INK)?, None);
+            g.dc.FillGeometry(&res.cross, &g.brush(with_alpha(CROSS_INK, alpha_step(alpha)))?, None);
             g.dc.SetTransform(&windows_numerics::Matrix3x2::identity());
         }
     }
@@ -2744,6 +2750,8 @@ struct PlayedView {
     away: bool,
     /// 가장 최근 판의 시각, 새로 쌓인 판을 가림
     newest: Option<u64>,
+    /// 같은 판을 이어 읽으며 제외가 늘어나는 건 맨 앞 판뿐
+    bans: [Presence; 5],
     /// 판을 내린 자리
     scroll: Scroll,
     list: List,
@@ -2763,10 +2771,22 @@ impl PlayedView {
             matches: Vec::new(),
             away: false,
             newest: None,
+            bans: [Presence::new(0.0); 5],
             scroll: Scroll::new(),
             list: List::new(),
             find: Find::default(),
             rise: Rise::new(),
+        }
+    }
+
+    fn follow_bans(&mut self, watched: bool) {
+        let Some(m) = self.matches.first() else { return };
+        for (ban, (_, on)) in self.bans.iter_mut().zip(&m.songs) {
+            if watched && self.newest == Some(m.at) {
+                ban.go(*on);
+            } else {
+                *ban = Presence::new(*on as u8 as f32);
+            }
         }
     }
 
@@ -2775,11 +2795,12 @@ impl PlayedView {
         self.list.step(dt);
         self.scroll.step(dt);
         self.tabs.step(dt);
+        self.bans.iter_mut().for_each(|ban| ban.step(dt));
         self.tails.iter_mut().for_each(|tail| tail.run(dt));
     }
 
     fn moving(&self) -> bool {
-        self.list.moving() || self.scroll.moving() || !self.tabs.settled() || self.tails.iter().any(|tail| !tail.settled())
+        self.list.moving() || self.scroll.moving() || !self.tabs.settled() || self.tails.iter().any(|tail| !tail.settled()) || self.bans.iter().any(Presence::moving)
     }
 
     /// 그리기 전에 수의 폭을 재 둠, 바로 앞 프레임에 안 보였으면 이름이 움직이지 않고 제자리에 나옴
