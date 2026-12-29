@@ -184,6 +184,24 @@ impl Learned {
         Ok(())
     }
 
+    /// 인식이 끝난 목록과 그걸로 만든 다른 모드 목록을 저장
+    /// 백업이나 압축이 파일을 읽는 동안엔 저장이 막힐 수 있어 막힌 쪽만 한 번 더 함
+    /// `save`는 곡 이동과 화면 스레드에서도 써서 기다림은 여기만 둠
+    fn save_scanned(&self, store: &Path, title_of: &dyn Fn(u32) -> String) -> std::io::Result<()> {
+        self.save(store).or_else(|_| {
+            std::thread::sleep(SAVE_AGAIN);
+            self.save(store)
+        })?;
+        let derived = self.save_derived(store, title_of).or_else(|_| {
+            std::thread::sleep(SAVE_AGAIN);
+            self.save_derived(store, title_of)
+        });
+        if let Err(e) = derived {
+            diagnostic!("derive {}: {e}", kind_name(other_kind(self.kind)));
+        }
+        Ok(())
+    }
+
     pub fn model(&self, title_of: &dyn Fn(u32) -> String) -> Result<ListModel, String> {
         let es: Vec<Entry> = self
             .entries
@@ -1114,6 +1132,8 @@ const FOCUS_LEFT: &str = "다른 창으로 바뀌었어요";
 const MOVED: &str = "키보드나 마우스 입력이 있었어요";
 const NO_FRAME: &str = "게임 화면을 읽지 못했어요";
 const LIST_SAVE_FAILED: &str = "목록을 저장하지 못했어요";
+/// 해시 계산이나 압축이 1초마다 목록을 읽게 하고 재니, 이만큼 쉬고 한 번 더 하면 모두 저장됐음
+const SAVE_AGAIN: Duration = Duration::from_millis(500);
 /// 채팅 입력창이 열린 채로는 키가 글자로 들어가서 아무 키도 안 보냄, 사용자가 닫아야 해서 실패 기록엔 안 남김
 pub(crate) const CHAT: &str = "채팅 입력창을 닫고 다시 시도해 주세요";
 /// 곡 목록이 없음, 작업 시작 때부터 없거나 도중에 사라짐
@@ -2700,12 +2720,9 @@ fn check_spots(
     if out_of_order(&l, &ctx.titles) {
         return Ok(Spots::Lost);
     }
-    if let Err(e) = l.save(&ctx.store) {
+    if let Err(e) = l.save_scanned(&ctx.store, &|id| ctx.title(id)) {
         diagnostic!("save: {e}");
         return Err(Stop::Failed(LIST_SAVE_FAILED.into()));
-    }
-    if let Err(e) = l.save_derived(&ctx.store, &|id| ctx.title(id)) {
-        diagnostic!("derive {}: {e}", kind_name(other_kind(l.kind)));
     }
     let unknown = l.entries.iter().filter(|e| e.unknown()).count();
     diagnostic!("spots: {} entries, {named} named, {added} added, {unknown} unknown", l.entries.len());
@@ -2893,13 +2910,9 @@ fn scan_job(ctx: &Ctx, whole: bool, cancel: &AtomicBool, mut progress: impl FnMu
             if out_of_order(&l, &ctx.titles) {
                 return JobResult::Failed(MISREAD.into());
             }
-            if let Err(e) = l.save(&ctx.store) {
+            if let Err(e) = l.save_scanned(&ctx.store, &|id| ctx.title(id)) {
                 diagnostic!("save: {e}");
                 return JobResult::Failed(LIST_SAVE_FAILED.into());
-            }
-            // 다른 모드 목록도 새 인식에 맞춤
-            if let Err(e) = l.save_derived(&ctx.store, &|id| ctx.title(id)) {
-                diagnostic!("derive {}: {e}", kind_name(other_kind(l.kind)));
             }
             JobResult::Scanned { entries: l.entries.len(), unknown, secs: t0.elapsed().as_secs_f32(), added: None }
         }
