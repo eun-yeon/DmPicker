@@ -2458,7 +2458,7 @@ impl Popup {
         next.inherit(&mut self.catalog);
         self.catalog = next;
         self.owned = owned;
-        // 미리 보기에서 못 읽은 재킷도 캐시에 남아 있음
+        // 같은 곡의 재킷이 달라졌을 수 있음
         self.jackets.clear();
         if self.catalog.songs.is_empty() {
             self.rolls_pending = Some(rolls);
@@ -2866,6 +2866,8 @@ impl Popup {
         self.closing = false;
         self.visible = false;
         self.reorder = None;
+        // 못 읽은 재킷은 다음에 열 때 다시 읽음
+        self.jackets.retain(|_, jacket| jacket.is_some());
         if let Some(b) = &self.beams {
             b.bar.stop();
             b.random.stop();
