@@ -53,7 +53,8 @@ pub fn start(a: &mut App, tray: bool) -> Option<After> {
     let Some(release) = a.updates.release().filter(|_| state != Install::Page) else {
         return Some(After::Open(a.updates.release_url()));
     };
-    let Some(exe) = std::env::current_exe().ok().filter(|p| writable(p)) else {
+    // 켜 둔 채 exe를 옮기면 옛 경로가 나와서 백업도 다시 켜기도 안 됨
+    let Some(exe) = std::env::current_exe().ok().filter(|p| p.is_file() && writable(p)) else {
         a.updates.install = Install::Page;
         crate::sync_notices(a);
         return None;
