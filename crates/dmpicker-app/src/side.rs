@@ -41,7 +41,7 @@ use crate::tier;
 use crate::toast::{self, BadgeMotion};
 use crate::upload::{self, Chart, Entry, Plan, Problem, Progress};
 use crate::varchive::feat::Feats;
-use crate::varchive::{self, Badge, Cache};
+use crate::varchive::{self, Badge, Cache, Record};
 
 pub const TITLE: &str = "성과 등록";
 
@@ -260,6 +260,11 @@ impl Search {
         self.found.as_ref().is_none_or(|f| f.chart(chart.song, chart.mode, chart.diff))
     }
 
+    /// 목록에 걸어 둔 글이 있음
+    pub fn found(&self) -> bool {
+        self.found.is_some()
+    }
+
     /// 친 글이 목록에 건 글과 다름
     pub fn changed(&self) -> bool {
         self.text() != self.searched
@@ -272,9 +277,9 @@ impl Search {
         old != self.searched
     }
 
-    /// 정해 둔 글로 `songs` 안에서 찾음, 빈 글이면 거르지 않아서 None
-    pub fn run(&mut self, popup: &Popup, songs: impl Iterator<Item = SongId>) {
-        self.found = (!self.searched.trim().is_empty()).then(|| popup.find_ids(&self.searched, &songs.collect()));
+    /// 정해 둔 글로 `songs` 안에서 찾음, 빈 글이면 거르지 않아서 None, `mode`는 조건에 버튼을 안 적었을 때
+    pub fn run(&mut self, popup: &Popup, mode: Mode, songs: impl Iterator<Item = SongId>) {
+        self.found = (!self.searched.trim().is_empty()).then(|| popup.find_ids(&self.searched, &songs.collect(), mode));
     }
 
     /// 편집 키 (검색창 입력 칸과 같은 규칙), 처리했으면 글이 바뀌었는지와 이 키로 지우거나 붙여넣었는지
@@ -1125,6 +1130,19 @@ impl RowLook {
             dim: matches!(row, Row::Review(_) | Row::Score { state: RowState::Excluded, .. }),
             ..Self::plain(row.chart(), (title, sub), level, floor, row.gain())
         }
+    }
+
+    /// 하루 동안 `before`에서 `after`가 된 채보, 레이트가 안 올랐거나 전 기록을 모르면 새 레이트만
+    pub fn rise(chart: Chart, title: String, level: Option<u8>, floor: Option<f32>, before: Option<&Record>, after: &Record) -> Self {
+        let (new, before) = (after.rate_text(), before.filter(|old| old.rate() < after.rate()));
+        let lit = new.len();
+        let sub = before.map_or(new.clone(), |old| format!("{}{}{new}", old.rate_text(), upload::RATE_ARROW));
+        let mut look = Self::plain(chart, (title, sub), level, floor.filter(|_| before.is_none()), String::new());
+        if let Some(old) = before {
+            let gain = format!("+{:.2}%", f32::from(after.rate() - old.rate()) / 100.0);
+            look.gain = std::mem::replace(&mut look.chart, gain);
+        }
+        Self { lit, marks: [before.and_then(Record::badge), after.badge()], ..look }
     }
 
     /// 배지와 이룬 것이 없는 줄, `sub`는 제목 아래, `floor`는 난이도 앞, `end`는 난이도 아래
@@ -4039,7 +4057,7 @@ impl Window {
             return;
         }
         // 읽은 곡 안에서만, 고친 값으로 줄이 새로 생겨도 그 곡이면 걸림
-        self.model.search.run(popup, self.model.scan.songs.keys().copied());
+        self.model.search.run(popup, popup.mode_choice, self.model.scan.songs.keys().copied());
         self.model.hover = None;
         self.render(popup);
     }
@@ -4184,11 +4202,11 @@ pub(crate) fn draw_judge(p: &Paint, judge: Glow, (x, base): (f32, f32), a: f32, 
     draw_mark(p, name, x, (base, &p.f.sub), &lit)
 }
 
-/// 모드와 층수와 판정, 옆의 큰 글 `beside`와 대문자 가운데 높이가 같음 (대문자 키는 글자 크기의 0.727)
+/// 모드와 층수와 판정, 옆의 큰 글 `beside`와 대문자 가운데 높이가 같음
 fn draw_mark(p: &Paint, text: &str, x: f32, (base, beside): (f32, &IDWriteTextFormat), b: &ID2D1Brush) -> WinResult<()> {
     let l = p.g.layout(text, &p.f.small, p.px(lay::W), p.px(16.0))?;
     unsafe {
-        let up = (beside.GetFontSize() - p.f.small.GetFontSize()) * 0.727 / 2.0;
+        let up = (beside.GetFontSize() - p.f.small.GetFontSize()) * popup::CAP_H / 2.0;
         p.g.dc.DrawTextLayout(gfx::pt(x, base - up - popup::baseline(&l)), &l, b, D2D1_DRAW_TEXT_OPTIONS_NONE);
     }
     Ok(())

@@ -213,6 +213,12 @@ impl Opener {
         Self { beads, open: false, rested: true, fade: Tween::new(0.0) }
     }
 
+    /// 움직임 없이 닫음, `lit`은 켜 둔 조건이 있음
+    pub fn reset(&mut self, lit: bool) {
+        *self = Self::new(self.beads.place);
+        self.beads.snap_fill([lit]);
+    }
+
     /// 바뀌었으면 참
     pub fn set_open(&mut self, open: bool) -> bool {
         let turned = self.open != open;

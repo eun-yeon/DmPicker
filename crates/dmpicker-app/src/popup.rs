@@ -69,7 +69,7 @@ pub(crate) const SEL_SPRING: Spring = Spring::new(0.0, 900.0, 60.0);
 pub(crate) const CLOSE_SCALE: f32 = 0.95;
 pub(crate) const CLOSE_SECS: f32 = 0.16;
 const INFO_ICON: f32 = 14.0;
-const TIP_H: f32 = 28.0;
+pub(crate) const TIP_H: f32 = 28.0;
 /// 단축키를 못 받은 이유를 보여 주는 시간
 const HOTKEY_NOTE_SECS: f32 = 2.0;
 /// 세그먼트 손잡이 양 끝 스프링 (`SegThumb`), 가는 쪽 앞 끝은 0.3초·튐 0.2, 뒤 끝은 0.42초·튐 0.3
@@ -3832,7 +3832,7 @@ impl Popup {
         if !q.trim().is_empty() {
             let id = |i: usize| self.catalog.songs[i].id;
             let ids: HashSet<_> = rows.iter().filter_map(|r| r.song()).map(id).collect();
-            let found = self.find_ids(&q, &ids);
+            let found = self.find_ids(&q, &ids, self.mode_choice);
             rows.retain(|r| match *r {
                 Row::Song(i) => found.song(id(i)),
                 Row::Chart(i, mode, diff) => found.chart(id(i), mode, diff),
@@ -5579,14 +5579,15 @@ impl Popup {
         found
     }
 
-    /// 원래 순서로 보여 주는 목록 (최근 등록·성과 등록·뽑은 기록)을 곡 id `ids` 안에서 거름
+    /// 차례를 따로 정하는 목록 (최근 등록·성과 등록·뽑은 기록·성과표)을 곡 id `ids` 안에서 거름
+    /// `mode`는 찾는 글에 버튼이 없을 때 조건을 볼 버튼
     /// 목록엔 검색에서 숨긴 곡도 있어서 같이 찾고, 검색창과 달리 그 글로 시작하는 제목이 있으면 약하게 맞은 곡은 뺌
-    pub(crate) fn find_ids(&self, q: &str, ids: &HashSet<u32>) -> Found {
+    pub(crate) fn find_ids(&self, q: &str, ids: &HashSet<u32>, mode: Mode) -> Found {
         let songs = &self.catalog.songs;
         let rows = self.find_with(
             q,
             |q| self.catalog.search_list(q, ids),
-            |f| f.find(songs, self.mode_choice, |i| ids.contains(&songs[i].id)),
+            |f| f.find(songs, mode, |i| ids.contains(&songs[i].id)),
         );
         self.found(rows)
     }
@@ -8263,7 +8264,7 @@ pub(crate) fn draw_rates(g: &Gfx, font: &IDWriteTextFormat, (text, marks): (&str
                 let size = badges.0[0].GetPixelSize().width as f32 - badges.1 * 2.0;
                 x = (x + RATE_GAP * s).round() + size;
                 // 숫자 높이의 가운데
-                let middle = base - font.GetFontSize() * 0.727 / 2.0;
+                let middle = base - font.GetFontSize() * CAP_H / 2.0;
                 draw_badge_at(g, badges, mark, x, (middle + size / 2.0).round(), alpha);
             }
         }
@@ -8458,6 +8459,9 @@ pub(crate) fn draw_centered(g: &Gfx, font: &IDWriteTextFormat, r: D2D_RECT_F, la
     }
     Ok(())
 }
+
+/// 글자 크기에 견준 대문자와 숫자의 키
+pub(crate) const CAP_H: f32 = 0.727;
 
 pub(crate) fn draw_right(g: &Gfx, font: &IDWriteTextFormat, (top, h): (f32, f32), right: f32, text: &str, ink: D2D1_COLOR_F) -> Result<()> {
     let l = g.layout(text, font, right, h)?;

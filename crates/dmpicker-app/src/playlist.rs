@@ -211,6 +211,8 @@ pub struct Library {
     pub copies: HashMap<String, Playlist>,
     // 구버전이 키워드를 다시 저장해도 메모가 남도록 별도 파일에 둠
     memos: HashMap<(u32, Mode, Diff), String>,
+    /// 메모가 바뀔 때마다 늘어남
+    pub memo_rev: u32,
     /// 저장할 폴더가 없으면 파일에 안 씀
     root: Option<PathBuf>,
     /// 즐겨찾기 파일을 못 읽었음, 덮어쓰면 목록을 잃으니 이번 실행 동안 저장 안 함
@@ -289,6 +291,7 @@ impl Library {
         } else {
             self.memos.insert((id, mode, diff), text.to_owned());
         }
+        self.memo_rev += 1;
         if self.memos_unreadable {
             return Err("메모 파일을 읽을 수 없어 저장 불가");
         }
