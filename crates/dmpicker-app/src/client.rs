@@ -1634,6 +1634,7 @@ impl Window {
         if let Some(song) = &mut self.song {
             song.step(dt);
         }
+        self.toggles.iter_mut().for_each(|t| t.step(dt));
         self.kinds.step();
         self.step_notice();
         if self.on_recent() {

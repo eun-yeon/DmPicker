@@ -254,7 +254,7 @@ impl Popup {
         })?;
         let Some(fold) = self.preset_motion().filter(|fold| fold.alpha > 0.0) else { return Ok(()) };
         let dc = &self.gfx.as_ref().unwrap().dc;
-        let y = self.panel_top() + self.list_top(Sheet::History) + self.row_top(self.history.len());
+        let y = self.drawn_top(self.history.len());
         unsafe {
             dc.PushAxisAlignedClip(&rect(panel.left, y, panel.right, y + self.px(lay::EXCLUDE_EMPTY_H) * fold.height()), D2D1_ANTIALIAS_MODE_ALIASED);
             dc.PushLayer(&gfx::layer(fold.alpha, None), None);

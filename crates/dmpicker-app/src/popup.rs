@@ -72,9 +72,8 @@ const HOTKEY_NOTE_SECS: f32 = 2.0;
 /// 뒤 끝이 늦게 따라와서 가는 동안 늘어났다 내려앉음
 const SEG_LEAD: (f32, f32) = (439.0, 33.5);
 const SEG_TRAIL: (f32, f32) = (224.0, 20.9);
-/// 토글: 노브는 끝을 살짝 지나쳤다 돌아오고 (커브가 넘침을 만듦, 연타해도 뒤로 안 튐)
-const KNOB_SECS: f32 = 0.24;
-const KNOB_EASE: Ease = Ease(0.34, 1.56, 0.64, 1.0);
+/// 토글 노브 (stiffness, damping), 한 칸의 1할쯤 넘쳤다 돌아옴
+const KNOB_SPRING: (f32, f32) = (685.0, 30.4);
 /// 토글 색은 노브보다 짧게 따로, 눌렸던 노브도 이걸로 돌아옴
 pub(crate) const QUICK_SECS: f32 = 0.18;
 /// 유리 효과를 켜고 끄는 시간 (알림 포함), 판 전체가 바뀌어서 토글처럼 빠르면 몇 단계로 끊겨 보임
@@ -1539,14 +1538,14 @@ impl Toggle {
 
 /// 토글 하나의 노브·색·눌림, 서로 다른 속도로 움직임
 pub(crate) struct ToggleMotion {
-    knob: Tween,  // 노브 자리 0 끔 .. 1 켬 (살짝 넘침)
+    knob: Spring, // 노브 자리 0 끔 .. 1 켬 (살짝 넘침), 가는 중에 또 누르면 그 속도에서 이어감
     tint: Tween,  // 색 0 끔 .. 1 켬
     press: Tween, // 노브 세로 배율, 누르는 동안 줄어듦
 }
 
 impl ToggleMotion {
     pub(crate) fn new() -> Self {
-        Self { knob: Tween::new(0.0), tint: Tween::new(0.0), press: Tween::new(1.0) }
+        Self { knob: Spring::new(0.0, KNOB_SPRING.0, KNOB_SPRING.1), tint: Tween::new(0.0), press: Tween::new(1.0) }
     }
 
     pub(crate) fn snap(&mut self, on: bool) {
@@ -1558,7 +1557,7 @@ impl ToggleMotion {
 
     pub(crate) fn go(&mut self, on: bool) {
         let v = on as u8 as f32;
-        self.knob.go(v, KNOB_SECS, KNOB_EASE);
+        self.knob.target = v;
         self.tint.go(v, QUICK_SECS, QUICK_EASE);
     }
 
@@ -1571,13 +1570,21 @@ impl ToggleMotion {
         self.press.go(1.0, QUICK_SECS, QUICK_EASE);
     }
 
+    pub(crate) fn step(&mut self, dt: f32) {
+        if self.knob.settled_to(1e-3) {
+            self.knob.snap(self.knob.target);
+        } else {
+            self.knob.step(dt);
+        }
+    }
+
     pub(crate) fn done(&self) -> bool {
-        [self.knob, self.tint, self.press].iter().all(|t| t.done())
+        self.knob.settled_to(1e-3) && [self.tint, self.press].iter().all(|t| t.done())
     }
 
     /// `draw_toggle`에 넘길 지금 값
     pub(crate) fn values(&self) -> (f32, f32, f32) {
-        (self.knob.value(), self.tint.value(), self.press.value())
+        (self.knob.value, self.tint.value(), self.press.value())
     }
 }
 
@@ -7203,6 +7210,7 @@ impl Popup {
         self.step_exclude_highlight(dt);
         self.retarget_segments();
         self.seg.iter_mut().for_each(|s| s.step(dt));
+        self.toggles.iter_mut().chain(self.exclude_rows.iter_mut().map(|r| &mut r.motion)).for_each(|t| t.step(dt));
         self.retarget_filter_motion();
         self.sort_arrow.step(dt, self.seg[SEG_SORT].ends());
         self.step_bar_swaps(dt);
@@ -7660,7 +7668,7 @@ impl Popup {
             let random = (random_sheet && has_panel && listed && self.rows_of(self.sheet).get(self.selected) == Some(&Row::Random))
                 .then(|| {
                     let inset = self.px(lay::PAD);
-                    let y = list_top + self.row_top(self.selected);
+                    let y = self.drawn_top(self.selected);
                     // 히스토리 탭을 바꾸는 동안엔 새 줄 목록과 같이 섞여 나타남
                     let list_a = alpha_step(self.list_swap.shown.value());
                     (rect(panel.left + inset, y, panel.right - inset, y + pitch), content_a * list_a)

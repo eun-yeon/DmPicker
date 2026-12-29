@@ -2,6 +2,9 @@
 
 use super::*;
 
+/// 목록 끝을 지나 더 끌려가는 거리, 판 안쪽 여백 8을 다 쓰면 테두리에 닿아 보임
+const PULL: f32 = 6.0;
+
 /// 누른 줄, 떼기 전엔 고를지 끌지 모름
 pub(super) struct Grab {
     row: Row,
@@ -35,6 +38,11 @@ impl Reorder {
         self.late.snap(0.0);
         self.shift[self.at].target = 0.0;
     }
+}
+
+/// 끝을 `past`만큼 지났을 때 따라가는 거리, 갈수록 덜 따라가고 `limit`은 못 넘음
+fn rubber(past: f32, limit: f32) -> f32 {
+    limit * past.signum() * (1.0 - 1.0 / (past.abs() / limit * 0.55 + 1.0))
 }
 
 fn slide<T>(list: &mut [T], from: usize, to: usize) {
@@ -113,14 +121,33 @@ impl Popup {
         self.row_down.is_some() || self.holding_row()
     }
 
-    /// 잡은 줄이 갈 높이, 포인터 아래면서 보이는 목록 안
-    fn held_top(&self) -> Option<f32> {
-        let (inside, y) = self.reorder.as_ref()?.hold?;
-        let first = (0..self.history.len()).find(|&i| self.reorderable(i))?;
+    /// 옮길 수 있는 줄의 첫 자리와 끝 자리
+    fn reach(&self) -> (f32, f32) {
+        let first = self.history.iter().position(|row| matches!(row, Row::Song(_) | Row::Preset(_))).unwrap_or(0);
         let row_h = self.px(lay::ROW_H);
+        (first as f32 * row_h, self.history.len().saturating_sub(1).max(first) as f32 * row_h)
+    }
+
+    /// 잡은 줄이 갈 높이, 포인터 아래면서 보이는 목록 안이고 옮길 수 있는 끝에서만 조금 넘어감
+    fn held_top(&self) -> Option<f32> {
+        let r = self.reorder.as_ref()?;
+        let (inside, y) = r.hold.filter(|_| self.reorderable(r.at))?;
+        let (row_h, (first, last)) = (self.px(lay::ROW_H), self.reach());
         let bottom = self.visible_rows().saturating_sub(1) as f32 * row_h;
-        let seen = (y - inside - self.panel_top() - self.list_top(Sheet::History)).clamp(0.0, bottom);
-        Some((seen + self.scroll_s.value).clamp(first as f32 * row_h, (self.history.len() - 1) as f32 * row_h))
+        let seen = y - inside - self.panel_top() - self.list_top(Sheet::History);
+        let top = (seen.clamp(0.0, bottom) + self.scroll_s.value).clamp(first, last);
+        let past = seen + self.scroll_s.value - top;
+        // 더 굴릴 줄이 있으면 안 늘어남, 굴려서 끝에 닿는 순간 튀지 않게 한 줄 앞부터 조금씩
+        let near = 1.0 - ((if past > 0.0 { last } else { first }) - top).abs() / row_h;
+        Some(top + rubber(past, self.px(PULL)) * near.max(0.0))
+    }
+
+    /// 옮긴 줄이 목록 끝을 지난 거리
+    /// 먼 자리에서 돌아올 땐 스프링이 수십 px 지나치기도 해서 당길 수 있는 만큼만
+    fn past_end(&self) -> f32 {
+        let Some(r) = self.reorder.as_ref().filter(|_| self.sheet == Sheet::History) else { return 0.0 };
+        let (at, (first, last)) = (r.at as f32 * self.px(lay::ROW_H) + r.shift[r.at].value, self.reach());
+        (at - at.clamp(first, last)).clamp(-self.px(PULL), self.px(PULL))
     }
 
     fn follow_pointer(&mut self) {
@@ -274,37 +301,48 @@ impl Popup {
         self.px(lay::ROW_H) * i as f32 - self.scroll_s.value + shift.map_or(0.0, |s| s.value)
     }
 
+    /// 줄을 그릴 높이, 글은 정수 px에만 그려져서 줄을 통째로 맞춰야 재킷과 글이 따로 안 떨림
+    pub(super) fn drawn_top(&self, i: usize) -> f32 {
+        (self.panel_top() + self.list_top(self.sheet) + self.row_top(i)).round()
+    }
+
     /// 선택 강조와 줄 목록, `draw(k, y)`는 위쪽이 `y`인 `shown[k]`번째 줄
     /// 들어 올린 줄은 강조까지 맨 위에 그림, 비쳐서 글이 겹치지 않게 다른 줄은 그 자리를 비우고 그림
     pub(super) fn draw_rows(&self, panel: D2D_RECT_F, height: f32, shown: &[usize], draw: impl Fn(usize, f32) -> Result<()>) -> Result<()> {
         let g = self.gfx.as_ref().unwrap();
         let dc = &g.dc;
         let (top, row_h) = (self.panel_top() + self.list_top(self.sheet), self.px(lay::ROW_H));
-        let lifted = self.reorder.as_ref().filter(|_| self.sheet == Sheet::History).map(|r| (r.at, top + self.row_top(r.at)));
+        let lifted = self.reorder.as_ref().filter(|_| self.sheet == Sheet::History).map(|r| (r.at, self.drawn_top(r.at)));
+        let selected = lifted.filter(|&(at, _)| at == self.selected);
         // 한 줄 높이, 모서리가 패널과 동심 (반지름 = PANEL_R - PAD)
         // 고를 수 없는 줄엔 없음, 막대로 그런 줄만 있는 자리를 지나는 동안에도
         let highlight = || -> Result<()> {
             let selectable = self.rows_of(self.sheet).get(self.selected).is_none_or(|r| r.selectable());
             if selectable && !(self.scroll_s.held() && self.selection_away()) {
-                let (inset, y) = (self.px(lay::PAD), self.panel_top() + self.sel_y.value);
+                // 들어 올린 줄과는 정수 px만큼만 떨어져야 같이 움직임
+                let y = match selected {
+                    Some((at, y)) => y + (self.sel_y.value - self.list_top(self.sheet) - self.row_top(at)).round(),
+                    None => self.panel_top() + self.sel_y.value,
+                };
+                let inset = self.px(lay::PAD);
                 let hl = rrect(panel.left + inset, y, panel.right - inset, y + row_h, self.px(lay::PANEL_R - lay::PAD));
                 unsafe { dc.FillRoundedRectangle(&hl, &g.brush(white(FILL_SELECTED))?) };
             }
             Ok(())
         };
-        let selected = lifted.is_some_and(|(at, _)| at == self.selected);
-        if !selected {
+        if selected.is_none() {
             highlight()?;
         }
-        unsafe { dc.PushAxisAlignedClip(&rect(panel.left, top, panel.right, top + height), D2D1_ANTIALIAS_MODE_ALIASED) };
+        let clip = |from: f32, to: f32| unsafe { dc.PushAxisAlignedClip(&rect(panel.left, from, panel.right, to), D2D1_ANTIALIAS_MODE_ALIASED) };
+        clip(top, top + height);
         let result = (|| -> Result<()> {
             for (k, &i) in shown.iter().enumerate() {
-                let y = top + self.row_top(i);
+                let y = self.drawn_top(i);
                 match lifted {
                     Some((at, _)) if at == i => {}
                     Some((_, gap)) if (y - gap).abs() < row_h => {
                         let (from, to) = if y < gap { (y, gap) } else { (gap + row_h, y + row_h) };
-                        unsafe { dc.PushAxisAlignedClip(&rect(panel.left, from, panel.right, to), D2D1_ANTIALIAS_MODE_ALIASED) };
+                        clip(from, to);
                         let drawn = draw(k, y);
                         unsafe { dc.PopAxisAlignedClip() };
                         drawn?;
@@ -312,14 +350,22 @@ impl Popup {
                     _ => draw(k, y)?,
                 }
             }
-            let Some((at, y)) = lifted else { return Ok(()) };
-            let Some(i) = shown.iter().position(|&i| i == at) else { return Ok(()) };
-            if selected {
+            Ok(())
+        })();
+        unsafe { dc.PopAxisAlignedClip() };
+        result?;
+        let Some((at, y)) = lifted else { return Ok(()) };
+        let Some(i) = shown.iter().position(|&i| i == at) else { return Ok(()) };
+        // 끝을 지나 끌려간 만큼만 목록 밖까지 보임
+        let past = self.past_end();
+        clip(top + past.min(0.0).floor(), top + height + past.max(0.0).ceil());
+        let drawn = (|| {
+            if selected.is_some() {
                 highlight()?;
             }
             draw(i, y)
         })();
         unsafe { dc.PopAxisAlignedClip() };
-        result
+        drawn
     }
 }
