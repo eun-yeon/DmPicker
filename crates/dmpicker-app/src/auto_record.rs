@@ -591,7 +591,6 @@ impl Versus {
     }
 
     fn observe(&mut self, reader: &mut Reader, view: View, control: &Control, now: Instant, later: fn(u64) -> Option<Rgb>) -> Option<Entry> {
-        let shots = control.shoots(Kind::Versus);
         self.open = false;
         // RESULT 띠는 판의 띠로도 보여서 먼저 봄
         self.ended = self.ended.filter(|&at| now - at < Duration::from_secs(6));
@@ -599,7 +598,7 @@ impl Versus {
             control.visible.store(true, Ordering::Relaxed);
             let round = self.round?;
             let mut entry = self.finish()?;
-            if shots {
+            if control.shoots(entry.kind, entry.judge) {
                 // 점수표 숫자는 RESULT가 뜨고 3초쯤 뒤에 나옴, 그새 넘어갔으면 안 남김
                 // 동점으로 다시 치면 앞 라운드 줄까지만 있어서 번호도 봄
                 entry.shot = entry.shot.or(move || {
@@ -638,7 +637,7 @@ impl Versus {
         let im = view.whole();
         let mut entry = self.board(im.as_ref().and_then(|im| versus::board(im, round.right)))?;
         // PC가 멈칫해 어두워지는 판을 놓쳤거나 못 찍었으면 점수표를 남김
-        if shots {
+        if control.shoots(entry.kind, entry.judge) {
             entry.shot = entry.shot.or(move || im);
         }
         Some(entry)
@@ -651,15 +650,16 @@ struct Control {
     visible: AtomicBool,
     /// 등록할 기록을 찾음, 꺼져 있으면 앞에 있는 게임의 완료창에서 곡만 봄
     register: bool,
-    /// 기록과 함께 화면도 찍는 종류
-    shots: [AtomicBool; Kind::ALL.len()],
+    /// 기록과 함께 화면도 찍는 종류, 맨 뒤는 하드와 맥스 판정
+    shots: [AtomicBool; Kind::ALL.len() + 1],
     /// 새 곡 데이터의 재킷 특징과 폴더
     moved: Mutex<Option<(Arc<RefSet>, PathBuf)>>,
 }
 
 impl Control {
-    fn shoots(&self, kind: Kind) -> bool {
-        self.shots[kind as usize].load(Ordering::Relaxed)
+    fn shoots(&self, kind: Kind, judge: Judge) -> bool {
+        let i = if judge == Judge::Standard { kind as usize } else { Kind::ALL.len() };
+        self.shots[i].load(Ordering::Relaxed)
     }
 }
 
@@ -719,7 +719,7 @@ fn monitor(mut reader: Reader, control: &Control, mut emit: impl FnMut(Entry) ->
             false => None,
         };
         if let Some(soon) = view.as_ref().and_then(|v| duel.follow(&mut reader, v, Instant::now())) {
-            if control.shoots(Kind::Versus) {
+            if duel.round.is_some_and(|r| control.shoots(Kind::Versus, r.judge)) {
                 duel.snap(|| view?.whole());
             }
             delay = soon;
@@ -791,7 +791,7 @@ fn monitor(mut reader: Reader, control: &Control, mut emit: impl FnMut(Entry) ->
         }
         if let Some(mut entry) = entry {
             // 선곡 화면에서 읽었으면 완료창은 이미 지나감
-            if control.shoots(entry.kind) && matches!(screen, Screen::Result | Screen::Match | Screen::Team) {
+            if control.shoots(entry.kind, entry.judge) && matches!(screen, Screen::Result | Screen::Match | Screen::Team) {
                 entry.shot = result_shot(frame, screen, entry.record, reader.refs.clone(), || shoot_in(1));
             }
             emit(entry)?;
@@ -1404,8 +1404,8 @@ pub fn sync(a: &mut App) {
         monitor => *monitor = Some(Monitor::start(a.popup.hwnd.0 as isize, refs.clone(), jackets.to_owned(), register)),
     }
     if let Some(m) = &a.auto.monitor {
-        for (shots, kind) in m.control.shots.iter().zip(kinds) {
-            shots.store(register && a.popup.screenshots && kind, Ordering::Relaxed);
+        for (shots, on) in m.control.shots.iter().zip(a.popup.auto_kinds.into_iter().chain([a.popup.auto_hard_max])) {
+            shots.store(register && a.popup.screenshots && on, Ordering::Relaxed);
         }
     }
 }
