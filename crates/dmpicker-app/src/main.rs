@@ -922,7 +922,7 @@ fn on_message(a: &mut App, hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> (Opt
         return (Some(LRESULT(0)), None);
     }
     if msg == ban_pick::READY {
-        a.ban_pick.receive(a.popup.songs(), |lineup, at, last| a.played.lineup(lineup, at, last));
+        a.ban_pick.receive(a.popup.songs(), a.popup.library(), |lineup, at, last| a.played.lineup(lineup, at, last));
         return (Some(LRESULT(0)), None);
     }
     if msg == WM_TIMER && hwnd == a.ban_pick.hwnd {

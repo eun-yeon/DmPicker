@@ -23,6 +23,7 @@ use crate::anim::{Ease, Tween};
 use crate::auto_record::{chart, pressed, Cover, Reader, View};
 use crate::gfx::{self, alpha_step, color, rect, with_alpha, Drawing, Gfx};
 use crate::played::Lineup;
+use crate::playlist::Library;
 use crate::popup::{baseline, draw_right, QUICK_EASE, QUICK_SECS};
 use crate::recent_filter::fade;
 use crate::{sys, traits, varchive, App};
@@ -298,6 +299,8 @@ const RISE: f32 = 20.0;
 /// 게임이 SELECT와 OK 안내를 띄우는 줄 바로 아래에 같은 높이로
 /// 게임 줄의 끝이 픽셀에 걸치면 사이로 배경이 비쳐서 1만큼 겹침
 const BAND_Y: (f32, f32) = (1104.0, 1211.0);
+/// 메모 줄, 특성 막대 아래와 메모 위아래가 모두 특성 위 여백과 같아짐
+const MEMO_BOTTOM: f32 = 1264.0;
 /// 특성 하나의 폭과 특성 사이, 가장 긴 이름이 들어가고 열세 개까지 한 줄에 놓임
 const TAG_W: f32 = 128.0;
 const TAG_GAP: f32 = 44.0;
@@ -319,20 +322,22 @@ struct Mark {
     floor: Option<String>,
     bpm: Option<String>,
     tags: Tags,
+    memo: Option<String>,
     rise: Tween,
     light: Tween,
 }
 
 impl Mark {
     /// 아직 못 읽었거나 곡 데이터에 없는 곡은 None
-    fn new(board: &Board, i: usize, songs: &[Song]) -> Option<Self> {
+    fn new(board: &Board, i: usize, songs: &[Song], library: &Library) -> Option<Self> {
         let c = chart(board.songs[i]?)?;
         let song = songs.iter().find(|s| s.id == c.song)?;
         let floor = song.floor(c.mode, c.diff).map(|f| format!("{f:.1}층"));
         let bpm = (!song.bpm.is_empty()).then(|| format!("{} BPM", song.bpm));
         let list = traits::strongest(song.pattern_tags(c.mode, c.diff)).into_iter().map(|(name, level)| (name.to_owned(), level)).collect();
         let tags = Tags { list, hues: traits::hues(c.diff) };
-        Some(Self { floor, bpm, tags, rise: Tween::new(0.0), light: Tween::new(if board.turn.bans[i] { BANNED } else { 1.0 }) })
+        let memo = library.memo(c.song, c.mode, c.diff).map(str::to_owned);
+        Some(Self { floor, bpm, tags, memo, rise: Tween::new(0.0), light: Tween::new(if board.turn.bans[i] { BANNED } else { 1.0 }) })
     }
 }
 
@@ -348,6 +353,9 @@ struct Marks {
     songs: [Option<Mark>; 5],
     /// 특성이 뜬 정도와 어느 곡의 특성인지
     band: Tween,
+    /// 메모 줄이 뜬 정도와 거기 적힌 메모의 곡
+    memo: Tween,
+    noted: usize,
     told: usize,
     moving: bool,
     leaving: bool,
@@ -361,7 +369,7 @@ impl Marks {
         // 특성이 뜰 때 창 크기를 바꾸면 한 번 깜빡여서 처음부터 다 잡아 둠
         let frame = Rect::new(0, 0, game.w, game.h);
         let top = ban::jacket_rect(frame, 0).y;
-        let (w, h) = (game.w, px(BAND_Y.1) as i32 - top);
+        let (w, h) = (game.w, px(MEMO_BOTTOM) as i32 - top);
         unsafe { SetWindowPos(hwnd, Some(HWND_TOPMOST), game.x, game.y + top, w, h, SWP_NOACTIVATE)? };
         // 장치를 매번 새로 만들면 드라이버가 핸들을 조금씩 남김
         let kept = gfx.take().and_then(|mut g| g.fit(w as u32, h as u32).then_some(g));
@@ -380,17 +388,17 @@ impl Marks {
             (ban::jacket_rect(frame, i).right() as f32, (right - BPM_INSET * scale).round())
         });
         // 장치를 만드는 동안 앞부분이 지나가지 않게 다 준비된 뒤 움직임
-        let mut marks = Self { gfx, floor_font, tag_font, scale, top, edges, songs, band: Tween::new(0.0), told: 0, moving: true, leaving: false };
+        let mut marks = Self { gfx, floor_font, tag_font, scale, top, edges, songs, band: Tween::new(0.0), memo: Tween::new(0.0), noted: 0, told: 0, moving: true, leaving: false };
         marks.rise();
         Ok(marks)
     }
 
     /// 뒤늦게 읽은 곡을 채움, 떠 있던 곡은 하던 움직임을 이어 감
-    fn fill(&mut self, board: &Board, songs: &[Song]) {
+    fn fill(&mut self, board: &Board, songs: &[Song], library: &Library) {
         for (i, song) in self.songs.iter_mut().enumerate() {
-            match (song, Mark::new(board, i, songs)) {
+            match (song, Mark::new(board, i, songs, library)) {
                 // 밴픽 중에 곡 데이터를 새로 받으면 값만 바뀜
-                (Some(mark), Some(new)) => (mark.floor, mark.bpm, mark.tags) = (new.floor, new.bpm, new.tags),
+                (Some(mark), Some(new)) => (mark.floor, mark.bpm, mark.tags, mark.memo) = (new.floor, new.bpm, new.tags, new.memo),
                 (song, Some(new)) => *song = Some(new),
                 _ => {}
             }
@@ -415,7 +423,7 @@ impl Marks {
         self.px(v) - self.top as f32
     }
 
-    /// 제외한 곡의 층수와 BPM을 어둡게 하고, 고르는 곡의 특성을 띄움
+    /// 제외한 곡의 층수와 BPM을 어둡게 하고, 고르는 곡의 특성과 메모를 띄움
     fn turn(&mut self, turn: Turn) {
         for (song, banned) in self.songs.iter_mut().zip(turn.bans) {
             if let Some(mark) = song {
@@ -425,6 +433,9 @@ impl Marks {
         let told = turn.picked.filter(|&i| self.songs[i].is_some());
         self.told = told.unwrap_or(self.told);
         fade(&mut self.band, told.is_some());
+        let noted = told.filter(|&i| self.songs[i].as_ref().is_some_and(|m| m.memo.is_some()));
+        self.noted = noted.unwrap_or(self.noted);
+        fade(&mut self.memo, noted.is_some());
         self.moving = true;
     }
 
@@ -435,6 +446,7 @@ impl Marks {
             fade(&mut mark.light, false);
         }
         fade(&mut self.band, false);
+        fade(&mut self.memo, false);
         (self.moving, self.leaving) = (true, true);
     }
 
@@ -443,7 +455,7 @@ impl Marks {
     }
 
     fn step(&mut self) {
-        self.moving = !(self.band.done() && self.songs.iter().flatten().all(|m| m.rise.done() && m.light.done()));
+        self.moving = !(self.band.done() && self.memo.done() && self.songs.iter().flatten().all(|m| m.rise.done() && m.light.done()));
     }
 
     fn draw(&self) -> Result<()> {
@@ -479,6 +491,14 @@ impl Marks {
             let band = rect(0.0, self.y(BAND_Y.0), g.size.0, self.y(BAND_Y.1));
             unsafe { g.dc.FillRectangle(&band, &g.brush(with_alpha(BAND, shown))?) };
             self.draw_tags(tags, shown)?;
+        }
+        let shown = alpha_step(self.memo.value());
+        if let Some(memo) = self.songs[self.noted].as_ref().and_then(|m| m.memo.as_ref()).filter(|_| shown > 0.0) {
+            let band = rect(0.0, self.y(BAND_Y.1), g.size.0, self.y(MEMO_BOTTOM));
+            unsafe { g.dc.FillRectangle(&band, &g.brush(with_alpha(BAND, shown))?) };
+            let side = self.px(TAG_GAP);
+            let l = g.layout_centered(memo, &self.tag_font, g.size.0 - side * 2.0, self.px(TAG_H))?;
+            unsafe { g.dc.DrawTextLayout(gfx::pt(side, self.y(BAND_Y.1)), &l, &g.brush(with_alpha(INK, shown))?, D2D1_DRAW_TEXT_OPTIONS_NONE) };
         }
         g.end_content();
         d.end()
@@ -560,14 +580,14 @@ impl Window {
     }
 
     /// 최근 플레이에 남길 밴픽은 `record`에 넘김
-    pub fn receive(&mut self, songs: &[Song], mut record: impl FnMut(Lineup, u64, u64)) {
+    pub fn receive(&mut self, songs: &[Song], library: &Library, mut record: impl FnMut(Lineup, u64, u64)) {
         while let Some((news, show, keep)) = self.monitor.as_ref().and_then(|m| Some((m.rx.try_recv().ok()?, m.want.show, m.want.keep))) {
             match news {
                 // 끄기 전에 보낸 게 늦게 오기도 함
                 News::Up(_) if !show => {}
                 News::Lineup { .. } if !keep => {}
                 News::Lineup { lineup, at, last } => record(lineup, at, last),
-                News::Up(board) => self.show(board, songs),
+                News::Up(board) => self.show(board, songs, library),
                 News::Turn(turn) => {
                     if let Some(marks) = &mut self.marks {
                         marks.turn(turn);
@@ -582,15 +602,15 @@ impl Window {
         }
     }
 
-    fn show(&mut self, board: Board, songs: &[Song]) {
+    fn show(&mut self, board: Board, songs: &[Song], library: &Library) {
         if let Some(marks) = self.marks.as_mut().filter(|m| !m.leaving) {
-            marks.fill(&board, songs);
+            marks.fill(&board, songs, library);
             return marks.turn(board.turn);
         }
         // 덜 흐려졌으면 장치부터 돌려받음
         self.hide();
         let Some((window, game)) = game() else { return };
-        let marks = std::array::from_fn(|i| Mark::new(&board, i, songs));
+        let marks = std::array::from_fn(|i| Mark::new(&board, i, songs, library));
         if marks.iter().all(Option::is_none) {
             return;
         }

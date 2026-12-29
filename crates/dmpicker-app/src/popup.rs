@@ -3131,6 +3131,10 @@ impl Popup {
         (b.left + self.px(lay::TEXT_X), b.top)
     }
 
+    pub(crate) fn library(&self) -> &Library {
+        &self.library
+    }
+
     /// 동명곡 구분에는 검색에서 숨긴 곡도 필요함
     pub(crate) fn songs(&self) -> &[Song] {
         &self.catalog.songs
