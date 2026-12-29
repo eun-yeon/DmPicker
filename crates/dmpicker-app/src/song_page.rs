@@ -4,9 +4,9 @@ use dmpicker_search::{Diff, Mode, Song};
 use windows::core::Result;
 use windows::Win32::Graphics::Direct2D::Common::D2D_RECT_F;
 
-use crate::anim::{Ease, Spring, Tween};
+use crate::anim::{Spring, Tween};
 use crate::catalog::chart_text;
-use crate::client::{encode, Panel};
+use crate::client::encode;
 use crate::gfx::{alpha_step, rect, rounded, white, DISABLED, FAINT, FILL_HOVER, FILL_SELECTED, FILL_STRONG, FILL_TRACK, SUB, TEXT};
 use crate::icons::Icon;
 use crate::popup::{self, lay, Paint, SegThumb, QUICK_EASE, QUICK_SECS};
@@ -14,11 +14,6 @@ use crate::side::{inside, Pictures};
 use crate::traits;
 use crate::upload::Chart;
 use crate::varchive::SongRecords;
-
-/// 목록은 왼쪽, 곡 화면은 오른쪽으로 비켜나는 거리와 그때 흐려지는 정도
-const AWAY: f32 = 8.0;
-const BLUR: f32 = 3.0;
-const TURN_SECS: f32 = 0.25;
 
 /// 아래 자리는 모두 제목 줄 아래에서 잼, 곡 줄은 목록의 첫 줄과 같은 자리
 const TABS_Y: f32 = lay::PAD + lay::ROW_H + lay::PAD;
@@ -60,7 +55,6 @@ pub(crate) struct SongPage {
     /// 검색 결과 아랫줄과 같은 팩 이름
     dlc: String,
     records: [SongRecords; 4],
-    shown: Tween,
     thumb: SegThumb,
     /// 고른 줄의 바탕이 있는 난이도
     line: Spring,
@@ -69,13 +63,12 @@ pub(crate) struct SongPage {
 }
 
 impl SongPage {
-    fn new(chart: Chart) -> Self {
+    pub fn new(chart: Chart) -> Self {
         let mut page = Self {
             chart,
             song: None,
             dlc: String::new(),
             records: Default::default(),
-            shown: Tween::new(0.0),
             thumb: SegThumb::new(),
             line: popup::SEL_SPRING,
             flat: Tween::new(0.0),
@@ -97,6 +90,15 @@ impl SongPage {
             self.flat.snap(self.flat.target());
         }
         true
+    }
+
+    pub fn step(&mut self, dt: f32) {
+        self.thumb.step(dt);
+        self.line.step(dt);
+    }
+
+    pub fn moving(&self) -> bool {
+        !self.thumb.settled() || !self.line.settled_to(1e-3) || !self.flat.done()
     }
 
     fn choose(&mut self, chart: Chart) {
@@ -246,108 +248,4 @@ fn line_rect(area: D2D_RECT_F, at: f32, s: f32) -> D2D_RECT_F {
 fn flat_rect(area: D2D_RECT_F, s: f32) -> D2D_RECT_F {
     let (right, bottom) = (area.right - (lay::INSET * s).round(), area.bottom - (lay::INSET * s).round());
     rect(right - (FLAT_W * s).round(), bottom - (lay::BUTTON_H * s).round(), right, bottom)
-}
-
-/// 목록과 곡 화면이 옆으로 비켜나며 바뀜
-/// 도중에 되돌리면 지금 모습에서 이어지고, 나가던 곡은 다 흐려질 때까지 남음
-pub(crate) struct Songs {
-    pages: Vec<SongPage>,
-    list: Tween,
-    /// 눌러서 곡 화면을 연 줄과 그 줄이 밝은 정도, 목록이 사라지는 동안 누른 모습 그대로
-    pressed: (usize, Tween),
-}
-
-impl Songs {
-    pub fn new() -> Self {
-        Self { pages: Vec::new(), list: Tween::new(1.0), pressed: (0, Tween::new(0.0)) }
-    }
-
-    pub fn open(&self) -> Option<&SongPage> {
-        self.pages.iter().find(|page| page.shown.target() == 1.0)
-    }
-
-    pub fn open_mut(&mut self) -> Option<&mut SongPage> {
-        self.pages.iter_mut().find(|page| page.shown.target() == 1.0)
-    }
-
-    pub fn press_row(&mut self, id: usize) {
-        self.pressed = (id, Tween::new(1.0));
-    }
-
-    pub fn row_light(&self, id: usize) -> f32 {
-        if self.pressed.0 == id { self.pressed.1.value() } else { 0.0 }
-    }
-
-    /// 곡 화면이나 (None이면) 목록으로, `slide`가 아니면 바로 바뀜
-    pub fn show(&mut self, to: Option<Chart>, slide: bool) {
-        let turn = |shown: &mut Tween, on: bool| {
-            if slide { shown.go(on as u8 as f32, TURN_SECS, Ease::OUT) } else { shown.snap(on as u8 as f32) }
-        };
-        turn(&mut self.list, to.is_none());
-        let same = |page: &SongPage| to.is_some_and(|chart| chart.song == page.chart.song);
-        if let Some(chart) = to.filter(|_| !self.pages.iter().any(same)) {
-            self.pages.push(SongPage::new(chart));
-        }
-        for page in &mut self.pages {
-            let on = same(page);
-            turn(&mut page.shown, on);
-        }
-        if let (Some(page), Some(chart)) = (self.open_mut(), to) {
-            page.choose(chart);
-        } else {
-            self.pressed.1.go(0.0, QUICK_SECS, QUICK_EASE);
-        }
-    }
-
-    pub fn step(&mut self, dt: f32) {
-        self.pages.retain(|page| page.shown.target() == 1.0 || !page.shown.done());
-        for page in &mut self.pages {
-            page.thumb.step(dt);
-            page.line.step(dt);
-        }
-        if !self.listed() {
-            self.pressed.1.snap(0.0);
-        }
-    }
-
-    pub fn moving(&self) -> bool {
-        !self.list.done() || !self.pressed.1.done()
-            || self.pages.iter().any(|page| !page.shown.done() || !page.thumb.settled() || !page.line.settled_to(1e-3) || !page.flat.done())
-    }
-
-    /// 목록이 조금이라도 보임
-    pub fn listed(&self) -> bool {
-        self.list.target() == 1.0 || !self.list.done()
-    }
-
-    /// 새 화면이 반 넘게 보임, 그 전엔 옛 화면이 더 진해서 새 화면을 누르게 하지 않음
-    pub fn fresh(&self) -> bool {
-        self.open().map_or(&self.list, |page| &page.shown).value() >= 0.5
-    }
-
-    pub fn ids(&self) -> impl Iterator<Item = u32> + '_ {
-        self.pages.iter().map(|page| page.chart.song)
-    }
-
-    /// 보이는 목록과 곡 화면을 비켜난 만큼 흐리게, 뒤에 있는 것부터, 창에 그리기 전에 부름
-    pub unsafe fn sheets(&self, p: &Paint, list: Option<impl FnOnce() -> Result<()>>, song: impl Fn(&SongPage) -> Result<()>) -> Result<Vec<Sheet>> {
-        let mut sheets = Vec::new();
-        if let Some(list) = list {
-            sheets.push(sheet(p, &self.list, -AWAY, list)?);
-        }
-        for page in &self.pages {
-            sheets.push(sheet(p, &page.shown, AWAY, || song(page))?);
-        }
-        Ok(sheets)
-    }
-}
-
-/// 그림과 불투명도, 옆으로 비켜난 거리
-pub(crate) type Sheet = (Panel, f32);
-
-unsafe fn sheet(p: &Paint, shown: &Tween, away: f32, draw: impl FnOnce() -> Result<()>) -> Result<Sheet> {
-    // 곡선 끝값은 1에 아주 조금 못 미쳐서 다 들어와도 살짝 번짐
-    let at = if shown.done() { shown.target() } else { shown.value() };
-    let left = (1.0 - at) * p.s;
-    Ok(((popup::soften(p.g, BLUR * left, draw)?, at), away * left))
 }
