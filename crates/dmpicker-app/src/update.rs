@@ -883,6 +883,13 @@ impl Drop for Updater {
     }
 }
 
+/// 게임 중에도 도는 일이라 이 스레드의 처리와 디스크 순서를 뒤로 미룸
+fn run_in_background() {
+    unsafe {
+        let _ = SetThreadPriority(GetCurrentThread(), THREAD_MODE_BACKGROUND_BEGIN);
+    }
+}
+
 fn worker(
     root: PathBuf,
     bundled: PathBuf,
@@ -890,9 +897,7 @@ fn worker(
     send: mpsc::Sender<Event>,
     cancel: Arc<AtomicBool>,
 ) {
-    unsafe {
-        let _ = SetThreadPriority(GetCurrentThread(), THREAD_MODE_BACKGROUND_BEGIN);
-    }
+    run_in_background();
     let state_path = root.join(feed::state::STATE_FILE);
     if let Err(error) = std::fs::create_dir_all(root.join("data")) {
         eprintln!("data directory: {error}");
@@ -1205,8 +1210,11 @@ fn check_data(
             store::DYNAMIC_JSON,
         )?;
         let core = feed::Core::parse(&core_bytes)?;
-        let staging = Staging::create(root)?;
+        let mut staging = Staging::create(root)?;
         staging.write_data(&bytes, &core_bytes, &dynamic_bytes)?;
+        if let Some(spare) = active.name().and_then(|name| store::spare_generation(root, &name)) {
+            staging.link_jackets(&spare, &core, cancel, run_in_background)?;
+        }
         let bundled = active.generation.is_none()
             && copy_bundled_jackets(&staging, job.bundled, &core, cancel)?;
         if needs.jackets && !bundled {

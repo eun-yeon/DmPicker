@@ -10,7 +10,7 @@ use std::time::{Duration, SystemTime};
 use serde_json::{json, Value};
 
 use crate::archive::validate_webp;
-use crate::model::{validate_release_tag, validate_set_hash, Core, Dynamic, Manifest};
+use crate::model::{validate_release_tag, validate_set_hash, Core, CoreSong, Dynamic, Manifest};
 use crate::{ensure_running, sha256, validate_bytes, Error, Result};
 use crate::{
     MAX_CORE_BYTES, MAX_DYNAMIC_BYTES, MAX_JACKET_BYTES, MAX_MANIFEST_BYTES, MAX_ZIP_BYTES,
@@ -27,6 +27,9 @@ const COMPLETE: &str = "COMPLETE";
 const GENERATION_PREFIX: &str = "gen-";
 const STAGING: &str = "staging";
 const LOCAL_JSON_LIMIT: usize = 64 * 1024;
+/// 한동안 안 연 재킷은 여는 데만 하나에 1 ms쯤 걸려서 나눠 읽음
+/// 846장에 하나면 1초, 넷이면 0.28초, 여덟이어도 0.19초라 넷만 씀
+const JACKET_READERS: usize = 4;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Pointer {
@@ -93,6 +96,13 @@ pub fn read_pointers(root: &Path) -> Vec<Pointer> {
         .into_iter()
         .filter_map(|file| read_pointer(&root.join(file)).ok())
         .collect()
+}
+
+/// pointer 저장에 실패했으면 적힌 이름이 실제와 어긋나서 없는 것으로 봄
+pub fn spare_generation(root: &Path, active: &str) -> Option<PathBuf> {
+    let pointer = read_pointer(&root.join(POINTER_FILE)).ok()?;
+    let spare = pointer.previous.filter(|_| pointer.active == active)?;
+    Some(root.join(spare))
 }
 
 fn jacket_path(dir: &Path, id: u32) -> PathBuf {
@@ -170,7 +180,7 @@ pub struct Generation {
 /// 저장된 JSON과 재킷을 다시 검증, 특징 캐시는 호출부에서 확인
 pub fn read_generation(path: &Path) -> Result<Generation> {
     let generation = read_generation_metadata(path)?;
-    validate_jacket_files(path, &generation.core)?;
+    validate_jacket_files(path, &generation.core, false)?;
     Ok(generation)
 }
 
@@ -240,7 +250,24 @@ fn read_data(path: &Path) -> Result<Generation> {
     })
 }
 
-fn validate_jacket_files(dir: &Path, core: &Core) -> Result<()> {
+fn split_songs<T: Send>(
+    songs: &[CoreSong],
+    read: impl Fn(&[CoreSong]) -> Result<T> + Sync,
+) -> Result<Vec<T>> {
+    let read = &read;
+    std::thread::scope(|scope| {
+        let readers: Vec<_> = songs
+            .chunks(songs.len().div_ceil(JACKET_READERS).max(1))
+            .map(|part| std::thread::Builder::new().spawn_scoped(scope, move || read(part)))
+            .collect();
+        readers
+            .into_iter()
+            .map(|reader| reader?.join().map_err(|_| Error::invalid("jacket reader panicked"))?)
+            .collect()
+    })
+}
+
+fn validate_jacket_files(dir: &Path, core: &Core, split: bool) -> Result<()> {
     let expected: HashSet<String> = core
         .songs
         .iter()
@@ -261,13 +288,19 @@ fn validate_jacket_files(dir: &Path, core: &Core) -> Result<()> {
     if count != core.songs.len() {
         return Err(Error::invalid("missing jacket file"));
     }
-    let mut total = 0usize;
-    for song in &core.songs {
-        let bytes = read_jacket(dir, song.id, Some(&song.jacket))?;
-        total = total
-            .checked_add(bytes.len())
-            .filter(|total| *total <= MAX_ZIP_BYTES)
-            .ok_or_else(|| Error::invalid("jackets exceed size limit"))?;
+    let size = |songs: &[CoreSong]| -> Result<usize> {
+        songs
+            .iter()
+            .map(|song| Ok(read_jacket(dir, song.id, Some(&song.jacket))?.len()))
+            .sum()
+    };
+    let total = if split {
+        split_songs(&core.songs, size)?.into_iter().sum()
+    } else {
+        size(&core.songs)?
+    };
+    if total > MAX_ZIP_BYTES {
+        return Err(Error::invalid("jackets exceed size limit"));
     }
     Ok(())
 }
@@ -287,8 +320,11 @@ pub struct Candidate {
 }
 
 impl Candidate {
+    /// 앱을 켤 때 부름, 이게 끝나야 곡 이동을 쓸 수 있어서 재킷을 나눠 읽음
     pub fn load(&self) -> Result<Generation> {
-        read_generation(&self.path)
+        let generation = read_generation_metadata(&self.path)?;
+        validate_jacket_files(&self.path, &generation.core, true)?;
+        Ok(generation)
     }
 }
 
@@ -349,6 +385,7 @@ pub fn choose_generation<T>(
 pub struct Staging {
     root: PathBuf,
     path: PathBuf,
+    linked: HashSet<u32>,
 }
 
 impl Staging {
@@ -365,6 +402,7 @@ impl Staging {
         Ok(Self {
             root: root.into(),
             path,
+            linked: HashSet::new(),
         })
     }
 
@@ -375,14 +413,43 @@ impl Staging {
         Ok(())
     }
 
-    pub fn write_jacket(&self, id: u32, bytes: &[u8]) -> Result<()> {
-        fs::write(jacket_path(&self.path, id), bytes)?;
+    /// 지금 쓰는 세대와 이으면 파일 하나가 깨질 때 남겨 둔 두 세대가 같이 깨져서 예비 세대와 이음
+    pub fn link_jackets(
+        &mut self,
+        spare: &Path,
+        core: &Core,
+        cancel: &AtomicBool,
+        start: impl Fn() + Sync,
+    ) -> Result<()> {
+        let staging = &self.path;
+        let linked = split_songs(&core.songs, |songs| {
+            start();
+            let mut linked = Vec::new();
+            for song in songs {
+                ensure_running(cancel)?;
+                if read_jacket(spare, song.id, Some(&song.jacket)).is_ok()
+                    && fs::hard_link(jacket_path(spare, song.id), jacket_path(staging, song.id)).is_ok()
+                {
+                    linked.push(song.id);
+                }
+            }
+            Ok(linked)
+        })?;
+        self.linked = linked.into_iter().flatten().collect();
         Ok(())
     }
 
-    /// 바뀌지 않은 재킷을 `source` 세대에서 복사, 내용 검사는 `finish`에서 한 번에 함
+    /// 이은 재킷은 건너뜀, 덮어쓰면 예비 세대의 파일도 바뀜
+    pub fn write_jacket(&self, id: u32, bytes: &[u8]) -> Result<()> {
+        if !self.linked.contains(&id) {
+            fs::write(jacket_path(&self.path, id), bytes)?;
+        }
+        Ok(())
+    }
+
+    /// 못 이은 재킷을 `source` 세대에서 복사, 내용 검사는 `finish`에서 한 번에 함
     pub fn copy_jackets(&self, source: &Path, core: &Core, cancel: &AtomicBool) -> Result<()> {
-        for song in &core.songs {
+        for song in core.songs.iter().filter(|song| !self.linked.contains(&song.id)) {
             ensure_running(cancel)?;
             let bytes = read_limited(&jacket_path(source, song.id), MAX_JACKET_BYTES)?;
             self.write_jacket(song.id, &bytes)?;
@@ -396,7 +463,7 @@ impl Staging {
         prepare: impl FnOnce(&Generation) -> Result<T>,
     ) -> Result<(Generation, T)> {
         let mut generation = read_data(&self.path)?;
-        validate_jacket_files(&self.path, &generation.core)?;
+        validate_jacket_files(&self.path, &generation.core, false)?;
         let target = self
             .root
             .join(generation_name(&generation.manifest.release_tag));
