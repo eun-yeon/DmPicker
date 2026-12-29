@@ -537,15 +537,9 @@ impl BadgeFace {
 pub struct Art {
     pub jackets: std::path::PathBuf,
     pub song: u32,
-    /// 아랫줄의 이전 레이트와 새 레이트에 붙는 배지
-    pub marks: [Option<varchive::Badge>; 2],
+    /// 아랫줄의 이전 레이트와 새 레이트에 붙는 배지, 아랫줄이 레이트가 아니면 없음
+    pub marks: Option<[Option<varchive::Badge>; 2]>,
     pub judge: Option<Glow>,
-}
-
-impl Art {
-    fn marked(&self) -> bool {
-        self.marks != [None; 2]
-    }
 }
 
 /// 캡슐과 중심이 같은 둥근 재킷
@@ -1125,7 +1119,7 @@ impl Toast {
         if !popup.random_toast {
             return;
         }
-        let art = Art { jackets: popup.jacket_dir().to_owned(), song, marks: [None; 2], judge: None };
+        let art = Art { jackets: popup.jacket_dir().to_owned(), song, marks: None, judge: None };
         self.show_with(&format!("무작위로 고른 곡\n{name}"), Badge::None, Some(2.0), Some(art), true);
     }
 
@@ -1149,8 +1143,8 @@ impl Toast {
         let snap = opening || !was_progress;
         let (line1, line2) = text.split_once('\n').map_or((text, None), |(a, b)| (a, Some(b)));
         let same_song = art.as_ref().map(|a| (a.song, &a.jackets)) == self.art.as_ref().map(|a| (a.song, &a.jackets));
-        let marks = |a: &Option<Art>| a.as_ref().map_or([None; 2], |a| a.marks);
-        let same_text = text == self.text && marks(&art) == marks(&self.art) && art.as_ref().and_then(|a| a.judge) == self.judge();
+        let marks = art.as_ref().and_then(|a| a.marks);
+        let same_text = text == self.text && marks == self.marks() && art.as_ref().and_then(|a| a.judge) == self.judge();
         let lead = self.lead();
         // 줄 수가 바뀌면 윗줄 자리가 달라져서 숫자를 굴리지 않음
         let moved = opening || !same_song || self.random != random || line2.is_some() != self.two;
@@ -1264,7 +1258,7 @@ impl Toast {
             if self.picture.is_none() {
                 self.picture = load_jacket(g, &art.jackets, art.song);
             }
-            if self.badges.is_none() && art.marked() {
+            if self.badges.is_none() && art.marks.is_some_and(|m| m != [None; 2]) {
                 self.badges = badge_bitmaps(g, RATE_BADGE, scale);
             }
         }
@@ -1289,8 +1283,8 @@ impl Toast {
             let judge = self.judge().map_or("", Glow::judge_name);
             self.tag.snap(judge, !judge.is_empty(), 0);
             self.lines[0].snap(line1, lit, 0);
-            // 배지가 붙은 레이트는 조각을 나눠 따로 그림 (`draw_rates`)
-            self.lines[1].snap(if self.marked() { "" } else { bottom }, false, 0);
+            // 레이트는 조각을 나눠 따로 그림 (`draw_rates`)
+            self.lines[1].snap(if self.marks().is_some() { "" } else { bottom }, false, 0);
         } else if !swap && !finishing {
             self.lines[0].set(line1, lit, 0);
             self.lines[1].set(bottom, false, 0);
@@ -1377,8 +1371,8 @@ impl Toast {
         }
     }
 
-    fn marked(&self) -> bool {
-        self.art.as_ref().is_some_and(Art::marked)
+    fn marks(&self) -> Option<[Option<varchive::Badge>; 2]> {
+        self.art.as_ref().and_then(|a| a.marks)
     }
 
     fn judge(&self) -> Option<Glow> {
@@ -1626,9 +1620,9 @@ impl Toast {
                 dc.SetTransform(&fit);
                 self.lines[0].draw(&pen1, at1)?;
                 self.lines[1].draw(&pen2, at2)?;
-                if let Some(art) = self.art.as_ref().filter(|a| a.marked()) {
-                    let ink = g.brush(SUB)?;
-                    popup::draw_rates(g, f2, (self.text.split('\n').nth(1).unwrap_or_default(), art.marks), self.badges.as_ref(), (at2.X, at2.Y), s, (&ink, &ink, 1.0))?;
+                if let Some(marks) = self.marks() {
+                    let (old, new) = (g.brush(SUB)?, g.brush(TEXT)?);
+                    popup::draw_rates(g, f2, (self.text.split('\n').nth(1).unwrap_or_default(), marks), self.badges.as_ref(), (at2.X, at2.Y), s, (&old, &new, 1.0))?;
                 }
                 if let Some(pen3) = &pen3 {
                     self.tag.draw(pen3, at3)?;

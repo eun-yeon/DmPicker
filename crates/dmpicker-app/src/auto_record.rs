@@ -1610,8 +1610,7 @@ pub fn receive(a: &mut App) {
         let art = Art {
             jackets: a.popup.jacket_dir().to_owned(),
             song: entry.chart.song,
-            // 레이트를 안 쓰는 글에는 붙일 자리가 없음
-            marks: if sent && !entry.only_combo() { entry.marks() } else { [None; 2] },
+            marks: (sent && !entry.only_combo()).then(|| entry.marks()),
             judge: glow(entry.judge).filter(|_| sent),
         };
         a.toast.show_record(&text, badge, 5.0, art);
