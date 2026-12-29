@@ -33,7 +33,7 @@ use crate::kind_menu;
 use crate::live_text::{self, Align, LiveText, Pen, LIT_SECS, SWAP, SWAP_EASE};
 use crate::pick_bar;
 use crate::played::{self, Played};
-use crate::popup::{self, lay, Badges, Crossfade, Fonts, Paint, Popup, SegThumb, Toggle, ToggleMotion};
+use crate::popup::{self, lay, Badges, Crossfade, Fonts, Paint, Popup, SegThumb, Toggle, ToggleMotion, Touch};
 use crate::recent_filter::{self as filter, Filter, Flyout, Part};
 use crate::rise::Rise;
 use crate::scroll::{Scroll, Span};
@@ -641,6 +641,25 @@ impl Window {
             self.played.list.release(self.px(lay::ROW_H));
             self.played.scroll.release(self.px(MATCH_STEP));
             let _ = unsafe { ReleaseCapture() };
+            self.aim();
+        }
+    }
+
+    /// 강조가 향할 칸, 화면은 뗄 때 바뀌어도 강조는 누를 때부터 가고 딴 데서 떼면 돌아옴
+    fn aim(&mut self) {
+        let (mut page, mut group, mut tab) = (self.page, self.group, self.played.tab);
+        match self.down {
+            // 접은 메뉴의 설정은 하위 칸을 고르는 판만 띄움
+            Some(Hit::Page(to)) if to != Page::Settings || !self.look.folded => page = to,
+            // 톱니에서 뜬 판에서 고르면 화면도 설정으로 감
+            Some(Hit::Group(to)) => (page, group) = (Page::Settings, to),
+            Some(Hit::Tab(to)) => tab = to,
+            _ => {}
+        }
+        self.nav.target = page as usize as f32;
+        self.line.target = group as f32;
+        if self.played.tabs.target() != tab as f32 {
+            self.played.tabs.go(tab as f32);
         }
     }
 
@@ -1882,6 +1901,10 @@ impl Window {
         self.hover == Some(hit) && self.down.is_none_or(|d| d == hit)
     }
 
+    fn touch(&self, hit: Hit) -> Touch {
+        if self.down == Some(hit) && self.lit(hit) { Touch::Down } else { self.lit(hit).into() }
+    }
+
     fn draw_menu(&self, p: &Paint) -> Result<()> {
         let g = p.g;
         let (x, right) = (p.px(MENU_X), p.px(MENU_W - lay::INSET));
@@ -2184,7 +2207,7 @@ impl Window {
             let newer = *install != Install::Unknown;
             let name = if newer { install.button() } else { "업데이트 확인" };
             if install.enabled() {
-                popup::draw_button(g, &f.item, r, name, self.lit(Hit::Version(newer)), p.s)?;
+                popup::draw_button(g, &f.item, r, name, self.touch(Hit::Version(newer)), p.s)?;
             } else {
                 popup::draw_button_off(g, &f.item, r, name, p.s)?;
             }
@@ -2201,8 +2224,8 @@ impl Window {
             p.text_line("마이페이지", &f.item_bold, (p.px(top - 2.0), p.px(20.0)), &text_b, span)?;
             let l = g.layout("V-Archive 내 페이지로 이동", &f.sub, (span.1 - span.0).max(0.0), p.px(20.0))?;
             unsafe { g.dc.DrawTextLayout(gfx::pt(x - BEARING, p.px(top + 20.0)), &l, &g.brush(FAINT)?, D2D1_DRAW_TEXT_OPTIONS_NONE) };
-            popup::draw_button(g, &f.item, r, "열기", self.lit(Hit::MyPage), p.s)?;
-            self.look.link.draw(p, (&self.sheet(), lay::ROW_H), (&mut live.link, self.frame), |b| self.lit(Hit::Link(b)))?;
+            popup::draw_button(g, &f.item, r, "열기", self.touch(Hit::MyPage), p.s)?;
+            self.look.link.draw(p, (&self.sheet(), lay::ROW_H), (&mut live.link, self.frame), |b| self.touch(Hit::Link(b)))?;
         }
         if self.tabbed() {
             self.draw_tabs(p, &mut live.played)?;
@@ -2224,7 +2247,7 @@ impl Window {
     fn draw_song(&self, p: &Paint, res: &Res, song: &SongPage) -> Result<()> {
         let over = if let Some(Hit::Song(part)) = self.over() { Some(part) } else { None };
         let jacket = res.jackets.get(&song.chart.song).and_then(Option::as_ref);
-        song.draw(p, self.list_rect(), (jacket, res.badges.as_ref()), over)
+        song.draw(p, self.list_rect(), (jacket, res.badges.as_ref()), over, self.touch(Hit::Song(song_page::Part::Flat)))
     }
 
     /// 내린 그림과 그 막대
@@ -2302,8 +2325,10 @@ impl Window {
         }
         for b in visible(list, area, p.s) {
             let it = &list.items[b.index];
-            if self.lit(Hit::Row(it.id)) {
-                light(&b, FILL_HOVER * it.alpha())?;
+            match self.touch(Hit::Row(it.id)) {
+                Touch::Off => {}
+                Touch::Over => light(&b, FILL_HOVER * it.alpha())?,
+                Touch::Down => light(&b, FILL_SELECTED * it.alpha())?,
             }
             let row = &it.look;
             let jacket = res.jackets.get(&row.song).and_then(Option::as_ref);
@@ -2346,7 +2371,7 @@ impl Window {
             if notice == DataNotice::Outdated && !install.enabled() {
                 popup::draw_button_off(g, &f.item_bold, r, name, p.s)?;
             } else {
-                popup::draw_button(g, &f.item_bold, r, name, self.lit(Hit::Notice), p.s)?;
+                popup::draw_button(g, &f.item_bold, r, name, self.touch(Hit::Notice), p.s)?;
             }
         }
         Ok(())
@@ -3065,6 +3090,7 @@ pub(crate) fn message(a: &mut App, msg: u32, wp: WPARAM, lp: LPARAM) -> (Option<
                 },
                 None => {}
             }
+            w.aim();
             w.close_menus(w.down);
             // 목록을 내려 가며 더 고를 수 있게 스크롤 막대는 빼고 어디를 눌러도 고른 줄이 풀림
             // 검색바는 바로 넓어지면 긴 검색어가 커서 밑에서 밀려 글자가 골라지므로 뗄 때 풀림

@@ -23,7 +23,7 @@ use crate::catalog::{chart_text, Catalog, DlcPack, Song};
 use crate::edit::{clean_paste, Editor};
 use crate::gfx::{
     self, alpha_step, circle, color, record, rect, rounded, rrect, white, with_alpha, Drawing, Gfx, Retarget, BEARING, CARET, DISABLED,
-    FAINT, FAVORITE, FILL_HOVER, FILL_OVER, FILL_SELECTED, FILL_STRONG, FILL_TRACK, SUB, TEXT, TINT,
+    FAINT, FAVORITE, FILL_HOVER, FILL_OVER, FILL_PRESSED, FILL_SELECTED, FILL_STRONG, FILL_TRACK, SUB, TEXT, TINT,
 };
 use crate::hotkey::Hotkey;
 use crate::live_text::{self, Align, LiveText, Pen, SWAP};
@@ -8206,15 +8206,39 @@ fn gaussian_blur(v: &[f32], n: usize, sigma: f32) -> Vec<f32> {
     pass(&pass(v, true), false)
 }
 
+/// 버튼에 닿은 마우스, 누르는 동안을 따로 보여 주는 건 클라이언트 창뿐이고 나머지는 호버까지만
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum Touch {
+    Off,
+    Over,
+    Down,
+}
+
+impl From<bool> for Touch {
+    fn from(lit: bool) -> Self {
+        if lit { Self::Over } else { Self::Off }
+    }
+}
+
+impl Touch {
+    pub(crate) fn fill(self) -> f32 {
+        match self {
+            Self::Off => FILL_SELECTED,
+            Self::Over => FILL_STRONG,
+            Self::Down => FILL_PRESSED,
+        }
+    }
+}
+
 /// 패널 버튼: 둥근 채움 (`draw_button_fill`)과 가운데 글
-pub(crate) fn draw_button(g: &Gfx, font: &IDWriteTextFormat, r: D2D_RECT_F, label: &str, lit: bool, s: f32) -> Result<()> {
+pub(crate) fn draw_button(g: &Gfx, font: &IDWriteTextFormat, r: D2D_RECT_F, label: &str, lit: impl Into<Touch>, s: f32) -> Result<()> {
     draw_button_fill(g, r, lit, s)?;
     draw_centered(g, font, r, label, TEXT)
 }
 
 /// 바 안 글 버튼, 반지름이 높이 절반이라 바 모서리 23에서 안쪽 여백 8을 뺀 15와 같아 바 곡선과 나란함
 pub(crate) fn draw_pill_button(g: &Gfx, font: &IDWriteTextFormat, r: D2D_RECT_F, label: &str, lit: bool) -> Result<()> {
-    fill_button(g, &rounded(r, (r.bottom - r.top) / 2.0), lit)?;
+    fill_button(g, &rounded(r, (r.bottom - r.top) / 2.0), lit.into())?;
     draw_centered(g, font, r, label, TEXT)
 }
 
@@ -8300,15 +8324,12 @@ pub(crate) fn caret_on(since: Instant, now: Instant) -> bool {
 }
 
 /// 패널 버튼 바탕: 둥근 채움, 호버·포커스·눌림이면 진하게 (글 버튼과 키워드 시트의 별 버튼)
-pub(crate) fn draw_button_fill(g: &Gfx, r: D2D_RECT_F, lit: bool, s: f32) -> Result<()> {
-    fill_button(g, &rounded(r, (lay::BUTTON_R * s).round()), lit)
+pub(crate) fn draw_button_fill(g: &Gfx, r: D2D_RECT_F, lit: impl Into<Touch>, s: f32) -> Result<()> {
+    fill_button(g, &rounded(r, (lay::BUTTON_R * s).round()), lit.into())
 }
 
-fn fill_button(g: &Gfx, shape: &D2D1_ROUNDED_RECT, lit: bool) -> Result<()> {
-    unsafe {
-        let fill = g.brush(white(if lit { FILL_STRONG } else { FILL_SELECTED }))?;
-        g.dc.FillRoundedRectangle(shape, &fill);
-    }
+fn fill_button(g: &Gfx, shape: &D2D1_ROUNDED_RECT, touch: Touch) -> Result<()> {
+    unsafe { g.dc.FillRoundedRectangle(shape, &g.brush(white(touch.fill()))?) };
     Ok(())
 }
 

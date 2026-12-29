@@ -3303,7 +3303,7 @@ impl Window {
     }
 
     fn draw_link(&self, p: &Paint) -> WinResult<()> {
-        self.texts.link.draw(p, (&self.link_rect(), lay::LINE_H), (&mut self.link_live.borrow_mut(), self.frame_no), |b| self.lit == Some(Command::Link(b)) || self.link_focus == Some(b))
+        self.texts.link.draw(p, (&self.link_rect(), lay::LINE_H), (&mut self.link_live.borrow_mut(), self.frame_no), |b| (self.lit == Some(Command::Link(b)) || self.link_focus == Some(b)).into())
     }
 
     /// 안내 카드: 검색창 안내 카드와 같은 글 배치와 버튼

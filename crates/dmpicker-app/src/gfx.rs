@@ -33,11 +33,12 @@ pub const DISABLED: D2D1_COLOR_F = white(0.32);
 /// 커서: 순백, 옆 글자보다 한 단계 밝게 (얇은 선은 더 흐려 보임)
 pub const CARET: D2D1_COLOR_F = white(1.0);
 /// 채움 불투명도, 흐린 순으로 TRACK 세그먼트 컨트롤 트랙, HOVER 호버,
-/// SELECTED 고른 줄·평소 버튼, STRONG 호버한 버튼·세그먼트 손잡이
+/// SELECTED 고른 줄·평소 버튼, STRONG 호버한 버튼·세그먼트 손잡이, PRESSED 누르는 버튼
 pub const FILL_TRACK: f32 = 0.06;
 pub const FILL_HOVER: f32 = 0.10;
 pub const FILL_SELECTED: f32 = 0.14;
 pub const FILL_STRONG: f32 = 0.20;
+pub const FILL_PRESSED: f32 = 0.26;
 /// 클라이언트 창과 트레이 메뉴 바탕
 /// 무채색이 아니면 넓게 깔았을 때 남색으로 보임
 pub const TINT: D2D1_COLOR_F = D2D1_COLOR_F { r: 0.0745, g: 0.0745, b: 0.0745, a: 1.0 }; // #131313

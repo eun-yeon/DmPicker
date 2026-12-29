@@ -7,9 +7,9 @@ use windows::Win32::Graphics::Direct2D::Common::D2D_RECT_F;
 use crate::anim::{Spring, Tween};
 use crate::catalog::chart_text;
 use crate::client::encode;
-use crate::gfx::{alpha_step, rect, rounded, white, DISABLED, FAINT, FILL_HOVER, FILL_SELECTED, FILL_STRONG, FILL_TRACK, SUB, TEXT};
+use crate::gfx::{alpha_step, rect, rounded, white, DISABLED, FAINT, FILL_HOVER, FILL_SELECTED, FILL_TRACK, SUB, TEXT};
 use crate::icons::Icon;
-use crate::popup::{self, lay, Paint, SegThumb, QUICK_EASE, QUICK_SECS};
+use crate::popup::{self, lay, Paint, SegThumb, Touch, QUICK_EASE, QUICK_SECS};
 use crate::side::{inside, Pictures};
 use crate::traits;
 use crate::upload::Chart;
@@ -147,7 +147,7 @@ impl SongPage {
         line.map(Part::Diff).or_else(|| (self.flat_slug().is_some() && inside(&flat_rect(area, s), at)).then_some(Part::Flat))
     }
 
-    pub fn draw(&self, p: &Paint, area: D2D_RECT_F, pictures: Pictures, over: Option<Part>) -> Result<()> {
+    pub fn draw(&self, p: &Paint, area: D2D_RECT_F, pictures: Pictures, over: Option<Part>, flat: Touch) -> Result<()> {
         let Some(song) = &self.song else { return Ok(()) };
         self.draw_head(p, area, song, pictures)?;
         popup::draw_segments(p.g, p.f, tabs_rect(area, p.s), &Mode::ALL.map(Mode::label), self.thumb.ends(), lay::SEG_R, p.s)?;
@@ -159,7 +159,7 @@ impl SongPage {
         let top = area.top + p.px(RULE_Y);
         unsafe { p.g.dc.FillRectangle(&rect(line.left, top, line.right, top + p.px(1.0)), &p.g.brush(white(FILL_HOVER))?) };
         self.draw_tags(p, (line.left + p.px(LINE_PAD), line.right - p.px(LINE_PAD)), area.top, song)?;
-        self.draw_flat(p, flat_rect(area, p.s), over == Some(Part::Flat))
+        self.draw_flat(p, flat_rect(area, p.s), flat)
     }
 
     /// 목록 줄과 같은 자리에 곡, 오른쪽엔 채보마다 다르지 않은 것
@@ -218,9 +218,9 @@ impl SongPage {
         Ok(())
     }
 
-    fn draw_flat(&self, p: &Paint, r: D2D_RECT_F, over: bool) -> Result<()> {
+    fn draw_flat(&self, p: &Paint, r: D2D_RECT_F, touch: Touch) -> Result<()> {
         let (g, on) = (p.g, self.flat.value());
-        let fill = alpha_step(mix(FILL_TRACK, if over { FILL_STRONG } else { FILL_SELECTED }, on));
+        let fill = alpha_step(mix(FILL_TRACK, touch.fill(), on));
         unsafe { g.dc.FillRoundedRectangle(&rounded(r, p.px(lay::BUTTON_R)), &g.brush(white(fill))?) };
         let ink = g.brush(white(alpha_step(mix(DISABLED.a, TEXT.a, on))))?;
         let label = if self.flat_slug().is_some() { "평면 채보 보기" } else { "평면 채보 없음" };

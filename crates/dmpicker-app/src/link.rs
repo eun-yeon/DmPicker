@@ -7,7 +7,7 @@ use windows::Win32::UI::Input::KeyboardAndMouse::*;
 
 use crate::gfx::{self, BEARING, FAINT, TEXT};
 use crate::live_text::{Align, LiveText, Pen};
-use crate::popup::{self, lay, Paint, Popup};
+use crate::popup::{self, lay, Paint, Popup, Touch};
 use crate::sys;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -142,7 +142,7 @@ impl Look {
     }
 
     /// `live`는 설명 글줄과 그리는 창의 프레임 번호, 확인하는 동안 빛 띠가 지나감
-    pub fn draw(&self, p: &Paint, (sheet, step): (&D2D_RECT_F, f32), (live, frame): (&mut [LiveText; 2], u64), lit: impl Fn(Button) -> bool) -> Result<()> {
+    pub fn draw(&self, p: &Paint, (sheet, step): (&D2D_RECT_F, f32), (live, frame): (&mut [LiveText; 2], u64), lit: impl Fn(Button) -> Touch) -> Result<()> {
         let g = p.g;
         let buttons = self.buttons((sheet, step), p.s);
         let x = sheet.left + p.px(lay::INSET) - BEARING;
