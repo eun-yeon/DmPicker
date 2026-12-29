@@ -88,6 +88,11 @@ const MATCH_H: f32 = CELL + lay::ROW_H * 5.0;
 const MATCH_STEP: f32 = MATCH_H + lay::PAD;
 /// 맨 위 판에서 한 판만큼 아래에 있는 판을 흐리는 정도, 그 사이는 떨어진 거리만큼
 const BELOW_FADE: f32 = 0.6;
+
+/// 보통 0.2~0.5초면 이룬 것이 와서 그때까지만 기다림, 더 늦으면 기록부터 보임
+const HOLD_MS: u32 = 500;
+const TIMER_HOLD: usize = 5; // 같은 창의 popup.rs TIMER_CARET (2)·TIMER_SEARCH (4)와 안 겹치게
+
 /// 게임의 제외 표시를 한 변이 이만한 재킷에서 잼
 const CROSS_VIEW: f32 = 241.0;
 /// 획의 가운데에서 떨어진 거리와 거기서의 반 너비, 가운데가 굵고 끝이 뾰족함
@@ -1176,6 +1181,12 @@ impl Window {
 
     fn rising(&self) -> bool {
         self.searchable() && self.rise().moving()
+    }
+
+    /// 등록한 기록을 이룬 것과 한 번에 보이게 목록을 `HOLD_MS`까지 그대로 둠, 안 보고 있으면 기다릴 까닭이 없음
+    /// `serial`은 등록 직전 내역의 차례, 아직 안 보인 앞의 기록이 있으면 그것까지 더 오래 가려짐
+    pub(crate) fn hold(&self, serial: usize) -> bool {
+        self.made.serial == serial && self.on_screen() && self.on_recent() && unsafe { SetTimer(Some(self.hwnd), TIMER_HOLD, HOLD_MS, None) } != 0
     }
 
     /// 최근 등록에서 곡 화면을 안 연 상태
@@ -2717,6 +2728,13 @@ struct Made {
     today: i32,
 }
 
+impl Made {
+    /// 등록 내역만 바뀌었으면 보이던 `shown` 그대로, 날이나 검색 조건이 바뀌었으면 기다리지 않음
+    fn held(self, shown: Self) -> Self {
+        if (Self { serial: shown.serial, ..self }) == shown { shown } else { self }
+    }
+}
+
 /// 검색바에 친 글, 검색바가 있는 화면마다 따로
 #[derive(Default)]
 struct Find {
@@ -2989,6 +3007,7 @@ fn refresh(a: &mut App) {
         (a.client.filter.filter.day, a.client.made.filter.day) = (None, None);
     }
     let made = Made { serial: a.auto.serial, member, find_rev: a.popup.find_rev, filter: a.client.filter.filter, today };
+    let made = if a.auto.held { made.held(a.client.made) } else { made };
     // 곡 데이터를 새로 받으면 폴더가 달라짐, 제목과 재킷이 바뀌었을 수 있음
     let dir = a.popup.jacket_dir();
     let moved = a.client.jacket_dir != dir;
@@ -3284,6 +3303,12 @@ pub(crate) fn message(a: &mut App, msg: u32, wp: WPARAM, lp: LPARAM) -> (Option<
         WM_TIMER if wp.0 == popup::TIMER_SEARCH => {
             let _ = unsafe { KillTimer(Some(w.hwnd), popup::TIMER_SEARCH) };
             w.find_mut().commit();
+            sync(a);
+            return (Some(LRESULT(0)), None);
+        }
+        WM_TIMER if wp.0 == TIMER_HOLD => {
+            let _ = unsafe { KillTimer(Some(w.hwnd), TIMER_HOLD) };
+            a.auto.held = false;
             sync(a);
             return (Some(LRESULT(0)), None);
         }

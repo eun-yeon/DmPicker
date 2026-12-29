@@ -970,6 +970,8 @@ pub struct Jobs {
     fresh: Vec<Fresh>,
     /// `fresh`로 이룬 것을 세는 중
     looking: bool,
+    /// 방금 등록한 기록을 이룬 것과 한 번에 보이려고 앱 창의 목록이 기다리는 중
+    pub held: bool,
 }
 
 impl Jobs {
@@ -1028,6 +1030,7 @@ impl Jobs {
     /// 성과 등록 창은 자동 등록을 꺼도 쓸 수 있어서 회원을 따로 받음
     pub fn log(&mut self, user: Option<u64>, at: u64, entry: &upload::Entry, failed: Option<String>) {
         self.clear_failed(user, entry);
+        self.held = false;
         self.serial += 1;
         self.done.push_front(Done { id: self.serial, ..Done::new(user, at, entry.clone(), failed) });
     }
@@ -1041,10 +1044,16 @@ impl Jobs {
         }
     }
 
+    /// 방금 등록한 기록의 이룬 것을 곧 셀 수 있는지, 보낼 게 더 있으면 다 보낸 뒤에야 셈
+    fn soon(&self) -> bool {
+        !self.looking && self.batch.is_empty() && self.pending.is_empty()
+            && matches!(self.fresh[..], [Fresh { id, before: Some(_), .. }] if id == self.serial)
+    }
+
     /// 센 것을 줄에 붙이고 저장할 것을 돌려줌
     /// 세는 사이 또 등록했으면 받은 기록에 그게 섞였을 수 있어서 버리고 같이 다시 셈
     fn achieved(&mut self, feats: Vec<(usize, Feats)>, busy: bool) -> Vec<(history::Key, Feats)> {
-        self.looking = false;
+        (self.looking, self.held) = (false, false);
         if busy || !self.fresh.iter().map(|f| f.id).eq(feats.iter().map(|(id, _)| *id)) {
             return Vec::new();
         }
@@ -1070,6 +1079,7 @@ impl Jobs {
             history::remove(store, gone.len(), |saved| gone.iter().position(|d| d.matches(saved)).and_then(|i| gone.remove(i)).is_some())?;
         }
         self.done.retain(|d| !ids.contains(&d.id));
+        self.held = false;
         self.serial += 1;
         Ok(())
     }
@@ -1466,6 +1476,12 @@ pub(crate) fn go_on(a: &mut App) {
     });
 }
 
+pub(crate) fn registered(a: &mut App, user: u64, at: u64, entry: &upload::Entry, before: Before) {
+    let serial = a.auto.serial;
+    a.auto.registered(user, at, entry, before);
+    a.auto.held = a.auto.soon() && !a.side.model.busy() && a.client.hold(serial);
+}
+
 pub(crate) fn achieved(a: &mut App, feats: Vec<(usize, Feats)>) {
     let busy = a.auto.sending.is_some() || a.side.model.busy();
     let found = a.auto.achieved(feats, busy);
@@ -1473,6 +1489,7 @@ pub(crate) fn achieved(a: &mut App, feats: Vec<(usize, Feats)>) {
         let store = a.store.clone();
         thread::spawn(move || history::achieve(&store, &found));
     }
+    crate::client::sync(a);
 }
 
 fn records_changed(a: &mut App) {

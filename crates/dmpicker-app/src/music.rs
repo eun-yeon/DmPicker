@@ -236,7 +236,7 @@ pub fn receive(a: &mut App) {
                 a.side.model.sent(done, total, sent);
                 a.side.render(&a.popup);
             }
-            Event::Registered(user, at, entry, before) => a.auto.registered(user, at, &entry, before),
+            Event::Registered(user, at, entry, before) => crate::auto_record::registered(a, user, at, &entry, before),
             Event::Achieved(feats) => crate::auto_record::achieved(a, feats),
             Event::Uploaded(cache, result) => {
                 a.popup.records.apply_upload(*cache);
