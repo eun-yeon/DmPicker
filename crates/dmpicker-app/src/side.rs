@@ -1600,12 +1600,14 @@ impl List {
         self.items[index..].iter().take_while(|it| it.fold.is_some_and(|f| f.height() == fold)).map(|it| it.unfolded(row_h)).sum()
     }
 
-    /// `area` (위, 아래) 안에 조금이라도 보이는 줄, `top`은 맨 위로 올렸을 때 첫 줄 자리
+    /// 그릴 줄: `area` (위, 아래) 안에 조금이라도 보이는 줄, `top`은 맨 위로 올렸을 때 첫 줄 자리
+    /// 글이 정수 픽셀에 붙어서, 줄째 맞춰야 재킷과 강조가 글과 따로 안 떨림
     pub fn shown(&self, top: f32, row_h: f32, area: (f32, f32)) -> impl Iterator<Item = Band> + '_ {
         let scroll = self.scroll.value;
         self.bands_from(top - scroll, row_h, (scroll / row_h) as usize)
             .take_while(move |b| b.top < area.1)
             .filter(move |b| b.bottom > b.top && b.bottom > area.0)
+            .map(|b| Band { y: b.y.round(), top: b.top.round(), bottom: b.bottom.round(), ..b })
     }
 
     /// 첫 줄이 `top`에 있을 때 `y`에 있는 줄, 접히는 줄은 빼고
@@ -2880,13 +2882,17 @@ impl Window {
         (self.detail_offset() + hl).min(self.size.1 as f32 - e - ink_row(self.scale) - self.px(DETAIL_H)).max(e)
     }
 
+    /// 첫 줄 띠를 그리는 자리의 판 위쪽, 판이 위로 커지는 동안 (`low`) 아이콘이 글과 따로 안 떨리게 맞춤
+    fn head_top(&self) -> f32 {
+        self.side_rect().top.round()
+    }
+
     fn head_button_rect(&self) -> D2D_RECT_F {
-        let r = self.side_rect();
-        popup::head_button_rect(r.top, r.right - self.px(lay::PAD) * 2.0, self.button.w.value, self.scale)
+        popup::head_button_rect(self.head_top(), self.side_rect().right - self.px(lay::PAD) * 2.0, self.button.w.value, self.scale)
     }
 
     fn bulk_rect(&self) -> D2D_RECT_F {
-        popup::head_button_rect(self.side_rect().top, self.head_button_rect().left - self.px(lay::GAP), self.button.bulk_w, self.scale)
+        popup::head_button_rect(self.head_top(), self.head_button_rect().left - self.px(lay::GAP), self.button.bulk_w, self.scale)
     }
 
     fn rescan_rect(&self) -> D2D_RECT_F {
@@ -3151,7 +3157,8 @@ impl Window {
         let alpha = if self.kind == Kind::Preview { 1.0 } else { self.card_shown.value() };
         out.push((Plate { rect: self.side_rect(), radius, xf: identity, alpha, sheet: true }, img));
         if self.detail.alpha.value() > 0.0 && self.detail.shown.is_some() {
-            let r = self.detail_rect(self.detail.top);
+            // 줄을 따라 움직여도 재킷과 표가 글과 따로 안 떨리게 맞춤
+            let r = self.detail_rect(self.detail.top.round());
             let img = gfx::record(dc, || self.draw_detail(&p, res, r, now))?.cast()?;
             out.push((self.detail.plate(r, radius), img));
         }
@@ -3324,8 +3331,7 @@ impl Window {
 
     /// 머리 줄 제목 (0)과 아랫줄 (1)의 붓과 자리, 곡 줄 글 자리와 같고 버튼이 있으면 그 앞까지
     fn head_pen<'a>(&self, p: &Paint<'a>, i: usize) -> (Pen<'a>, windows_numerics::Vector2) {
-        let side = self.side_rect();
-        let (left, y) = (side.left + p.px(lay::PAD), side.top + p.px(lay::PAD));
+        let (left, y) = (self.side_rect().left + p.px(lay::PAD), self.head_top() + p.px(lay::PAD));
         let x = popup::jacket_slot(p.s, left, y).rect.right + p.px(lay::JACKET_GAP);
         let buttons = alpha_step(self.button.alpha.value()) > 0.0;
         let right = if buttons { self.rescan_rect().left - p.px(lay::GAP) } else { self.head_button_rect().right };
@@ -3335,8 +3341,7 @@ impl Window {
 
     fn draw_head(&self, p: &Paint) -> WinResult<()> {
         let g = p.g;
-        let side = self.side_rect();
-        let (left, y) = (side.left + p.px(lay::PAD), side.top + p.px(lay::PAD));
+        let (left, y) = (self.side_rect().left + p.px(lay::PAD), self.head_top() + p.px(lay::PAD));
         let slot = popup::jacket_slot(p.s, left, y).rect;
         self.head.draw(g, ((slot.left + slot.right) / 2.0, (slot.top + slot.bottom) / 2.0), p.s, &Matrix3x2::identity(), false)?;
         let (button, rescan) = (self.head_button_rect(), self.rescan_rect());
@@ -3386,7 +3391,7 @@ impl Window {
             unsafe { g.dc.PopLayer() };
             drawn?;
         }
-        let tabs_rect = popup::sheet_tabs_rect(side, p.s);
+        let tabs_rect = popup::sheet_tabs_rect(self.side_rect(), p.s);
         unsafe { g.dc.PushLayer(&D2D1_LAYER_PARAMETERS1 { contentBounds: tabs_rect, ..gfx::layer(self.tab_alpha.value(), None) }, None) };
         let tabs = popup::draw_segments(g, p.f, tabs_rect, &TABS, self.tabs.ends(), lay::PANEL_R - lay::PAD, p.s);
         unsafe { g.dc.PopLayer() };
@@ -3447,8 +3452,9 @@ impl Window {
         }
         let (left, right) = (side.left + p.px(lay::PAD), side.right - p.px(lay::PAD));
         let band_r = p.px(lay::PANEL_R - lay::PAD);
-        if let Some(hl) = self.list.hl_top(row_h) {
-            let y = top + hl;
+        if let (Some(row), Some(hl)) = (self.list.hover_top(row_h), self.list.hl) {
+            // 줄에 붙은 뒤에는 그 줄을 그린 자리 (`List::shown`)와 같음
+            let y = (top + row).round() + hl.value;
             unsafe { dc.FillRoundedRectangle(&gfx::rrect(left, y, right, y + row_h, band_r), &g.brush(white(FILL_SELECTED))?) };
         }
         for b in visible {
@@ -3462,15 +3468,7 @@ impl Window {
             }
             // 들어오며 흐려지는 줄은 각 글·배지의 원래 불투명도 계산을 유지
             b.clipped(dc, (side.left, side.right), || if let Some((_, bmp)) = res.rows.get(&b.index).filter(|_| a == 1.0) {
-                // 재킷은 소수점까지 따라오고 글은 DirectWrite처럼 정수 픽셀에 맞춤
-                let cut = popup::jacket_slot(p.s, 0.0, 0.0).rect.right + p.px(lay::JACKET_GAP) - BEARING;
-                let text_y = y.round();
-                unsafe {
-                    dc.DrawBitmap(bmp, Some(&rect(left, y, left + cut, y + row_h)), 1.0, D2D1_INTERPOLATION_MODE_LINEAR,
-                        Some(&rect(0.0, 0.0, cut, row_h)), None);
-                    dc.DrawBitmap(bmp, Some(&rect(left + cut, text_y, right, text_y + row_h)), 1.0, D2D1_INTERPOLATION_MODE_LINEAR,
-                        Some(&rect(cut, 0.0, right - left, row_h)), None);
-                }
+                unsafe { dc.DrawBitmap(bmp, Some(&rect(left, y, right, y + row_h)), 1.0, D2D1_INTERPOLATION_MODE_LINEAR, None, None) };
                 Ok(())
             } else {
                 draw_row(p, res.pictures(&it.look), left, y, right - p.px(8.0), &it.look, a)
@@ -4134,8 +4132,6 @@ pub(crate) fn draw_row_live(p: &Paint, (jacket, badges): Pictures, (left, y, rig
     popup::draw_cover(g, jacket, &slot, a)?;
     let ink = |c: D2D1_COLOR_F| g.brush(white(alpha_step(c.a * a)));
     let (text_b, sub_b, faint_b) = (ink(TEXT)?, ink(SUB)?, ink(FAINT)?);
-    // 재킷은 소수점까지 따라오고, 글은 줄마다 따로 정수 픽셀에 맞춰져서 한 줄 안에서 어긋나지 않게 미리 맞춤
-    let y = y.round();
     let (floor_w, chart_w) = (p.measure(&look.floor, &p.f.small), p.measure(&look.chart, &p.f.item_bold));
     // 층수나 못 올린 이유가 오른쪽 칸보다 길면 그만큼 글 자리를 줄임
     let end_w = p.px(lay::PLAYLIST_LEVEL_W).max((floor_w + chart_w).max(p.measure(&look.gain, &p.f.sub)).ceil());
@@ -4201,14 +4197,14 @@ pub(crate) fn draw_feats(p: &Paint, emblem: bool, left: f32, y: f32, right: f32,
             unsafe { g.dc.FillRoundedRectangle(&slot, &g.brush(white(alpha_step(FILL_HOVER * a)))?) };
             popup::draw_centered(g, &p.f.sub, slot.rect, "–", white(alpha_step(SUB.a * a)))?;
         }
-        let y = (y - p.px(lay::ROW_H)).round();
+        let y = y - p.px(lay::ROW_H);
         let (mode, points) = (look.mode.label(), to.points_text());
         let (title, sub) = (format!("{} → {}", from.name, to.name), format!("티어 점수 {} → {points}", from.points_text()));
         let indent = p.measure(mode, &p.f.small) + p.px(lay::CHIP_GAP);
         let bases = p.draw_row_text(left, y, right, (&title, indent), "", Some((&sub, points.len())), (&text_b, &sub_b))?;
         draw_mark(p, mode, x, (bases.0, &p.f.title), &sub_b)?;
     }
-    let mut top = y.round() + p.px(lay::SUB_Y);
+    let mut top = y + p.px(lay::SUB_Y);
     for feat in &look.feats.lines {
         top += feat_h(p.px(lay::ROW_H));
         let branch = "ㄴ ";

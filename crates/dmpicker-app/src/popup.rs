@@ -3106,7 +3106,7 @@ impl Popup {
 
     /// 지금 스크롤한 자리, 그리기·판정이 같이 씀
     fn settings_layout(&self) -> SettingsLayout {
-        self.settings_layout_at(self.panel_top() - self.settings_scroll_s.value)
+        self.settings_layout_at(self.panel_top() - self.settings_scroll_s.drawn())
     }
 
     fn settings_layout_at(&self, top: f32) -> SettingsLayout {
@@ -4636,17 +4636,21 @@ impl Popup {
         });
     }
 
-    /// 판정(`exclude_at`)·스크롤·패널 높이와 같은 식, 한꺼번에 반올림하면 4/3 배율에서 아래 줄로 몇 px씩 밀림
+    /// 그리는 자리, 접히는 줄 아래도 글과 버튼이 따로 안 떨리게 정수 픽셀
+    /// 접힌 높이와 스크롤을 따로 맞추면 둘이 같이 바뀔 때 1 px씩 되튐
     fn exclude_row_rect(&self, i: usize) -> D2D_RECT_F {
         let clip = self.exclude_clip();
-        let top = clip.top + self.exclude_row_top(i) - self.exclude_scroll_s.value;
-        rect(clip.left, top, clip.right, top + self.exclude_row_h(i))
+        // 아래쪽도 다음 줄 위쪽과 같은 식이어야 소수 오차로 1 px 안 벌어짐
+        let top = |i| (clip.top + self.exclude_row_top(i) - self.exclude_scroll_s.value).round();
+        rect(clip.left, top(i), clip.right, top(i + 1))
     }
 
     fn exclude_control_rect(&self, i: usize) -> D2D_RECT_F {
         let row = self.exclude_row_rect(i);
         let right = self.px(lay::MARGIN + lay::W - lay::INSET);
-        let cy = (row.top + row.bottom) / 2.0;
+        // 접히는 동안 버튼 글이 바탕과 따로 안 떨리게 옮긴 만큼만 맞춤
+        let full = self.px(self.exclude_tab.row_height());
+        let cy = row.top + full / 2.0 + ((row.bottom - row.top - full) / 2.0).round();
         let (w, half) = if self.exclude_rows[i].kind.song().is_some() {
             (self.px(lay::BUTTON_W), self.px(lay::BUTTON_H) / 2.0)
         } else {
@@ -4732,7 +4736,8 @@ impl Popup {
             // 강조는 줄마다 칠하지 않고 하나를 미끄러지게 그림 (`exclude_hl`)
             if let (Some(i), Some(hl)) = (self.exclude_lit(), self.exclude_hl) {
                 let r = self.exclude_row_rect(i);
-                let top = clip.top + hl.value - self.exclude_scroll_s.value;
+                // 줄에 붙은 뒤에는 그 줄을 그린 자리와 같음
+                let top = (clip.top + hl.target - self.exclude_scroll_s.value).round() + hl.value - hl.target;
                 unsafe { dc.FillRoundedRectangle(&rounded(rect(r.left, top, r.right, top + (r.bottom - r.top)), self.px(lay::PANEL_R - lay::PAD)), &g.brush(white(FILL_HOVER))?) };
             }
             for (i, jacket) in shown {

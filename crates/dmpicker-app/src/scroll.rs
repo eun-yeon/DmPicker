@@ -131,6 +131,11 @@ impl Scroll {
         self.at.snap(to);
     }
 
+    /// 그릴 때 올린 px, 글이 정수 픽셀에 붙어서 같이 가는 재킷과 버튼도 맞춤
+    pub fn drawn(&self) -> f32 {
+        self.at.value.round()
+    }
+
     /// 새 목록은 맨 위부터, 막대도 옛 목록과 같이 사라지고 잡은 막대만 손에 남음
     pub fn reset(&mut self) {
         *self = Self { held: self.held, ..Self::new() };

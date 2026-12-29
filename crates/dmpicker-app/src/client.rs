@@ -1465,7 +1465,7 @@ impl Window {
 
     /// 조금이라도 보이는 판과 그 위쪽
     fn seen_matches(&self) -> impl Iterator<Item = (&MatchLook, f32)> + '_ {
-        let (top, step, h, area) = (self.list_top() - self.played.scroll.value, self.px(MATCH_STEP), self.px(MATCH_H), self.list_rect());
+        let (top, step, h, area) = (self.list_top() - self.played.scroll.drawn(), self.px(MATCH_STEP), self.px(MATCH_H), self.list_rect());
         let tops = self.played.matches.iter().enumerate().map(move |(i, m)| (m, top + step * i as f32));
         tops.filter(move |(_, y)| y + h > area.top && *y < area.bottom)
     }
@@ -2433,8 +2433,7 @@ unsafe fn centered_top(pen: &Pen, (top, h): (f32, f32)) -> Result<f32> {
 /// 위쪽이 `y`인 판, `area` 밖에 있는 곡 줄은 안 그림, `ago`는 지난 시간을 그릴 글과 프레임 번호
 fn draw_match(p: &Paint, res: &Res, m: &MatchLook, y: f32, area: D2D_RECT_F, (ago, frame): (&mut LiveText, u64)) -> Result<()> {
     let (g, f, left, right, row_h) = (p.g, p.f, area.left + p.px(lay::PAD), area.right - p.px(lay::INSET), p.px(lay::ROW_H));
-    // 글은 정수 픽셀에 붙어서 양 끝 글이 따로 흔들리지 않게 띠째 맞춤
-    let band = (y.round(), p.px(CELL));
+    let band = (y, p.px(CELL));
     ago.show(&m.ago, false, 0, frame);
     let x = area.left + p.px(lay::INSET);
     let pen = Pen { g, font: &f.sub, scale: p.s, tones: &[TEXT], width: right - x, align: Align::Left };
@@ -2457,7 +2456,7 @@ fn draw_pick(p: &Paint, res: &Res, look: Option<&RowLook>, banned: bool, (left, 
     } else {
         popup::draw_cover(g, None, &slot, a)?;
         let ink = g.brush(white(alpha_step(FAINT.a * a)))?;
-        p.draw_row_text(left, y.round(), right, ("인식 실패", 0.0), "마우스 등에 가려졌거나 새로 나온 곡이에요", None, (&ink, &ink))?;
+        p.draw_row_text(left, y, right, ("인식 실패", 0.0), "마우스 등에 가려졌거나 새로 나온 곡이에요", None, (&ink, &ink))?;
     }
     if banned {
         let (r, k) = (slot.rect, (slot.rect.right - slot.rect.left) / CROSS_VIEW);
