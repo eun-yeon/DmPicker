@@ -454,30 +454,33 @@ impl Loader {
     }
 }
 
+/// 고른 버튼을 동시에 받음
+fn each<T: Send>(wanted: impl Fn(Mode) -> bool, get: impl Fn(Mode) -> Option<T> + Sync) -> [Option<T>; 4] {
+    let get = &get;
+    std::thread::scope(|scope| {
+        let tasks = Mode::ALL.map(|mode| wanted(mode).then(|| std::thread::Builder::new().spawn_scoped(scope, move || get(mode)).ok()).flatten());
+        tasks.map(|task| task?.join().ok()?)
+    })
+}
+
 /// `get`은 주소를 받아 본문이나 실패한 HTTP 상태를 줌
 fn receive(generation: u64, get: impl Fn(&str) -> Result<Vec<u8>, Option<u16>> + Sync) -> Reply {
     let mut member: Option<Member> = None;
     let denied = AtomicBool::new(false);
-    let modes = std::thread::scope(|scope| {
-        let (fetch, denied) = (&get, &denied);
-        let pending = Mode::ALL.map(|mode| {
-            let task = move || match fetch(&url(mode)) {
-                Ok(raw) => parse_response(&raw, mode, now()),
-                Err(status) => {
-                    if status == Some(401) {
-                        denied.store(true, Ordering::Relaxed);
-                    }
-                    None
-                }
-            };
-            std::thread::Builder::new().spawn_scoped(scope, task).ok()
-        });
-        // 응답 순서와 상관없이 모드 순서대로 같은 회원인지 확인
-        pending.map(|task| {
-            let (who, snapshot) = task?.join().ok()??;
-            let no = who.no;
-            (member.get_or_insert(who).no == no).then_some(snapshot)
-        })
+    let replies = each(|_| true, |mode| match get(&url(mode)) {
+        Ok(raw) => parse_response(&raw, mode, now()),
+        Err(status) => {
+            if status == Some(401) {
+                denied.store(true, Ordering::Relaxed);
+            }
+            None
+        }
+    });
+    // 응답 순서와 상관없이 모드 순서대로 같은 회원인지 확인
+    let modes = replies.map(|reply| {
+        let (who, snapshot) = reply?;
+        let no = who.no;
+        (member.get_or_insert(who).no == no).then_some(snapshot)
     });
     Reply { generation, member, denied: denied.into_inner(), modes }
 }

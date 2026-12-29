@@ -81,7 +81,7 @@ impl Popup {
     }
 
     pub(super) fn random_note(&self, sheet: Sheet) -> String {
-        self.rolls.note(&self.random_candidates(sheet))
+        self.rolls.note(&self.random_candidates(sheet), "개")
     }
 
     pub fn records_reply(&mut self, reply: varchive::Reply) -> bool {

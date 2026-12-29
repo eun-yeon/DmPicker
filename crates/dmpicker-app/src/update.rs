@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc};
 use std::thread::JoinHandle;
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant};
 
 use dmpicker_engine::{features::FEATURE_VERSION, RefSet};
 use dmpicker_update as feed;
@@ -1370,11 +1370,7 @@ fn make_ready(
 }
 
 fn now() -> i64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .ok()
-        .and_then(|d| i64::try_from(d.as_secs()).ok())
-        .unwrap_or(0)
+    crate::varchive::now() as i64
 }
 
 fn notice_text(notice: &Notice, recognized: bool) -> Option<String> {

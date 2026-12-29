@@ -272,18 +272,6 @@ impl Search {
         old != self.searched
     }
 
-    /// 입력이 멈춘 뒤에 찾음 (`TIMER_SEARCH`), 찾아 둔 글과 같아지면 기다리지 않음
-    /// 검색어가 비어도 기다림, 조합 중 Enter·Esc로 확정하면 IME가 글자를 뺐다가 다시 넘겨줘서
-    pub fn queue(&self, hwnd: HWND) {
-        unsafe {
-            if self.changed() {
-                SetTimer(Some(hwnd), popup::TIMER_SEARCH, popup::SEARCH_DELAY_MS, None);
-            } else {
-                let _ = KillTimer(Some(hwnd), popup::TIMER_SEARCH);
-            }
-        }
-    }
-
     /// 정해 둔 글로 `songs` 안에서 찾음, 빈 글이면 거르지 않아서 None
     pub fn run(&mut self, popup: &Popup, songs: impl Iterator<Item = SongId>) {
         self.found = (!self.searched.trim().is_empty()).then(|| popup.find_ids(&self.searched, &songs.collect()));
@@ -4043,7 +4031,7 @@ impl Window {
 
     fn queue_search(&mut self) {
         self.caret_t0 = Instant::now();
-        self.model.search.queue(self.hwnd);
+        popup::queue_search(self.hwnd, self.model.search.changed());
     }
 
     /// 목록을 친 글에 맞춤, 입력이 멈출 때 (`TIMER_SEARCH`)

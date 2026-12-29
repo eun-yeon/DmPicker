@@ -1010,7 +1010,7 @@ impl Window {
     /// 글이 바뀜, 목록은 검색창처럼 입력이 멈춘 뒤에 바뀜
     fn typed(&mut self) {
         self.focus(true);
-        self.find().search.queue(self.hwnd);
+        popup::queue_search(self.hwnd, self.find().search.changed());
     }
 
     /// 찾던 글을 지우고 입력을 끝냄, 목록은 다음 `refresh`에서 다시 채움

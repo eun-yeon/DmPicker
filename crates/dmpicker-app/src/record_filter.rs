@@ -278,6 +278,17 @@ pub struct RateEdit {
     pub edit: Editor,
 }
 
+impl RateEdit {
+    /// 친 값을 넣음, 다 지웠으면 제한 없음이고 레이트가 아니면 그대로 둠
+    fn apply(&self, options: &mut Options) -> bool {
+        let text = self.edit.text().trim();
+        if text.is_empty() {
+            return options.set_bound(self.bound, None);
+        }
+        text.parse::<f64>().ok().filter(|r| valid_rate(*r)).is_some_and(|rate| options.set_bound(self.bound, Some(rate)))
+    }
+}
+
 pub(crate) const RESET_LABEL: &str = "초기화";
 
 impl FilterInput {
@@ -324,17 +335,7 @@ impl FilterInput {
     }
 
     pub fn commit_rate(&mut self, options: &mut Options) -> bool {
-        let Some(edit) = self.rate_edit.take() else {
-            return false;
-        };
-        let text = edit.edit.text().trim();
-        if text.is_empty() {
-            return options.set_bound(edit.bound, None);
-        }
-        let Some(value) = text.parse::<f64>().ok().filter(|r| valid_rate(*r)) else {
-            return false;
-        };
-        options.set_bound(edit.bound, Some(value))
+        self.rate_edit.take().is_some_and(|field| field.apply(options))
     }
 
     pub fn insert_rate(&mut self, text: &str) {
@@ -346,12 +347,7 @@ impl FilterInput {
     pub fn step_rate(&mut self, bound: Bound, delta: i32, options: &mut Options) -> bool {
         if let Some(field) = &self.rate_edit {
             let mut draft = *options;
-            let text = field.edit.text().trim();
-            if text.is_empty() {
-                draft.set_bound(bound, None);
-            } else if let Some(value) = text.parse::<f64>().ok().filter(|r| valid_rate(*r)) {
-                draft.set_bound(bound, Some(value));
-            }
+            field.apply(&mut draft);
             draft.step_rate(bound, delta);
             self.begin_rate(bound, &draft);
             return false;

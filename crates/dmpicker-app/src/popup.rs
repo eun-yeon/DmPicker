@@ -11,6 +11,7 @@ use windows::Win32::Foundation::{HWND, LPARAM, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Direct2D::Common::*;
 use windows::Win32::Graphics::Direct2D::*;
 use windows::Win32::Graphics::DirectWrite::*;
+pub(crate) use windows::Win32::UI::Controls::WM_MOUSELEAVE;
 use windows::Win32::UI::Input::Ime::*;
 use windows::Win32::UI::Input::KeyboardAndMouse::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
@@ -58,8 +59,7 @@ const TIMER_FOCUS: usize = 3; // 포커스를 잃은 뒤, 캡처 도구가 가�
 pub(crate) const TIMER_SEARCH: usize = 4; // 입력이 멈추면 입력한 글로 검색
 /// 입력이 이만큼 멈춰야 결과를 바꿈
 /// 단어를 치면서 거치는 덜 조합된 글자마다 목록이 통째로 바뀌지 않게
-pub(crate) const SEARCH_DELAY_MS: u32 = 180;
-pub(crate) const WM_MOUSELEAVE: u32 = 0x02A3;
+const SEARCH_DELAY_MS: u32 = 180;
 /// 열기: 띄울 때 0에서 1로 (살짝 튐), 알림과 같음
 pub(crate) const OPEN_SPRING: Spring = Spring::new(0.0, OPEN.0, OPEN.1);
 /// 선택 강조 위치: 임계 감쇠라 넘치지 않고 줄까지 미끄러짐
@@ -1444,7 +1444,7 @@ impl Rolls {
             return None;
         }
         if restart {
-            self.picked.retain(|p, _| !rows.contains(p));
+            self.reset(rows);
         }
         let row = choices[(r % choices.len() as u64) as usize];
         self.order += 1;
@@ -1478,10 +1478,10 @@ impl Rolls {
     }
 
     /// 무작위 줄의 아랫줄: 뽑을 줄 수, 다음에 뽑을 수 있는 줄이 그보다 적으면 남은 수도
-    fn note(&self, rows: &[Row]) -> String {
+    fn note(&self, rows: &[Row], unit: &str) -> String {
         let n = picks(rows).count();
         let m = self.choices(rows).0.count();
-        if m < n { format!("{n}개 중 하나 ({m}개 남음)") } else { format!("{n}개 중 하나") }
+        if m < n { format!("{n}{unit} 중 하나 ({m}{unit} 남음)") } else { format!("{n}{unit} 중 하나") }
     }
 }
 
@@ -3864,7 +3864,7 @@ impl Popup {
     fn roll_note(&self) -> String {
         let Some(r) = &self.roll_edit else { return String::new() };
         let note = self.playlist_random_note(&r.scope).filter(|_| r.from == View::Results);
-        note.unwrap_or_else(|| self.rolls.note(&r.scope))
+        note.unwrap_or_else(|| self.rolls.note(&r.scope, "개"))
     }
 
     fn roll_empty_text(&self) -> Option<&'static str> {
@@ -5141,9 +5141,7 @@ impl Popup {
         self.caret_t0 = Instant::now();
     }
 
-    /// 입력한 글이 바뀜: 글은 바로 보이고 결과는 입력이 멈춘 뒤에 바뀜 (`TIMER_SEARCH`)
-    /// 검색어가 비어도 기다림, Enter·Esc·화살표로 글자를 확정하면 IME가 먼저 조합을 끝내고
-    /// (글에서 그 글자가 빠짐) 그다음에 입력으로 넘겨주기 때문
+    /// 입력한 글이 바뀜: 글은 바로 보이고 결과는 입력이 멈춘 뒤에 바뀜 (`queue_search`)
     fn requery(&mut self, edit: Edit) {
         self.input_changed();
         if self.view == View::History && self.history_tab == HistoryTab::Presets {
@@ -5191,16 +5189,8 @@ impl Popup {
             }
             return;
         }
-        if self.query() == self.searched {
-            // 쳤다가 지웠거나 글자가 그대로 확정됨: 결과와 선택 유지
-            unsafe {
-                let _ = KillTimer(Some(self.hwnd), TIMER_SEARCH);
-            }
-            return;
-        }
-        unsafe {
-            SetTimer(Some(self.hwnd), TIMER_SEARCH, SEARCH_DELAY_MS, None); // 기다림을 처음부터 다시
-        }
+        // 쳤다가 지웠거나 글자가 그대로 확정되면 결과와 선택 유지
+        queue_search(self.hwnd, self.query() != self.searched);
     }
 
     /// 키로 다 지웠으면 결과를 기다리지 않고 바로 사라지게 함
@@ -5439,13 +5429,10 @@ impl Popup {
         self.playlist.as_ref().is_some_and(|p| p.waiting)
     }
 
-    /// 플레이리스트 결과의 무작위 줄 아랫줄: 뽑을 곡 수, 다음에 뽑을 수 있는 곡이 적으면 남은 수 (이름은 아래 설명 줄에 나옴)
+    /// 플레이리스트 결과의 무작위 줄 아랫줄 (이름은 아래 설명 줄에 나옴)
     fn playlist_random_note(&self, rows: &[Row]) -> Option<String> {
         self.playlist_data()?;
-        let n = picks(rows).count();
-        let m = self.rolls.choices(rows).0.count();
-        let left = if m < n { format!(" ({m}곡 남음)") } else { String::new() };
-        Some(format!("{n}곡 중 하나{left}"))
+        Some(self.rolls.note(rows, "곡"))
     }
 
     /// 줄마다 모드가 다를 수 있는 목록은 모드도 표시함
@@ -8535,6 +8522,18 @@ pub(crate) fn draw_refresh_button(g: &Gfx, r: D2D_RECT_F, lit: Option<bool>, s: 
         }
     };
     g.fill_icon(Icon::Rescan, (r.left + r.right) / 2.0, (r.top + r.bottom) / 2.0, (lay::ICON * s).round(), &g.brush(ink)?)
+}
+
+/// 입력이 멈춘 뒤에 찾게 기다림을 처음부터 다시 셈 (`TIMER_SEARCH`), 찾아 둔 글과 같아지면 기다리지 않음
+/// 검색어가 비어도 기다림, 조합 중 Enter·Esc로 확정하면 IME가 글자를 뺐다가 다시 넘겨줘서
+pub(crate) fn queue_search(hwnd: HWND, changed: bool) {
+    unsafe {
+        if changed {
+            SetTimer(Some(hwnd), TIMER_SEARCH, SEARCH_DELAY_MS, None);
+        } else {
+            let _ = KillTimer(Some(hwnd), TIMER_SEARCH);
+        }
+    }
 }
 
 /// 캐럿 깜빡임에서 `since`부터 `now`까지 지났을 때 보이는 차례인지

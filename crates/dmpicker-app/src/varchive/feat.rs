@@ -8,7 +8,7 @@ use dmpicker_search::{Diff, Mode, Song};
 use serde_json::{json, Value};
 
 use super::upload::Chart;
-use super::{button, SITE};
+use super::{button, each, SITE};
 
 const TOP: usize = 50;
 const FULL: u16 = 10_000;
@@ -64,15 +64,6 @@ pub type Before = Option<Option<Scored>>;
 
 pub(super) fn before(raw: &[u8], chart: Chart, user: u64) -> Before {
     board(raw, chart.mode, user).map(|b| b.get(&(chart.song, chart.diff)).copied())
-}
-
-/// 고른 버튼을 동시에 받음
-fn each<T: Send>(wanted: impl Fn(Mode) -> bool, get: impl Fn(Mode) -> Option<T> + Sync) -> [Option<T>; 4] {
-    let get = &get;
-    std::thread::scope(|scope| {
-        let tasks = Mode::ALL.map(|mode| wanted(mode).then(|| std::thread::Builder::new().spawn_scoped(scope, move || get(mode)).ok()).flatten());
-        tasks.map(|task| task?.join().ok()?)
-    })
 }
 
 /// 여러 건을 보내기 직전의 버튼별 서버 기록
