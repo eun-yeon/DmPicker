@@ -164,7 +164,6 @@ fn prepare_refs(
     active: &Active,
     previous: Option<&Arc<RefSet>>,
     cancel: &AtomicBool,
-    parallel: bool,
 ) -> feed::Result<Arc<RefSet>> {
     feed::ensure_running(cancel)?;
     if let Some(refs) = cached_refs(generation) {
@@ -184,10 +183,9 @@ fn prepare_refs(
             return Ok(previous.clone());
         }
     }
-    // 앱 시작 확인은 특징이 빨리 준비돼야 해서 여러 스레드로 새로 계산
-    // 검색창에서 시작한 갱신은 한 스레드로 바뀐 재킷만 계산
-    // 다시 쓸 특징이 없으면 어차피 전부 계산이라 여러 스레드로
-    if parallel || previous.is_none() {
+    // 다시 쓸 특징이 있으면 한 스레드로 바뀐 재킷만 계산
+    // 없으면 어차피 전부 계산이라 여러 스레드로
+    if previous.is_none() {
         let refs = compute_refs(generation, &jackets)?;
         feed::ensure_running(cancel)?;
         return Ok(refs);
@@ -999,7 +997,6 @@ fn run_check(
             events,
             refs: refs.as_ref(),
             bundled,
-            parallel: origin == CheckOrigin::Startup,
         };
         check_data(source, &root.join("data"), &job, &mut state, &active)
     } else {
@@ -1105,7 +1102,6 @@ struct CheckJob<'a> {
     events: &'a mpsc::Sender<Event>,
     refs: Option<&'a Arc<RefSet>>,
     bundled: &'a Path,
-    parallel: bool,
 }
 
 /// 동봉 재킷이 모두 맞으면 복사, 하나라도 없거나 다르면 zip을 받음
@@ -1239,7 +1235,7 @@ fn check_data(
         let (generation, (mut catalog, refs)) = staging.finish(|generation| {
             state.begin_preparing(job.state_path, &manifest_hash)?;
             preparing = true;
-            let refs = prepare_refs(generation, active, job.refs, cancel, job.parallel)?;
+            let refs = prepare_refs(generation, active, job.refs, cancel)?;
             let catalog = feed_catalog(generation)?;
             feed::ensure_running(cancel)?;
             Ok((catalog, refs))
@@ -1266,7 +1262,7 @@ fn prepare_existing(
     state.begin_preparing(job.state_path, &generation.manifest_hash)?;
     let _ = job.events.send(Event::Preparing(job.id));
     let result = (|| {
-        let refs = prepare_refs(&generation, active, job.refs, job.cancel, job.parallel)?;
+        let refs = prepare_refs(&generation, active, job.refs, job.cancel)?;
         let catalog = feed_catalog(&generation)?;
         feed::ensure_running(job.cancel)?;
         Ok(make_ready(generation, catalog, refs, active))
