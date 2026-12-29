@@ -1249,7 +1249,7 @@ impl Jobs {
             }
             self.asked = false;
             // 새로 보낼 기록이 있어야 실패한 기록도 한 번씩 다시 보냄
-            let new = self.pending.remove(self.pending.iter().position(ready)?)?;
+            let mut new = self.pending.remove(self.pending.iter().position(ready)?)?;
             let Some(entry) = self.candidate(&new, cache) else {
                 match uncompared(&new).filter(|_| always_checked(&new)) {
                     Some(entry) => return Some((new, entry, false)),
@@ -1257,7 +1257,14 @@ impl Jobs {
                 }
             };
             // 다시 연결하면 떠 있던 완료창을 또 읽어서, 되살린 것과 두 번 보내게 됨
-            self.failed.retain(|old| (old.kind, old.pattern, old.judge, old.record) != (new.kind, new.pattern, new.judge, new.record));
+            // 선곡 화면에서 다시 읽은 것엔 사진이 없어서, 그럴 땐 먼저 읽은 것을 보냄
+            let same = |old: &Entry, new: &Entry| (old.kind, old.pattern, old.judge, old.record) == (new.kind, new.pattern, new.judge, new.record);
+            while let Some(i) = self.failed.iter().rposition(|old| same(old, &new)) {
+                let old = self.failed.remove(i);
+                if new.shot.is_none() {
+                    new = Entry { tried: false, ..old };
+                }
+            }
             if self.failed.is_empty() {
                 return Some((new, entry, true));
             }

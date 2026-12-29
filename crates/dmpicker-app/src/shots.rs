@@ -37,6 +37,11 @@ impl Shot {
         Self(start(move || encode(&shoot()?)))
     }
 
+    /// 찍은 적이 없음, 다 찍을 때까지 안 기다리려고 결과는 안 봄
+    pub fn is_none(&self) -> bool {
+        self.0.is_none()
+    }
+
     /// 못 찍었으면 `spare`를 대신 남김, 찍는 중일 수 있어서 그 결과도 따로 기다림
     pub fn or(self, spare: impl FnOnce() -> Option<Rgb> + Send + 'static) -> Self {
         Self(start(move || self.png().or_else(|| encode(&spare()?))))
