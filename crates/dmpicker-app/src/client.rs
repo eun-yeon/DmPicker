@@ -1,4 +1,4 @@
-//! 게임이 꺼져 있어도 트레이에서 열어 두는 창: 왼쪽 메뉴로 최근 등록, 최근 플레이, V-Archive 연결, 설정을 오감
+//! 게임이 꺼져 있어도 트레이에서 열어 두는 창: 왼쪽 메뉴로 최근 등록, 최근 플레이, 설정을 오감
 
 use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, HashMap};
@@ -47,7 +47,7 @@ use crate::{auto_record, day, link, shots, side, sys, tier, tray, varchive, Afte
 const STYLE: WINDOW_STYLE = WINDOW_STYLE(WS_CAPTION.0 | WS_SYSMENU.0 | WS_MINIMIZEBOX.0);
 const EX_STYLE: WINDOW_EX_STYLE = WINDOW_EX_STYLE(WS_EX_APPWINDOW.0 | WS_EX_NOREDIRECTIONBITMAP.0);
 
-const W: f32 = 760.0;
+const W: f32 = 904.0;
 /// 제목 줄 버튼과 메뉴 칸이 같은 크기, 둘레가 사방 8이고 사이는 4
 const CELL: f32 = 28.0;
 const CELL_GAP: f32 = 4.0;
@@ -69,7 +69,7 @@ const TITLE_X: f32 = lay::PAD * 2.0 + CELL * 3.0 + CELL_GAP * 2.0;
 /// 목록 위에 떠 있는 검색바, 양옆과 아래가 16
 const FIELD_H: f32 = 40.0;
 /// 검색바 위에 다 보이는 줄 수, 다음 줄부터는 검색바 뒤로 지나감
-const ROWS: usize = 8;
+const ROWS: usize = 10;
 /// 휠 한 칸이 한 줄이라 어디서 멈춰도 제목 줄 아래와 검색바 위의 여백이 같음
 const LIST_H: f32 = lay::ROW_H * ROWS as f32 + lay::PAD * 2.0 + FIELD_H + lay::INSET;
 const H: f32 = BAR_H + LIST_H;
@@ -103,15 +103,13 @@ const CROSS_INK: D2D1_COLOR_F = D2D1_COLOR_F { r: 250.0 / 255.0, g: 21.0 / 255.0
 enum Page {
     Recent,
     Played,
-    Link,
     Settings,
 }
 
 /// `Page` 차례 그대로, 하위 칸이 이어지는 설정은 맨 끝
-const PAGES: [(Page, Icon, &str); 4] = [
+const PAGES: [(Page, Icon, &str); 3] = [
     (Page::Recent, Icon::History, "최근 등록"),
     (Page::Played, Icon::Played, played::NAME),
-    (Page::Link, Icon::Upload, "V-Archive"),
     (Page::Settings, Icon::Settings, "설정"),
 ];
 
@@ -241,7 +239,10 @@ const _: () = assert!(matches!(SWITCHES[SHOTS], Switch::Screenshots));
 const FOLDER: &str = "폴더 열기";
 
 /// 설정의 하위 칸, 이름과 거기 나오는 `SWITCHES` 줄
-const GROUPS: [(&str, Range<usize>); 3] = [("검색창", 0..AUTO), ("플레이", AUTO..BROADCAST), ("기타", BROADCAST..SWITCHES.len())];
+const GROUPS: [(&str, Range<usize>); 4] = [("검색창", 0..AUTO), ("플레이", AUTO..BROADCAST), ("V-Archive", BROADCAST..BROADCAST), ("기타", BROADCAST..SWITCHES.len())];
+/// 계정을 연결하는 하위 칸, 토글이 없음
+const LINK: usize = 2;
+const _: () = assert!(GROUPS[LINK].1.start == GROUPS[LINK].1.end);
 const BROADCAST: usize = SHOTS + 3;
 const _: () = assert!(matches!(SWITCHES[BROADCAST], Switch::Broadcast));
 /// 하위 칸 왼쪽의 세로선, 밝은 부분은 고른 칸의 글 높이만큼
@@ -819,7 +820,7 @@ impl Window {
             if old.is_some() && on.is_some() { motion.go(*on == Some(true)) } else { motion.snap(*on == Some(true)) }
         }
         // 연결하면 같은 자리에 다른 버튼이 와서 섞어 바꾸고 옛 버튼의 호버를 지움
-        if self.shown && self.page == Page::Link && self.look.link.linked != look.link.linked {
+        if self.shown && self.on_link() && self.look.link.linked != look.link.linked {
             self.swap.swap();
             self.hover = None;
         }
@@ -1327,6 +1328,10 @@ impl Window {
         Some(kind_menu::beside(self.switch_rect(SHOTS), p.measure(FOLDER, &p.f.item).ceil() + p.px(lay::PAD) * 2.0, self.scale))
     }
 
+    fn on_link(&self) -> bool {
+        self.page == Page::Settings && self.group == LINK
+    }
+
     /// 지금 화면에 있는 설정 줄
     fn switches(&self) -> Range<usize> {
         if self.page == Page::Settings { GROUPS[self.group].1.clone() } else { 0..0 }
@@ -1412,7 +1417,7 @@ impl Window {
         if let Some(i) = self.switches().find(|&i| self.look.switches[i].1.is_some() && inside(popup::toggle_zone(self.switch_rect(i), self.scale))) {
             return Some(Hit::Switch(i));
         }
-        if self.page != Page::Link {
+        if !self.on_link() {
             return None;
         }
         if inside(self.my_page_button()) {
@@ -2399,7 +2404,7 @@ impl Window {
                 p.draw_tip(tip, r, i == self.switches().start, self.tips[i].value())?;
             }
         }
-        if self.page == Page::Link {
+        if self.on_link() {
             let (r, top) = (self.my_page_button(), Self::line_top(0));
             let span = (x, r.left - p.px(12.0));
             p.text_line("마이페이지", &f.item_bold, (p.px(top - 2.0), p.px(20.0)), &text_b, span)?;
@@ -3414,7 +3419,7 @@ pub(crate) fn message(a: &mut App, msg: u32, wp: WPARAM, lp: LPARAM) -> (Option<
             key @ (VK_UP | VK_DOWN) if !w.typing => {
                 pressed = w.beside(key == VK_DOWN);
             }
-            VK_V if w.page == Page::Link && unsafe { GetKeyState(VK_CONTROL.0 as i32) } < 0 => {
+            VK_V if w.on_link() && unsafe { GetKeyState(VK_CONTROL.0 as i32) } < 0 => {
                 // 누르고 있어도 한 번만
                 pressed = (lp.0 >> 30 & 1 == 0).then_some(Hit::Link(link::Button::Paste));
             }
