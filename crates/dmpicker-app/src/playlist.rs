@@ -200,7 +200,7 @@ impl Recent {
     }
 }
 
-/// 최근 고른 줄과 플레이리스트 사본, 즐겨찾기한 곡
+/// 최근 고른 줄과 플레이리스트 사본, 즐겨찾기한 곡과 메모
 #[derive(Default)]
 pub struct Library {
     /// 최신순, 최대 `RECENT_MAX`줄
@@ -209,10 +209,13 @@ pub struct Library {
     pub favorites: Vec<u32>,
     /// 히스토리에 있는 플레이리스트만, 응답이 안 와도 이걸로 보여 줌
     pub copies: HashMap<String, Playlist>,
-    /// 기록·즐겨찾기·플레이리스트 사본을 두는 곳, 없으면 파일에 안 씀
+    // 구버전이 키워드를 다시 저장해도 메모가 남도록 별도 파일에 둠
+    memos: HashMap<(u32, Mode, Diff), String>,
+    /// 저장할 폴더가 없으면 파일에 안 씀
     root: Option<PathBuf>,
     /// 즐겨찾기 파일을 못 읽었음, 덮어쓰면 목록을 잃으니 이번 실행 동안 저장 안 함
     favorites_unreadable: bool,
+    memos_unreadable: bool,
 }
 
 impl Library {
@@ -221,7 +224,18 @@ impl Library {
     pub fn load(root: PathBuf) -> Self {
         let favorites = read_list(&root, "favorites", |v| u32::try_from(v.as_u64()?).ok(), |line| line.trim().parse().ok());
         let recent = read_list(&root, "recent", Recent::from_json, Recent::parse);
-        let mut lib = Self { root: Some(root), favorites_unreadable: favorites.is_none(), ..Self::default() };
+        let memos = match std::fs::read(root.join("memos.json")) {
+            Ok(raw) => serde_json::from_slice(&raw).ok().and_then(|v| read_memos(&v)),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Some(HashMap::new()),
+            Err(_) => None,
+        };
+        let mut lib = Self {
+            root: Some(root),
+            favorites_unreadable: favorites.is_none(),
+            memos_unreadable: memos.is_none(),
+            memos: memos.unwrap_or_default(),
+            ..Self::default()
+        };
         let (favorites, moved_favorites) = favorites.unwrap_or_default();
         for id in favorites {
             if !lib.is_favorite(id) {
@@ -252,6 +266,27 @@ impl Library {
             let _ = std::fs::remove_file(root.join("recent.txt"));
         }
         lib
+    }
+
+    pub fn memo(&self, id: u32, mode: Mode, diff: Diff) -> Option<&str> {
+        self.memos.get(&(id, mode, diff)).map(String::as_str)
+    }
+
+    /// 파일에 못 써도 적은 글은 남겨서 다음 메모를 저장할 때 같이 씀
+    pub fn set_memo(&mut self, id: u32, mode: Mode, diff: Diff, text: &str) -> Result<(), &'static str> {
+        let text = text.trim();
+        if self.memo(id, mode, diff).unwrap_or_default() == text {
+            return Ok(());
+        }
+        if text.is_empty() {
+            self.memos.remove(&(id, mode, diff));
+        } else {
+            self.memos.insert((id, mode, diff), text.to_owned());
+        }
+        if self.memos_unreadable {
+            return Err("메모 파일을 읽을 수 없어 저장 불가");
+        }
+        if self.save_list("memos", memos_json(&self.memos)) { Ok(()) } else { Err("메모 저장 실패") }
     }
 
     pub fn is_favorite(&self, id: u32) -> bool {
@@ -350,6 +385,27 @@ impl Library {
         let saved = crate::sys::save_file(&root.join(format!("{name}.json")), list.to_string().as_bytes());
         saved.inspect_err(|e| eprintln!("save {name}: {e}")).is_ok()
     }
+}
+
+/// 곡마다 `{"5B SC": "메모"}`
+fn read_memos(value: &Value) -> Option<HashMap<(u32, Mode, Diff), String>> {
+    let mut memos = HashMap::new();
+    for (id, charts) in value.as_object()? {
+        let id = id.parse().ok()?;
+        for (chart, text) in charts.as_object()? {
+            let (mode, diff) = chart.split_once(' ')?;
+            memos.insert((id, Mode::from_label(mode)?, Diff::from_label(diff)?), text.as_str()?.to_owned());
+        }
+    }
+    Some(memos)
+}
+
+fn memos_json(memos: &HashMap<(u32, Mode, Diff), String>) -> Value {
+    let mut value = json!({});
+    for ((id, mode, diff), text) in memos {
+        value[id.to_string()][format!("{} {}", mode.label(), diff.label())] = json!(text);
+    }
+    value
 }
 
 /// `root`의 `{name}.json` 배열 항목, 없으면 옛 `{name}.txt` 줄 (옮겼는지도), 둘 다 없으면 빈 목록

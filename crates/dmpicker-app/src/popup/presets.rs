@@ -277,7 +277,7 @@ impl Popup {
     }
 
     /// 프리셋 시트 (다 편 시트 자리): 프리셋 줄과 삭제·완료 버튼, 안내 글
-    /// 안내 글은 키워드 시트 라벨 자리·글꼴, `l0`·`r0`은 패널 안쪽 16 정렬선
+    /// 안내 글은 키워드 시트 탭의 위 끝에 맞춤, `l0`·`r0`은 패널 안쪽 16 정렬선
     pub(super) fn draw_preset_sheet(&self, (l0, r0): (f32, f32)) -> Result<()> {
         let (g, f) = (self.gfx.as_ref().unwrap(), self.fonts.as_ref().unwrap());
         let pl = self.preset_layout();

@@ -704,6 +704,7 @@ fn stop_updates(a: &mut App) {
 /// 데이터 작업은 끝날 때까지 기다림, 인식·이동은 누르던 키를 떼게 최대 1초만 기다림
 fn stop_all(a: &mut App) {
     if let Some(job) = a.replace.take() { job.stop(); }
+    a.popup.save_memo();
     a.auto = auto_record::Jobs::default();
     if let Some((cancel, _)) = &a.job { cancel.store(true, Ordering::Relaxed); }
     stop_updates(a);

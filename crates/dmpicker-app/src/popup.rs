@@ -5,6 +5,7 @@ use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::time::{Duration, Instant};
 
+use unicode_segmentation::UnicodeSegmentation;
 use windows::core::{Interface, Result, BOOL};
 use windows::Win32::Foundation::{HWND, LPARAM, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Direct2D::Common::*;
@@ -40,6 +41,8 @@ mod presets;
 mod reorder;
 
 const LIMIT: usize = 50;
+/// 곡 메모 최대 길이 (화면 글자), 줄이 글자보다 많을 수 없어 줄 수 한도로도 씀
+const MEMO_LIMIT: usize = 100;
 pub(crate) const NO_MATCH: &str = "일치하는 곡 없음";
 const NO_HIDDEN_SONGS: &str = "숨긴 곡 없음";
 const EXCLUDE_TITLE: &str = "검색 제외";
@@ -164,6 +167,9 @@ const SEG_HISTORY: usize = 2;
 const SEG_EXCLUDE: usize = 3;
 const SEG_SORT: usize = 4;
 const SEG_PLAY: usize = 5;
+const SEG_KEYWORD: usize = 6;
+const SEG_MEMO_MODE: usize = 7;
+const SEG_MEMO_DIFF: usize = 8;
 
 /// 논리 (96 dpi) 레이아웃, 검색창 전체 너비는 늘 `W`
 pub(crate) mod lay {
@@ -189,7 +195,7 @@ pub(crate) mod lay {
     pub const LINE_H: f32 = 54.0;
     /// 설정 시트 휠 한 칸, 내 곡 목록부터 아래 묶음끼리의 간격
     pub const SETTINGS_WHEEL: f32 = LINE_H;
-    /// 키워드 칩·결과 줄 수 한도 기준 높이
+    /// 결과 줄 수 한도 기준 높이
     pub const CONTENT_H: f32 = 402.0;
     /// 탭 아래 끝, 제목·요약은 다른 시트 첫 줄 띠(위 8, 높이 48)에 두고 탭은 그 아래 8부터 높이 32
     pub const EXCLUDE_TOP: f32 = PAD + ROW_H + GAP + TAB_H;
@@ -235,13 +241,15 @@ pub(crate) mod lay {
     /// 히스토리 맨 위 탭 띠: 위 8 + 세그먼트 32, 그 아래 8은 줄 목록의 PAD (6줄이면 344)
     pub const TABS_H: f32 = PAD + TAB_H;
     /// 뽑은 기록 맨 위 띠: 위 8 + 무작위 줄 + 라벨 (위 8, 줄 높이 16), 그 아래 8은 줄 목록의 PAD
-    /// 첫 줄이 키워드 칩처럼 패널 위 88에서 시작 (6줄이면 384, 설정 시트보다 낮음)
+    /// 첫 줄은 패널 위 88에서 시작
     pub const ROLLS_HEAD_H: f32 = PAD + ROW_H + 8.0 + 16.0;
-    /// 키워드 칩 줄 한도: 칩 위 88, 아래 안내 문구·여백 44를 빼고 창 높이에 드는 줄 (칩 28 + 간격 6)
-    pub const CHIP_LINES: usize = ((PANEL_MAX.max(CONTENT_H) - 88.0 - 44.0 + CHIP_GAP) / (CHIP_H + CHIP_GAP)) as usize; // 8
+    /// 키워드 칩 줄 한도, 더 줄이면 이미 넣어 둔 여덟째 줄 칩이 안 보임
+    pub const CHIP_LINES: usize = 8;
     /// 플레이리스트 결과 아래 칸의 글 줄 높이와 줄 수 한도, 넘는 코멘트는 말줄임
     pub const NOTE_LINE: f32 = 19.0;
     pub const NOTE_LINES: usize = 5;
+    /// 메모 오른쪽에 비워 두는 글자 수 자리, 가장 긴 `100/100`과 사이 16
+    pub const COUNT_W: f32 = 60.0;
     /// 아래 칸 위아래 여백, 줄 높이 안 여백까지 더하면 글자 위아래가 16으로 같음 (= 양옆)
     pub const FOOT_PAD: f32 = 12.0;
 }
@@ -318,7 +326,7 @@ enum View {
     Exclude,
     /// 최근 고른 곡·플레이리스트, 즐겨찾기, 프리셋, 히스토리 버튼으로 엶
     History,
-    /// 곡 하나의 내 키워드, 결과·히스토리 줄을 우클릭하거나 F2로 엶
+    /// 곡 하나의 키워드와 메모, 결과·히스토리 줄을 우클릭하거나 F2로 엶
     Keywords,
     /// 무작위 줄로 나온 곡, 결과·히스토리의 무작위 줄을 우클릭하거나 F2로 엶
     Rolls,
@@ -376,7 +384,7 @@ enum Sheet {
     Results,
     /// 최근 고른 곡·플레이리스트, 즐겨찾기, 프리셋 줄
     History,
-    /// 곡 줄과 키워드 칩
+    /// 곡 줄과 키워드 칩 또는 메모
     Keywords,
     /// 무작위 줄과 나온 곡 줄
     Rolls,
@@ -406,8 +414,12 @@ struct KeywordEdit {
     /// `songs` 인덱스, 색인을 다시 만들어도 그대로
     song: usize,
     from: View,
-    /// 열기 전 입력, 시트에선 입력 칸에 키워드를 씀
+    /// 시트를 열기 전 입력
     edit: Editor,
+    /// 메모 탭에 있는 동안 보관하는 키워드 입력
+    draft: Option<Editor>,
+    /// 메모를 쓰는 채보
+    chart: (Mode, Diff),
     row: Row,
     scroll: usize,
     /// 한 번 더 Backspace를 누르면 지울 칩
@@ -1499,6 +1511,9 @@ enum Hit {
     Row(usize),
     /// 히스토리 맨 위 탭의 한 칸
     Tab(HistoryTab),
+    MemoTab(bool),
+    MemoMode(Mode),
+    MemoDiff(Diff),
     /// 키워드 시트의 별 (즐겨찾기) 버튼
     Favorite,
     /// 검색 제외 시트 탭의 한 칸
@@ -1714,8 +1729,11 @@ struct KeywordLayout {
     /// 완료 버튼 왼쪽의 별 버튼
     fav: D2D_RECT_F,
     done: D2D_RECT_F,
-    label: f32,
-    chips_top: f32,
+    tabs: D2D_RECT_F,
+    body_top: f32,
+    memo: Option<String>,
+    /// 메모 탭의 버튼 모드와 난이도 칸
+    charts: Option<(D2D_RECT_F, D2D_RECT_F)>,
     chips: Vec<(D2D_RECT_F, D2D_RECT_F)>, // 칩과 그 안의 × 버튼, 창에 안 들어가는 칩은 빠짐
     note: f32,
     height: f32,
@@ -2014,10 +2032,10 @@ pub struct Popup {
     close: Tween,           // 닫는 동안 0에서 1로
     sel_y: Spring,          // 선택 강조 위쪽, 패널 px (높이는 한 줄)
     scroll_s: Scroll,       // 목록 오프셋 px, scroll x 줄 간격을 따라가고 막대를 끄는 동안엔 scroll이 따라옴
-    seg: [SegThumb; 6],     // 세그먼트 손잡이 [모드, 난이도, 히스토리 탭, 검색 제외 탭, 정렬, 기록 상태]
+    seg: [SegThumb; 9],     // 세그먼트 손잡이, segment_choices 순서
     sheet_swap: Crossfade,  // 시트 내용, 보기나 카드가 바뀌면 겹쳐 바꿈
     exclude_hl: Option<Spring>, // 검색 제외 줄 강조 위쪽 (목록 맨 위에서), 줄을 옮기면 다른 목록 선택 강조처럼 미끄러짐
-    list_swap: Crossfade,   // 히스토리·검색 제외 줄 목록, 탭이 바뀌면 겹쳐 바꿈 (탭은 제자리)
+    list_swap: Crossfade,   // 탭은 제자리에 두고 아래 내용만 겹쳐 바꿈
     star: Option<StarMotion>, // 키워드 시트 별 버튼 모션, 시트를 닫으면 버림
     toggles: [ToggleMotion; Toggle::ALL.len()],
     tips: [Tween; Toggle::ALL.len()],
@@ -2142,13 +2160,13 @@ struct SheetGeom {
     alpha: f32,
 }
 
-/// 플레이리스트 결과 줄 목록 아래 칸 (`foot_of`), 높이·줄 수 계산과 그리기가 같이 씀
+/// 결과와 히스토리 아래 칸, 높이와 줄 수 계산에 같이 씀
 struct Foot {
     /// 고른 항목의 효과·목표 점수
     meta: Option<String>,
-    /// 고른 항목의 코멘트, 없으면 플레이리스트 이름과 곡 수
+    /// 코멘트나 곡 메모, 없으면 플레이리스트 이름과 곡 수
     note: String,
-    /// `note`가 코멘트면 글자색, 이름·곡 수면 보조색
+    /// 이름과 곡 수만 보조색
     comment: bool,
     /// `note`의 줄 수, 최대 `NOTE_LINES`
     lines: usize,
@@ -2385,7 +2403,7 @@ impl Popup {
             close: Tween::new(0.0),
             sel_y: SEL_SPRING,
             scroll_s: Scroll::new(),
-            seg: [SegThumb::new(); 6],
+            seg: [SegThumb::new(); 9],
             sheet_swap: Crossfade::new(),
             exclude_hl: None,
             list_swap: Crossfade::new(),
@@ -2875,6 +2893,7 @@ impl Popup {
         if !self.visible || self.closing {
             return;
         }
+        self.save_memo();
         if self.view == View::Filter {
             self.finish_filter_input();
         }
@@ -3204,36 +3223,51 @@ impl Popup {
         self.px(lay::SETTINGS_H) - self.settings_height()
     }
 
-    /// 키워드 시트: 결과 줄과 같은 곡 줄, 라벨, 줄바꿈하며 흐르는 칩, 안내 문구
     /// 그리기·판정·시트 높이가 같이 씀
     fn keyword_layout(&self) -> KeywordLayout {
         let top = self.panel_top();
-        let y = |v: f32| top + self.px(v);
         let done = self.done_button();
         // 별 버튼은 완료 왼쪽 8에 30 x 30, 같은 줄 가운데
         let fav_r = done.left - self.px(8.0);
         let fav = rect(fav_r - self.px(30.0), done.top, fav_r, done.bottom);
-        // 곡 줄 아래 8에 라벨 (줄 높이 16), 그 아래 8부터 칩 (높이 28, 세로 간격 6)
-        // 안내 문구는 칩 아래 12 (줄 높이 16), 맨 아래 여백은 양옆과 같은 16
         let (h, gap) = (self.px(lay::CHIP_H), self.px(lay::CHIP_GAP));
-        let chips_top = y(88.0);
-        let words = self.keyword_song().map_or(&[][..], |s| &s.user_keys[..]);
+        // 목록 줄이 없는 시트라 탭도 줄 강조(8)가 아니라 재킷·버튼·칩과 같은 16 정렬선
+        let (l, r) = (self.px(lay::MARGIN + lay::INSET), self.px(lay::MARGIN + lay::W - lay::INSET));
+        let band = self.sheet_tabs_rect();
+        let tabs = rect(l, band.top, r, band.bottom);
+        let memo = self.memo_tab().then(|| self.query());
+        let charts = memo.is_some().then(|| {
+            let (y, w) = (tabs.bottom + self.px(lay::GAP), ((r - l - self.px(lay::GAP)) / 2.0).round());
+            (rect(l, y, l + w, y + self.px(lay::TAB_H)), rect(r - w, y, r, y + self.px(lay::TAB_H)))
+        });
+        let body_top = charts.map_or(tabs.bottom, |(c, _)| c.bottom) + self.px(lay::GAP);
+        // 메모 탭에선 칩의 클릭 영역도 남기지 않음
+        let words = self.keyword_song().filter(|_| memo.is_none()).map_or(&[][..], |s| &s.user_keys[..]);
         let flow = self.chip_flow(words.iter().map(String::as_str));
         // 줄 한도를 넘는 칩은 안 그림, 추가할 땐 막으니 파일을 직접 고친 경우뿐
         let lines = flow.last().map_or(1, |&(.., line)| line + 1).min(lay::CHIP_LINES);
-        let chips = flow
+        let chips: Vec<_> = flow
             .into_iter()
             .take_while(|&(.., line)| line < lay::CHIP_LINES)
             .map(|(x, cw, line)| {
-                let t = chips_top + (h + gap) * line as f32;
+                let t = body_top + (h + gap) * line as f32;
                 let (bx, by) = (x + cw - self.px(24.0), t + ((h - self.px(20.0)) / 2.0).round());
                 (rect(x, t, x + cw, t + h), rect(bx, by, bx + self.px(20.0), by + self.px(20.0)))
             })
             .collect();
-        let chips_bottom = chips_top + (h + gap) * lines as f32 - gap;
-        let note = chips_bottom + self.px(12.0);
-        let bottom = if self.keyword_note().is_some() { note + self.px(16.0) } else { chips_bottom };
-        KeywordLayout { fav, done, label: y(lay::PAD + lay::ROW_H + 8.0), chips_top, chips, note, height: bottom + self.px(lay::INSET) - top }
+        let end = body_top + h + match &memo {
+            Some(text) => self.px(lay::NOTE_LINE * (self.note_lines(text, MEMO_LIMIT, lay::COUNT_W) - 1) as f32),
+            None => (h + gap) * (lines - 1) as f32,
+        };
+        let note = end + self.px(12.0);
+        // 눈에 보이는 끝에서 판 아래까지 양옆과 같은 16
+        // 바탕 없는 글은 줄 높이 안에 이미 8이 비어 있어서 8만 더함
+        let bottom = if self.keyword_note().is_some() {
+            note + self.px(16.0 + lay::INSET)
+        } else {
+            end + self.px(if chips.is_empty() { lay::GAP } else { lay::INSET })
+        };
+        KeywordLayout { fav, done, tabs, body_top, memo, charts, chips, note, height: bottom - top }
     }
 
     /// 시트 맨 위 줄의 글 버튼: 오른쪽 끝을 `right`에 맞추고 줄 가운데, 높이 30에 글 좌우로 14
@@ -3247,7 +3281,8 @@ impl Popup {
         self.head_button(self.px(lay::MARGIN + lay::W) - self.px(lay::PAD) - self.px(8.0), DONE_LABEL)
     }
 
-    /// 뽑은 기록 시트: 무작위 줄 오른쪽에 완료와 그 왼쪽 8에 초기화, 라벨은 키워드 시트 라벨 자리
+    /// 뽑은 기록 시트의 무작위 줄 오른쪽에 완료와 그 왼쪽 8에 초기화
+    /// 라벨은 키워드 시트 탭의 위 끝에 맞춤
     /// 그리기와 판정이 같이 씀
     fn roll_layout(&self) -> RollLayout {
         let done = self.done_button();
@@ -3255,7 +3290,7 @@ impl Popup {
         RollLayout { clear, done, label: self.panel_top() + self.px(lay::PAD + lay::ROW_H + 8.0) }
     }
 
-    /// 프리셋 시트: 키워드 시트 맨 위 줄과 같은 배치, 별 자리 (완료 왼쪽 8)에 삭제, 라벨 자리에 안내 글 한 줄
+    /// 프리셋은 키워드 시트의 별 자리에 삭제 버튼, 탭 자리에 안내 글 한 줄
     /// 그리기·판정·시트 높이가 같이 씀
     fn preset_layout(&self) -> PresetLayout {
         let top = self.panel_top();
@@ -3422,7 +3457,7 @@ impl Popup {
         self.is_open() && (self.dragging || matches!(self.hover, Hit::Text | Hit::FilterControl(record_filter::Control::Rate(_))))
     }
 
-    /// 지금 보기에 한 번에 보이는 줄 자리 수, 플레이리스트 결과는 아래 칸을 뺀 만큼
+    /// 아래 칸을 빼고 한 번에 보이는 줄 수
     /// 스크롤·키 이동·마우스 판정이 씀, 높이와 그리기는 그 시트의 아래 칸으로 `page_above`를 바로 부름
     fn page(&self) -> usize {
         page_above(self.foot_of(self.sheet_now()).as_ref())
@@ -3451,7 +3486,7 @@ impl Popup {
                 self.head_h(Sheet::History) + self.px(lay::PAD) + self.preset_list_h() + self.px(lay::PAD)
             }
             s => {
-                // 플레이리스트 결과는 줄 목록 밑에 아래 칸이 붙음, 고른 줄이 바뀌면 높이도 따라감
+                // 고른 줄의 코멘트나 메모에 따라 높이도 달라짐
                 // 히스토리·뽑은 기록은 줄 목록 위에 띠
                 let foot = self.foot_of(s);
                 let n = self.rows().len().min(page_above(foot.as_ref()));
@@ -3460,15 +3495,17 @@ impl Popup {
         }
     }
 
-    /// 플레이리스트 결과 아래 칸, 검색어를 지워 결과가 사라지는 동안에도 그대로
-    /// 효과·목표와 코멘트는 고를 수 있는 항목을 골랐을 때만
+    /// 검색어를 지워 결과가 사라지는 동안에도 아래 칸은 그대로 둠
     fn foot_of(&self, s: Sheet) -> Option<Foot> {
-        if s != Sheet::Results || self.results.is_empty() {
-            return None;
-        }
-        let data = self.playlist_data()?;
-        let entry = match self.results.get(self.selected) {
-            Some(Row::Chart(..)) => self.playlist_entry(self.selected),
+        let data = match s {
+            Sheet::Results => self.playlist_data(),
+            Sheet::History => None,
+            _ => return None,
+        };
+        let row = *self.rows_of(s).get(self.selected)?;
+        // 효과·목표와 코멘트는 플레이리스트 결과에서 고를 수 있는 항목을 골랐을 때만
+        let entry = match row {
+            Row::Chart(..) if data.is_some() => self.playlist_entry(self.selected),
             _ => None,
         };
         let meta = entry.and_then(|e| {
@@ -3481,24 +3518,38 @@ impl Popup {
                 (None, target) => target,
             }
         });
-        let comment = entry.and_then(|e| e.note.as_deref()).map(str::trim).filter(|n| !n.is_empty());
-        let note = comment.map_or_else(|| format!("{}  ·  {}곡", data.name, data.entries.len()), str::to_owned);
-        let lines = self.foot_layout(&note).and_then(|l| {
-            let mut m = DWRITE_TEXT_METRICS::default();
-            unsafe { l.GetMetrics(&mut m) }.ok().map(|_| m.lineCount as usize)
-        });
-        let lines = lines.unwrap_or_else(|| note.lines().count()).clamp(1, lay::NOTE_LINES);
+        let comment = entry.and_then(|e| e.note.as_deref()).map(str::trim).filter(|n| !n.is_empty())
+            .or_else(|| {
+                let (mode, diff) = self.row_chart(row)?;
+                self.library.memo(self.catalog.songs[row.song()?].id, mode, diff)
+            });
+        let note = match comment {
+            Some(text) => text.to_owned(),
+            None => {
+                let data = data?;
+                format!("{}  ·  {}곡", data.name, data.entries.len())
+            }
+        };
+        // 일반 목록에서 다섯 줄부터는 커서 아래 곡이 밀림
+        let lines = self.note_lines(&note, if data.is_some() { lay::NOTE_LINES } else { 4 }, 0.0);
         Some(Foot { meta, note, comment: comment.is_some(), lines })
     }
 
-    /// 아래 칸 글: 16 정렬선 사이에서 줄바꿈, 줄 높이 19 (늘어난 만큼 글자 위아래에 반씩)
-    /// `NOTE_LINES`줄을 넘으면 마지막 줄 끝에 말줄임, 줄 수 (`lineCount`)는 가려진 줄까지 셈
-    fn foot_layout(&self, text: &str) -> Option<IDWriteTextLayout> {
+    fn note_lines(&self, text: &str, limit: usize, tail: f32) -> usize {
+        let lines = self.note_layout(text, limit, tail).and_then(|l| {
+            let mut m = DWRITE_TEXT_METRICS::default();
+            unsafe { l.GetMetrics(&mut m) }.ok().map(|_| m.lineCount as usize)
+        });
+        lines.unwrap_or_else(|| text.lines().count()).clamp(1, limit)
+    }
+
+    /// 가려진 줄도 줄 수에 들어가서 높이와 말줄임에 같은 한도를 씀, `tail`은 오른쪽에 비울 폭
+    fn note_layout(&self, text: &str, limit: usize, tail: f32) -> Option<IDWriteTextLayout> {
         let (g, f) = (self.gfx.as_ref()?, self.fonts.as_ref()?);
-        let (l, r) = (self.px(lay::MARGIN + lay::INSET), self.px(lay::MARGIN + lay::W - lay::INSET));
+        let (l, r) = (self.px(lay::MARGIN + lay::INSET), self.px(lay::MARGIN + lay::W - lay::INSET - tail));
         let lh = lay::NOTE_LINE * self.scale;
         // 반 줄 여유를 둬야 소수점 오차로 마지막 줄이 안 잘림
-        let layout = g.layout(text, &f.item, r - l, lh * (lay::NOTE_LINES as f32 + 0.5)).ok()?;
+        let layout = g.layout(text, &f.item, r - l, lh * (limit as f32 + 0.5)).ok()?;
         unsafe {
             // 캐시된 레이아웃이라 처음 한 번만 바꿈 (형식은 한 줄, 줄 간격은 글꼴 기본)
             if layout.GetWordWrapping() != DWRITE_WORD_WRAPPING_EMERGENCY_BREAK {
@@ -3555,7 +3606,7 @@ impl Popup {
             if inside(&self.done_button(), x, y) {
                 return Hit::DoneExclude;
             }
-            let r = self.exclude_tabs_rect();
+            let r = self.sheet_tabs_rect();
             if inside(&r, x, y) {
                 return Hit::ExcludeTab(ExcludeTab::ALL[segment_at(&r, x, ExcludeTab::ALL.len())]);
             }
@@ -3574,6 +3625,17 @@ impl Popup {
             }
             if inside(&kl.done, x, y) {
                 return Hit::Done;
+            }
+            if inside(&kl.tabs, x, y) {
+                return Hit::MemoTab(segment_at(&kl.tabs, x, 2) == 1);
+            }
+            if let Some((mode, diff)) = kl.charts {
+                if inside(&mode, x, y) {
+                    return Hit::MemoMode(Mode::ALL[segment_at(&mode, x, 4)]);
+                }
+                if inside(&diff, x, y) {
+                    return Hit::MemoDiff(Diff::ALL[segment_at(&diff, x, 4)]);
+                }
             }
             // × 버튼은 작아서 칩 오른쪽 끝까지, 위아래는 칩 높이만큼
             if let Some(i) = kl.chips.iter().position(|(c, b)| inside(&rect(b.left, c.top, c.right, c.bottom), x, y)) {
@@ -3712,17 +3774,23 @@ impl Popup {
         }
         let Some(song) = row.song() else { return false };
         self.finish_input();
+        let Some(chart) = self.row_chart(row) else { return false };
+        self.seg[SEG_MEMO_MODE].snap(chart.0.index() as f32);
+        self.seg[SEG_MEMO_DIFF].snap(chart.1.index() as f32);
         self.keyword_edit = Some(KeywordEdit {
             song,
+            chart,
             from: self.view,
             edit: std::mem::take(&mut self.edit),
             row,
             scroll: self.scroll,
+            draft: None,
             remove: None,
             note: None,
         });
         self.clear_input();
         self.view = View::Keywords;
+        self.seg[SEG_KEYWORD].snap(0.0);
         self.hover = Hit::None;
         self.retarget_panel();
         true
@@ -3835,6 +3903,9 @@ impl Popup {
         if !matches!(sheet, View::Keywords | View::Rolls | View::Preset) {
             return;
         }
+        if !self.save_memo() {
+            return;
+        }
         // 시트에 쓰던 글의 조합 중인 글자는 원래 입력에 안 붙게 버림
         self.preedit.clear();
         self.notify_composition(CPS_CANCEL);
@@ -3863,6 +3934,84 @@ impl Popup {
     /// 키워드 시트의 곡 (키워드는 `user_keys`)
     fn keyword_song(&self) -> Option<&Song> {
         self.keyword_edit.as_ref().map(|k| &self.catalog.songs[k.song])
+    }
+
+    fn memo_tab(&self) -> bool {
+        self.keyword_edit.as_ref().is_some_and(|k| k.draft.is_some())
+    }
+
+    /// 메모를 여는 채보, 목록에도 같은 채보의 메모가 보임
+    fn row_chart(&self, row: Row) -> Option<(Mode, Diff)> {
+        match row {
+            Row::Chart(_, mode, diff) => Some((mode, diff)),
+            Row::Song(song) => Some(self.memo_chart(song, self.mode_choice, self.diff_choice)),
+            _ => None,
+        }
+    }
+
+    /// 그 채보가 없는 곡이면 같은 버튼에서 가장 어려운 채보
+    fn memo_chart(&self, song: usize, mode: Mode, diff: Diff) -> (Mode, Diff) {
+        let has = |d: &Diff| self.catalog.songs[song].level(mode, *d).is_some();
+        (mode, if has(&diff) { diff } else { Diff::ALL.into_iter().rev().find(has).unwrap_or(diff) })
+    }
+
+    /// 저장을 못 하면 쓰던 글이 남게 안 옮김
+    fn set_memo_chart(&mut self, mode: Mode, diff: Diff) {
+        let Some(k) = &self.keyword_edit else { return };
+        let chart = self.memo_chart(k.song, mode, diff);
+        if k.chart == chart || !self.save_memo() {
+            return;
+        }
+        if let Some(k) = &mut self.keyword_edit {
+            k.chart = chart;
+        }
+        self.set_sheet_input(self.memo_editor());
+    }
+
+    fn memo_editor(&self) -> Editor {
+        let mut edit = Editor::new(MEMO_LIMIT);
+        let memo = self.keyword_edit.as_ref().and_then(|k| self.library.memo(self.catalog.songs[k.song].id, k.chart.0, k.chart.1));
+        edit.insert(memo.unwrap_or_default());
+        edit
+    }
+
+    fn set_sheet_input(&mut self, edit: Editor) {
+        self.clear_input();
+        self.edit = edit;
+        self.set_keyword_note(None);
+        self.retarget_panel();
+    }
+
+    pub fn save_memo(&mut self) -> bool {
+        let Some(k) = self.keyword_edit.as_ref().filter(|k| k.draft.is_some()) else { return true };
+        let (id, (mode, diff)) = (self.catalog.songs[k.song].id, k.chart);
+        self.complete_composition();
+        if let Err(note) = self.library.set_memo(id, mode, diff, self.edit.text()) {
+            self.set_keyword_note(Some(note));
+            return false;
+        }
+        true
+    }
+
+    fn set_memo_tab(&mut self, memo: bool) {
+        if self.memo_tab() == memo {
+            return;
+        }
+        let edit = if memo {
+            self.finish_input();
+            let edit = self.memo_editor();
+            let Some(k) = &mut self.keyword_edit else { return };
+            k.draft = Some(std::mem::take(&mut self.edit));
+            edit
+        } else {
+            if !self.save_memo() {
+                return;
+            }
+            let Some(draft) = self.keyword_edit.as_mut().and_then(|k| k.draft.take()) else { return };
+            draft
+        };
+        self.list_swap.swap();
+        self.set_sheet_input(edit);
     }
 
     /// 키워드 시트의 곡이 즐겨찾기인지
@@ -4059,7 +4208,7 @@ impl Popup {
             if !repeat {
                 self.toggle_sheet_favorite();
             }
-        } else if vk == VK_ESCAPE || (open_key && vk == VK_F2) {
+        } else if vk == VK_ESCAPE || (open_key && vk == VK_F2) || (vk == VK_RETURN && self.memo_tab()) {
             self.close_row_sheet();
         } else if vk == VK_RETURN {
             self.complete_composition();
@@ -4069,7 +4218,7 @@ impl Popup {
             } else {
                 self.try_add_keyword(&q);
             }
-        } else if vk == VK_BACK && empty {
+        } else if vk == VK_BACK && empty && !self.memo_tab() {
             self.keyword_backspace(repeat);
         } else {
             // 시트에선 입력 편집만, 모드 바꾸기·곡 고르기는 막음
@@ -4096,7 +4245,8 @@ impl Popup {
             self.release_exclude();
         }
         self.close_row_sheet();
-        if self.view == v {
+        // 메모를 저장 못 하면 시트가 안 닫힘
+        if self.view == v || self.memo_tab() {
             return;
         }
         self.preset_fold = None;
@@ -4346,7 +4496,7 @@ impl Popup {
         })
     }
 
-    /// 입력이 비었을 때 히스토리는 이웃 탭, 검색 제외는 방향에 맞는 탭으로 이동
+    /// 입력이 비었을 때만 방향키로 탭 이동
     fn arrow_tab(&mut self, right: bool) -> bool {
         match self.view {
             View::History => {
@@ -4359,6 +4509,7 @@ impl Popup {
                 self.set_history_tab(HistoryTab::ALL[next]);
             }
             View::Exclude => self.set_exclude_tab(ExcludeTab::ALL[right as usize]),
+            View::Keywords => self.set_memo_tab(right),
             _ => return false,
         }
         true
@@ -4593,7 +4744,7 @@ impl Popup {
     }
 
     /// 탭 (세그먼트): 히스토리 탭처럼 양 끝이 줄 강조와 같음, 첫 줄 띠 아래 8에 높이 32, 바로 아래부터 줄 목록
-    fn exclude_tabs_rect(&self) -> D2D_RECT_F {
+    fn sheet_tabs_rect(&self) -> D2D_RECT_F {
         sheet_tabs_rect(self.sheet_geom().rect, self.scale)
     }
 
@@ -4729,7 +4880,7 @@ impl Popup {
             g.dc.DrawTextLayout(gfx::pt(left - BEARING, self.panel_top() + self.px(lay::PAD + lay::TITLE_Y)), &title, &g.brush(TEXT)?, D2D1_DRAW_TEXT_OPTIONS_NONE);
         }
         draw_button(g, &f.item, done, DONE_LABEL, self.hover == Hit::DoneExclude, self.scale)?;
-        draw_segments(g, f, self.exclude_tabs_rect(), &["DLC", "숨긴 곡"], self.seg[SEG_EXCLUDE].ends(), lay::PANEL_R - lay::PAD, self.scale)
+        draw_segments(g, f, self.sheet_tabs_rect(), &["DLC", "숨긴 곡"], self.seg[SEG_EXCLUDE].ends(), lay::PANEL_R - lay::PAD, self.scale)
     }
 
     /// 탭마다 바뀌는 요약과 줄 목록, 줄이 없으면 빈 목록 띠 가운데에 문구
@@ -5864,11 +6015,15 @@ impl Popup {
         self.beads.press(k, at, self.view, self.hwnd);
     }
 
-    /// 세그먼트마다 고른 칸: 모드, 난이도, 히스토리 탭, 검색 제외 탭, 정렬, 기록 상태
-    fn segment_choices(&self) -> [usize; 6] {
+    /// `SEG_` 번호 순서
+    fn segment_choices(&self) -> [usize; 9] {
+        // 시트가 닫히는 동안엔 손잡이가 제자리에 있음
+        let memo = self.keyword_edit.as_ref().map(|k| (k.chart.0.index(), k.chart.1.index()));
+        let (mode, diff) = memo.unwrap_or_else(|| (self.seg[SEG_MEMO_MODE].target() as usize, self.seg[SEG_MEMO_DIFF].target() as usize));
         [
             self.mode_choice.index(), self.diff_choice.index(), self.history_tab as usize, self.exclude_tab as usize,
-            self.record_filter.effective_sort(&self.records).0 as usize, self.record_filter.play as usize,
+            self.record_filter.effective_sort(&self.records).0 as usize, self.record_filter.play as usize, self.memo_tab() as usize,
+            mode, diff,
         ]
     }
 
@@ -6015,6 +6170,7 @@ impl Popup {
                 ExcludeTab::Songs => "숨길 곡 찾기",
             },
             View::Rolls => "나온 곡에서 찾기",
+            View::Keywords if self.memo_tab() => "채보 메모",
             View::Keywords => "추가할 키워드",
             View::Preset => "프리셋 이름",
             View::History if self.history_tab == HistoryTab::Presets => "프리셋에서 찾기",
@@ -6205,7 +6361,7 @@ impl Popup {
                     self.cycle_diff(if vk == VK_LEFT { -1 } else { 1 });
                     return Some((0, Action::Choice));
                 }
-                // 히스토리·검색 제외 탭은 왼쪽·오른쪽 방향키로 바꿈, 입력 중엔 캐럿을 옮기니 안 바꿈
+                // 입력 중에는 캐럿 이동이 먼저임
                 if !self.typed() && matches!(vk, VK_LEFT | VK_RIGHT) && self.arrow_tab(vk == VK_RIGHT) {
                     return Some((0, Action::None));
                 }
@@ -6692,6 +6848,25 @@ impl Popup {
                 self.set_history_tab(tab);
                 Action::None
             }
+            Hit::MemoTab(memo) => {
+                self.set_memo_tab(memo);
+                Action::None
+            }
+            Hit::MemoMode(mode) => {
+                if let Some(diff) = self.keyword_edit.as_ref().map(|k| k.chart.1) {
+                    self.set_memo_chart(mode, diff);
+                }
+                Action::None
+            }
+            Hit::MemoDiff(diff) => {
+                if let Some((song, mode)) = self.keyword_edit.as_ref().map(|k| (k.song, k.chart.0)) {
+                    // 없는 난이도는 흐린 칸이라 안 눌림
+                    if self.catalog.songs[song].level(mode, diff).is_some() {
+                        self.set_memo_chart(mode, diff);
+                    }
+                }
+                Action::None
+            }
             Hit::Done | Hit::DoneRolls => {
                 self.close_row_sheet();
                 Action::None
@@ -7094,16 +7269,13 @@ impl Popup {
         }
     }
 
-    /// 키워드 시트 (다 편 시트 자리): 곡 줄과 별·완료 버튼, 라벨, 칩, 안내 문구
-    /// `jacket`은 곡 재킷, `l0`·`r0`은 패널 안쪽 16 정렬선
-    fn draw_keywords(&self, song: &Song, jacket: Option<&ID2D1Bitmap1>, (l0, r0): (f32, f32)) -> Result<()> {
+    fn draw_keyword_head(&self, song: &Song, jacket: Option<&ID2D1Bitmap1>, kl: &KeywordLayout) -> Result<()> {
         let (g, f) = (self.gfx.as_ref().unwrap(), self.fonts.as_ref().unwrap());
         let dc = &g.dc;
         let s = self.scale;
         let (text_b, sub_b) = (g.brush(TEXT)?, g.brush(SUB)?);
         let icon_box = self.px(lay::ICON);
         let ct = self.panel_top();
-        let kl = self.keyword_layout();
         unsafe {
             // 곡 줄: 결과 줄과 같은 재킷·제목·아랫줄 (선택 강조 없음), 레벨 칸 자리에 별과 완료 버튼
             let y = ct + self.px(lay::PAD);
@@ -7132,11 +7304,34 @@ impl Popup {
                     dc.FillEllipse(&circle(sx + dx, sy + dy, sp.size / 2.0 * scale * s), &g.brush(with_alpha(FAVORITE, alpha_step(a)))?);
                 }
             }
+        }
+        draw_segments(g, f, kl.tabs, &["키워드", "메모"], self.seg[SEG_KEYWORD].ends(), lay::SEG_R, s)
+    }
 
-            let faint_b = g.brush(FAINT)?;
-            self.text_line("내 키워드", &f.sub, kl.label, self.px(16.0), &sub_b, (l0, r0))?;
-            if song.user_keys.is_empty() {
-                self.text_line("아직 없음", &f.item_regular, kl.chips_top, self.px(28.0), &faint_b, (l0, r0))?;
+    fn draw_keywords(&self, song: &Song, kl: &KeywordLayout, (l0, r0): (f32, f32)) -> Result<()> {
+        let (g, f) = (self.gfx.as_ref().unwrap(), self.fonts.as_ref().unwrap());
+        let dc = &g.dc;
+        let (text_b, faint_b) = (g.brush(TEXT)?, g.brush(FAINT)?);
+        let h = self.px(lay::CHIP_H);
+        unsafe {
+            if kl.memo.as_ref().map_or(song.user_keys.is_empty(), String::is_empty) {
+                self.text_line("아직 없음", &f.item_regular, kl.body_top, h, &faint_b, (l0, r0))?;
+            }
+            if let Some((mode, diff)) = kl.charts {
+                draw_segments(g, f, mode, &Mode::ALL.map(Mode::label), self.seg[SEG_MEMO_MODE].ends(), lay::SEG_R, self.scale)?;
+                let now = self.keyword_edit.as_ref().map_or(self.mode_choice, |k| k.chart.0);
+                let cells = Diff::ALL.map(|d| (d.label(), if song.level(now, d).is_some() { 1.0 } else { 0.0 })).to_vec();
+                let seg = Segments { cells, thumb: self.seg[SEG_MEMO_DIFF].ends(), thumb_a: 1.0, arrows: None, tails: &[] };
+                draw_segment_set(g, f, diff, &seg, lay::SEG_R, self.scale)?;
+            }
+            if let Some(text) = kl.memo.as_ref().filter(|t| !t.is_empty()) {
+                if let Some(l) = self.note_layout(text, MEMO_LIMIT, lay::COUNT_W) {
+                    let y = kl.body_top + (h - self.px(lay::NOTE_LINE)) / 2.0;
+                    dc.DrawTextLayout(gfx::pt(l0 - BEARING, y), &l, &text_b, D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT);
+                }
+                // 줄이 늘어도 안 움직이게 첫 줄 끝에 둠
+                let count = format!("{}/{MEMO_LIMIT}", text.graphemes(true).count().min(MEMO_LIMIT));
+                draw_right(g, &f.sub, (kl.body_top, h), r0, &count, SUB)?;
             }
             // 한 번 더 Backspace를 누르면 지울 칩은 진하게, ×는 호버하거나 지울 칩이면 밝게
             let mark = self.keyword_remove_mark();
@@ -7150,8 +7345,8 @@ impl Popup {
                 let xb = if marked || self.hover == Hit::RemoveKeyword(i) { &text_b } else { &faint_b };
                 g.fill_icon(Icon::Remove, (b.left + b.right) / 2.0, (b.top + b.bottom) / 2.0, self.px(lay::CHIP_X), xb)?;
             }
-            if let Some(note) = self.keyword_note() {
-                self.text_line(note, &f.sub, kl.note, self.px(16.0), &sub_b, (l0, r0))?;
+            if let Some(message) = self.keyword_note() {
+                self.text_line(message, &f.sub, kl.note, self.px(16.0), &g.brush(SUB)?, (l0, r0))?;
             }
         }
         Ok(())
@@ -7472,15 +7667,13 @@ impl Popup {
                     self.paint().draw_row_end(lvl_r, lvl_w, bases, &label, floor.map(|fl| format!("{fl:.1}")).as_deref(), (title_b, fb))
                 })?;
 
-                // 플레이리스트 결과 아래 칸: 줄 목록 아래 12부터 효과·목표 줄 (16 + 간격 4), 그 아래 코멘트
-                // 코멘트가 없거나 무작위 줄을 고르면 이름과 곡 수를 보조 글자로
                 if let Some(foot) = &foot {
                     let mut y = ct + (row0 + pitch * n_page as f32) + self.px(lay::FOOT_PAD);
                     if let Some(meta) = &foot.meta {
                         self.text_line(meta, &f.sub, y, self.px(16.0), &floor_b, (l0, r0))?;
                         y += self.px(20.0);
                     }
-                    if let Some(nl) = self.foot_layout(&foot.note) {
+                    if let Some(nl) = self.note_layout(&foot.note, foot.lines, 0.0) {
                         let nb = if foot.comment { &text_b } else { &sub_b };
                         dc.DrawTextLayout(gfx::pt(l0t, y), &nl, nb, D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT);
                     }
@@ -7505,7 +7698,7 @@ impl Popup {
                 }
                 Ok(())
             };
-            // 시트 내용 (다 편 시트 자리), 히스토리·검색 제외는 제자리 탭 아래에 겹쳐 바꾸는 줄 목록 `list`
+            let keyword = self.keyword_song().map(|song| (song, self.keyword_layout()));
             let draw_sheet = |list: Option<&ID2D1Image>| -> Result<()> {
                 if self.sheet == Sheet::Settings {
                     self.draw_settings((l0, r0))?;
@@ -7513,11 +7706,8 @@ impl Popup {
                     self.draw_filter((l0, r0), now)?;
                 } else if self.sheet == Sheet::Exclude {
                     self.draw_exclude_head()?;
-                    if let Some(list) = list {
-                        dc.DrawImage(list, None, None, D2D1_INTERPOLATION_MODE_LINEAR, D2D1_COMPOSITE_MODE_SOURCE_OVER);
-                    }
-                } else if let (Sheet::Keywords, Some(song)) = (self.sheet, self.keyword_song()) {
-                    self.draw_keywords(song, kw_jacket.as_ref(), (l0, r0))?;
+                } else if let Some((song, kl)) = &keyword {
+                    self.draw_keyword_head(song, kw_jacket.as_ref(), kl)?;
                 } else if self.sheet == Sheet::Preset {
                     self.draw_preset_sheet((l0, r0))?;
                 } else if self.sheet == Sheet::Rolls {
@@ -7530,7 +7720,7 @@ impl Popup {
                         draw_button_off(g, &f.item, rl.clear, record_filter::RESET_LABEL, s)?;
                     }
                     draw_button(g, &f.item, rl.done, DONE_LABEL, self.hover == Hit::DoneRolls, s)?;
-                    // 라벨은 키워드 시트 라벨과 같은 줄, 곡 수는 같은 줄 오른쪽 16 정렬선에 한 단계 흐리게
+                    // 곡 수는 라벨 오른쪽 16 정렬선에 한 단계 흐리게
                     self.text_line("이 목록에서 나온 곡", &f.sub, rl.label, self.px(16.0), &sub_b, (l0, r0))?;
                     {
                         let mut live = self.live.borrow_mut();
@@ -7541,23 +7731,24 @@ impl Popup {
                     draw_list()?;
                 } else if self.sheet == Sheet::History {
                     draw_segments(g, f, self.tabs_rect(), &HistoryTab::LABELS, self.seg[SEG_HISTORY].ends(), lay::PANEL_R - lay::PAD, s)?;
-                    if let Some(list) = list {
-                        dc.DrawImage(list, None, None, D2D1_INTERPOLATION_MODE_LINEAR, D2D1_COMPOSITE_MODE_SOURCE_OVER);
-                    }
                 } else if self.sheet == Sheet::Card {
                     draw_card()?;
                 } else if listed {
                     draw_list()?;
                 }
+                if let Some(list) = list {
+                    dc.DrawImage(list, None, None, D2D1_INTERPOLATION_MODE_LINEAR, D2D1_COMPOSITE_MODE_SOURCE_OVER);
+                }
                 Ok(())
             };
 
             // 1) 패널 내용 기록: 바꾸는 중이면 옛 그림과 섞어서 5)에서 그리고, 다음 프레임에 보기·카드·탭이 바뀌면 이게 옛 그림이 됨 (`Crossfade`)
-            // 히스토리·검색 제외 줄 목록은 탭만 바뀔 때 혼자 섞으려고 먼저 따로 기록
+            // 탭 아래 내용만 겹쳐 바꿀 수 있게 따로 기록
             if has_panel {
-                let list = match self.sheet {
-                    Sheet::History => Some(self.list_swap.compose(g, record(dc, draw_list)?)?),
-                    Sheet::Exclude => Some(self.list_swap.compose(g, record(dc, || self.draw_exclude_list(&exclude_shown))?)?),
+                let list = match (self.sheet, &keyword) {
+                    (Sheet::History, _) => Some(self.list_swap.compose(g, record(dc, draw_list)?)?),
+                    (Sheet::Exclude, _) => Some(self.list_swap.compose(g, record(dc, || self.draw_exclude_list(&exclude_shown))?)?),
+                    (Sheet::Keywords, Some((song, kl))) => Some(self.list_swap.compose(g, record(dc, || self.draw_keywords(song, kl, (l0, r0)))?)?),
                     _ => None,
                 };
                 // 줄인 설정 시트는 보이는 칸만 기록, 더 긴 시트로 바뀌며 판이 커질 때 가려졌던 줄이 드러나지 않게

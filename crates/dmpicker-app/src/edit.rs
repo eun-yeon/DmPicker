@@ -1,14 +1,14 @@
 //! 검색 입력창의 글 편집: 캐럿, 선택, 지우기, 단어 이동, 붙여넣기 정리
 //! 위치는 바이트 단위지만 늘 화면 글자 (grapheme) 경계에 둠 (한글 음절, 결합 문자를 쪼개지 않음)
-//! 단어는 공백으로 나눔, 글 전체는 화면 글자 `MAX_LETTERS`개까지
+//! 단어는 공백으로 나눔, 길이 제한은 화면 글자 기준
 
 use unicode_segmentation::UnicodeSegmentation;
 
 /// 검색어 최대 길이 (화면 글자), 큰 글을 잘못 붙여도 그리기가 느려지지 않게
 pub const MAX_LETTERS: usize = 200;
 
-#[derive(Default)]
 pub struct Editor {
+    limit: usize,
     text: String,
     caret: usize,
     /// 선택의 다른 쪽 끝, 캐럿과 같으면 선택 없음
@@ -24,7 +24,17 @@ pub fn clean_paste(s: &str) -> String {
     s.replace("\r\n", "\n").chars().filter_map(|c| if matches!(c, '\n' | '\r' | '\t') { Some(' ') } else { (!c.is_control()).then_some(c) }).collect()
 }
 
+impl Default for Editor {
+    fn default() -> Self {
+        Self::new(MAX_LETTERS)
+    }
+}
+
 impl Editor {
+    pub fn new(limit: usize) -> Self {
+        Self { text: String::new(), caret: 0, anchor: 0, limit }
+    }
+
     pub fn text(&self) -> &str {
         &self.text
     }
@@ -43,7 +53,7 @@ impl Editor {
     }
 
     pub fn clear(&mut self) {
-        *self = Editor::default();
+        *self = Self::new(self.limit);
     }
 
     fn prev(&self, i: usize) -> usize {
@@ -122,11 +132,11 @@ impl Editor {
     }
 
     /// 선택을 `s`로 바꾸고 (선택이 없으면 캐럿 자리에 넣고) 캐럿은 그 뒤로
-    /// 남은 칸 (`MAX_LETTERS`)만큼만 넣음, 다 찼으면 선택만 지움
+    /// 남은 칸만큼만 넣음, 다 찼으면 선택만 지움
     pub fn insert(&mut self, s: &str) {
         let (a, b) = self.selection().unwrap_or((self.caret, self.caret));
         let kept = self.text[..a].graphemes(true).count() + self.text[b..].graphemes(true).count();
-        let end = s.grapheme_indices(true).nth(MAX_LETTERS.saturating_sub(kept)).map_or(s.len(), |(i, _)| i);
+        let end = s.grapheme_indices(true).nth(self.limit.saturating_sub(kept)).map_or(s.len(), |(i, _)| i);
         self.text.replace_range(a..b, &s[..end]);
         self.land(a + end);
     }
