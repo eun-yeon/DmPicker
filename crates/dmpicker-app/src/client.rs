@@ -655,6 +655,16 @@ impl Window {
         self.moving() || (self.movers.borrow().iter().any(passing) || self.live.borrow_mut().all().any(|t| t.moving(self.frame))) && self.on_screen()
     }
 
+    /// 뒤에 있을 땐 게임에서 곡을 인식하는 중일 수 있어서 알림만큼만 그림
+    fn max_fps(&self) -> u32 {
+        if self.active { gfx::MAX_FPS } else { gfx::TOAST_MAX_FPS }
+    }
+
+    /// 앞에서 움직이는 중이라 검색창처럼 쉬지 않고 그림, 빛 띠만 지나갈 땐 아님
+    pub fn quick(&self) -> bool {
+        self.active && self.on_screen() && self.moving()
+    }
+
     /// 빛 띠와 도는 티어 말고 매 프레임 그릴 게 있음
     fn moving(&self) -> bool {
         self.dirty || self.rising() || self.recent_shown() && (self.filter.moving() || self.picks.moving()) || self.songs.moving() || self.swap.animating() || self.list.moving() || self.played.moving()
@@ -694,7 +704,7 @@ impl Window {
     /// 앞 프레임부터 `now`까지 (초)
     /// 막대가 사라질 때가 지나면 `wake`가 쉰 시간을 못 빼서, 오래 쉬었으면 한 프레임으로 침
     fn lapse(&self, now: Instant) -> f32 {
-        Some((now - self.last).as_secs_f32()).filter(|&dt| dt < 0.1).unwrap_or(1.0 / gfx::TOAST_MAX_FPS as f32)
+        Some((now - self.last).as_secs_f32()).filter(|&dt| dt < 0.1).unwrap_or(1.0 / self.max_fps() as f32)
     }
 
     fn pass(&mut self, dt: f32) {
@@ -1663,11 +1673,14 @@ impl Window {
                     r.gfx.resize(w, h)?;
                     (r.gfx, r.jackets, r.tiers)
                 }
-                None => (Gfx::new(self.hwnd, w, h, gfx::TOAST_MAX_FPS, None)?, HashMap::new(), HashMap::new()),
+                None => (Gfx::new(self.hwnd, w, h, self.max_fps(), None)?, HashMap::new(), HashMap::new()),
             };
             let (fonts, badges) = (Fonts::new(&gfx, s)?.with_small_input(), popup::badge_bitmaps(&gfx, lay::RATE_BADGE, s));
             let cross = cross(&gfx.factory)?;
             self.res = Some(Res { gfx, fonts, badges, jackets, tiers, cross, scale: s });
+        }
+        if let Some(res) = &self.res {
+            res.gfx.pace(self.hwnd, self.max_fps());
         }
         let area = self.list_rect();
         let songs: Vec<_> = if self.on_matches() {

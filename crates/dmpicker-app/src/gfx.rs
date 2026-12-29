@@ -73,9 +73,9 @@ pub const FAVORITE: D2D1_COLOR_F = D2D1_COLOR_F { r: 1.0, g: 0.788, b: 0.290, a:
 pub const BEARING: f32 = 1.0;
 
 /// 애니메이션 프레임 상한, 프레임은 그래도 모니터 주사율에 맞춰 나감 (`Gfx::sync`)
-/// 검색창: 240 Hz까지는 주사율 그대로, CPU가 fps에 비례해 늘어서 더 빠른 모니터는 나눠서 이 아래로
+/// 검색창과 앞에 있는 앱 창: 240 Hz까지는 주사율 그대로, CPU가 fps에 비례해 늘어서 더 빠른 모니터는 나눠서 이 아래로
 pub const MAX_FPS: u32 = 240;
-/// 알림·성과 패널: 곡 인식 중에도 계속 그려서, 키 입력이 게임 프레임에 기대는 인식이 게임과 CPU를 덜 다투게 낮춤
+/// 알림·성과 패널과 뒤에 있는 앱 창: 곡 인식 중에도 계속 그려서, 키 입력이 게임 프레임에 기대는 인식이 게임과 CPU를 덜 다투게 낮춤
 pub const TOAST_MAX_FPS: u32 = 120;
 
 /// UI 글꼴, exe에 넣어 둬서 설치 안 된 PC에서도 같은 글꼴로 보임
@@ -176,7 +176,7 @@ pub struct Gfx {
     /// 프레임당 vblank 수, 모니터 주사율을 나눠 `max_fps` 이하로 맞춤
     /// 모든 프레임이 같은 시간 보임 (240 Hz에서 타이머로 60 fps를 맞출 때 생기는 4-5-4 떨림 없음)
     sync: std::cell::Cell<u32>,
-    max_fps: u32,
+    max_fps: std::cell::Cell<u32>,
     // 애니메이션 중엔 프레임마다 객체를 새로 만드는 게 CPU를 제일 많이 써서 캐시함
     brushes: std::cell::RefCell<std::collections::HashMap<[u32; 4], ID2D1SolidColorBrush>>,
     /// 게임 위 판의 색과 테두리 선 단계, 자리와 진하기만 바꿔 씀
@@ -209,7 +209,7 @@ enum Stage {
 }
 
 impl Gfx {
-    /// `max_fps`: [`MAX_FPS`] (검색창) 또는 [`TOAST_MAX_FPS`] (알림·성과 패널)
+    /// `max_fps`: [`MAX_FPS`] 또는 [`TOAST_MAX_FPS`]
     /// `effects`는 합성기로 빛을 겹치거나 방송용 창에 비치는 창만: 빛 띠를 비출 글 모양 칸의 높이 (알림·성과 패널), 유리 효과 마스크 칸과 흐림 층까지 만들지
     pub fn new(hwnd: HWND, width: u32, height: u32, max_fps: u32, effects: Option<(u32, bool)>) -> Result<Self> {
         let (shine_height, glass) = effects.unwrap_or_default();
@@ -289,7 +289,7 @@ impl Gfx {
                 back: std::cell::Cell::new(0),
                 stage,
                 sync: std::cell::Cell::new(1),
-                max_fps,
+                max_fps: max_fps.into(),
                 brushes: Default::default(),
                 layouts: Default::default(),
                 icons: Default::default(),
@@ -448,7 +448,14 @@ impl Gfx {
     /// 창이 있는 모니터의 주사율을 다시 읽음 (창을 띄울 때 호출)
     pub fn retune(&self, hwnd: HWND) {
         // Present는 1..=4만 받음 (주사율이 상한의 4배를 넘으면 상한보다 조금 빨라짐)
-        self.sync.set(crate::sys::refresh_hz(hwnd).div_ceil(self.max_fps).clamp(1, 4));
+        self.sync.set(crate::sys::refresh_hz(hwnd).div_ceil(self.max_fps.get()).clamp(1, 4));
+    }
+
+    /// 띄워 둔 채 상한을 바꿈
+    pub fn pace(&self, hwnd: HWND, max_fps: u32) {
+        if self.max_fps.replace(max_fps) != max_fps {
+            self.retune(hwnd);
+        }
     }
 
     /// 장치와 거기서 만든 것은 그대로 두고 창 크기만 바꿈, 글 모양 칸 높이는 처음 그대로

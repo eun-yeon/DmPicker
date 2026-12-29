@@ -147,12 +147,12 @@ fn with_app<R>(f: impl FnOnce(&mut App) -> R) -> Option<R> {
     Some(f(&mut guard))
 }
 
-fn frame_wait(popup: bool, spent: std::time::Duration) -> std::time::Duration {
-    let fps = if popup { gfx::MAX_FPS } else { gfx::TOAST_MAX_FPS };
+fn frame_wait(quick: bool, spent: std::time::Duration) -> std::time::Duration {
+    let fps = if quick { gfx::MAX_FPS } else { gfx::TOAST_MAX_FPS };
     let interval = std::time::Duration::from_nanos(1_000_000_000u64.div_ceil(fps as u64));
     let left = interval.saturating_sub(spent);
-    // 검색창은 1ms 미만을 더 기다리면 화면 맞춤을 놓칠 수 있음
-    if popup && left < std::time::Duration::from_millis(1) { std::time::Duration::ZERO } else { left }
+    // 주사율 그대로 그릴 땐 1ms 미만을 더 기다리면 화면 맞춤을 놓칠 수 있음
+    if quick && left < std::time::Duration::from_millis(1) { std::time::Duration::ZERO } else { left }
 }
 
 fn store_dir() -> PathBuf {
@@ -1261,8 +1261,9 @@ fn main() -> Result<()> {
                 }
                 let left = with_app(|a| {
                     let popup = a.popup.animating() && !a.popup.idling();
+                    let quick = popup || a.client.quick();
                     // 메시지로 일찍 깨어나도 알림과 패널은 다음 프레임 시각까지 그림을 미룸
-                    if !popup {
+                    if !quick {
                         let left = frame_wait(false, frame_start.elapsed());
                         if !left.is_zero() {
                             return left;
@@ -1289,7 +1290,7 @@ fn main() -> Result<()> {
                     if a.menu.animating() {
                         a.menu.tick();
                     }
-                    frame_wait(popup, frame_start.elapsed())
+                    frame_wait(quick, frame_start.elapsed())
                 }).unwrap_or_default();
                 if !left.is_zero() {
                     let due = -(left.as_nanos().div_ceil(100) as i64);
