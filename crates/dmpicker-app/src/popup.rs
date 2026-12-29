@@ -289,10 +289,10 @@ struct Effects {
 
 pub enum Action {
     None,
-    /// 곡 id, 패턴 줄에서 골랐으면 그 (모드, 난이도) (없으면 설정대로)
-    Pick(u32, Option<(Mode, Diff)>),
-    /// 플레이리스트 id와 고른 패턴 (무작위 줄이면 뽑힌 패턴)
-    PlaylistPick(String, Pattern),
+    /// 곡 id, 고른 채보가 있으면 모드와 난이도, 무작위 줄에서 뽑았는지
+    Pick(u32, Option<(Mode, Diff)>, bool),
+    /// 플레이리스트 id와 고른 채보, 무작위 줄에서 뽑았는지
+    PlaylistPick(String, Pattern, bool),
     Hide,
     Scan,
     /// 곡 데이터를 바로 다시 받음
@@ -1920,6 +1920,7 @@ pub struct Popup {
     pub broadcast: bool,
     /// 게임이 앞에 있어도 클라이언트 창의 티어 그림과 빛 띠를 안 멈춤
     pub animate: bool,
+    pub random_toast: bool,
     /// 알림을 게임 화면 아래쪽에 띄움
     pub low_toast: bool,
     /// 클라이언트 창을 닫아도 앱은 안 꺼짐
@@ -2315,6 +2316,7 @@ impl Popup {
             menu_folded: false,
             broadcast: false,
             animate: true,
+            random_toast: true,
             low_toast: false,
             close_to_tray: true,
             screenshots: false,
@@ -5777,10 +5779,9 @@ impl Popup {
         if !self.listing() {
             return Action::None; // 검색어를 지운 뒤 남은 결과
         }
-        let row = match self.rows().get(i) {
-            Some(Row::Random) => self.roll(),
-            r => r.copied(),
-        };
+        let row = self.rows().get(i).copied();
+        let random = row == Some(Row::Random);
+        let row = if random { self.roll() } else { row };
         match row {
             Some(Row::PresetSave) => return self.save_preset(),
             Some(Row::Preset(index)) => return self.apply_preset(index),
@@ -5794,12 +5795,12 @@ impl Popup {
         let from = self.roll_edit.as_ref().map_or(self.view, |r| r.from);
         if from == View::Results {
             if let (Some(Row::Chart(s, mode, diff)), Some(p)) = (row, &self.playlist) {
-                return Action::PlaylistPick(p.id.clone(), Pattern { title: self.catalog.songs[s].id, mode, diff });
+                return Action::PlaylistPick(p.id.clone(), Pattern { title: self.catalog.songs[s].id, mode, diff }, random);
             }
         }
         match row {
-            Some(Row::Song(s)) => Action::Pick(self.catalog.songs[s].id, None),
-            Some(Row::Chart(s, m, d)) => Action::Pick(self.catalog.songs[s].id, Some((m, d))),
+            Some(Row::Song(s)) => Action::Pick(self.catalog.songs[s].id, None, random),
+            Some(Row::Chart(s, m, d)) => Action::Pick(self.catalog.songs[s].id, Some((m, d)), random),
             _ => Action::None,
         }
     }

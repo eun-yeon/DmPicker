@@ -614,6 +614,8 @@ pub struct Toast {
     /// 재킷과 레이트에 붙는 배지 그림, gfx와 같이 버림
     picture: Option<ID2D1Bitmap1>,
     badges: Option<Badges>,
+    random: bool,
+    width: Spring,
     glass: bool,        // 검색창의 유리 효과 설정 (`follow`)
     glass_ok: bool,     // 윈도우 11이라 켤 수 있음
     glass_paused: bool, // 띄울 때 읽은 `sys::glass_paused`
@@ -665,6 +667,8 @@ pub struct Toast {
 
 /// 캡슐 (양 끝이 반원)
 pub(crate) const W: f32 = 384.0;
+/// 곡 이름에 맞춰 늘어나는 한도, 지금 가장 긴 이름은 422쯤
+const MAX_W: f32 = 480.0;
 pub(crate) const H: f32 = 64.0;
 /// 게임 화면 가장자리에서 띄우는 거리
 pub(crate) const EDGE: f32 = 24.0;
@@ -1038,6 +1042,8 @@ impl Toast {
             art: None,
             picture: None,
             badges: None,
+            random: false,
+            width: Spring::new(W, popup::PANEL_SPRING.0, popup::PANEL_SPRING.1),
             glass: true,
             glass_ok: sys::glass_supported(),
             glass_paused: false,
@@ -1107,15 +1113,23 @@ impl Toast {
 
     /// `badge` 뒤에 `text` 표시, `secs` 뒤 자동으로 숨김 (None이면 계속 표시)
     pub fn show(&mut self, text: &str, badge: Badge, secs: Option<f32>) {
-        self.show_with(text, badge, secs, None);
+        self.show_with(text, badge, secs, None, false);
     }
 
     /// 배지 자리에 재킷을 두고 배지는 그 귀퉁이에 작게
     pub fn show_record(&mut self, text: &str, badge: Badge, secs: f32, art: Art) {
-        self.show_with(text, badge, Some(secs), Some(art));
+        self.show_with(text, badge, Some(secs), Some(art), false);
     }
 
-    fn show_with(&mut self, text: &str, badge: Badge, secs: Option<f32>, art: Option<Art>) {
+    pub fn show_random(&mut self, popup: &Popup, song: u32, name: &str) {
+        if !popup.random_toast {
+            return;
+        }
+        let art = Art { jackets: popup.jacket_dir().to_owned(), song, marks: [None; 2], judge: None };
+        self.show_with(&format!("무작위로 고른 곡\n{name}"), Badge::None, Some(2.0), Some(art), true);
+    }
+
+    fn show_with(&mut self, text: &str, badge: Badge, secs: Option<f32>, art: Option<Art>, random: bool) {
         self.resume();
         let opening = !self.shown || self.open.target < 1.0;
         // 쉬는 상태 (투명 효과 끔 등)는 검색창처럼 띄울 때만 읽음, 진행률이 바뀔 때마다 읽지 않음
@@ -1139,7 +1153,7 @@ impl Toast {
         let same_text = text == self.text && marks(&art) == marks(&self.art) && art.as_ref().and_then(|a| a.judge) == self.judge();
         let lead = self.lead();
         // 줄 수가 바뀌면 윗줄 자리가 달라져서 숫자를 굴리지 않음
-        let moved = opening || !same_song || line2.is_some() != self.two;
+        let moved = opening || !same_song || self.random != random || line2.is_some() != self.two;
         // 진행 중인 일의 윗줄엔 빛 띠가 지나감
         let lit = matches!(badge, Badge::Progress(_));
         let bump = !opening && badge == Badge::None && text != self.text;
@@ -1212,7 +1226,8 @@ impl Toast {
             self.drop_gfx();
         }
         let scale = self.scale;
-        let (w, h) = (((W + 2.0 * MARGIN) * scale) as i32, ((H + 2.0 * MARGIN) * scale) as i32);
+        let w = ((W + 2.0 * MARGIN) * scale) as i32 + 2 * self.spare();
+        let h = ((H + 2.0 * MARGIN) * scale) as i32;
         let x = (anchor.left + anchor.right) / 2 - w / 2;
         let y = window_top(&anchor, scale, self.low.1);
         // 같은 진행 알림을 갱신할 때 창을 매번 맨 앞으로 옮기지 않음
@@ -1221,8 +1236,6 @@ impl Toast {
         if !progress {
             let placed = unsafe { SetWindowPos(self.hwnd, Some(HWND_TOPMOST), x, y, w, h, SWP_NOACTIVATE | SWP_SHOWWINDOW) };
             self.placement = placed.ok().map(|_| placement);
-            let m = (MARGIN * scale) as i32;
-            *LOW_AT.lock().unwrap() = self.low.1.then(|| Rect::new(x + m, y + m, w - 2 * m, h - 2 * m));
         }
         match &self.gfx {
             None => {
@@ -1257,7 +1270,19 @@ impl Toast {
         }
         let same_place = lead == self.lead();
         let change_words = swap && !(same_text && same_place);
-        if moved || change_words || (swap && lit) {
+        let relay = self.shown && self.random && random && same_place;
+        if self.random != random {
+            self.lines[1] = LiveText::new(if random { SWAP } else { SWAP_LIT });
+            self.random = random;
+        }
+        if relay {
+            // 앞 알림이 아직 빠지는 중이면 안 보인 곡 이름은 건너뜀
+            if self.words.time <= 0.0 {
+                self.lines[1].snap(bottom, false, 0);
+            } else {
+                self.lines[1].replace(bottom);
+            }
+        } else if moved || change_words || (swap && lit) {
             if change_words {
                 self.words.change();
             }
@@ -1269,6 +1294,12 @@ impl Toast {
         } else if !swap && !finishing {
             self.lines[0].set(line1, lit, 0);
             self.lines[1].set(bottom, false, 0);
+        }
+        let width = if random { self.song_width(bottom) } else { W };
+        // 닫히는 중에도 앞 알림이 보여서 그 폭과 속도에서 이어감
+        if self.shown { self.width.target = width } else { self.width.snap(width) }
+        if !progress {
+            self.follow_low();
         }
         let judge = self.judge();
         if let Some(s) = self.lights.as_ref().and_then(|l| l.shine.as_ref()) {
@@ -1309,12 +1340,35 @@ impl Toast {
         }
     }
 
+    /// 양옆에 같은 정수 픽셀을 더해야 보통 알림이 반 픽셀도 밀리지 않음
+    fn spare(&self) -> i32 {
+        ((MAX_W - W) * self.scale / 2.0).ceil() as i32
+    }
+
     fn lead(&self) -> f32 {
         match (&self.picture, self.motion.badge) {
             (Some(_), _) => JACKET_TEXT_X,
             (None, Badge::None) => INSET,
             (None, _) => BADGE_TEXT_X,
         }
+    }
+
+    fn song_width(&self, name: &str) -> f32 {
+        let (Some(g), Some([_, font])) = (&self.gfx, &self.fonts) else { return W };
+        let width = unsafe { live_text::width(g, font, name) }.unwrap_or_default();
+        let side = ((self.lead() + INSET - W) * self.scale + width) / 2.0;
+        W + 2.0 * side.ceil().clamp(0.0, self.spare() as f32) / self.scale
+    }
+
+    fn follow_low(&self) {
+        if !self.low.1 {
+            return;
+        }
+        *LOW_AT.lock().unwrap() = self.placement.map(|(x, y, w, h)| {
+            let m = (MARGIN * self.scale) as i32;
+            let side = m + self.spare() - ((self.width.value - W) * self.scale / 2.0).round() as i32;
+            Rect::new(x + side, y + m, w - 2 * side, h - 2 * m)
+        });
     }
 
     fn keep_beat(&mut self) {
@@ -1368,7 +1422,7 @@ impl Toast {
     fn needs_draw(&self) -> bool {
         let fading = self.opened_at.elapsed().as_secs_f32() < OPEN_FADE;
         let glass = self.glass_mix() != self.drawn_glass;
-        !self.open.settled() || fading || glass || self.words.moving() || self.pictures.moving()
+        !self.open.settled() || !self.width.settled() || fading || glass || self.words.moving() || self.pictures.moving()
             || self.motion.needs_draw(self.arc_live()) || self.any_line(LiveText::stale)
             || (self.gfx.is_some() && !self.arc_live() && self.motion.waiting())
     }
@@ -1415,6 +1469,11 @@ impl Toast {
         }
         let was_moving = !self.open.settled();
         self.open.step(dt);
+        let resizing = !self.width.settled();
+        if resizing {
+            self.width.run(dt);
+            self.follow_low();
+        }
         let swapping = self.words.moving() || self.pictures.moving() || self.motion.handoff.moving();
         self.words.step(dt);
         self.pictures.step(dt);
@@ -1441,7 +1500,7 @@ impl Toast {
         }
         // 링만 차오르는 동안엔 합성기가 그려서 앱은 안 그림
         // 멈춘 순간도 한 번 그림, 정수 px에 맞춘 캡슐로 끝나야 테두리가 선명함
-        if swapping || self.needs_draw() || (was_moving && self.open.settled()) {
+        if resizing || swapping || self.needs_draw() || (was_moving && self.open.settled()) {
             self.render(true);
         }
     }
@@ -1495,12 +1554,14 @@ impl Toast {
         let o = if self.open.settled() { self.open.target } else { self.open.value };
         // 검색창처럼 가운데 기준으로 커지며 (`open_scale`) 빠르게 페이드 인
         let (sx, sy) = open_scale(o);
-        let (cx, cy) = ((W / 2.0 + MARGIN) * s, (H / 2.0 + MARGIN) * s);
-        let (w, h) = (W * s * sx, H * s * sy);
+        let pad = self.spare() as f32;
+        let (cx, cy) = ((W / 2.0 + MARGIN) * s + pad, (H / 2.0 + MARGIN) * s);
+        let (w, h) = (self.width.value * s * sx, H * s * sy);
         let mut edge = [cx - w / 2.0, cy - h / 2.0, cx + w / 2.0, cy + h / 2.0];
         // 멈춰 있으면 정수 px에 맞춤, 1 px 테두리가 두 줄로 나뉘어 흐려지지 않음
         // 움직이는 동안엔 안 맞춤, 맞추면 1 px씩 계단처럼 튐
-        if self.open.settled() && self.open.target > 0.0 {
+        let settled = self.open.settled() && self.width.settled();
+        if settled && self.open.target > 0.0 {
             edge = edge.map(f32::round);
         }
         let [l, t, r, b] = edge;
@@ -1517,8 +1578,14 @@ impl Toast {
         // 재킷 알림이 더 줄어드는 만큼은 내용을 기록할 때 넣음, 겹쳐 바뀌는 앞 알림까지 같이 줄면 튐
         let k = if self.picture.is_some() { sx.min(sy * H / ART_H) } else { sx };
         let scaled = |k: f32| windows_numerics::Matrix3x2 { M11: k, M12: 0.0, M21: 0.0, M22: k, M31: cx * (1.0 - k), M32: cy * (1.0 - k) };
-        let (page_xf, fit, ride) = (scaled(sx), scaled(k / sx), scaled(k));
-        let (left, top, cw, ch) = (MARGIN * s, MARGIN * s, W * s, H * s);
+        // 앞 그림과 새 그림이 함께 왼쪽 끝을 따라감
+        let shift = (self.width.value - W) * s * sx / 2.0;
+        let (mut page_xf, fit, mut ride) = (scaled(sx), scaled(k / sx), scaled(k));
+        page_xf.M31 -= shift;
+        ride.M31 -= shift;
+        // 폭이 줄어도 빠지는 곡 이름은 도중에 말줄임하지 않음
+        let cw = if self.random { MAX_W } else { W } * s;
+        let (left, top, ch) = (MARGIN * s + pad, MARGIN * s, H * s);
         let lead = self.lead();
         let (x0, tw) = (left + lead * s - BEARING, cw - (lead + INSET) * s);
         let pen = |font, tones| Pen { g, font, scale: s, tones, width: tw, align: Align::Left };
@@ -1545,7 +1612,7 @@ impl Toast {
                 l.prepare(g)?;
             }
             let still = [l, t, r, b, glass];
-            let resting = self.open.settled() && alpha >= 1.0 && self.glass_fade.done();
+            let resting = settled && alpha >= 1.0 && self.glass_fade.done();
             if !resting || self.still.as_ref().is_none_or(|(key, _)| *key != still) {
                 plate_fx.cast(g, &plates, None, &identity)?;
                 if resting {
@@ -1693,7 +1760,7 @@ impl Toast {
             // 배지 가운데를 캡슐과 같이 키움 (`ride`)
             let (bx, by) = (left + BADGE_X * s, top + ch / 2.0);
             let (zoom, a, _) = self.pictures.look();
-            if let Err(e) = l.place(at, alpha, (cx + (bx - cx) * k, cy + (by - cy) * k), k * zoom, arc_live.then_some(alpha * a)) {
+            if let Err(e) = l.place(at, alpha, (cx + (bx - cx) * k - shift, cy + (by - cy) * k), k * zoom, arc_live.then_some(alpha * a)) {
                 eprintln!("toast lights: {e:?}");
             }
         }

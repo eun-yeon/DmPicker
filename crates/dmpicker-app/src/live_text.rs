@@ -466,13 +466,21 @@ impl LiveText {
 
     /// 내용을 바꿈, 숫자만 다르면 그 자리만 굴리고 글이나 꾸밈이 다르면 줄을 바꿈
     pub fn set(&mut self, text: &str, lit: bool, tone: u8) {
+        self.change(text, lit, tone, true);
+    }
+
+    /// 숫자만 다른 곡 이름도 줄째 바뀌어야 함
+    pub fn replace(&mut self, text: &str) {
+        self.change(text, false, 0, false);
+    }
+
+    fn change(&mut self, text: &str, lit: bool, tone: u8, roll: bool) {
         if self.same(text, lit, tone) {
             return;
         }
         self.light(lit);
-        let key = key(text, lit, tone);
         let Some(last) = self.lines.last_mut() else { return self.snap(text, lit, tone) };
-        if last.key != key {
+        if !roll || last.key != key(text, lit, tone) {
             let mut wait = self.swap.wait;
             if last.look.alpha > 0.0 {
                 last.from = last.look;

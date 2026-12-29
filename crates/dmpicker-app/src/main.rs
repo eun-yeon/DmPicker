@@ -342,6 +342,7 @@ fn apply_settings(p: &mut Popup, v: &serde_json::Value) {
     p.menu_folded = v["menu_folded"].as_bool().unwrap_or(false);
     p.broadcast = v["broadcast"].as_bool().unwrap_or(false);
     p.animate = v["animate"].as_bool().unwrap_or(true);
+    p.random_toast = v["random_toast"].as_bool().unwrap_or(true);
     p.low_toast = v["low_toast"].as_bool().unwrap_or(false);
     p.close_to_tray = v["close_to_tray"].as_bool().unwrap_or(true);
     p.screenshots = v["screenshots"].as_bool().unwrap_or(false);
@@ -362,7 +363,7 @@ fn settings_json(p: &Popup) -> serde_json::Value {
     let mut hidden_songs: Vec<_> = p.hidden_songs().iter().collect();
     hidden_songs.sort();
     serde_json::json!({ "mode": p.mode_choice.label(), "diff": p.diff_choice.label(), "hotkey": p.hotkey.label(), "keep_query": p.keep_query, "show_dlc": p.show_dlc, "glass": p.glass, "hidden_dlc": hidden_dlc, "hidden_songs": hidden_songs, "varchive_token": p.records.token,
-        "auto_record": p.auto_record, "auto_kinds": auto_kinds, "screenshots": p.screenshots, "ban_pick": p.ban_pick, "played": p.played, "account_path": p.account_path, "music_count": p.music_count, "music_uploaded_at": p.music_uploaded_at, "music_tabs": p.music_tabs, "menu_folded": p.menu_folded, "broadcast": p.broadcast, "animate": p.animate, "low_toast": p.low_toast, "close_to_tray": p.close_to_tray, "filter": p.record_filter.json(), "presets": p.presets_json() })
+        "auto_record": p.auto_record, "auto_kinds": auto_kinds, "screenshots": p.screenshots, "ban_pick": p.ban_pick, "played": p.played, "account_path": p.account_path, "music_count": p.music_count, "music_uploaded_at": p.music_uploaded_at, "music_tabs": p.music_tabs, "menu_folded": p.menu_folded, "broadcast": p.broadcast, "animate": p.animate, "random_toast": p.random_toast, "low_toast": p.low_toast, "close_to_tray": p.close_to_tray, "filter": p.record_filter.json(), "presets": p.presets_json() })
 }
 
 /// 게임만 앞에 있을 때는 늦게 온 답을 저장한 것이라, 곡을 치는 중에 뜰 수 있음
@@ -417,7 +418,7 @@ fn hand_over(a: &mut App) -> Option<driver::Ctx> {
 }
 
 /// `playlist_id`는 플레이리스트 결과에서 골랐을 때 그 플레이리스트
-fn on_pick(a: &mut App, id: u32, chart: Option<(dmpicker_search::Mode, dmpicker_search::Diff)>, playlist_id: Option<String>) {
+fn on_pick(a: &mut App, id: u32, chart: Option<(dmpicker_search::Mode, dmpicker_search::Diff)>, playlist_id: Option<String>, random: bool) {
     let name = a.titles.get(&id).cloned().unwrap_or_default();
     // 레벨 검색·플레이리스트에서 고른 패턴이면 그 채보, 아니면 설정대로 (설정은 안 바꿈)
     let (m, d) = chart.unwrap_or((a.popup.mode_choice, a.popup.diff_choice));
@@ -425,6 +426,9 @@ fn on_pick(a: &mut App, id: u32, chart: Option<(dmpicker_search::Mode, dmpicker_
     println!("PICK {id} {name} ({} {})", m.label(), d.label());
     // 검색창이 아는 인식 곡 수로 거르지 않음, 작업이 저장된 목록을 읽음 (짐작은 낡았을 수 있음)
     let Some(ctx) = hand_over(a) else { return };
+    if random {
+        a.toast.show_random(&a.popup, id, &name);
+    }
     // 이동을 시작한 곡만 히스토리에 남김, 플레이리스트에서 골랐으면 그 플레이리스트 줄로
     let entry = match playlist_id {
         Some(list) => playlist::Recent::Playlist { id: list, last: playlist::Pattern { title: id, mode: m, diff: d } },
@@ -499,8 +503,8 @@ fn on_scan(a: &mut App) {
 fn on_action(a: &mut App, act: Action) -> Option<After> {
     let mut after = None;
     match act {
-        Action::Pick(id, chart) => on_pick(a, id, chart, None),
-        Action::PlaylistPick(id, pattern) => on_pick(a, pattern.title, Some((pattern.mode, pattern.diff)), Some(id)),
+        Action::Pick(id, chart, random) => on_pick(a, id, chart, None, random),
+        Action::PlaylistPick(id, pattern, random) => on_pick(a, pattern.title, Some((pattern.mode, pattern.diff)), Some(id), random),
         Action::Scan => on_scan(a),
         Action::Retry => retry_data(a),
         Action::Update => after = replace::start(a, true),

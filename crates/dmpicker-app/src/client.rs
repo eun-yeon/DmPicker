@@ -182,6 +182,7 @@ enum Switch {
     Played,
     Broadcast,
     Animate,
+    RandomToast,
     LowToast,
     Autostart,
     CloseToTray,
@@ -196,6 +197,7 @@ impl Switch {
             Self::Played => played::NAME,
             Self::Broadcast => "방송 모드",
             Self::Animate => "앱 애니메이션",
+            Self::RandomToast => "무작위 곡 알림",
             Self::LowToast => "알림 아래에 표시",
             Self::Autostart => tray::AUTOSTART,
             Self::CloseToTray => "시스템 트레이 최소화",
@@ -207,15 +209,15 @@ impl Switch {
             Self::Popup(toggle) => toggle.tip(),
             Self::Broadcast => Some("V-Archive 닉네임과 계정 파일 이름을 가림"),
             Self::Animate => Some("저사양 PC가 아니면 끄지 않아도 됨"),
-            Self::Screenshots | Self::BanPick | Self::Played | Self::LowToast | Self::Autostart | Self::CloseToTray => None,
+            Self::Screenshots | Self::BanPick | Self::Played | Self::RandomToast | Self::LowToast | Self::Autostart | Self::CloseToTray => None,
         }
     }
 }
 
 /// 설정 화면 차례, 검색창 설정과 같고 여기에만 있는 건 그 아래
-const SWITCHES: [Switch; 12] = [
+const SWITCHES: [Switch; 13] = [
     Switch::Popup(Toggle::KeepQuery), Switch::Popup(Toggle::ShowDlc), Switch::Popup(Toggle::Glass), Switch::Popup(Toggle::AutoRecord),
-    Switch::Screenshots, Switch::BanPick, Switch::Played, Switch::Broadcast, Switch::Animate, Switch::LowToast, Switch::Autostart, Switch::CloseToTray,
+    Switch::Screenshots, Switch::BanPick, Switch::Played, Switch::Broadcast, Switch::Animate, Switch::RandomToast, Switch::LowToast, Switch::Autostart, Switch::CloseToTray,
 ];
 /// 종류를 고르는 버튼이 붙은 줄
 const AUTO: usize = Toggle::AutoRecord as usize;
@@ -2859,6 +2861,7 @@ fn refresh(a: &mut App) {
         Switch::Played => ("친 곡과 버서스에서 나온 곡을 기록", Some(popup.played)),
         Switch::Broadcast => ("화면에 보이는 계정 정보를 가림", Some(popup.broadcast)),
         Switch::Animate => ("플레이 중에도 앱 창의 움직임을 계속 재생", Some(popup.animate)),
+        Switch::RandomToast => ("무작위로 고른 곡을 알림으로 표시", Some(popup.random_toast)),
         Switch::LowToast => ("알림을 게임 화면 아래쪽에 표시", Some(popup.low_toast)),
         Switch::Autostart => ("로그인하면 트레이에서 바로 시작", Some(tray::autostart_on())),
         Switch::CloseToTray => ("창을 닫아도 트레이에서 계속 실행", Some(popup.close_to_tray)),
@@ -3073,6 +3076,7 @@ fn press(a: &mut App, hit: Hit) -> Option<After> {
             }
             Switch::Broadcast => flip(a, |p| &mut p.broadcast),
             Switch::Animate => flip(a, |p| &mut p.animate),
+            Switch::RandomToast => flip(a, |p| &mut p.random_toast),
             Switch::LowToast => {
                 flip(a, |p| &mut p.low_toast);
                 a.toast.follow(&a.popup);
