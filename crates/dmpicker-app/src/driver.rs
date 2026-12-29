@@ -1645,7 +1645,7 @@ pub fn peek() -> Option<Peek> {
         }
         let Ok(img) = capture::capture(game, CaptureMethod::ScreenBlt) else { continue };
         if let Some(found) = peek_frame(&img) {
-            if is_guest(&img) {
+            if matches!(found, Peek::List(ScreenKind::OnlineList)) && is_guest(&img) {
                 // 우리 알림이 방장 표시를 가리면 방장도 손님으로 보여서, 곡을 고를 때와 같은 방법으로 한 번 더 봄
                 // 그새 목록이 사라졌으면 방장이 곡을 시작한 것이라 아무것도 안 띄움
                 let img = capture::capture(game, frame_method()).ok()?;

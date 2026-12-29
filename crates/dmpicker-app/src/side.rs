@@ -2366,14 +2366,21 @@ impl Window {
             self.toggle_settings(popup);
         }
         self.sync(popup, header, opening);
-        // 움직이는 중이면 다음 프레임에 같이 그림, 바로 그리면 한 화면 사이에 두 번 내보내 한 프레임을 더 기다림
-        if self.moving && !opening {
+        if !opening {
+            return self.repaint();
+        }
+        self.paint();
+        if kind == Kind::Preview {
+            unsafe { let _ = ShowWindow(self.hwnd, SW_SHOWNOACTIVATE); }
+        }
+    }
+
+    /// 움직이는 중이면 다음 프레임에 같이 그림, 바로 그리면 한 화면 사이에 두 번 내보내 한 프레임을 더 기다림
+    fn repaint(&mut self) {
+        if self.moving {
             self.dirty = true;
         } else {
             self.paint();
-            if opening && kind == Kind::Preview {
-                unsafe { let _ = ShowWindow(self.hwnd, SW_SHOWNOACTIVATE); }
-            }
         }
     }
 
@@ -3966,7 +3973,7 @@ impl Window {
             self.requery(popup);
         } else {
             self.caret_t0 = Instant::now();
-            self.render(popup);
+            self.repaint();
         }
         // 키로 다 지웠으면 기다리지 않고 바로 다 보임
         if edited && self.model.search.text().is_empty() {
@@ -4027,9 +4034,11 @@ impl Window {
             self.search_now(popup);
             if !self.model.search.searched.is_empty() {
                 self.toggle_settings(popup);
+                return self.render(popup);
             }
         }
-        self.render(popup);
+        // 목록은 찾을 때 맞춰서 여기선 친 글만 다시 그림
+        self.repaint();
     }
 
     fn queue_search(&mut self) {

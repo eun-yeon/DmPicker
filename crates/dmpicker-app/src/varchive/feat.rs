@@ -441,7 +441,8 @@ fn feats(last: Board, steps: &[Step], places: &Places, now: impl FnOnce() -> Opt
             None => board.remove(&key),
         };
     }
-    let first = sum(&top(&board));
+    let mut is = top(&board);
+    let first = sum(&is);
     // 티어 점수는 TOP 50 합이 올라야 바뀌어서 그때만 받음
     let now = (sum(&top(&last)) > first + 1e-6).then(now).flatten();
     let mut all: Vec<Feats> = Vec::with_capacity(steps.len());
@@ -454,7 +455,7 @@ fn feats(last: Board, steps: &[Step], places: &Places, now: impl FnOnce() -> Opt
             if let Some(&place) = places.get(&key) {
                 feats.lines = place_feats(&old, &board, place, places);
             }
-            let (was, is) = (top(&old), top(&board));
+            let was = std::mem::replace(&mut is, top(&board));
             let rank = |top: &[((SongId, Diff), f64)]| top.iter().position(|(k, _)| *k == key).map(|i| i as u8 + 1);
             let gain = sum(&is) - sum(&was);
             // 50개까지는 칠 때마다 들어감, 티어 점수가 없는 기록도 서버가 개수에 넣음
@@ -465,7 +466,7 @@ fn feats(last: Board, steps: &[Step], places: &Places, now: impl FnOnce() -> Opt
         all.push(feats);
     }
     if let (Some(now), Some(feats)) = (now, all.last_mut()) {
-        let (old, new) = (first * now.ratio, sum(&top(&board)) * now.ratio);
+        let (old, new) = (first * now.ratio, sum(&is) * now.ratio);
         let name = TIERS.iter().find(|(_, from)| old >= f64::from(*from)).map_or("", |(name, _)| name);
         if old < now.from && new >= now.from && name != now.tier {
             let tier = |name: &str, points: f64| Tier { name: name.to_owned(), points: tenths(points) };
