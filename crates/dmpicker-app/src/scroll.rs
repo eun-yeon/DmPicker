@@ -183,6 +183,11 @@ impl Scroll {
         self.live && self.span.end() > 0.0 && x >= a.right - lay::PAD * self.span.scale && x < a.right && y >= a.top && y < a.bottom
     }
 
+    /// 목록 자리가 바뀌는 중, 잡은 막대는 언제든 다시 움직임
+    pub fn rolling(&self) -> bool {
+        self.held() || !self.at.settled()
+    }
+
     pub fn held(&self) -> bool {
         self.held.is_some()
     }

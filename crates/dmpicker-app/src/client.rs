@@ -318,6 +318,50 @@ struct Res {
     tiers: HashMap<usize, Option<ID2D1Bitmap1>>,
     cross: ID2D1PathGeometry1,
     scale: f32,
+    rolled: RefCell<Option<Rolled>>,
+}
+
+/// 한 장에 새로 굽는 줄 수, 한꺼번에 구우면 굴리기 시작할 때 그 장만 늦음
+const BAKES: usize = 3;
+
+/// 목록을 굴리는 동안만 쥐고 있는 그림, 자리만 바뀌는데 글과 모양을 매번 새로 그리면 CPU를 두 배 넘게 씀
+/// 멈추는 장은 직접 그리고 비워서 가만히 있을 땐 메모리를 안 씀
+#[derive(Default)]
+struct Rolled {
+    /// 목록 너비, 왼쪽 메뉴를 접고 펴면 달라짐
+    width: f32,
+    /// 검색바 모양과, 앞 장에도 같은 모양이었으면 구운 그림
+    plate: Option<(Field, Option<Plate>)>,
+    /// 줄 번호나 판의 시각, 판에서는 몇 번째 곡인지까지
+    rows: HashMap<(u64, usize), Baked>,
+}
+
+/// 검색바의 바탕과 테두리, 놓을 자리
+type Plate = (ID2D1Bitmap1, D2D_RECT_F);
+
+struct Baked {
+    look: Option<RowLook>,
+    banned: bool,
+    image: ID2D1Bitmap1,
+    /// 그림 위쪽에서 곡 줄까지
+    above: f32,
+    /// 그림 왼쪽과 곡 줄 위쪽에서 잰 자리
+    loose: Option<side::Loose>,
+}
+
+impl Rolled {
+    fn row(&self, key: (u64, usize), look: Option<&RowLook>, banned: bool) -> Option<&Baked> {
+        self.rows.get(&key).filter(|row| row.look.as_ref() == look && row.banned == banned)
+    }
+}
+
+impl Baked {
+    /// 정수 픽셀에만 놓여서 찍어 둔 그대로 옮겨짐
+    fn draw(&self, g: &Gfx, left: f32, y: f32) {
+        let (size, top) = (unsafe { self.image.GetSize() }, y - self.above);
+        let at = rect(left, top, left + size.width, top + size.height);
+        unsafe { g.dc.DrawBitmap(&self.image, Some(&at), 1.0, D2D1_INTERPOLATION_MODE_NEAREST_NEIGHBOR, None, None) };
+    }
 }
 
 /// 판정 이름의 기준선에서 글자 위까지 (DIP)
@@ -1091,6 +1135,12 @@ impl Window {
         rect(self.menu_w() + self.px(lay::INSET), bottom - self.px(FIELD_H), self.px(W - lay::INSET), bottom)
     }
 
+    /// 검색바를 그림으로 둘 때의 자리, 테두리가 바 밖으로 조금 나감
+    fn field_area(&self, p: &Paint) -> D2D_RECT_F {
+        let (r, out) = (self.full_field(), p.px(lay::INSET));
+        rect(r.left - out, r.top - out, r.right + out, r.bottom + out)
+    }
+
     /// 검색바 글 자리의 왼쪽과 폭, 아이콘 가운데는 둥근 끝의 중심이고 글은 곡 제목과 같은 세로선
     fn field_text(&self) -> (f32, f32) {
         let r = self.field();
@@ -1630,7 +1680,7 @@ impl Window {
         filter::fade(&mut self.groups, self.page == Page::Settings);
         filter::fade(&mut self.chooser, self.choosing);
         // 다 나타나거나 사라진 모습까지 그림, 커서를 다시 본 뒤에 재면 그 사이 끝나서 옛 호버가 남을 수 있음
-        let fading = self.rising() || self.telling() || !self.groups.done() || !self.chooser.done() || self.song_moving();
+        let fading = self.rising() || self.telling() || self.swap.animating() || !self.groups.done() || !self.chooser.done() || self.song_moving();
         if let Some(song) = &mut self.song {
             song.step(dt);
         }
@@ -1692,7 +1742,7 @@ impl Window {
             };
             let (fonts, badges) = (Fonts::new(&gfx, s)?.with_small_input(), popup::badge_bitmaps(&gfx, lay::RATE_BADGE, s));
             let cross = cross(&gfx.factory)?;
-            self.res = Some(Res { gfx, fonts, badges, jackets, tiers, cross, scale: s });
+            self.res = Some(Res { gfx, fonts, badges, jackets, tiers, cross, scale: s, rolled: RefCell::new(None) });
         }
         if let Some(res) = &self.res {
             res.gfx.pace(self.hwnd, self.max_fps());
@@ -1719,6 +1769,7 @@ impl Window {
         let Some(res) = &self.res else { return Ok(()) };
         let p = Paint { g: &res.gfx, f: &res.fonts, s };
         let (g, dc) = (p.g, &p.g.dc);
+        self.bake(&p, res, blob.as_ref())?;
         unsafe {
             // 번지며 바뀌는 글은 기록을 시작하기 전에 미리 그려 둠
             for t in self.live.borrow_mut().all() {
@@ -1766,6 +1817,81 @@ impl Window {
         } else {
             None
         })
+    }
+
+    /// 굴리는 동안 보이는 줄과 검색바를 구워 둠
+    fn bake(&self, p: &Paint, res: &Res, blob: Option<&(ID2D1Geometry, bool)>) -> Result<()> {
+        let mut rolled = res.rolled.borrow_mut();
+        // 왼쪽 메뉴를 접고 펴는 동안엔 너비가 매 장 달라서 구워도 못 씀
+        if !self.scroll().is_some_and(Scroll::rolling) || !self.menu.settled_to(1e-3) {
+            *rolled = None;
+            return Ok(());
+        }
+        let (g, area) = (p.g, self.list_rect());
+        let width = area.right - area.left;
+        let kept = rolled.get_or_insert_default();
+        if kept.width != width {
+            *kept = Rolled { width, ..Default::default() };
+        }
+        if let Some((shape, _)) = blob.filter(|_| !self.rise().moving()) {
+            let r = self.field();
+            let field = (shape.clone(), (r.top, r.bottom));
+            match &mut kept.plate {
+                Some((last, image)) if *last == field => {
+                    if image.is_none() {
+                        let at = self.field_area(p);
+                        *image = g.cache_bitmap((at.right - at.left, at.bottom - at.top), || {
+                            unsafe { g.dc.SetTransform(&windows_numerics::Matrix3x2::translation(-at.left, -at.top)) };
+                            draw_plate(g, &field)
+                        })?.map(|bmp| (bmp, at));
+                    }
+                }
+                plate => *plate = Some((field, None)),
+            }
+        }
+        let (left, right, row_h) = (p.px(lay::PAD), width - p.px(lay::INSET), p.px(lay::ROW_H));
+        let mut seen = Vec::new();
+        let mut baked = 0;
+        let mut keep = |key, look: Option<&RowLook>, banned, height: f32, above: f32, draw: &dyn Fn() -> Result<Option<side::Loose>>| -> Result<()> {
+            seen.push(key);
+            if baked == BAKES || kept.row(key, look, banned).is_some() {
+                return Ok(());
+            }
+            baked += 1;
+            let mut loose = None;
+            let image = g.cache_bitmap((width, height), || {
+                loose = draw()?;
+                Ok(())
+            })?;
+            if let Some(image) = image {
+                kept.rows.insert(key, Baked { look: look.cloned(), banned, image, above, loose });
+            }
+            Ok(())
+        };
+        if self.on_matches() {
+            for (m, y) in self.seen_matches() {
+                for (i, (look, banned)) in m.songs.iter().enumerate() {
+                    let y = y + p.px(CELL) + row_h * i as f32;
+                    if y + row_h > area.top && y < area.bottom {
+                        keep((m.at, i), look.as_ref(), *banned, row_h, 0.0, &|| draw_pick(p, res, look.as_ref(), *banned, (left, 0.0, right)).map(|_| None))?;
+                    }
+                }
+            }
+        } else {
+            let list = self.listed().0;
+            for b in visible(list, area, p.s) {
+                let it = &list.items[b.index];
+                if b.whole() && it.feats_alpha() == 1.0 {
+                    let above = b.y - b.top;
+                    keep((it.id as u64, 0), Some(&it.look), false, b.bottom - b.top, above, &|| {
+                        let loose = self.draw_list_row(p, res, &it.look, (left, above, right), (1.0, 1.0))?;
+                        Ok(Some(side::Loose { base: loose.base - above, ..loose }))
+                    })?;
+                }
+            }
+        }
+        kept.rows.retain(|key, _| seen.contains(key));
+        Ok(())
     }
 
     /// 내용을 기록함, `whole`이 아니면 `Mover`를 빼고 검색바는 따로
@@ -1862,9 +1988,7 @@ impl Window {
         let Some(field) = field else { return Ok(None) };
         let page = page.cast()?;
         let Some(under) = g.cache_bitmap(g.size, || self.draw_window(&p, &page))? else { return Ok(None) };
-        // 테두리가 자리 밖으로 조금 나감
-        let out = p.px(lay::INSET);
-        let at = rect((bar.left - out).floor(), (bar.top - out).floor(), (bar.right + out).ceil(), (bar.bottom + out).ceil());
+        let at = self.field_area(&p);
         let over = g.cache_bitmap((at.right - at.left, at.bottom - at.top), || {
             unsafe { dc.DrawImage(&field, Some(&gfx::pt(-at.left, -at.top)), None, D2D1_INTERPOLATION_MODE_LINEAR, D2D1_COMPOSITE_MODE_SOURCE_OVER) };
             Ok(())
@@ -2054,8 +2178,11 @@ impl Window {
         let rows = gfx::record(dc, || self.draw_rows(p, res, bare, whole))?.cast()?;
         let r = self.field();
         let field_bar = (blob, (r.top, r.bottom));
+        let kept = res.rolled.borrow();
+        // 뜨고 지는 동안엔 바째 줄어들고 흐려져서 그대로 옮길 수 없음
+        let plate = kept.as_ref().and_then(|kept| kept.plate.as_ref()).filter(|(last, _)| *last == field_bar && !self.rise().moving()).and_then(|(_, image)| image.clone());
         if self.on_plays() {
-            return Ok(Layers { rows, bar: field_bar, button: None, picks: None, panels: Default::default() });
+            return Ok(Layers { rows, bar: field_bar, plate, button: None, picks: None, panels: Default::default() });
         }
         let button = if apart {
             let (x, y, rx, ry) = self.filter.beads.shape(0, true, p.s);
@@ -2074,7 +2201,7 @@ impl Window {
         };
         let menu = record_panel(p, self.filter.menu(bar, p.s), || self.filter.draw_menu(p, over, (&mut live.count, self.frame)))?;
         let [modes, dates] = Flyout::ALL.map(|f| record_panel(p, self.filter.beside(f, bar, p.s), || self.filter.draw_beside(f, p, over)));
-        Ok(Layers { rows, bar: field_bar, button, picks, panels: [menu, modes?, dates?] })
+        Ok(Layers { rows, bar: field_bar, plate, button, picks, panels: [menu, modes?, dates?] })
     }
 
     /// 강조할 칸, 다른 칸을 누르고 있으면 없음
@@ -2088,16 +2215,8 @@ impl Window {
         let (g, dc, r, whole) = (p.g, &p.g.dc, self.field(), self.full_field());
         let half = (r.bottom - r.top) / 2.0;
         // 튀는 바와 튀거나 밀려난 버튼은 자리 밖으로 조금 나감
-        let out = p.px(lay::INSET);
-        let area = rect(whole.left - out, whole.top - out, whole.right + out, whole.bottom + out);
+        let area = self.field_area(p);
         let still = windows_numerics::Matrix3x2::identity();
-        let plate = |(shape, light): &Field| -> Result<()> {
-            unsafe {
-                dc.FillGeometry(shape, &g.brush(TINT)?, None);
-                dc.FillGeometry(shape, &g.brush(white(FILL_FRAME))?, None);
-            }
-            gfx::draw_rim(g, shape, *light)
-        };
         let button = || -> Result<()> {
             if self.page == Page::Recent {
                 self.filter.beads.draw(g, 0, Icon::Filter, self.lit(Hit::Filter(Part::Button)) || self.filter.open, p.s)?;
@@ -2107,7 +2226,7 @@ impl Window {
         let rise = self.rise();
         let alpha = rise.alpha();
         if let Some(circle) = &l.button {
-            plate(circle)?;
+            draw_plate(g, circle)?;
             button()?;
         }
         if alpha == 0.0 {
@@ -2119,7 +2238,10 @@ impl Window {
             unsafe { dc.PushLayer(&D2D1_LAYER_PARAMETERS1 { contentBounds: area, ..gfx::layer(alpha, None) }, None) };
         }
         unsafe { dc.SetTransform(&at) };
-        plate(&l.bar)?;
+        match &l.plate {
+            Some((image, at)) => unsafe { dc.DrawBitmap(image, Some(at), 1.0, D2D1_INTERPOLATION_MODE_NEAREST_NEIGHBOR, None, None) },
+            None => draw_plate(g, &l.bar)?,
+        }
         if l.button.is_none() {
             button()?;
         }
@@ -2332,7 +2454,6 @@ impl Window {
                 Touch::Down => light(&b, FILL_SELECTED * it.alpha())?,
             }
             let row = &it.look;
-            let jacket = res.jackets.get(&row.song).and_then(Option::as_ref);
             let alpha = alpha_step(it.alpha());
             let emblem = row.art().filter(|art| matches!(res.tiers.get(art), Some(Some(_))));
             // 그림이 위아래로 가려졌으면 곡 줄이 보여도 안 돌림
@@ -2340,10 +2461,19 @@ impl Window {
             // 재킷이 위 글과 같은 세로선에 오게 줄 강조 여백만큼 왼쪽에서 시작
             let (left, right) = (area.left + p.px(lay::PAD), area.right - p.px(lay::INSET));
             b.clipped(&g.dc, (area.left, area.right), || {
-                let draw = |ago: Option<&mut LiveText>| side::draw_row_live(p, (jacket, res.badges.as_ref()), (left, b.y, right), row, alpha, ago.map(|ago| (ago, self.frame)));
-                let name = if self.on_plays() { self.draw_ago((it.id as u64, Some(it.chart())), |ago| draw(Some(ago)))? } else { draw(None)? };
-                side::draw_feats(p, emblem.is_some(), left, b.y, right, row, it.feats_alpha())?;
-                let name = row.judge.map(|judge| Mover { what: Moving::Name(judge), at: name, alpha });
+                let rolled = res.rolled.borrow();
+                let baked = rolled.as_ref().filter(|_| b.whole() && it.feats_alpha() == 1.0).and_then(|kept| kept.row((it.id as u64, 0), Some(row), false));
+                let loose = match baked.and_then(|baked| Some((baked, baked.loose?))) {
+                    Some((baked, at)) => {
+                        baked.draw(g, area.left, b.y);
+                        side::Loose { name: area.left + at.name, base: b.y + at.base, ..at }
+                    }
+                    None => self.draw_list_row(p, res, row, (left, b.y, right), (alpha, it.feats_alpha()))?,
+                };
+                if self.on_plays() {
+                    self.draw_ago((it.id as u64, Some(it.chart())), |ago| side::draw_gain(p, (ago, self.frame), row, right, loose, alpha))?;
+                }
+                let name = row.judge.map(|judge| Mover { what: Moving::Name(judge), at: (loose.name, loose.base), alpha });
                 let emblem = emblem.filter(|_| seen).map(|art| Mover { what: Moving::Tier(art), at: side::emblem_at(p, left, b.y), alpha: it.feats_alpha() });
                 for m in name.into_iter().chain(emblem) {
                     if whole {
@@ -2355,6 +2485,16 @@ impl Window {
             })?;
         }
         Ok(())
+    }
+
+    /// 위쪽이 `y`인 곡 줄과 거기 붙는 줄들, `alphas`는 곡 줄과 붙는 줄들의 불투명도
+    /// 최근 플레이의 지난 시간은 숫자가 굴러서 따로 그림
+    fn draw_list_row(&self, p: &Paint, res: &Res, row: &RowLook, (left, y, right): (f32, f32, f32), (alpha, feats): (f32, f32)) -> Result<side::Loose> {
+        let jacket = res.jackets.get(&row.song).and_then(Option::as_ref);
+        let loose = side::draw_row_live(p, (jacket, res.badges.as_ref()), (left, y, right), row, alpha, self.on_plays())?;
+        let emblem = row.art().is_some_and(|art| matches!(res.tiers.get(&art), Some(Some(_))));
+        side::draw_feats(p, emblem, left, y, right, row, feats)?;
+        Ok(loose)
     }
 
     fn draw_notice(&self, p: &Paint, notice: DataNotice) -> Result<()> {
@@ -2442,7 +2582,10 @@ fn draw_match(p: &Paint, res: &Res, m: &MatchLook, y: f32, area: D2D_RECT_F, (ag
     for (i, (look, banned)) in m.songs.iter().enumerate() {
         let y = y + band.1 + row_h * i as f32;
         if y + row_h > area.top && y < area.bottom {
-            draw_pick(p, res, look.as_ref(), *banned, (left, y, right))?;
+            match res.rolled.borrow().as_ref().and_then(|kept| kept.row((m.at, i), look.as_ref(), *banned)) {
+                Some(baked) => baked.draw(g, area.left, y),
+                None => draw_pick(p, res, look.as_ref(), *banned, (left, y, right))?,
+            }
         }
     }
     Ok(())
@@ -2614,6 +2757,8 @@ struct MatchLook {
 struct Layers {
     rows: ID2D1Image,
     bar: Field,
+    /// 굴리는 동안 `bar` 대신 쓰는 그림
+    plate: Option<Plate>,
     /// `bar`에서 빠져 따로 떠 있는 필터 버튼
     button: Option<Field>,
     /// 선택 막대의 내용
@@ -2624,6 +2769,14 @@ struct Layers {
 
 /// 목록 위에 떠 있는 판의 모양과 테두리 선의 위와 아래
 type Field = (ID2D1Geometry, (f32, f32));
+
+fn draw_plate(g: &Gfx, (shape, light): &Field) -> Result<()> {
+    unsafe {
+        g.dc.FillGeometry(shape, &g.brush(TINT)?, None);
+        g.dc.FillGeometry(shape, &g.brush(white(FILL_FRAME))?, None);
+    }
+    gfx::draw_rim(g, shape, *light)
+}
 
 /// 빈 자리의 글과 아래로 비켜난 거리
 type Bare = (Panel, f32);
@@ -2813,6 +2966,7 @@ fn refresh(a: &mut App) {
         c.look_again();
         if let Some(res) = c.res.as_mut().filter(|_| moved) {
             res.jackets.clear();
+            res.rolled.take();
         }
     }
     let App { client: c, played, popup, .. } = a;
@@ -2950,6 +3104,7 @@ fn key(w: &mut Window, key: VIRTUAL_KEY) -> VIRTUAL_KEY {
     // 잡은 채로 화면을 바꾸면 목록이 줄 중간에 섬
     if w.down == Some(Hit::Scroll) {
         w.release();
+        w.wake();
     }
     let Some(real) = (key == VK_PROCESSKEY).then(|| popup::ime_key(w.hwnd, false)).flatten() else { return key };
     if w.finish() {

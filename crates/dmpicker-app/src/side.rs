@@ -1257,6 +1257,11 @@ pub(crate) struct Band {
 }
 
 impl Band {
+    /// 접히거나 벌어지는 중이 아님
+    pub fn whole(&self) -> bool {
+        !self.cut
+    }
+
     /// 들어오고 빠지는 줄은 벌어진 틈까지만 보이게 잘라서 그림, `span`은 자를 가로 범위
     pub fn clipped(&self, dc: &ID2D1DeviceContext, span: (f32, f32), draw: impl FnOnce() -> WinResult<()>) -> WinResult<()> {
         if self.cut {
@@ -4121,13 +4126,23 @@ pub(crate) type Pictures<'a> = (Option<&'a ID2D1Bitmap1>, Option<&'a Badges>);
 /// 줄 하나: 재킷, 모드·제목과 이전·새 레이트, 오른쪽 칸에 층수·난이도와 오른 만큼
 /// `left`는 줄 강조 왼쪽, `right`는 오른쪽 칸 오른쪽 끝, `a`는 불투명도
 pub(crate) fn draw_row(p: &Paint, pictures: Pictures, left: f32, y: f32, right: f32, look: &RowLook, a: f32) -> WinResult<()> {
-    draw_row_live(p, pictures, (left, y, right), look, a, None).map(|_| ())
+    draw_row_live(p, pictures, (left, y, right), look, a, false).map(|_| ())
 }
 
-/// `draw_row`와 같고, `end`가 있으면 오른쪽 아래 글을 거기에 그려서 숫자가 바뀔 때 구름 (프레임 번호와 같이)
-/// 판정 이름은 혼자 계속 움직여서 안 그리고 자리만 돌려줌 (`draw_judge`)
-pub(crate) fn draw_row_live(p: &Paint, (jacket, badges): Pictures, (left, y, right): (f32, f32, f32), look: &RowLook, a: f32, end: Option<(&mut LiveText, u64)>) -> WinResult<(f32, f32)> {
-    let (g, live) = (p.g, end);
+/// 줄과 따로 움직이는 글의 자리
+#[derive(Clone, Copy)]
+pub(crate) struct Loose {
+    /// 판정 이름의 왼쪽
+    pub name: f32,
+    /// 오른쪽 아래 글의 칸 너비
+    pub gain: f32,
+    /// 두 글의 기준선
+    pub base: f32,
+}
+
+/// `draw_row`와 같고 따로 움직이는 글은 자리만 돌려줌: 판정 이름 (`draw_judge`), `rolls`면 오른쪽 아래 글도 (`draw_gain`)
+pub(crate) fn draw_row_live(p: &Paint, (jacket, badges): Pictures, (left, y, right): (f32, f32, f32), look: &RowLook, a: f32, rolls: bool) -> WinResult<Loose> {
+    let g = p.g;
     let slot = popup::jacket_slot(p.s, left, y);
     popup::draw_cover(g, jacket, &slot, a)?;
     let ink = |c: D2D1_COLOR_F| g.brush(white(alpha_step(c.a * a)));
@@ -4151,13 +4166,15 @@ pub(crate) fn draw_row_live(p: &Paint, (jacket, badges): Pictures, (left, y, rig
     draw_mark(p, mode, x, (bases.0, &p.f.title), &sub_b)?;
     // 난이도는 기준선이 정수 픽셀에 붙음, 붙은 자리에서 빼야 반올림이 겹쳐 1픽셀 내려앉지 않음
     draw_mark(p, &look.floor, right - chart_w - floor_w, (bases.0.round(), &p.f.item_bold), &faint_b)?;
-    p.draw_row_end(right, end_w, bases, &look.chart, gain.filter(|_| live.is_none()), (&text_b, &faint_b))?;
-    if let Some((live, frame)) = live {
-        live.show(&look.gain, false, 0, frame);
-        let pen = Pen { g, font: &p.f.sub, scale: p.s, tones: &[white(alpha_step(FAINT.a * a))], width: end_w, align: Align::Right };
-        unsafe { live.draw(&pen, gfx::pt(right - end_w, live_text::top_of(g, &p.f.sub, bases.1)?))? };
-    }
-    Ok((end + gap, bases.1))
+    p.draw_row_end(right, end_w, bases, &look.chart, gain.filter(|_| !rolls), (&text_b, &faint_b))?;
+    Ok(Loose { name: end + gap, gain: end_w, base: bases.1 })
+}
+
+/// `right`에 붙는 오른쪽 아래 글, 숫자가 바뀔 때 구름 (프레임 번호와 같이)
+pub(crate) fn draw_gain(p: &Paint, (live, frame): (&mut LiveText, u64), look: &RowLook, right: f32, at: Loose, a: f32) -> WinResult<()> {
+    live.show(&look.gain, false, 0, frame);
+    let pen = Pen { g: p.g, font: &p.f.sub, scale: p.s, tones: &[white(alpha_step(FAINT.a * a))], width: at.gain, align: Align::Right };
+    unsafe { live.draw(&pen, gfx::pt(right - at.gain, live_text::top_of(p.g, &p.f.sub, at.base)?)) }
 }
 
 /// 레이트 뒤의 판정 이름, `band`는 지나가는 빛 띠 자리
