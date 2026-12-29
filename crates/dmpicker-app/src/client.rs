@@ -678,7 +678,7 @@ impl Window {
         self.still = None;
         self.movers.get_mut().clear();
         self.swap.reset();
-        self.filter.beads.drop_path();
+        self.filter.button.beads.drop_path();
         self.live.get_mut().all().for_each(LiveText::unbind);
         self.live.get_mut().update_icon = None;
         self.res = None;
@@ -696,7 +696,7 @@ impl Window {
             if let Hit::Switch(i) = down {
                 self.toggles[i].release();
             }
-            self.filter.beads.lost_capture();
+            self.filter.button.beads.lost_capture();
             self.list.release(self.px(lay::ROW_H));
             self.played.list.release(self.px(lay::ROW_H));
             self.played.scroll.release(self.px(MATCH_STEP));
@@ -1143,7 +1143,7 @@ impl Window {
         if self.on_plays() {
             return r;
         }
-        rect(r.left, r.top, r.right - self.filter.beads.bar_cut(self.scale), r.bottom)
+        rect(r.left, r.top, r.right - self.filter.button.beads.bar_cut(self.scale), r.bottom)
     }
 
     /// 필터 버튼까지 덮는 검색바 자리
@@ -1365,7 +1365,7 @@ impl Window {
         }
         let recent = self.on_recent();
         // 메뉴가 떠 있거나 고른 줄이 있을 때 누르면 그것부터 닫거나 풀고 끝남
-        let first = self.filter.open || self.choosing || self.has_picks();
+        let first = self.filter.button.open || self.choosing || self.has_picks();
         if let Some(part) = self.filter.hit(at, self.full_field(), self.scale).filter(|_| recent && (self.rise.on || self.alone)) {
             return Some(Hit::Filter(part));
         }
@@ -1754,13 +1754,13 @@ impl Window {
         if self.on_recent() {
             self.rise.step(dt);
             if self.rise.past(popup::BEAD_STAGGER.as_secs_f32()) {
-                self.filter.beads.update(now, Some(true), false);
+                self.filter.button.beads.update(now, Some(true), false);
             }
-            self.filter.beads.step_reveal(dt);
+            self.filter.button.beads.step_reveal(dt);
             let picked = self.picked().count();
             self.picks.step(dt, picked, picked == self.list.rows(), self.scale);
             // 바와 막대가 사라지고 남은 버튼은 밀 것이 없음
-            self.filter.beads.nudge.target = if self.rise.on { self.picks.push(self.scale) } else { 0.0 };
+            self.filter.button.beads.nudge.target = if self.rise.on { self.picks.push(self.scale) } else { 0.0 };
             self.filter.step(dt, self.scale);
         }
         if moving {
@@ -1878,7 +1878,7 @@ impl Window {
         // 사라지기 시작한 장은 여기선 아직 1이어도 그릴 땐 흐려져 있을 수 있음
         let apart = self.alone && self.on_recent() && (!self.rise.on || self.rise.alpha() < 1.0);
         Ok(if self.on_recent() {
-            Some((self.filter.beads.geometry_with(p.g, bar, picks, !apart, s)?.cast()?, apart))
+            Some((self.filter.button.beads.geometry_with(p.g, bar, picks, !apart, s)?.cast()?, apart))
         } else if self.on_plays() {
             Some((unsafe { p.g.factory.CreateRoundedRectangleGeometry(&rounded(bar, (bar.bottom - bar.top) / 2.0))? }.cast()?, apart))
         } else {
@@ -2254,7 +2254,7 @@ impl Window {
             return Ok(Layers { rows, bar: field_bar, plate, button: None, picks: None, panels: Default::default() });
         }
         let button = if apart {
-            let (x, y, rx, ry) = self.filter.beads.shape(0, true, p.s);
+            let (x, y, rx, ry) = self.filter.button.beads.shape(0, true, p.s);
             Some((p.g.factory.CreateEllipseGeometry(&gfx::ellipse(x, y, rx, ry))?.cast()?, (y - ry, y + ry)))
         } else {
             None
@@ -2288,7 +2288,7 @@ impl Window {
         let still = windows_numerics::Matrix3x2::identity();
         let button = || -> Result<()> {
             if self.page == Page::Recent {
-                self.filter.beads.draw(g, 0, Icon::Filter, self.lit(Hit::Filter(Part::Button)) || self.filter.open, p.s)?;
+                self.filter.button.beads.draw(g, 0, Icon::Filter, self.lit(Hit::Filter(Part::Button)) || self.filter.button.open, p.s)?;
             }
             Ok(())
         };
@@ -3016,7 +3016,7 @@ fn refresh(a: &mut App) {
         }
         // 처음 생긴 버튼은 바에서 나오고, 먼저 있던 버튼은 그대로 있음
         if c.rise.go(has, watched && !midnight) && !c.alone {
-            c.filter.beads.reset();
+            c.filter.button.beads.reset();
         }
         if !has {
             c.alone = any;
@@ -3311,7 +3311,7 @@ pub(crate) fn message(a: &mut App, msg: u32, wp: WPARAM, lp: LPARAM) -> (Option<
             w.down = w.hit(sys::mouse_at(lp)).filter(|&h| h != Hit::Account || !a.menu.just_left());
             w.fleeting = matches!(w.down, Some(Hit::Picks(_) | Hit::Row(_)));
             match w.down {
-                Some(Hit::Filter(Part::Button)) => w.filter.hold(sys::mouse_at(lp), w.hwnd),
+                Some(Hit::Filter(Part::Button)) => w.filter.button.hold(sys::mouse_at(lp), w.hwnd),
                 Some(_) => unsafe {
                     SetCapture(w.hwnd);
                 },
@@ -3410,7 +3410,7 @@ pub(crate) fn message(a: &mut App, msg: u32, wp: WPARAM, lp: LPARAM) -> (Option<
             }
             VK_ESCAPE => w.hide(),
             key if w.has_bar() && w.edit_key(key) => {}
-            VK_UP | VK_DOWN if w.filter.open || w.kinds.open || w.choosing => {}
+            VK_UP | VK_DOWN if w.filter.button.open || w.kinds.open || w.choosing => {}
             key @ (VK_UP | VK_DOWN) if !w.typing => {
                 pressed = w.beside(key == VK_DOWN);
             }

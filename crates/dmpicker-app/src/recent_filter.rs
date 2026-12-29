@@ -196,20 +196,72 @@ pub fn beside_rect(menu: D2D_RECT_F, (w, h): (f32, f32), s: f32) -> D2D_RECT_F {
     rect(right - (w * s).round(), menu.bottom - (h * s).round(), right, menu.bottom)
 }
 
-pub struct Menu {
-    pub filter: Filter,
+/// 검색바 오른쪽의 필터 버튼과 그 위로 뜨는 메뉴의 여닫힘
+pub struct Opener {
     pub beads: Beads<1, bool>,
     pub open: bool,
     /// 다 멈춘 모습까지 그림
     rested: bool,
+    /// 메뉴의 불투명도
+    fade: Tween,
+}
+
+impl Opener {
+    pub fn new(place: popup::Place) -> Self {
+        let mut beads = Beads::at(place);
+        beads.snap_out();
+        Self { beads, open: false, rested: true, fade: Tween::new(0.0) }
+    }
+
+    /// 바뀌었으면 참
+    pub fn set_open(&mut self, open: bool) -> bool {
+        let turned = self.open != open;
+        if turned {
+            self.open = open;
+            fade(&mut self.fade, open);
+        }
+        turned
+    }
+
+    pub fn moving(&self) -> bool {
+        !self.rested || !self.fade.done() || self.beads.moving()
+    }
+
+    /// 곡 검색 바처럼 열려 있거나 조건을 켜 두면 채움, `settled`는 메뉴 안의 다른 움직임이 끝남
+    pub fn step(&mut self, dt: f32, lit: bool, settled: bool, s: f32) {
+        self.beads.fill([self.open || lit]);
+        self.rested = settled && self.fade.done() && self.beads.filled();
+        self.beads.step(dt, self.open, s);
+        self.beads.rest();
+    }
+
+    /// 조금이라도 보이는 메뉴의 불투명도
+    pub fn shown(&self) -> Option<f32> {
+        (self.open || !self.fade.done()).then(|| self.fade.value())
+    }
+
+    /// 버튼을 누름, 떼면 여닫힘
+    pub fn hold(&mut self, at: (f32, f32), hwnd: HWND) {
+        self.beads.press(0, at, self.open, hwnd);
+    }
+}
+
+/// 높이가 `h`인 메뉴 자리, `bar`는 버튼까지 덮는 검색바
+pub fn above(bar: D2D_RECT_F, h: f32, s: f32) -> D2D_RECT_F {
+    let px = |v: f32| (v * s).round();
+    let bottom = bar.top - px(GAP);
+    rect(bar.right - px(MENU_W), bottom - px(h), bar.right, bottom)
+}
+
+pub struct Menu {
+    pub filter: Filter,
+    pub button: Opener,
     /// 기록이 있는 날, 달력에서 그날과 오늘만 누를 수 있음
     pub marks: HashSet<i32>,
     /// 고른 조건으로 등록한 수, 못 보낸 기록은 뺌
     pub count: usize,
     /// 모드마다 켜진 정도
     modes: [Tween; MODES],
-    /// 메뉴의 불투명도
-    fade: Tween,
     side: Flyouts<Flyout, { Flyout::ALL.len() }>,
     pub today: i32,
     /// 달력에 보이는 달의 1일
@@ -218,17 +270,12 @@ pub struct Menu {
 
 impl Menu {
     pub fn new(place: popup::Place) -> Self {
-        let mut beads = Beads::at(place);
-        beads.snap_out();
         Self {
             filter: Filter::default(),
-            beads,
-            open: false,
-            rested: true,
+            button: Opener::new(place),
             marks: HashSet::new(),
             count: 0,
             modes: [Tween::new(1.0); MODES],
-            fade: Tween::new(0.0),
             side: Flyouts::new(Flyout::ALL),
             today: 0,
             month: 0,
@@ -236,12 +283,7 @@ impl Menu {
     }
 
     pub fn set_open(&mut self, open: bool) {
-        if self.open == open {
-            return;
-        }
-        self.open = open;
-        fade(&mut self.fade, open);
-        if !open {
+        if self.button.set_open(open) && !open {
             self.show(None);
         }
     }
@@ -254,9 +296,9 @@ impl Menu {
             marks: std::mem::take(&mut self.marks),
             count: self.count,
             modes: self.filter.off.map(|off| Tween::new(!off as u8 as f32)),
-            ..Self::new(self.beads.place)
+            ..Self::new(self.button.beads.place)
         };
-        self.beads.snap_fill([self.filter.active()]);
+        self.button.beads.snap_fill([self.filter.active()]);
     }
 
     fn show(&mut self, to: Option<Flyout>) {
@@ -266,23 +308,19 @@ impl Menu {
         }
     }
 
-    fn done(&self) -> bool {
-        self.fade.done() && self.beads.filled() && self.modes.iter().all(Tween::done) && !self.side.moving()
+    fn settled(&self) -> bool {
+        self.modes.iter().all(Tween::done) && !self.side.moving()
     }
 
     pub fn moving(&self) -> bool {
-        !self.rested || !self.done() || self.beads.moving()
+        self.button.moving() || !self.settled()
     }
 
     pub fn step(&mut self, dt: f32, s: f32) {
         for (mode, off) in self.modes.iter_mut().zip(self.filter.off) {
             mode.go(!off as u8 as f32, popup::QUICK_SECS, popup::QUICK_EASE);
         }
-        // 곡 검색 바처럼 열려 있거나 조건을 켜 두면 채움
-        self.beads.fill([self.open || self.filter.active()]);
-        self.rested = self.done();
-        self.beads.step(dt, self.open, s);
-        self.beads.rest();
+        self.button.step(dt, self.filter.active(), self.settled(), s);
         if let Some(to) = self.side.due() {
             self.show(to);
         }
@@ -290,9 +328,7 @@ impl Menu {
 
     /// `bar`는 버튼까지 덮는 자리
     fn menu_rect(bar: D2D_RECT_F, s: f32) -> D2D_RECT_F {
-        let px = |v: f32| (v * s).round();
-        let bottom = bar.top - px(GAP);
-        rect(bar.right - px(MENU.0), bottom - px(MENU.1), bar.right, bottom)
+        above(bar, MENU.1, s)
     }
 
     fn flyout_rect(f: Flyout, bar: D2D_RECT_F, s: f32) -> D2D_RECT_F {
@@ -300,7 +336,7 @@ impl Menu {
     }
 
     pub fn menu(&self, bar: D2D_RECT_F, s: f32) -> Option<(D2D_RECT_F, f32)> {
-        (self.open || !self.fade.done()).then(|| (Self::menu_rect(bar, s), self.fade.value()))
+        self.button.shown().map(|alpha| (Self::menu_rect(bar, s), alpha))
     }
 
     pub fn beside(&self, f: Flyout, bar: D2D_RECT_F, s: f32) -> Option<(D2D_RECT_F, f32)> {
@@ -356,7 +392,7 @@ impl Menu {
     }
 
     pub fn hit(&self, at: (f32, f32), bar: D2D_RECT_F, s: f32) -> Option<Part> {
-        if self.beads.hit(at, s).is_some() {
+        if self.button.beads.hit(at, s).is_some() {
             return Some(Part::Button);
         }
         // 사라지는 판도 다 사라질 때까지 뒤를 막음, 그동안 우클릭하면 가려진 줄이 골라짐
@@ -364,7 +400,7 @@ impl Menu {
         if !covered {
             return None;
         }
-        if !self.open {
+        if !self.button.open {
             return Some(Part::Body);
         }
         let local = |r: D2D_RECT_F| (at.0 - r.left, at.1 - r.top);
@@ -392,8 +428,8 @@ impl Menu {
 
     /// `bar`는 버튼까지 덮는 자리
     pub fn track(&mut self, at: (f32, f32), over: Option<Part>, bar: D2D_RECT_F, s: f32) {
-        self.beads.drag(at, s);
-        if !self.open {
+        self.button.beads.drag(at, s);
+        if !self.button.open {
             return;
         }
         let row = if let Some(Part::More(f)) = over { Some(f) } else { None };
@@ -405,14 +441,9 @@ impl Menu {
         self.side.left();
     }
 
-    /// 버튼을 누름, 떼면 여닫힘 (`press`)
-    pub fn hold(&mut self, at: (f32, f32), hwnd: HWND) {
-        self.beads.press(0, at, self.open, hwnd);
-    }
-
     pub fn press(&mut self, part: Part) {
         match part {
-            Part::Button => self.set_open(!self.open),
+            Part::Button => self.set_open(!self.button.open),
             Part::Body => {}
             Part::More(f) => self.show(Some(f)),
             Part::Month(next) => self.month = self.next_month(if next { 1 } else { -1 }),
@@ -432,7 +463,7 @@ impl Menu {
     pub fn back(&mut self) -> bool {
         if self.side.current.is_some() {
             self.show(None);
-        } else if self.open {
+        } else if self.button.open {
             self.set_open(false);
         } else {
             return false;
