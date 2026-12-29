@@ -46,6 +46,12 @@ pub enum Kind {
 impl Kind {
     pub const ALL: [Self; 4] = [Self::Freestyle, Self::OpenMatch, Self::TeamMatch, Self::Versus];
 
+    /// 종류만 보는 곳에서는 어느 판정이든 하나만 켜면 버서스도 켜짐
+    pub fn enabled(mut kinds: [bool; Self::ALL.len()], hard_max: bool) -> [bool; Self::ALL.len()] {
+        kinds[Self::Versus as usize] |= hard_max;
+        kinds
+    }
+
     /// 설정 파일에 적는 이름
     pub fn key(self) -> &'static str {
         match self {
@@ -87,6 +93,10 @@ struct Entry {
 impl Entry {
     fn new(kind: Kind, pattern: Pattern, judge: Judge, record: Record, source: &'static str) -> Self {
         Self { kind, pattern, judge, record, source, at: 0, shot: Shot::default(), tried: false }
+    }
+
+    fn allowed(&self, kinds: [bool; Kind::ALL.len()], hard_max: bool) -> bool {
+        if self.judge == Judge::Standard { kinds[self.kind as usize] } else { hard_max }
     }
 }
 
@@ -1161,10 +1171,10 @@ impl Jobs {
         self.kept.clear();
     }
 
-    /// 끈 종류는 기다리던 기록도 버림
+    /// 끈 종류와 판정은 기다리던 기록도 버림
     /// 보내는 중인 건 등록되면 사본에도 넣어야 해서 답까지 받음
-    fn keep(&mut self, kinds: [bool; Kind::ALL.len()]) {
-        let on = |item: &Entry| kinds[item.kind as usize];
+    fn keep(&mut self, kinds: [bool; Kind::ALL.len()], hard_max: bool) {
+        let on = |item: &Entry| item.allowed(kinds, hard_max);
         self.pending.retain(on);
         self.batch.retain(on);
         self.failed.retain(on);
@@ -1364,7 +1374,8 @@ pub fn sync(a: &mut App) {
         a.auto.settle(&a.popup.records);
     }
     let account = a.auto.account;
-    let register = account.is_some() && a.popup.auto_kinds.contains(&true);
+    let kinds = Kind::enabled(a.popup.auto_kinds, a.popup.auto_hard_max);
+    let register = account.is_some() && kinds.contains(&true);
     let Some(refs) = a.refs.as_ref().filter(|_| register || a.popup.played) else {
         a.auto.monitor = None;
         return;
@@ -1376,7 +1387,7 @@ pub fn sync(a: &mut App) {
         monitor => *monitor = Some(Monitor::start(a.popup.hwnd.0 as isize, refs.clone(), jackets.to_owned(), register)),
     }
     if let Some(m) = &a.auto.monitor {
-        for (shots, kind) in m.control.shots.iter().zip(a.popup.auto_kinds) {
+        for (shots, kind) in m.control.shots.iter().zip(kinds) {
             shots.store(register && a.popup.screenshots && kind, Ordering::Relaxed);
         }
     }
@@ -1385,7 +1396,7 @@ pub fn sync(a: &mut App) {
 pub fn settings_changed(a: &mut App) {
     let was_on = a.auto.account.is_some();
     sync(a);
-    a.auto.keep(a.popup.auto_kinds);
+    a.auto.keep(a.popup.auto_kinds, a.popup.auto_hard_max);
     // MUSIC DATA를 등록하는 중에 다시 받으면 등록해서 고친 사본을 덮음, 등록이 끝나면 어차피 맞춰짐
     let uploading = matches!(a.side.model.phase, side::Phase::Uploading { .. });
     if !was_on && a.auto.account.is_some() && !uploading {
@@ -1495,8 +1506,8 @@ fn received(a: &mut App, user: u64, mut item: Entry, entry: upload::Entry, reply
             a.auto.finish(user, item, &entry, Instant::now(), &reply);
         }
     }
-    // 보내는 사이에 끈 종류면 실패해도 다시 안 보냄
-    a.auto.keep(a.popup.auto_kinds);
+    // 보내는 사이에 끈 종류나 판정이면 실패해도 다시 안 보냄
+    a.auto.keep(a.popup.auto_kinds, a.popup.auto_hard_max);
     if let Ok(Outcome::Success(updated)) = reply {
         if updated {
             a.popup.music_uploaded_at = varchive::now();
@@ -1541,7 +1552,7 @@ pub fn receive(a: &mut App) {
                     a.auto.late(user, item, &entry, reply.as_ref(), latest.as_ref());
                     // 답이 늦는 사이 받은 조회에 이미 있으면 등록된 것
                     a.auto.settle(&a.popup.records);
-                    a.auto.keep(a.popup.auto_kinds);
+                    a.auto.keep(a.popup.auto_kinds, a.popup.auto_hard_max);
                 } else if let Some(reply) = reply {
                     received(a, user, item, entry, reply);
                 } else {
@@ -1554,7 +1565,7 @@ pub fn receive(a: &mut App) {
         }
     }
     while let Some(item) = a.auto.monitor.as_ref().and_then(|m| m.rx.try_recv().ok()) {
-        if !a.popup.auto_kinds[item.kind as usize] {
+        if !item.allowed(a.popup.auto_kinds, a.popup.auto_hard_max) {
             continue;
         }
         a.auto.enqueue(item, &a.popup.records);

@@ -276,6 +276,7 @@ struct Look {
     /// 설명과 값, 지금 못 쓰면 값이 None
     switches: [(&'static str, Option<bool>); SWITCHES.len()],
     kinds: [bool; auto_record::Kind::ALL.len()],
+    hard_max: bool,
     link: link::Look,
     version: VersionLine,
     /// 곡 데이터가 아직 없는 까닭
@@ -814,7 +815,7 @@ impl Window {
             self.swap.swap();
         }
         self.menu.target = !look.folded as u8 as f32;
-        self.kinds.mark(look.kinds);
+        self.kinds.mark(look.kinds, look.hard_max);
         if look.switches[AUTO].1 != Some(true) {
             self.kinds.set_open(false);
         }
@@ -1364,8 +1365,9 @@ impl Window {
         if let Some(song) = &self.song {
             return song.hit(at, self.list_rect(), self.scale).map(Hit::Song);
         }
-        if self.switches().contains(&AUTO) && self.look.switches[AUTO].1 == Some(true) {
-            if let Some(part) = self.kinds.hit(at, self.switch_rect(AUTO), self.scale) {
+        if self.switches().contains(&AUTO) {
+            let enabled = self.look.switches[AUTO].1 == Some(true);
+            if let Some(part) = self.kinds.hit(at, self.switch_rect(AUTO), self.scale).filter(|&part| enabled || part == kind_menu::Part::Body) {
                 return Some(Hit::Kinds(part));
             }
         }
@@ -1409,6 +1411,12 @@ impl Window {
             let part = if let Some(Hit::Filter(part)) = self.hover { Some(part) } else { None };
             self.filter.track(at, part, self.full_field(), self.scale);
             if self.filter.moving() {
+                self.wake();
+            }
+        } else if self.kinds.open {
+            let part = if let Some(Hit::Kinds(part)) = self.hover { Some(part) } else { None };
+            self.kinds.track(at, part, self.switch_rect(AUTO), self.scale);
+            if self.kinds.moving() {
                 self.wake();
             }
         }
@@ -1913,11 +1921,13 @@ impl Window {
             _ => None,
         };
         let over = if let Some(Hit::Kinds(part)) = self.over() { Some(part) } else { None };
-        let kinds = record_panel(p, self.kinds.panel(self.switch_rect(AUTO), s), || self.kinds.draw(p, over))?;
+        let toggle = self.switch_rect(AUTO);
+        let kinds = record_panel(p, self.kinds.panel(toggle, s), || self.kinds.draw(p, over))?;
+        let judges = record_panel(p, self.kinds.judges(toggle, s), || self.kinds.draw_judges(p, over))?;
         let chooser = record_panel(p, self.chooser_rect().map(|r| (r, self.chooser.value())), || self.draw_chooser(p))?;
         let page = gfx::record(dc, || {
             self.draw_page(p, body.as_ref(), matches.as_ref())?;
-            [kinds, chooser].iter().flatten().for_each(|panel| show_panel(p, panel, gfx::pt(0.0, 0.0)));
+            [kinds, judges, chooser].iter().flatten().for_each(|panel| show_panel(p, panel, gfx::pt(0.0, 0.0)));
             Ok(())
         })?;
         let field = match &layers {
@@ -2314,7 +2324,7 @@ impl Window {
             if i == AUTO {
                 // 마우스를 올려 둔 채 연결이 끊기면 못 누르는데 강조만 남음
                 let lit = self.look.switches[AUTO].1 == Some(true) && self.lit(Hit::Kinds(kind_menu::Part::Button));
-                self.kinds.draw_button(p, r, self.look.kinds, lit, self.toggles[i].values().1)?;
+                self.kinds.draw_button(p, r, self.look.kinds, self.look.hard_max, lit, self.toggles[i].values().1)?;
             }
             // 찍어 둔 사진은 토글을 꺼도 남아서 늘 누를 수 있음
             if let Some(r) = (i == SHOTS).then(|| self.folder_button()).flatten() {
@@ -2870,6 +2880,7 @@ fn refresh(a: &mut App) {
         nickname: popup.member_label().to_owned(),
         switches,
         kinds: popup.auto_kinds,
+        hard_max: popup.auto_hard_max,
         link: link::Look::new(popup),
         version: a.updates.version_line(auto_record::blocks_update(a)),
         notice: a.updates.data_notice,
@@ -3028,7 +3039,7 @@ fn press(a: &mut App, hit: Hit) -> Option<After> {
         Hit::Back | Hit::Forward => a.client.retrace(hit == Hit::Back),
         // 누를 때 이미 캐럿을 둠
         Hit::Search => {}
-        Hit::Info(_) | Hit::Scroll | Hit::Picks(pick_bar::Part::Body) | Hit::Kinds(kind_menu::Part::Body) | Hit::Chooser => {}
+        Hit::Info(_) | Hit::Scroll | Hit::Picks(pick_bar::Part::Body) | Hit::Chooser => {}
         Hit::Page(page) => a.client.press_page(page),
         Hit::Group(group) => a.client.go(Page::Settings, group),
         Hit::Account => {
@@ -3084,8 +3095,11 @@ fn press(a: &mut App, hit: Hit) -> Option<After> {
             Switch::Autostart => tray::toggle_autostart(),
             Switch::CloseToTray => flip(a, |p| &mut p.close_to_tray),
         },
-        Hit::Kinds(kind_menu::Part::Button) => a.client.kinds.set_open(!a.client.kinds.open),
-        Hit::Kinds(kind_menu::Part::Kind(i)) => crate::flip_kind(a, i),
+        Hit::Kinds(part) => {
+            if let Some(i) = a.client.kinds.press(part) {
+                crate::flip_kind(a, i);
+            }
+        }
         Hit::Folder => match shots::open_dir() {
             Ok(dir) => return Some(After::Open(dir.to_string_lossy().into_owned())),
             Err(e) => eprintln!("스크린샷 폴더를 만들지 못함 {e}"),
@@ -3228,6 +3242,7 @@ pub(crate) fn message(a: &mut App, msg: u32, wp: WPARAM, lp: LPARAM) -> (Option<
             w.wake();
             (w.hover, w.cursor) = (None, None);
             w.filter.left();
+            w.kinds.left();
         }
         WM_RBUTTONDOWN | WM_RBUTTONDBLCLK if w.down.is_none() => w.begin_swipe(sys::mouse_at(lp)),
         WM_RBUTTONUP if w.swipe.is_some() => {
