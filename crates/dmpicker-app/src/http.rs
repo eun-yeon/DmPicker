@@ -96,14 +96,13 @@ pub fn download(
     timeout_secs: u64,
     cancel: &AtomicBool,
 ) -> Result<Vec<u8>, Failure> {
-    download_inner(
-        url,
-        cap,
-        timeout_secs,
-        None,
-        DEFAULT_RECEIVE_TIMEOUT_MS,
-        cancel,
-    )
+    download_progress(url, cap, timeout_secs, cancel, &|_| {})
+}
+
+pub fn download_progress(
+    url: &str, cap: usize, timeout_secs: u64, cancel: &AtomicBool, progress: &dyn Fn(u32),
+) -> Result<Vec<u8>, Failure> {
+    download_inner(url, cap, timeout_secs, None, DEFAULT_RECEIVE_TIMEOUT_MS, cancel, progress)
 }
 
 /// 플레이리스트 응답, 1 MiB를 넘거나 본문이 8초 넘게 걸리면 버림
@@ -116,6 +115,7 @@ pub fn playlist(url: &str) -> Result<Vec<u8>, Failure> {
         Some(Duration::from_secs(8)),
         PLAYLIST_RECEIVE_TIMEOUT_MS,
         &AtomicBool::new(false),
+        &|_| {},
     )
 }
 
@@ -154,7 +154,7 @@ impl RecordClient {
         let deadline = deadline(RECORD_SECS)?;
         let request = self.session.request(&self.url, deadline, cancel, Some((token, Some(body))))?;
         // 인증 헤더가 다른 주소로 넘어가지 않게 이동 응답도 그대로 반환
-        Ok((request.status()?, request.body(RECORD_BYTES, deadline, None, cancel)?))
+        Ok((request.status()?, request.body(RECORD_BYTES, deadline, None, cancel, &|_| {})?))
     }
 }
 
@@ -165,6 +165,7 @@ fn download_inner(
     body_timeout: Option<Duration>,
     receive_timeout_ms: i32,
     cancel: &AtomicBool,
+    progress: &dyn Fn(u32),
 ) -> Result<Vec<u8>, Failure> {
     let deadline = deadline(timeout_secs)?;
     check(deadline, cancel)?;
@@ -173,7 +174,7 @@ fn download_inner(
     for redirects in 0..=MAX_REDIRECTS {
         let request = session.request(&parsed, deadline, cancel, None)?;
         match request.status()? {
-            200 => return request.body(cap, deadline, body_timeout, cancel),
+            200 => return request.body(cap, deadline, body_timeout, cancel, progress),
             301 | 302 | 303 | 307 | 308 if redirects < MAX_REDIRECTS => {
                 let location = request
                     .header(WINHTTP_QUERY_LOCATION)?
@@ -356,7 +357,7 @@ impl Session {
     fn records(&self, url: &Url, token: &str, deadline: Instant, cancel: &AtomicBool) -> Result<Vec<u8>, Failure> {
         let request = self.request(url, deadline, cancel, Some((token, None)))?;
         match request.status()? {
-            200 => request.body(RECORD_BYTES, deadline, None, cancel),
+            200 => request.body(RECORD_BYTES, deadline, None, cancel, &|_| {}),
             _ => Err(request.status_failure()?),
         }
     }
@@ -399,7 +400,8 @@ impl Session {
                 WINHTTP_AUTOLOGON_SECURITY_LEVEL_HIGH,
             )?;
             // 많이 친 회원은 한 모드가 0.8 MB라 압축으로 받음, 50 KB쯤으로 줄어듦
-            if matches!(auth, Some((_, None))) {
+            let decompress = matches!(auth, Some((_, None)));
+            if decompress {
                 option(&handle, WINHTTP_OPTION_DECOMPRESSION, WINHTTP_DECOMPRESSION_FLAG_GZIP)?;
             }
             let (tx, rx) = mpsc::channel();
@@ -439,6 +441,7 @@ impl Session {
                 _connection: connection,
                 context,
                 rx,
+                decompress,
             };
             check(deadline, cancel)?;
             let payload = &request.context.payload;
@@ -526,6 +529,7 @@ struct Request {
     _connection: Http,
     context: Arc<Context>,
     rx: Receiver<Event>,
+    decompress: bool,
 }
 
 impl Request {
@@ -620,13 +624,14 @@ impl Request {
         deadline: Instant,
         body_timeout: Option<Duration>,
         cancel: &AtomicBool,
+        progress: &dyn Fn(u32),
     ) -> Result<Vec<u8>, Failure> {
-        if let Some(length) = self.header(WINHTTP_QUERY_CONTENT_LENGTH)? {
-            let length = length.parse::<u64>().map_err(|_| invalid())?;
-            if length > cap as u64 {
-                return Err(Failure::new(FailureKind::TooLarge));
-            }
+        let length = self.header(WINHTTP_QUERY_CONTENT_LENGTH)?
+            .map(|s| s.parse::<u64>().map_err(|_| invalid())).transpose()?.unwrap_or(0);
+        if length > cap as u64 {
+            return Err(Failure::new(FailureKind::TooLarge));
         }
+        let mut shown = 0;
         let deadline = body_timeout
             .and_then(|timeout| Instant::now().checked_add(timeout))
             .map_or(deadline, |body| body.min(deadline));
@@ -646,6 +651,12 @@ impl Request {
                 return Err(invalid());
             };
             if part.is_empty() {
+                // 중간에 끊겨도 읽기가 끝날 수 있음
+                // 압축을 푼 기록은 헤더의 압축 길이보다 짧을 수 있음
+                if !self.decompress && length > bytes.len() as u64 {
+                    return Err(Failure::new(FailureKind::Network));
+                }
+                if shown < 100 { progress(100); }
                 return Ok(bytes);
             }
             if bytes
@@ -656,6 +667,13 @@ impl Request {
                 return Err(Failure::new(FailureKind::TooLarge));
             }
             bytes.extend_from_slice(&part);
+            if length > 0 {
+                let percent = (bytes.len() as u64 * 100 / length).min(100) as u32;
+                if percent != shown {
+                    shown = percent;
+                    progress(percent);
+                }
+            }
         }
     }
 }

@@ -37,6 +37,7 @@ mod popup;
 mod presets;
 mod recent_filter;
 mod record_filter;
+mod replace;
 mod rise;
 mod scene;
 mod scroll;
@@ -81,6 +82,7 @@ const WM_APP_STATUS: u32 = WM_APP + 1;
 const WM_APP_OPEN: u32 = WM_APP + 2;
 /// 빌린 채로 받은 검색창 비활성, 기본 처리는 이미 했고 앱 처리만 뒤로 미룸
 const WM_APP_INACTIVE: u32 = WM_APP + 4;
+const WM_APP_CLIENT_ACTIVE: u32 = WM_APP + 8;
 
 /// 작업 스레드가 올리고 UI 스레드가 알림에 띄우는 상태 문구
 struct Status {
@@ -110,6 +112,7 @@ struct App {
     retired_jobs: Vec<std::thread::JoinHandle<()>>,
     initial_refs: Option<std::thread::JoinHandle<update::Startup>>,
     updates: update::Updater,
+    replace: Option<replace::Job>,
     /// 곡 이동 중 화면이 저장된 목록과 달랐음
     /// 새 목록이 저장되거나 다음 이동이 도착할 때까지 검색창에서 다시 인식을 권함
     stale: Arc<AtomicBool>,
@@ -394,14 +397,18 @@ fn nav_mode(m: dmpicker_search::Mode) -> dmpicker_nav::ButtonMode {
     }
 }
 
-/// 검색창을 닫고 포커스를 게임에 돌려줌 (우리가 앞에 있어서 가능)
-/// 작업에 필요한 걸 돌려주고, 재킷 참조를 불러오는 중이면 알린 뒤 None
-fn hand_over(a: &mut App) -> Option<driver::Ctx> {
+/// 검색창이 앞에 있을 때만 포커스를 게임에 돌려줄 수 있음
+fn return_to_game(a: &mut App) {
     a.popup.hide();
     a.updates.closed();
     if let Some(game) = capture::find_game_window() {
         input::request_foreground(game);
     }
+}
+
+/// 작업에 필요한 걸 돌려주고, 재킷 참조를 불러오는 중이면 알린 뒤 None
+fn hand_over(a: &mut App) -> Option<driver::Ctx> {
+    return_to_game(a);
     let Some(refs) = a.refs.clone() else {
         a.toast.show("준비 중\n잠시 뒤 다시 시도해 주세요", Badge::None, Some(2.0));
         return None;
@@ -496,10 +503,7 @@ fn on_action(a: &mut App, act: Action) -> Option<After> {
         Action::PlaylistPick(id, pattern) => on_pick(a, pattern.title, Some((pattern.mode, pattern.diff)), Some(id)),
         Action::Scan => on_scan(a),
         Action::Retry => retry_data(a),
-        // 브라우저가 포커스를 가져가면 검색창은 평소처럼 닫힘
-        Action::Release => {
-            after = Some(After::Open(a.updates.release_url()));
-        }
+        Action::Update => after = replace::start(a, true),
         Action::Hide => a.popup.hide(),
         Action::RefreshRecords => {
             request_records(a);
@@ -624,6 +628,7 @@ fn update_tick(a: &mut App) {
     a.updates.poll();
     apply_ready(a);
     start_update(a);
+    replace::tick(a);
     sync_notices(a);
 }
 
@@ -633,7 +638,8 @@ fn sync_notices(a: &mut App) {
         a.updates.schema_notice_shown();
     }
     let version = a.updates.exe_notice.as_ref().map(|n| (n.text.clone(), n.schema.is_some()));
-    if a.popup.set_updates(a.updates.data_notice, version, a.updates.status_line()) && a.popup.visible {
+    let install = a.updates.install_state(auto_record::blocks_update(a));
+    if a.popup.set_updates(a.updates.data_notice, version, a.updates.status_line(), install) && a.popup.visible {
         if let Err(e) = a.popup.render() {
             eprintln!("render error: {e:?}");
         }
@@ -653,6 +659,11 @@ fn start_update(a: &mut App) {
     let busy = jobs_busy(a);
     let refs = a.refs.clone();
     a.updates.started(busy, refs);
+}
+
+fn update_activated(a: &mut App) {
+    let busy = jobs_busy(a);
+    a.updates.activated(busy, a.refs.clone());
 }
 
 fn update_opened(a: &mut App) {
@@ -686,6 +697,7 @@ fn stop_updates(a: &mut App) {
 
 /// 데이터 작업은 끝날 때까지 기다림, 인식·이동은 누르던 키를 떼게 최대 1초만 기다림
 fn stop_all(a: &mut App) {
+    if let Some(job) = a.replace.take() { job.stop(); }
     a.auto = auto_record::Jobs::default();
     if let Some((cancel, _)) = &a.job { cancel.store(true, Ordering::Relaxed); }
     stop_updates(a);
@@ -848,6 +860,10 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
     if msg == WM_WINDOWPOSCHANGED {
         mirror::follow(hwnd);
     }
+    // 트레이에서 창을 열 때는 앱을 빌린 채로 WM_ACTIVATE가 와서 확인만 다음 차례로 미룸
+    if msg == WM_ACTIVATE && (wp.0 & 0xFFFF) as u32 != WA_INACTIVE && hwnd == CLIENT.with(Cell::get) {
+        sys::notify(hwnd.0 as isize, WM_APP_CLIENT_ACTIVE);
+    }
     let Some(cell) = APP.with(Cell::get) else { return unsafe { DefWindowProcW(hwnd, msg, wp, lp) } };
     let Ok(mut guard) = cell.try_borrow_mut() else { return reentered(hwnd, msg, wp, lp) };
     let (ret, after) = on_message(&mut guard, hwnd, msg, wp, lp);
@@ -920,6 +936,10 @@ fn on_message(a: &mut App, hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> (Opt
         return music::message(a, msg, wp, lp);
     }
     if hwnd == a.client.hwnd && msg != WM_ENDSESSION {
+        if msg == WM_APP_CLIENT_ACTIVE {
+            update_activated(a);
+            return (Some(LRESULT(0)), None);
+        }
         return client::message(a, msg, wp, lp);
     }
     if hwnd == a.tray.hwnd {
@@ -972,10 +992,11 @@ fn on_message(a: &mut App, hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> (Opt
         a.toast.settle();
         a.side.settle();
         mirror::settle();
-        update_tick(a);
         a.toast.tick();
         auto_record::receive(a);
         auto_record::receive_seen(a);
+        // 마지막으로 도착한 기록까지 확인한 뒤 재시작 여부를 정함
+        update_tick(a);
         menu::refresh(a);
         ban_pick::sync(a);
         let expired = a.popup.expire_rejected(std::time::Instant::now());
@@ -1081,6 +1102,14 @@ fn main() -> Result<()> {
     capture::init_dpi_awareness();
     let args: Vec<String> = std::env::args().collect();
     let show = !args.iter().any(|a| a == tray::QUIET);
+    let mode = args.get(1).map(String::as_str);
+    if mode == Some("--apply") {
+        replace::apply(&args, !show);
+        return Ok(());
+    }
+    let updated = args.get(2).filter(|_| mode == Some("--updated"));
+    let restored = mode == Some("--restored");
+    if updated.is_none() && replace::busy() { return Ok(()); }
 
     unsafe {
         CoInitializeEx(None, COINIT_APARTMENTTHREADED).ok()?;
@@ -1127,7 +1156,8 @@ fn main() -> Result<()> {
         }
         let refs = startup.refs.clone();
         let initial_refs = startup.active.has_data().then(|| update::start_initial(store_dir(), dir.clone()));
-        let updates = update::Updater::new(store_dir(), dir.clone(), &startup);
+        let mut updates = update::Updater::new(store_dir(), dir.clone(), &startup, updated.is_none() && !restored);
+        if restored { updates.install = update::Install::Page; }
         let app: &'static RefCell<App> = Box::leak(Box::new(RefCell::new(App {
             popup: Popup::new(hwnd, startup.catalog),
             side: {
@@ -1157,6 +1187,7 @@ fn main() -> Result<()> {
             retired_jobs: Vec::new(),
             initial_refs,
             updates,
+            replace: None,
             stale: Arc::new(AtomicBool::new(false)),
             peeking: false,
             peeked: Arc::new(Mutex::new(None)),
@@ -1186,7 +1217,9 @@ fn main() -> Result<()> {
             auto_record::settings_changed(a);
             start_update(a);
             tray::renew_autostart();
-            if show {
+            if show && (updated.is_some() || restored) {
+                client::open_version(a);
+            } else if show {
                 client::open(a);
             } else if a.popup.auto_record && a.popup.records.needs_member() {
                 // 창 없이 켜지면 [`client::open`]처럼 다시 물어볼 때가 없어서 자동 등록이 시작되지 않음
@@ -1205,6 +1238,16 @@ fn main() -> Result<()> {
         use windows::Win32::System::Threading::{CreateWaitableTimerExW, SetWaitableTimer, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, INFINITE, TIMER_ALL_ACCESS};
         let timer = CreateWaitableTimerExW(None, windows::core::PCWSTR::null(), CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_ALL_ACCESS.0).ok();
         let mut frame_start = std::time::Instant::now();
+        if let Some(name) = updated {
+            let _ = replace::signal(name);
+            if !show {
+                let v = env!("CARGO_PKG_VERSION");
+                let by = if v.ends_with(['0', '3', '6']) { "으로" } else { "로" };
+                with_app(|a| a.toast.show(&format!("업데이트 완료\n새 버전 {v}{by} 다시 켰어요"), Badge::Done, Some(3.0)));
+            }
+        } else if restored && !show {
+            with_app(|a| a.toast.show("업데이트 실패\n쓰던 버전으로 다시 켰어요", Badge::Failed, Some(5.0)));
+        }
         loop {
             let animating = with_app(|a| a.popup.animating() || a.toast.animating() || a.side.animating() || a.client.animating() || a.ban_pick.animating() || a.menu.animating()).unwrap_or(false);
             if animating {

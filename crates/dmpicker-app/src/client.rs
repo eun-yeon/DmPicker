@@ -40,7 +40,7 @@ use crate::scroll::{Scroll, Span};
 use crate::side::{Band, List, Row, RowLook, RowState, Search};
 use crate::song_page::{self, Sheet, SongPage, Songs};
 use crate::swipe::Swipe;
-use crate::update::{self, DataNotice, VersionLine};
+use crate::update::{DataNotice, Install, VersionLine};
 use crate::upload::Chart;
 use crate::{auto_record, day, link, shots, side, sys, tier, tray, varchive, After, App, APP_NAME};
 
@@ -61,6 +61,7 @@ const RAIL_W: f32 = BAR_H;
 const MENU_X: f32 = (RAIL_W - CELL_ICON) / 2.0;
 /// 최소화와 닫기, 윈도우 창 버튼처럼 제목 줄 높이를 다 쓰고 오른쪽 끝에 붙음
 const WINDOW_BTN_W: f32 = 46.0;
+const DOWNLOAD_SIZE: f32 = 16.0;
 /// 마우스를 올린 닫기, 윈도우 창 버튼과 같은 빨강
 const CLOSE_LIT: D2D1_COLOR_F = D2D1_COLOR_F { r: 196.0 / 255.0, g: 43.0 / 255.0, b: 28.0 / 255.0, a: 1.0 };
 /// 메뉴를 접었을 때 제목 왼쪽, 왼쪽 버튼 셋에서 8 띄움
@@ -238,6 +239,7 @@ enum Hit {
     Forward,
     Search,
     Scroll,
+    Update,
     Minimize,
     Close,
     Page(Page),
@@ -258,7 +260,7 @@ enum Hit {
     Info(usize),
     Kinds(kind_menu::Part),
     Folder,
-    /// 버전 줄의 버튼, 새 버전이 나왔으면 릴리즈 페이지
+    /// 버전 줄에서 확인 대신 업데이트를 누를 수 있음
     Version(bool),
     Link(link::Button),
     /// 곡 데이터 안내의 버튼
@@ -285,6 +287,9 @@ struct Live {
     switches: [LiveText; SWITCHES.len()],
     link: [LiveText; 2],
     version: LiveText,
+    update: LiveText,
+    update_slide: Tween,
+    update_icon: Option<ID2D1Image>,
     /// 곡 데이터 안내의 제목
     notice: LiveText,
     /// 필터 메뉴의 등록한 수
@@ -300,7 +305,7 @@ struct Live {
 impl Live {
     fn all(&mut self) -> impl Iterator<Item = &mut LiveText> {
         let rows = self.played.iter_mut().chain(self.agos.values_mut());
-        self.switches.iter_mut().chain(&mut self.link).chain([&mut self.version, &mut self.notice, &mut self.count, &mut self.picked]).chain(rows)
+        self.switches.iter_mut().chain(&mut self.link).chain([&mut self.version, &mut self.update, &mut self.notice, &mut self.count, &mut self.picked]).chain(rows)
     }
 }
 
@@ -471,6 +476,9 @@ impl Window {
                 switches: std::array::from_fn(|_| LiveText::new(SWAP)),
                 link: std::array::from_fn(|_| LiveText::new(SWAP)),
                 version: LiveText::new(SWAP).own_widths(),
+                update: LiveText::new(SWAP),
+                update_slide: Tween::new(0.0),
+                update_icon: None,
                 notice: LiveText::new(SWAP),
                 count: LiveText::new(SWAP),
                 picked: LiveText::new(SWAP),
@@ -511,6 +519,7 @@ impl Window {
             let scroll = &mut self.played.scroll;
             scroll.snap((scroll.target / was.1 * now.1).round());
             self.picks.snap(self.has_picks());
+            self.live.get_mut().update.still();
             // 이름 뒤에 쓰는 수의 폭도 다시 재서 바로 맞춤
             self.played.laid = 0;
         }
@@ -611,6 +620,7 @@ impl Window {
         self.swap.reset();
         self.filter.beads.drop_path();
         self.live.get_mut().all().for_each(LiveText::unbind);
+        self.live.get_mut().update_icon = None;
         self.res = None;
     }
 
@@ -640,11 +650,12 @@ impl Window {
     }
 
     pub fn animating(&self) -> bool {
+        if !self.shown { return false; }
         let passing = |m: &Mover| !self.resting || match m.what { Moving::Tier(_) => self.turn, Moving::Name(_) => self.band } > 0.0;
-        self.shown && (self.moving() || self.movers.borrow().iter().any(passing) && !unsafe { IsIconic(self.hwnd) }.as_bool())
+        self.moving() || (self.movers.borrow().iter().any(passing) || self.live.borrow_mut().all().any(|t| t.moving(self.frame))) && self.on_screen()
     }
 
-    /// 판정 이름의 빛 띠와 도는 티어 말고 움직이는 게 있음
+    /// 빛 띠와 도는 티어 말고 매 프레임 그릴 게 있음
     fn moving(&self) -> bool {
         self.dirty || self.rising() || self.recent_shown() && (self.filter.moving() || self.picks.moving()) || self.songs.moving() || self.swap.animating() || self.list.moving() || self.played.moving()
             || [&self.nav, &self.menu, &self.line].iter().any(|s| !s.settled_to(1e-3))
@@ -652,8 +663,7 @@ impl Window {
             || self.kinds.moving()
             || self.telling()
             || self.tips.iter().any(|t| !t.done())
-            // 최소화한 동안엔 빛 띠를 안 그림, 되돌리면 (WM_SIZE) 이어짐
-            || self.live.borrow_mut().all().any(|t| t.moving(self.frame)) && !unsafe { IsIconic(self.hwnd) }.as_bool()
+            || self.live.borrow_mut().all().any(|t| t.drawn_at(self.frame) && t.changing()) && !unsafe { IsIconic(self.hwnd) }.as_bool()
     }
 
     /// 움직이는 동안 프레임마다 부름
@@ -663,6 +673,9 @@ impl Window {
             let now = Instant::now();
             if now - self.last < Duration::from_millis(12) {
                 return;
+            }
+            if self.live.get_mut().all().any(|t| t.moving(self.frame) && t.stale()) {
+                return self.paint();
             }
             let was = (self.band, self.turn);
             self.pass(self.lapse(now));
@@ -730,9 +743,9 @@ impl Window {
         if look.switches[AUTO].1 != Some(true) {
             self.kinds.set_open(false);
         }
-        let turned = self.look.version.newer != look.version.newer;
+        let turned = self.look.version != look.version;
         self.look = look;
-        // 멈춘 커서 밑에서 업데이트 확인이 릴리즈 페이지로 바뀜
+        // 확인이 끝나거나 못 보낸 기록이 없어지면 멈춘 커서 밑의 버튼도 바로 반응
         if turned {
             self.look_again();
         }
@@ -1005,6 +1018,32 @@ impl Window {
         ]
     }
 
+    fn update_button(&self) -> Option<(D2D_RECT_F, String)> {
+        let version = self.look.version.newer?;
+        let suffix = match self.look.version.install {
+            Install::Unknown => return None,
+            Install::Downloading => " 받는 중",
+            Install::Retry | Install::Page => " 실패",
+            _ => "",
+        };
+        let res = self.res.as_ref()?;
+        let text = format!("{version} 업데이트{suffix}");
+        let width = unsafe { live_text::width(&res.gfx, &res.fonts.item, &text) }.ok()?.ceil();
+        let (right, pad) = (self.px(W - WINDOW_BTN_W * 2.0 - lay::PAD), self.px(lay::PAD));
+        let left = right - width - self.px(lay::CHIP_GAP) - self.px(DOWNLOAD_SIZE) - pad;
+        Some((rect(left, pad, right + pad, pad + self.px(CELL)), text))
+    }
+
+    /// 받는 중에도 글 위에서 창이 끌리지 않게 버튼 자리로 침
+    fn bar_hit(&self, at: (f32, f32)) -> Option<Hit> {
+        if at.1 >= self.px(BAR_H) { return None; }
+        if let Some(b) = self.bar_buttons().into_iter().find(|b| side::inside(&b.3, at)) {
+            return Some(b.0);
+        }
+        let (r, _) = self.update_button()?;
+        side::inside(&r, at).then_some(Hit::Update)
+    }
+
     fn field(&self) -> D2D_RECT_F {
         let r = self.wide_field();
         self.rise().place(rect(r.left, r.top, r.right - self.picks.cut(self.scale), r.bottom))
@@ -1137,13 +1176,14 @@ impl Window {
     fn notice_button(&self) -> Option<D2D_RECT_F> {
         let [shown, _] = &self.bare;
         let notice = self.notice.filter(|_| self.has_notice() && shown.target() == 1.0 && shown.value() >= 0.5)?;
+        if notice == DataNotice::Outdated && !self.look.version.install.enabled() { return None; }
         self.notice_place(notice).1
     }
 
     /// 안내 글의 위쪽과 버튼 자리 (px), 둘을 한 덩어리로 빈 자리 가운데에 둠
     fn notice_place(&self, notice: DataNotice) -> (f32, Option<D2D_RECT_F>) {
         let (area, below, w) = (self.list_rect(), NOTICE_H + lay::INSET, self.px(lay::CARD_BTN_W));
-        let button = notice.text().2.is_some();
+        let button = notice.text(self.look.version.install).2.is_some();
         let top = ((area.top + area.bottom - self.px(if button { below + lay::BUTTON_H } else { NOTICE_H })) / 2.0).round();
         let (x, y) = (((area.left + area.right - w) / 2.0).round(), top + self.px(below));
         (top, button.then(|| rect(x, y, x + w, y + self.px(lay::BUTTON_H))))
@@ -1194,10 +1234,14 @@ impl Window {
     }
 
     fn hit(&self, at: (f32, f32)) -> Option<Hit> {
-        let inside = |r: D2D_RECT_F| side::inside(&r, at);
-        if let Some(b) = self.bar_buttons().into_iter().find(|b| inside(b.3)) {
-            return Some(b.0);
+        if let Some(hit) = self.bar_hit(at) {
+            return (hit != Hit::Update || self.look.version.install != Install::Downloading).then_some(hit);
         }
+        self.content_hit(at)
+    }
+
+    fn content_hit(&self, at: (f32, f32)) -> Option<Hit> {
+        let inside = |r: D2D_RECT_F| side::inside(&r, at);
         // 칸 사이 틈도 가까운 칸으로 침, 오갈 때 호버가 끊기지 않음
         let half = self.px(CELL_GAP) / 2.0;
         let cells = if self.page == Page::Settings && !self.look.folded { CELLS } else { PAGES.len() };
@@ -1255,7 +1299,8 @@ impl Window {
             return Some(Hit::Folder);
         }
         if self.version_top().is_some_and(|top| inside(self.button_at(top))) {
-            return Some(Hit::Version(self.look.version.newer));
+            let install = self.look.version.install;
+            return install.enabled().then_some(Hit::Version(install != Install::Unknown));
         }
         if let Some(i) = self.switches().find(|&i| self.info_rect(i).is_some_and(|r| inside(popup::info_zone(r, self.scale)))) {
             return Some(Hit::Info(i));
@@ -1653,6 +1698,13 @@ impl Window {
             }
             let (page, parts) = {
                 let _home = Retarget(dc, dc.GetTarget()?);
+                let live = self.live.get_mut();
+                live.update_icon = match live.update.appearing() {
+                    Some((blur, alpha)) if alpha > 0.0 => Some(popup::soften(g, blur * s, || {
+                        g.fill_icon(Icon::Download, 0.0, 0.0, p.px(DOWNLOAD_SIZE), &g.brush(white(1.0))?)
+                    })?),
+                    _ => None,
+                };
                 self.swap.compose(g, self.record_page(&p, res, blob, true)?.0)?
             };
             // 벗어났다 다시 들어온 줄이 그새 바뀐 만큼 굴러 나오지 않게 안 보이면 버림
@@ -1928,6 +1980,35 @@ impl Window {
             let ink = if lit { TEXT } else if usable && self.active { SUB } else { DISABLED };
             g.fill_icon(icon, (r.left + r.right) / 2.0, (r.top + r.bottom) / 2.0, p.px(size), &g.brush(ink)?)?;
         }
+        if let Some((r, text)) = self.update_button() {
+            let checking = self.look.version.install == Install::Downloading;
+            let lit = !checking && self.lit(Hit::Update);
+            let ink = if lit { TEXT } else if self.active { SUB } else { DISABLED };
+            let mut live = self.live.borrow_mut();
+            // 움직이는 줄만 다시 그리려고 바탕을 만들 때 같은 프레임을 한 번 더 그림
+            if !live.update.drawn_at(self.frame) { live.update.show(&text, checking && !self.resting, 0, self.frame); }
+            let appearing = live.update.appearing();
+            if appearing.is_some() || !live.update.changing() { live.update_slide.snap(r.left); }
+            let left = live.update_slide.value();
+            if lit {
+                filter::highlight(p, D2D_RECT_F { left, ..r }, FILL_HOVER * appearing.map_or(1.0, |(_, alpha)| alpha))?;
+            }
+            let size = p.px(DOWNLOAD_SIZE);
+            let x = left + p.px(lay::PAD) + size / 2.0;
+            live.update_slide.go(r.left, SWAP.wait + SWAP.secs, SWAP_EASE);
+            let cy = p.px(BAR_H) / 2.0;
+            if let Some((_, alpha)) = appearing {
+                if let Some(image) = &live.update_icon {
+                    show_panel(p, &(image.clone(), alpha * ink.a), gfx::pt(x, cy));
+                }
+            } else {
+                g.fill_icon(Icon::Download, x, cy, size, &g.brush(ink)?)?;
+            }
+            let pen = Pen { g, font: &p.f.item, scale: p.s, tones: &[ink], width: r.right - p.px(lay::PAD), align: Align::Right };
+            unsafe { live.update.draw(&pen, gfx::pt(0.0, centered_top(&pen, (0.0, p.px(BAR_H)))?))? };
+        } else {
+            self.live.borrow_mut().update.empty(self.frame);
+        }
         Ok(())
     }
 
@@ -2086,10 +2167,15 @@ impl Window {
         }
         if let Some(top) = self.version_top() {
             let r = self.button_at(top);
-            let VersionLine { note, checking, newer } = &self.look.version;
-            label("버전", &mut live.version, (note, *checking), top, r.left)?;
-            let name = if *newer { update::RELEASE } else { "업데이트 확인" };
-            popup::draw_button(g, &f.item, r, name, self.lit(Hit::Version(*newer)), p.s)?;
+            let VersionLine { note, checking, install, .. } = &self.look.version;
+            label("버전", &mut live.version, (note, *checking && !self.resting), top, r.left)?;
+            let newer = *install != Install::Unknown;
+            let name = if newer { install.button() } else { "업데이트 확인" };
+            if install.enabled() {
+                popup::draw_button(g, &f.item, r, name, self.lit(Hit::Version(newer)), p.s)?;
+            } else {
+                popup::draw_button_off(g, &f.item, r, name, p.s)?;
+            }
         }
         for i in self.switches() {
             if let (Some(tip), Some(r)) = (SWITCHES[i].tip(), self.info_rect(i)) {
@@ -2232,7 +2318,9 @@ impl Window {
 
     fn draw_notice(&self, p: &Paint, notice: DataNotice) -> Result<()> {
         let (g, f, area) = (p.g, p.f, self.list_rect());
-        let ((title, note, button), (top, place)) = (notice.text(), self.notice_place(notice));
+        let (top, place) = self.notice_place(notice);
+        let install = self.look.version.install;
+        let (title, note, button) = notice.text(install);
         let live = &mut self.live.borrow_mut().notice;
         // 쉴 땐 빛 띠 때문에 창을 계속 다시 그리지 않음
         live.put(title, notice == DataNotice::Loading && !self.resting, 0, self.frame);
@@ -2240,7 +2328,11 @@ impl Window {
         unsafe { live.draw(&pen, gfx::pt(area.left, top))? };
         popup::draw_centered(g, &f.sub, rect(area.left, top + p.px(NOTICE_SUB), area.right, top + p.px(NOTICE_H)), note, SUB)?;
         if let (Some(name), Some(r)) = (button, place) {
-            popup::draw_button(g, &f.item_bold, r, name, self.lit(Hit::Notice), p.s)?;
+            if notice == DataNotice::Outdated && !install.enabled() {
+                popup::draw_button_off(g, &f.item_bold, r, name, p.s)?;
+            } else {
+                popup::draw_button(g, &f.item_bold, r, name, self.lit(Hit::Notice), p.s)?;
+            }
         }
         Ok(())
     }
@@ -2290,6 +2382,13 @@ impl Window {
     }
 }
 
+/// 번진 글과 또렷한 글이 같은 기준선에 놓이게 띠 가운데에서 맞춤
+unsafe fn centered_top(pen: &Pen, (top, h): (f32, f32)) -> Result<f32> {
+    let (g, font) = (pen.g, pen.font);
+    let base = top + (h - live_text::line_height(g, font)?) / 2.0 + popup::baseline(&g.layout("0", font, pen.width, h)?);
+    live_text::top_of(g, font, base)
+}
+
 /// 위쪽이 `y`인 판, `area` 밖에 있는 곡 줄은 안 그림, `ago`는 지난 시간을 그릴 글과 프레임 번호
 fn draw_match(p: &Paint, res: &Res, m: &MatchLook, y: f32, area: D2D_RECT_F, (ago, frame): (&mut LiveText, u64)) -> Result<()> {
     let (g, f, left, right, row_h) = (p.g, p.f, area.left + p.px(lay::PAD), area.right - p.px(lay::INSET), p.px(lay::ROW_H));
@@ -2298,11 +2397,7 @@ fn draw_match(p: &Paint, res: &Res, m: &MatchLook, y: f32, area: D2D_RECT_F, (ag
     ago.show(&m.ago, false, 0, frame);
     let x = area.left + p.px(lay::INSET);
     let pen = Pen { g, font: &f.sub, scale: p.s, tones: &[TEXT], width: right - x, align: Align::Left };
-    unsafe {
-        // 띠의 세로 가운데에 둔 글의 기준선
-        let base = band.0 + (band.1 - live_text::line_height(g, &f.sub)?) / 2.0 + popup::baseline(&g.layout("0", &f.sub, right - x, band.1)?);
-        ago.draw(&pen, gfx::pt(x - BEARING, live_text::top_of(g, &f.sub, base)?))?;
-    }
+    unsafe { ago.draw(&pen, gfx::pt(x - BEARING, centered_top(&pen, band)?))? };
     popup::draw_right(g, &f.sub, band, right, if m.mine { "플레이" } else { "관전" }, SUB)?;
     for (i, (look, banned)) in m.songs.iter().enumerate() {
         let y = y + band.1 + row_h * i as f32;
@@ -2580,7 +2675,7 @@ fn refresh(a: &mut App) {
         switches,
         kinds: popup.auto_kinds,
         link: link::Look::new(popup),
-        version: a.updates.version_line(),
+        version: a.updates.version_line(auto_record::blocks_update(a)),
         notice: a.updates.data_notice,
         folded: popup.menu_folded,
     };
@@ -2685,6 +2780,11 @@ fn refresh(a: &mut App) {
     c.follow_played(played, popup, varchive::now());
 }
 
+pub(crate) fn open_version(a: &mut App) {
+    a.client.go(Page::Settings, GROUPS.len() - 1);
+    open(a);
+}
+
 pub(crate) fn open(a: &mut App) {
     // 앱을 또 켜서 온 거면 계정 메뉴가 떠 있을 수 있음, 창만 앞으로 오면 메뉴가 닫힐 때를 놓침
     a.menu.hide();
@@ -2698,6 +2798,7 @@ pub(crate) fn open(a: &mut App) {
         crate::request_records(a);
     }
     a.auto.take_history();
+    crate::update_activated(a);
     refresh(a);
     a.client.present();
 }
@@ -2790,13 +2891,14 @@ fn press(a: &mut App, hit: Hit) -> Option<After> {
             Ok(dir) => return Some(After::Open(dir.to_string_lossy().into_owned())),
             Err(e) => eprintln!("스크린샷 폴더를 만들지 못함 {e}"),
         },
-        Hit::Version(true) => return Some(After::Open(a.updates.release_url())),
+        Hit::Update if a.client.look.version.install != Install::Ready => a.client.go(Page::Settings, GROUPS.len() - 1),
+        Hit::Update | Hit::Version(true) => return crate::replace::start(a, false),
         Hit::Version(false) => {
             a.updates.ask();
             crate::start_update(a);
         }
         Hit::Link(button) => return crate::press_link(a, button, a.client.hwnd),
-        Hit::Notice if a.client.look.notice == Some(DataNotice::Outdated) => return Some(After::Open(a.updates.release_url())),
+        Hit::Notice if a.client.look.notice == Some(DataNotice::Outdated) => return crate::replace::start(a, false),
         Hit::Notice => crate::retry_data(a),
     }
     None
@@ -2850,7 +2952,7 @@ pub(crate) fn message(a: &mut App, msg: u32, wp: WPARAM, lp: LPARAM) -> (Option<
         WM_SYSCOMMAND if wp.0 & 0xFFF0 == SC_KEYMENU as usize && lp.0 == 0 => return (Some(LRESULT(0)), None),
         WM_NCHITTEST => {
             let at = sys::mouse_in(w.hwnd, lp);
-            let bar = at.1 < w.px(BAR_H) && w.hit(at).is_none();
+            let bar = at.1 < w.px(BAR_H) && w.bar_hit(at).is_none() && w.content_hit(at).is_none();
             return (Some(LRESULT(if bar { HTCAPTION } else { HTCLIENT } as isize)), None);
         }
         WM_ACTIVATE => {
@@ -2935,7 +3037,7 @@ pub(crate) fn message(a: &mut App, msg: u32, wp: WPARAM, lp: LPARAM) -> (Option<
         WM_LBUTTONDOWN | WM_LBUTTONDBLCLK | WM_LBUTTONUP if w.swipe.is_some() => {}
         // 연결하면 붙여넣기 자리에 연결 해제가 와서 두 번 누르면 바로 풀림, 마이페이지와 폴더와 릴리즈 페이지와 평면 채보는 두 번 열림
         // 필터를 고르면 메뉴가 닫히고 그 뒤에 있던 줄이 옴
-        WM_LBUTTONDBLCLK if w.fleeting || matches!(w.hit(sys::mouse_at(lp)), Some(Hit::Row(_) | Hit::Link(_) | Hit::MyPage | Hit::Folder | Hit::Version(_) | Hit::Notice | Hit::Song(song_page::Part::Flat))) => {}
+        WM_LBUTTONDBLCLK if w.fleeting || matches!(w.hit(sys::mouse_at(lp)), Some(Hit::Row(_) | Hit::Link(_) | Hit::MyPage | Hit::Folder | Hit::Update | Hit::Version(_) | Hit::Notice | Hit::Song(song_page::Part::Flat))) => {}
         WM_LBUTTONDOWN | WM_LBUTTONDBLCLK => {
             w.wake();
             w.down = w.hit(sys::mouse_at(lp)).filter(|&h| h != Hit::Account || !a.menu.just_left());

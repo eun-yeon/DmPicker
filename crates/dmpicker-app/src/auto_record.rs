@@ -989,11 +989,15 @@ impl Jobs {
         }
     }
 
+    fn waits(&self, item: &Entry, cache: &varchive::Cache) -> bool {
+        !ready(item, cache) || self.candidate(item, cache).is_some()
+    }
+
     /// 사본이 바뀐 뒤 부름, 성과 등록 창 등 다른 길로 올라간 기록은 더 기다리지 않음
     pub fn settle(&mut self, cache: &varchive::Cache) {
         let (mut failed, mut batch) = (std::mem::take(&mut self.failed), std::mem::take(&mut self.batch));
         let (mut kept, user) = (std::mem::take(&mut self.kept), cache.verified_member());
-        let waits = |item: &Entry| !ready(item, cache) || self.candidate(item, cache).is_some();
+        let waits = |item: &Entry| self.waits(item, cache);
         failed.retain(waits);
         batch.retain(waits);
         // 하드와 맥스는 연결된 회원 것만 견줄 수 있어서 다시 연결할 때 봄
@@ -1174,6 +1178,12 @@ impl Jobs {
         self.pending.push_back(item);
     }
 
+    /// 사본을 기다리거나 다른 회원으로 다시 연결해야 보낼 수 있는 기록도 종료하면 사라짐
+    fn blocks_update(&self, cache: &varchive::Cache) -> bool {
+        !self.pending.is_empty() || !self.batch.is_empty() || self.sending.is_some()
+            || self.kept.values().any(|items| !items.is_empty()) || self.failed.iter().any(|item| self.waits(item, cache))
+    }
+
     /// 더 좋은 기록이 이미 올라간 건 다시 안 보내서 빼고, 같은 채보는 하나로 셈
     fn unsent(&self, cache: &varchive::Cache) -> (usize, bool) {
         let sending = self.sending.as_ref().filter(|s| Some(s.user) == self.account).and_then(|s| s.item.as_ref());
@@ -1316,6 +1326,10 @@ impl Jobs {
 /// 자동 등록 토글 값, V-Archive를 연결하지 않아 못 켜면 None
 pub fn switch(a: &App) -> Option<bool> {
     a.popup.toggle_status(crate::popup::Toggle::AutoRecord).1
+}
+
+pub fn blocks_update(a: &App) -> bool {
+    a.side.model.busy() || a.auto.blocks_update(&a.popup.records)
 }
 
 /// 못 보낸 기록 수와 지금 다시 보내는 중인지

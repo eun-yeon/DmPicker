@@ -280,6 +280,8 @@ enum Phase {
     Wait(f32),
     /// 들어오는 중, 지난 시간 (초)
     Enter(f32),
+    /// 빈 자리에 번짐만 걷히는 중
+    Appear(f32),
     Shown,
     /// 빠지는 중, 지난 시간 (초)
     Exit(f32),
@@ -374,18 +376,39 @@ impl LiveText {
 
     /// `frame`번째 프레임에 그렸음
     pub fn drawn_at(&self, frame: u64) -> bool {
-        self.drawn.get() == frame
+        self.drawn.get() == frame && !self.lines.is_empty()
+    }
+
+    /// 보이던 빈 자리와 창을 열면서 처음 그리는 자리를 구별함
+    pub fn empty(&mut self, frame: u64) {
+        self.lines.clear();
+        self.drawn.set(frame);
+    }
+
+    /// 같이 나타나는 아이콘에 쓸 번짐과 불투명도
+    pub fn appearing(&self) -> Option<(f32, f32)> {
+        let line = self.lines.last()?;
+        matches!(line.phase, Phase::Appear(_)).then_some((line.look.blur, line.look.alpha))
     }
 
     /// 그리는 자리가 `frame`번째 프레임의 내용을 넘김, 바로 앞 프레임에도 그렸으면 움직이고 아니면 바로 바꿈
     /// 안 보이던 시트를 다시 열 때 그사이 바뀐 내용이 뒤늦게 구르지 않음
     pub fn show(&mut self, text: &str, lit: bool, tone: u8, frame: u64) {
-        if self.drawn.get() + 1 == frame && !self.lines.is_empty() {
-            self.set(text, lit, tone);
-            self.frame = frame;
-        } else {
+        let last = self.drawn.get();
+        if last + 1 != frame || (last == 0 && self.lines.is_empty()) {
             self.put(text, lit, tone, frame);
+            return;
         }
+        if self.lines.is_empty() {
+            self.light(lit);
+            let mut line = Line::new(text, lit, tone);
+            line.look = Look { rise: 0.0, blur: self.swap.blur, alpha: 0.0 };
+            line.phase = Phase::Appear(0.0);
+            self.lines.push(line);
+        } else {
+            self.set(text, lit, tone);
+        }
+        self.frame = frame;
     }
 
     /// 다음 `show`는 안 보이던 글처럼 움직이지 않고 바뀜
@@ -481,7 +504,6 @@ impl LiveText {
     /// `dt`초만큼 나아감
     pub fn step(&mut self, dt: f32) {
         let swap = self.swap;
-        let hidden = Look { rise: swap.rise, blur: swap.blur, alpha: 0.0 };
         let gone = Look { rise: -swap.rise, blur: swap.blur, alpha: 0.0 };
         let at = |t: f32| SWAP_EASE.apply((t / swap.secs).clamp(0.0, 1.0));
         self.lines.retain_mut(|line| {
@@ -489,10 +511,11 @@ impl LiveText {
             if let Phase::Wait(left) = line.phase {
                 line.phase = if left > dt { Phase::Wait(left - dt) } else { Phase::Enter(-left) };
             }
+            let rise = if matches!(line.phase, Phase::Appear(_)) { 0.0 } else { swap.rise };
             match &mut line.phase {
-                Phase::Enter(t) => {
+                Phase::Enter(t) | Phase::Appear(t) => {
                     *t += dt;
-                    line.look = hidden.mix(Look::SHOWN, at(*t));
+                    line.look = Look { rise, blur: swap.blur, alpha: 0.0 }.mix(Look::SHOWN, at(*t));
                     if *t >= swap.secs {
                         line.look = Look::SHOWN;
                         line.phase = Phase::Shown;
@@ -545,7 +568,7 @@ impl LiveText {
     fn face(&self) -> u64 {
         let mut h = DefaultHasher::new();
         let pitch = self.pen.borrow().as_ref().map_or(0.0, |p| PITCH * unsafe { p.font.GetFontSize() });
-        (self.shone, self.band().map(f32::to_bits)).hash(&mut h);
+        (self.shone, self.band().filter(|&t| band_seen(t)).map(f32::to_bits)).hash(&mut h);
         for l in &self.lines {
             (&l.text, l.lit, l.tone).hash(&mut h);
             [l.look.rise, l.look.blur, l.look.alpha].map(f32::to_bits).hash(&mut h);

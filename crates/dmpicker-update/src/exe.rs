@@ -1,8 +1,10 @@
-//! 새 exe 버전 확인과 릴리스 페이지 주소
+//! 새 exe 버전 확인과 릴리스 주소
 
 use std::fmt;
 
 use crate::{Error, Result, EXE_RELEASE_BASE};
+
+const EXE_BASE: &str = "https://github.com/eun-yeon/DmPicker/releases/download/";
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd, Hash)]
 pub struct Version {
@@ -62,6 +64,10 @@ impl ExeRelease {
     /// 검사한 태그로만 만든 릴리스 페이지 주소
     pub fn page_url(&self) -> String {
         format!("{EXE_RELEASE_BASE}{}", self.tag)
+    }
+
+    pub fn download_url(&self) -> String {
+        format!("{EXE_BASE}{}/DmPicker.exe", self.tag)
     }
 }
 

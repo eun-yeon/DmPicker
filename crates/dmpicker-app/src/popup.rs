@@ -32,7 +32,7 @@ use crate::link;
 use crate::playlist::{self, Entry, Failure, Library, Pattern, Playlist, Recent, Reply};
 use crate::scroll::{Scroll, Span};
 use crate::sys;
-use crate::update::DataNotice;
+use crate::update::{DataNotice, Install};
 use crate::{record_filter, varchive};
 
 mod filter;
@@ -300,8 +300,8 @@ pub enum Action {
     Scan,
     /// 곡 데이터를 바로 다시 받음
     Retry,
-    /// 새 버전 릴리스 페이지를 엶
-    Release,
+    /// 업데이트를 시작하거나 직접 받아야 하면 릴리즈 페이지를 엶
+    Update,
     /// 모드·난이도·토글·필터 바뀜 (저장해야 함)
     Choice,
     /// 연결한 조회 토큰의 기록을 다시 받음
@@ -1832,6 +1832,7 @@ pub struct Popup {
     data_notice: Option<DataNotice>,
     /// 새 버전 안내 설명, true면 한 번만 보이는 형식 안내
     version_notice: Option<(String, bool)>,
+    install: Install,
     /// 형식 안내 카드를 그림, 앱이 꺼내서 기록 (`take_schema_seen`)
     schema_seen: bool,
     /// 설정 시트 머리 줄 문구, true면 새 버전 안내라 조금 밝게
@@ -2251,6 +2252,7 @@ impl Popup {
             stale: false,
             data_notice: None,
             version_notice: None,
+            install: Install::Unknown,
             schema_seen: false,
             status_line: None,
             card_now: None,
@@ -2475,16 +2477,20 @@ impl Popup {
 
     /// 업데이트 상태, 다시 그려야 하면 true
     /// 받아 둔 곡 데이터가 없을 때의 안내, 새 버전 안내 설명, 설정 머리 줄
-    pub fn set_updates(&mut self, data: Option<DataNotice>, version: Option<(String, bool)>, status: Option<(String, bool)>) -> bool {
-        if (data, &version, &status) == (self.data_notice, &self.version_notice, &self.status_line) {
+    pub fn set_updates(&mut self, data: Option<DataNotice>, version: Option<(String, bool)>, status: Option<(String, bool)>, install: Install) -> bool {
+        if (data, &version, &status, install) == (self.data_notice, &self.version_notice, &self.status_line, self.install) {
             return false;
         }
         self.data_notice = data;
         self.version_notice = version;
+        self.install = install;
         self.status_line = status;
         if self.visible {
             self.retarget_panel();
             self.snap_card();
+            if self.sheet == Sheet::Card {
+                self.rehover();
+            }
         }
         true
     }
@@ -2592,12 +2598,20 @@ impl Popup {
     /// 카드의 (제목, 설명, 버튼), 버튼이 없으면 글만
     fn card_text(&self, card: Card) -> (&'static str, &str, Option<&'static str>) {
         match card {
-            Card::Loading => DataNotice::Loading.text(),
-            Card::Failed => DataNotice::Failed.text(),
-            Card::Outdated => DataNotice::Outdated.text(),
+            Card::Loading => DataNotice::Loading.text(self.install),
+            Card::Failed => DataNotice::Failed.text(self.install),
+            Card::Outdated => DataNotice::Outdated.text(self.install),
             Card::Scan => (SCAN_REQUIRED, crate::driver::READ_NOTE, Some(START_SCAN)),
             Card::Stale => (LIST_MISMATCH, "계정이나 DLC가 바뀌었다면 다시 읽어 주세요", Some(RESCAN)),
-            Card::Update => ("업데이트 가능", self.version_notice.as_ref().map(|(text, _)| text.as_str()).unwrap_or_default(), Some(crate::update::RELEASE)),
+            Card::Update => self.install.card("업데이트 가능", self.version_notice.as_ref().map(|(text, _)| text.as_str()).unwrap_or_default()),
+        }
+    }
+
+    fn card_enabled(&self, card: Card) -> bool {
+        match card {
+            Card::Loading => false,
+            Card::Outdated | Card::Update => self.install.enabled(),
+            _ => true,
         }
     }
 
@@ -2606,8 +2620,8 @@ impl Popup {
         match self.card() {
             Some(Card::Scan | Card::Stale) => Action::Scan,
             Some(Card::Failed) => Action::Retry,
-            Some(Card::Outdated | Card::Update) => Action::Release,
-            Some(Card::Loading) | None => Action::None,
+            Some(Card::Outdated | Card::Update) if self.install.enabled() => Action::Update,
+            _ => Action::None,
         }
     }
 
@@ -3601,7 +3615,7 @@ impl Popup {
             return self.filter_hit(x, y).map_or(Hit::Inside, Hit::FilterControl);
         }
         if let Some(card) = self.card() {
-            if self.card_text(card).2.is_some() && inside(&self.card_button(), x, y) {
+            if self.card_enabled(card) && inside(&self.card_button(), x, y) {
                 return Hit::CardButton;
             }
             return Hit::Inside;
@@ -7450,7 +7464,11 @@ impl Popup {
                 let lines = CardLive { lines: &mut live.card, lit: card == Card::Loading, swap: false, frame: self.frame_no };
                 self.paint().draw_card_text(l0t, ct, tw, title, sub, lines)?;
                 if let Some(button) = button {
-                    draw_button(g, &f.item_bold, self.card_button(), button, matches!(self.hover, Hit::CardButton), s)?;
+                    if self.card_enabled(card) {
+                        draw_button(g, &f.item_bold, self.card_button(), button, matches!(self.hover, Hit::CardButton), s)?;
+                    } else {
+                        draw_button_off(g, &f.item_bold, self.card_button(), button, s)?;
+                    }
                 }
                 Ok(())
             };

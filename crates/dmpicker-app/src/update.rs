@@ -281,6 +281,7 @@ enum Phase {
 enum CheckOrigin {
     Startup,
     Search,
+    Client,
     /// 앱 창의 업데이트 확인 버튼
     Asked,
 }
@@ -336,11 +337,11 @@ pub enum DataNotice {
 
 impl DataNotice {
     /// 제목, 설명, 버튼, 검색창과 앱 창에 같은 말이 나옴
-    pub fn text(self) -> (&'static str, &'static str, Option<&'static str>) {
+    pub fn text(self, install: Install) -> (&'static str, &'static str, Option<&'static str>) {
         match self {
             Self::Loading => ("곡 데이터 받는 중", "잠시만 기다려 주세요", None),
             Self::Failed => ("곡 데이터를 받을 수 없음", crate::http::CHECK_INTERNET, Some("다시 시도")),
-            Self::Outdated => ("업데이트 필요", OUTDATED_TEXT, Some(RELEASE)),
+            Self::Outdated => install.card("업데이트 필요", OUTDATED_TEXT),
         }
     }
 }
@@ -349,6 +350,57 @@ impl DataNotice {
 pub const RELEASE: &str = "릴리즈 페이지";
 /// 새 데이터 형식을 못 읽을 때의 새 버전 안내
 pub const OUTDATED_TEXT: &str = "새 곡 데이터를 읽으려면 새 버전이 필요해요";
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Install {
+    #[default]
+    Unknown,
+    Ready,
+    Blocked,
+    Downloading,
+    Retry,
+    Page,
+}
+
+impl Install {
+    pub fn enabled(self) -> bool {
+        !matches!(self, Self::Blocked | Self::Downloading)
+    }
+
+    pub fn button(self) -> &'static str {
+        match self {
+            Self::Unknown | Self::Page => RELEASE,
+            Self::Retry => "다시 시도",
+            _ => "업데이트",
+        }
+    }
+
+    pub fn description(self, text: &str) -> &str {
+        match self {
+            Self::Blocked => "못 보낸 기록을 먼저 등록해 주세요",
+            Self::Downloading => "업데이트 받는 중",
+            Self::Retry => http::CHECK_INTERNET,
+            Self::Page => "릴리즈 페이지에서 받아 주세요",
+            _ => text,
+        }
+    }
+
+    pub fn card<'a>(self, title: &'static str, text: &'a str) -> (&'static str, &'a str, Option<&'static str>) {
+        let title = if matches!(self, Self::Retry | Self::Page) { "업데이트 실패" } else { title };
+        (title, self.description(text), Some(self.button()))
+    }
+
+    fn line(self, state: &str, newer: Option<Version>) -> VersionLine {
+        let state = match self {
+            Self::Downloading => return VersionLine { note: self.description(state).into(), checking: true, install: self, newer },
+            Self::Blocked => "못 보낸 기록 등록 후 업데이트 가능",
+            Self::Retry | Self::Page => "업데이트 실패",
+            _ => state,
+        };
+        let dot = if state.is_empty() { "" } else { " · " };
+        VersionLine { note: format!("{}{dot}{state}", env!("CARGO_PKG_VERSION")), checking: false, install: self, newer }
+    }
+}
 
 /// 이번 검색창에서 표시할 새 버전 안내, 형식 안내가 있으면 그 설명
 pub struct ExeNotice {
@@ -361,8 +413,8 @@ pub struct ExeNotice {
 pub struct VersionLine {
     pub note: String,
     pub checking: bool,
-    /// 새 버전이 나옴
-    pub newer: bool,
+    pub install: Install,
+    pub newer: Option<Version>,
 }
 
 fn current_version() -> Option<Version> {
@@ -480,6 +532,7 @@ impl CheckFailure {
 
 pub struct Updater {
     pub active: Arc<Active>,
+    pub install: Install,
     status_text: String,
     exe_status_text: Option<String>,
     pub exe_notice: Option<ExeNotice>,
@@ -510,14 +563,18 @@ pub struct Updater {
 }
 
 impl Updater {
-    pub fn new(root: PathBuf, bundled: PathBuf, startup: &Startup) -> Self {
+    pub fn new(root: PathBuf, bundled: PathBuf, startup: &Startup, clean: bool) -> Self {
         let (commands, receive) = mpsc::channel();
         let (send, events) = mpsc::channel();
         let cancel = Arc::new(AtomicBool::new(false));
         let flag = cancel.clone();
-        let worker = std::thread::spawn(move || worker(root, bundled, receive, send, flag));
+        let worker = std::thread::spawn(move || {
+            if clean { crate::replace::clean(); }
+            worker(root, bundled, receive, send, flag)
+        });
         Self {
             active: startup.active.clone(),
+            install: Install::Ready,
             status_text: data_status(&startup.active).unwrap_or_default(),
             exe_status_text: exe_status(&startup.state),
             exe_notice: None,
@@ -575,6 +632,12 @@ impl Updater {
         self.begin(CheckOrigin::Search, busy, refs);
     }
 
+    pub fn activated(&mut self, busy: bool, refs: Option<Arc<RefSet>>) {
+        if !self.startup_pending {
+            self.begin(CheckOrigin::Client, busy, refs);
+        }
+    }
+
     /// 안내 카드의 다시 시도, 기한은 무시하되 Retry-After는 지킴
     pub fn retry(&mut self, busy: bool, refs: Option<Arc<RefSet>>) {
         self.begin(CheckOrigin::Search, busy, refs);
@@ -586,7 +649,7 @@ impl Updater {
         }
         let action = match origin {
             CheckOrigin::Startup | CheckOrigin::Asked => state::startup(&self.state, now(), busy),
-            CheckOrigin::Search => {
+            CheckOrigin::Search | CheckOrigin::Client => {
                 state::due(&self.state, now(), busy, self.active.generation.is_none())
             }
         };
@@ -668,6 +731,19 @@ impl Updater {
         release_page(&self.state)
     }
 
+    pub fn release(&self) -> Option<ExeRelease> {
+        exe_release(&self.state)
+    }
+
+    pub fn install_state(&self, blocked: bool) -> Install {
+        match self.install {
+            Install::Downloading | Install::Page => self.install,
+            _ if self.exe_status_text.is_none() => Install::Unknown,
+            _ if blocked => Install::Blocked,
+            _ => self.install,
+        }
+    }
+
     /// 설정 시트 머리 줄 문구, 새 버전이 있으면 그 안내 (true면 조금 밝게)
     pub fn status_line(&self) -> Option<(String, bool)> {
         match &self.exe_status_text {
@@ -681,26 +757,25 @@ impl Updater {
         published_at(&self.active.generation.as_ref()?.manifest.published_at)
     }
 
-    pub fn version_line(&self) -> VersionLine {
+    pub fn version_line(&self, blocked: bool) -> VersionLine {
+        let install = self.install_state(blocked);
         let checking = self.asked || matches!(self.phase, Phase::Checking | Phase::Preparing);
         let state = match (&self.exe_status_text, self.exe_ok, self.data_ok) {
             (Some(newer), ..) => newer,
-            _ if checking => return VersionLine { note: "업데이트 확인 중".into(), checking, newer: false },
+            _ if checking && install == Install::Unknown => return VersionLine { note: "업데이트 확인 중".into(), checking, install, newer: None },
             (None, Some(false), _) | (None, _, Some(false)) => "업데이트 확인 실패",
             (None, Some(true), _) => "최신 버전",
             (None, None, _) => "",
         };
-        let dot = if state.is_empty() { "" } else { " · " };
-        VersionLine {
-            note: format!("{}{dot}{state}", env!("CARGO_PKG_VERSION")),
-            checking: false,
-            newer: self.exe_status_text.is_some(),
-        }
+        install.line(state, self.release().map(|r| r.version()))
     }
 
     /// 알림 기록은 이 스레드에서만 바꿈, worker가 돌려준 상태로 되돌리지 않음
     fn accept_state(&mut self, mut state: UpdateState) {
         state.notified_schema = self.state.notified_schema;
+        if self.state.latest_version != state.latest_version && matches!(self.install, Install::Page | Install::Retry) {
+            self.install = Install::Ready;
+        }
         self.exe_status_text = exe_status(&state);
         if self.exe_notice.as_ref().is_none_or(|notice| notice.schema.is_none()) {
             self.exe_notice = exe_notice(&state, None);
