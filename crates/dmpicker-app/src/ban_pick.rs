@@ -1,4 +1,4 @@
-//! 밴픽 화면의 곡마다 별 옆에 붙이는 서열표 층수와, 안내 줄 아래에 뜨는 고르는 곡의 패턴 특성
+//! 밴픽 화면의 재킷 위 BPM과 별 옆 서열표 층수, 안내 줄 아래에 뜨는 고르는 곡의 패턴 특성
 
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -13,8 +13,8 @@ use dmpicker_search::Song;
 use windows::core::{w, Result};
 use windows::Win32::Foundation::HWND;
 use windows::Win32::Graphics::Direct2D::Common::D2D1_COLOR_F;
-use windows::Win32::Graphics::Direct2D::D2D1_DRAW_TEXT_OPTIONS_NONE;
-use windows::Win32::Graphics::DirectWrite::{IDWriteTextFormat, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_PARAGRAPH_ALIGNMENT_CENTER};
+use windows::Win32::Graphics::Direct2D::{D2D1_DRAW_TEXT_OPTIONS_NONE, D2D1_DRAW_TEXT_OPTIONS_NO_SNAP};
+use windows::Win32::Graphics::DirectWrite::{IDWriteTextFormat, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_PARAGRAPH_ALIGNMENT_CENTER, DWRITE_TEXT_ALIGNMENT_TRAILING};
 use windows::Win32::UI::Accessibility::{SetWinEventHook, UnhookWinEvent, HWINEVENTHOOK};
 use windows::Win32::UI::WindowsAndMessaging::*;
 use windows_numerics::Matrix3x2;
@@ -23,7 +23,7 @@ use crate::anim::{Ease, Tween};
 use crate::auto_record::{chart, pressed, Cover, Reader, View};
 use crate::gfx::{self, alpha_step, color, rect, with_alpha, Drawing, Gfx};
 use crate::played::Lineup;
-use crate::popup::{draw_right, QUICK_EASE, QUICK_SECS};
+use crate::popup::{baseline, draw_right, QUICK_EASE, QUICK_SECS};
 use crate::recent_filter::fade;
 use crate::{sys, traits, varchive, App};
 
@@ -287,6 +287,10 @@ const BANNED: f32 = 0.5;
 /// 숫자는 별의 몸통, `층`은 별의 뾰족한 끝까지와 높이가 같아지는 크기
 const FONT: f32 = 24.0;
 const LINE_H: f32 = 30.0;
+const BPM_INSET: f32 = 9.0;
+const BPM_BASELINE: f32 = 572.0;
+/// 1080p에서 1px
+const BPM_OUTLINE: f32 = 1.333;
 /// 별 둘째 줄의 가운데
 const CENTER_Y: f32 = 883.0;
 /// 곡이 올라오며 나타나는 거리
@@ -313,6 +317,7 @@ struct Tags {
 /// 곡 하나에 붙이는 것
 struct Mark {
     floor: Option<String>,
+    bpm: Option<String>,
     tags: Tags,
     rise: Tween,
     light: Tween,
@@ -324,9 +329,10 @@ impl Mark {
         let c = chart(board.songs[i]?)?;
         let song = songs.iter().find(|s| s.id == c.song)?;
         let floor = song.floor(c.mode, c.diff).map(|f| format!("{f:.1}층"));
+        let bpm = (!song.bpm.is_empty()).then(|| format!("{} BPM", song.bpm));
         let list = traits::strongest(song.pattern_tags(c.mode, c.diff)).into_iter().map(|(name, level)| (name.to_owned(), level)).collect();
         let tags = Tags { list, hues: traits::hues(c.diff) };
-        Some(Self { floor, tags, rise: Tween::new(0.0), light: Tween::new(if board.turn.bans[i] { BANNED } else { 1.0 }) })
+        Some(Self { floor, bpm, tags, rise: Tween::new(0.0), light: Tween::new(if board.turn.bans[i] { BANNED } else { 1.0 }) })
     }
 }
 
@@ -337,8 +343,8 @@ struct Marks {
     scale: f32,
     /// 게임 화면에서 창이 시작하는 자리
     top: i32,
-    /// 재킷마다 오른쪽 끝
-    edges: [f32; 5],
+    /// 층수는 곡 칸 끝에, BPM은 그보다 좁은 재킷에 맞춤
+    edges: [(f32, f32); 5],
     songs: [Option<Mark>; 5],
     /// 특성이 뜬 정도와 어느 곡의 특성인지
     band: Tween,
@@ -353,7 +359,8 @@ impl Marks {
         let scale = game.h as f32 / REF_H;
         let px = |v: f32| (v * scale).round();
         // 특성이 뜰 때 창 크기를 바꾸면 한 번 깜빡여서 처음부터 다 잡아 둠
-        let top = px(CENTER_Y - LINE_H / 2.0) as i32;
+        let frame = Rect::new(0, 0, game.w, game.h);
+        let top = ban::jacket_rect(frame, 0).y;
         let (w, h) = (game.w, px(BAND_Y.1) as i32 - top);
         unsafe { SetWindowPos(hwnd, Some(HWND_TOPMOST), game.x, game.y + top, w, h, SWP_NOACTIVATE)? };
         // 장치를 매번 새로 만들면 드라이버가 핸들을 조금씩 남김
@@ -367,7 +374,11 @@ impl Marks {
             None => Gfx::new(hwnd, w as u32, h as u32, gfx::TOAST_MAX_FPS, Some((0, false)))?,
         };
         let (floor_font, tag_font) = (gfx.floor_format(FONT * scale)?, gfx.ui_format(FONT * scale, DWRITE_FONT_WEIGHT_SEMI_BOLD)?);
-        let edges = std::array::from_fn(|i| ban::jacket_rect(Rect::new(0, 0, w, game.h), i).right() as f32);
+        let edges = std::array::from_fn(|i| {
+            let (r, place) = ban::jacket_place(frame, i);
+            let right = r.x as f32 + place.left + place.size;
+            (ban::jacket_rect(frame, i).right() as f32, (right - BPM_INSET * scale).round())
+        });
         // 장치를 만드는 동안 앞부분이 지나가지 않게 다 준비된 뒤 움직임
         let mut marks = Self { gfx, floor_font, tag_font, scale, top, edges, songs, band: Tween::new(0.0), told: 0, moving: true, leaving: false };
         marks.rise();
@@ -379,7 +390,7 @@ impl Marks {
         for (i, song) in self.songs.iter_mut().enumerate() {
             match (song, Mark::new(board, i, songs)) {
                 // 밴픽 중에 곡 데이터를 새로 받으면 값만 바뀜
-                (Some(mark), Some(new)) => (mark.floor, mark.tags) = (new.floor, new.tags),
+                (Some(mark), Some(new)) => (mark.floor, mark.bpm, mark.tags) = (new.floor, new.bpm, new.tags),
                 (song, Some(new)) => *song = Some(new),
                 _ => {}
             }
@@ -404,7 +415,7 @@ impl Marks {
         self.px(v) - self.top as f32
     }
 
-    /// 제외한 곡의 층수를 어둡게 하고, 고르는 곡의 특성을 띄움
+    /// 제외한 곡의 층수와 BPM을 어둡게 하고, 고르는 곡의 특성을 띄움
     fn turn(&mut self, turn: Turn) {
         for (song, banned) in self.songs.iter_mut().zip(turn.bans) {
             if let Some(mark) = song {
@@ -440,11 +451,28 @@ impl Marks {
         let d = Drawing::begin(&g.dc, &Matrix3x2::identity());
         g.begin_content(None);
         for (i, song) in self.songs.iter().enumerate() {
-            let Some(Mark { floor: Some(floor), rise, light, .. }) = song else { continue };
+            let Some(Mark { floor, bpm, rise, light, .. }) = song else { continue };
             let rise = rise.value();
-            // 창이 층수 줄에서 시작함
-            let row = ((1.0 - rise) * self.px(RISE), self.px(LINE_H));
-            draw_right(g, &self.floor_font, row, self.edges[i], floor, with_alpha(INK, alpha_step(rise * light.value())))?;
+            let (dy, alpha) = ((1.0 - rise) * self.px(RISE), alpha_step(rise * light.value()));
+            let (floor_right, bpm_right) = self.edges[i];
+            if let Some(floor) = floor {
+                let row = (self.y(CENTER_Y - LINE_H / 2.0) + dy, self.px(LINE_H));
+                draw_right(g, &self.floor_font, row, floor_right, floor, with_alpha(INK, alpha))?;
+            }
+            if let Some(bpm) = bpm {
+                let l = g.layout(bpm, &self.floor_font, bpm_right, self.px(LINE_H))?;
+                let y = self.y(BPM_BASELINE) + dy.round() - baseline(&l);
+                let d = BPM_OUTLINE * self.scale;
+                let edge = g.brush(color(0.0, 0.0, 0.0, 0.5 * alpha))?;
+                unsafe {
+                    l.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_TRAILING)?;
+                    // 테두리까지 픽셀에 맞추면 해상도에 따라 굵기가 달라짐
+                    for (x, off) in [(-d, -d), (d, -d), (-d, d), (d, d)] {
+                        g.dc.DrawTextLayout(gfx::pt(x, y + off), &l, &edge, D2D1_DRAW_TEXT_OPTIONS_NO_SNAP);
+                    }
+                    g.dc.DrawTextLayout(gfx::pt(0.0, y), &l, &g.brush(gfx::white(alpha))?, D2D1_DRAW_TEXT_OPTIONS_NONE);
+                }
+            }
         }
         let shown = alpha_step(self.band.value());
         if let Some(Mark { tags, .. }) = self.songs[self.told].as_ref().filter(|_| shown > 0.0) {

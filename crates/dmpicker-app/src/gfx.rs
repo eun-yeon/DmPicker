@@ -80,7 +80,7 @@ pub const MAX_FPS: u32 = 240;
 pub const TOAST_MAX_FPS: u32 = 120;
 
 /// UI 글꼴, exe에 넣어 둬서 설치 안 된 PC에서도 같은 글꼴로 보임
-/// Pretendard는 쓰는 굵기 (400 · 500 · 600)만 배포본 그대로, Floor는 층수에 나오는 글자만 모아 둔 것
+/// Pretendard는 쓰는 굵기 (400 · 500 · 600)만 배포본 그대로, Floor는 층수와 BPM에 나오는 글자만 모아 둔 것
 const UI_FAMILY: &str = "Pretendard";
 static UI_FONTS: [&[u8]; 4] = [
     include_bytes!("../assets/fonts/Pretendard-Regular.woff2"),
@@ -653,7 +653,7 @@ impl Gfx {
         self.format(UI_FAMILY, size, weight)
     }
 
-    /// 게임 숫자와 같은 모양, 숫자와 점과 `층`만 있음
+    /// 게임 숫자와 같은 모양, 숫자와 점, `층`, `BPM`, 물결표, 공백만 있음
     pub fn floor_format(&self, size: f32) -> Result<IDWriteTextFormat> {
         self.format("Floor", size, DWRITE_FONT_WEIGHT_BLACK)
     }

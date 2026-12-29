@@ -2867,7 +2867,7 @@ fn refresh(a: &mut App) {
         Switch::Popup(toggle) => popup.toggle_status(toggle),
         Switch::Screenshots if popup.toggle_value(Toggle::AutoRecord) => ("등록한 성과를 사진 폴더에 저장", Some(popup.screenshots)),
         Switch::Screenshots => ("자동 성과 등록을 켜면 사용 가능", None),
-        Switch::BanPick => ("버서스와 래더에서 곡마다 행이봇 상수를 표시", Some(popup.ban_pick)),
+        Switch::BanPick => ("버서스와 래더에서 곡마다 행이봇 상수와 BPM을 표시", Some(popup.ban_pick)),
         Switch::Played => ("친 곡과 버서스에서 나온 곡을 기록", Some(popup.played)),
         Switch::Broadcast => ("화면에 보이는 계정 정보를 가림", Some(popup.broadcast)),
         Switch::Animate => ("플레이 중에도 앱 창의 움직임을 계속 재생", Some(popup.animate)),
