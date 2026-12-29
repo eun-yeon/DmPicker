@@ -1128,7 +1128,7 @@ impl Make<'_> {
     fn bitmap(&self, w: f32, h: f32, px: &[u8]) -> Result<CompositionBrush> {
         let (cols, rows) = (w.ceil() as u32, h.ceil() as u32);
         self.drawn(w, h, |dc| unsafe {
-            let props = gfx::bitmap_props(D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_BITMAP_OPTIONS_NONE);
+            let props = gfx::bitmap_props(D2D1_BITMAP_OPTIONS_NONE);
             let bmp = dc.CreateBitmap(D2D_SIZE_U { width: cols, height: rows }, Some(px.as_ptr() as _), cols * 4, &props)?;
             dc.DrawBitmap(&bmp, None, 1.0, D2D1_INTERPOLATION_MODE_NEAREST_NEIGHBOR, None, None);
             Ok(())

@@ -14,7 +14,7 @@ use crate::gfx::{self, rect, rounded, white, Gfx, BEARING, DISABLED, FAINT, FILL
 use crate::hotkey::Hotkey;
 use crate::icons::Icon;
 use crate::live_text::{self, Align, LiveText, Pen, SWAP};
-use crate::popup::{baseline, lay, Fonts, Paint, Toggle, WM_MOUSELEAVE};
+use crate::popup::{lay, Fonts, Paint, Toggle, WM_MOUSELEAVE};
 use crate::varchive::Private;
 use crate::{auto_record, client, sys, tray, After, App, APP_NAME};
 
@@ -308,8 +308,7 @@ impl Window {
                     for (live, (font, tone, on)) in self.live.iter_mut().zip([(&f.sub, FAINT, !picks), (&f.item, TEXT, picks)]) {
                         live.show(if on { &item.text } else { "" }, on && lit, 0, self.frame);
                         let pen = Pen { g, font, scale: p.s, tones: &[tone], width: right - left, align: Align::Left };
-                        let base = top + (row_h - live_text::line_height(g, font)?) / 2.0 + baseline(&g.layout("0", font, right - left, row_h)?);
-                        live.draw(&pen, gfx::pt(left - BEARING, live_text::top_of(g, font, base)?))?;
+                        live.draw(&pen, gfx::pt(left - BEARING, live_text::centered_top(&pen, (top, row_h))?))?;
                     }
                     continue;
                 }

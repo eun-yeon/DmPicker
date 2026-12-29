@@ -7059,11 +7059,8 @@ impl Popup {
             dc.DrawTextLayout(gfx::pt(l0t, sl.list_title), &lt, &text_b, D2D1_DRAW_TEXT_OPTIONS_NONE);
             let label = if self.owned.is_some() { RESCAN } else { "목록 인식" };
             draw_button(g, &f.item, sl.rescan, label, matches!(self.hover, Hit::Rescan) || self.kb_focus == Some(FOCUS_RESCAN), s)?;
-            if self.owned.is_some() {
-                draw_button(g, &f.item, sl.exclude, EXCLUDE_TITLE, self.hover == Hit::Exclude || self.kb_focus == Some(FOCUS_EXCLUDE), s)?;
-            } else {
-                draw_button_off(g, &f.item, sl.exclude, EXCLUDE_TITLE, s)?;
-            }
+            let lit = self.owned.is_some().then(|| self.hover == Hit::Exclude || self.kb_focus == Some(FOCUS_EXCLUDE));
+            draw_button_or_off(g, &f.item, sl.exclude, EXCLUDE_TITLE, lit, s)?;
             // 설명 줄은 내용이 바뀌면 숫자는 굴리고 글은 바꿈 (`Live`)
             let note_pen = |width: f32| Pen { g, font: &f.sub, scale: s, tones: &[FAINT, TEXT], width, align: Align::Left };
             {
@@ -7187,11 +7184,8 @@ impl Popup {
         };
         unsafe {
             label(rows[Control::Reset.row()].label, &f.title, fl.title, r0, &text_b)?;
-            if self.filter_enabled(Control::Reset) {
-                draw_button(g, &f.item, fl.reset, record_filter::RESET_LABEL, lit(Control::Reset), s)?;
-            } else {
-                draw_button_off(g, &f.item, fl.reset, record_filter::RESET_LABEL, s)?;
-            }
+            let reset = self.filter_enabled(Control::Reset).then(|| lit(Control::Reset));
+            draw_button_or_off(g, &f.item, fl.reset, record_filter::RESET_LABEL, reset, s)?;
 
             label(sort_row.label, &f.sub, fl.sort_label, r0, &g.brush(row_label(sort_control))?)?;
             let sort = Segments {
@@ -7694,11 +7688,8 @@ impl Popup {
                 let lines = CardLive { lines: &mut live.card, lit: card == Card::Loading, swap: false, frame: self.frame_no };
                 self.paint().draw_card_text(l0t, ct, tw, title, sub, lines)?;
                 if let Some(button) = button {
-                    if self.card_enabled(card) {
-                        draw_button(g, &f.item_bold, self.card_button(), button, matches!(self.hover, Hit::CardButton), s)?;
-                    } else {
-                        draw_button_off(g, &f.item_bold, self.card_button(), button, s)?;
-                    }
+                    let lit = self.card_enabled(card).then(|| matches!(self.hover, Hit::CardButton));
+                    draw_button_or_off(g, &f.item_bold, self.card_button(), button, lit, s)?;
                 }
                 Ok(())
             };
@@ -7718,11 +7709,8 @@ impl Popup {
                     let rl = self.roll_layout();
                     // 무작위 줄: 결과의 무작위 줄과 같은 모양 (선택 강조 없음), 레벨 칸 자리에 초기화와 완료
                     self.draw_random_row(ct + self.px(lay::PAD), rl.clear.left, &self.roll_note())?;
-                    if self.can_clear_rolls() {
-                        draw_button(g, &f.item, rl.clear, record_filter::RESET_LABEL, self.hover == Hit::ClearRolls, s)?;
-                    } else {
-                        draw_button_off(g, &f.item, rl.clear, record_filter::RESET_LABEL, s)?;
-                    }
+                    let lit = self.can_clear_rolls().then(|| self.hover == Hit::ClearRolls);
+                    draw_button_or_off(g, &f.item, rl.clear, record_filter::RESET_LABEL, lit, s)?;
                     draw_button(g, &f.item, rl.done, DONE_LABEL, self.hover == Hit::DoneRolls, s)?;
                     // 곡 수는 라벨 오른쪽 16 정렬선에 한 단계 흐리게
                     self.text_line("이 목록에서 나온 곡", &f.sub, rl.label, self.px(16.0), &sub_b, (l0, r0))?;
@@ -8520,8 +8508,11 @@ pub(crate) fn card_button(right: f32, top: f32, s: f32) -> D2D_RECT_F {
     rect(right - (lay::CARD_BTN_W * s).round(), cy - half, right, cy + half)
 }
 
-/// 누를 수 없는 패널 버튼: 세그먼트 트랙만큼 옅은 채움에 고를 수 없는 줄 글자색, 호버 없음
-pub(crate) fn draw_button_off(g: &Gfx, font: &IDWriteTextFormat, r: D2D_RECT_F, label: &str, s: f32) -> Result<()> {
+/// 패널 버튼, `lit`이 None이면 누를 수 없는 모양: 세그먼트 트랙만큼 옅은 채움에 고를 수 없는 줄 글자색
+pub(crate) fn draw_button_or_off(g: &Gfx, font: &IDWriteTextFormat, r: D2D_RECT_F, label: &str, lit: Option<impl Into<Touch>>, s: f32) -> Result<()> {
+    if let Some(lit) = lit {
+        return draw_button(g, font, r, label, lit, s);
+    }
     draw_button_off_fill(g, r, s)?;
     draw_centered(g, font, r, label, DISABLED)
 }

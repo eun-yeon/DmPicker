@@ -2234,7 +2234,7 @@ impl Window {
                 g.fill_icon(Icon::Download, x, cy, size, &g.brush(ink)?)?;
             }
             let pen = Pen { g, font: &p.f.item, scale: p.s, tones: &[ink], width: r.right - p.px(lay::PAD), align: Align::Right };
-            unsafe { live.update.draw(&pen, gfx::pt(0.0, centered_top(&pen, (0.0, p.px(BAR_H)))?))? };
+            unsafe { live.update.draw(&pen, gfx::pt(0.0, live_text::centered_top(&pen, (0.0, p.px(BAR_H)))?))? };
         } else {
             self.live.borrow_mut().update.empty(self.frame);
         }
@@ -2368,15 +2368,8 @@ impl Window {
             } else if usable == 0.0 {
                 popup::draw_toggle_off(g, r, p.s)?;
             } else {
-                unsafe {
-                    let fade = |alpha| g.dc.PushLayer(&D2D1_LAYER_PARAMETERS1 { contentBounds: r, ..gfx::layer(alpha, None) }, None);
-                    fade(1.0 - usable);
-                    popup::draw_toggle_off(g, r, p.s)?;
-                    g.dc.PopLayer();
-                    fade(usable);
-                    live()?;
-                    g.dc.PopLayer();
-                }
+                gfx::faded(&g.dc, 1.0 - usable, Some(r), || popup::draw_toggle_off(g, r, p.s))?;
+                gfx::faded(&g.dc, usable, Some(r), live)?;
             }
             if i == AUTO {
                 // 마우스를 올려 둔 채 연결이 끊기면 못 누르는데 강조만 남음
@@ -2398,11 +2391,7 @@ impl Window {
             label("버전", &mut live.version, (note, *checking && !self.resting), top, r.left)?;
             let newer = *install != Install::Unknown;
             let name = if newer { install.button() } else { "업데이트 확인" };
-            if install.enabled() {
-                popup::draw_button(g, &f.item, r, name, self.touch(Hit::Version(newer)), p.s)?;
-            } else {
-                popup::draw_button_off(g, &f.item, r, name, p.s)?;
-            }
+            popup::draw_button_or_off(g, &f.item, r, name, install.enabled().then(|| self.touch(Hit::Version(newer))), p.s)?;
         }
         for i in self.switches() {
             if let (Some(tip), Some(r)) = (SWITCHES[i].tip(), self.info_rect(i)) {
@@ -2580,11 +2569,8 @@ impl Window {
         unsafe { live.draw(&pen, gfx::pt(area.left, top))? };
         popup::draw_centered(g, &f.sub, rect(area.left, top + p.px(NOTICE_SUB), area.right, top + p.px(NOTICE_H)), note, SUB)?;
         if let (Some(name), Some(r)) = (button, place) {
-            if notice == DataNotice::Outdated && !install.enabled() {
-                popup::draw_button_off(g, &f.item_bold, r, name, p.s)?;
-            } else {
-                popup::draw_button(g, &f.item_bold, r, name, self.touch(Hit::Notice), p.s)?;
-            }
+            let lit = (notice != DataNotice::Outdated || install.enabled()).then(|| self.touch(Hit::Notice));
+            popup::draw_button_or_off(g, &f.item_bold, r, name, lit, p.s)?;
         }
         Ok(())
     }
@@ -2620,15 +2606,7 @@ impl Window {
             show_panel(p, panel, gfx::pt(0.0, *lift));
         }
         for (m, y) in self.seen_matches() {
-            let alpha = self.match_alpha(y);
-            if alpha < 1.0 {
-                unsafe { g.dc.PushLayer(&D2D1_LAYER_PARAMETERS1 { contentBounds: area, ..gfx::layer(alpha, None) }, None) };
-            }
-            let drawn = self.draw_ago((m.at, None), |ago| self.draw_match(p, res, m, y, ago));
-            if alpha < 1.0 {
-                unsafe { g.dc.PopLayer() };
-            }
-            drawn?;
+            gfx::faded(&g.dc, self.match_alpha(y), Some(area), || self.draw_ago((m.at, None), |ago| self.draw_match(p, res, m, y, ago)))?;
         }
         Ok(())
     }
@@ -2640,7 +2618,7 @@ impl Window {
         ago.show(&m.ago, false, 0, self.frame);
         let x = area.left + p.px(lay::INSET);
         let pen = Pen { g, font: &f.sub, scale: p.s, tones: &[TEXT], width: right - x, align: Align::Left };
-        unsafe { ago.draw(&pen, gfx::pt(x - BEARING, centered_top(&pen, band)?))? };
+        unsafe { ago.draw(&pen, gfx::pt(x - BEARING, live_text::centered_top(&pen, band)?))? };
         popup::draw_right(g, &f.sub, band, right, if m.mine { "플레이" } else { "관전" }, SUB)?;
         for (i, (r, id, look, banned)) in self.match_rows(m, y).enumerate() {
             if r.bottom > area.top && r.top < area.bottom {
@@ -2659,13 +2637,6 @@ impl Window {
 
 fn row_id(it: &side::Item) -> Option<RowId> {
     it.look.open.map(|chart| RowId::Item(it.id, chart))
-}
-
-/// 번진 글과 또렷한 글이 같은 기준선에 놓이게 띠 가운데에서 맞춤
-unsafe fn centered_top(pen: &Pen, (top, h): (f32, f32)) -> Result<f32> {
-    let (g, font) = (pen.g, pen.font);
-    let base = top + (h - live_text::line_height(g, font)?) / 2.0 + popup::baseline(&g.layout("0", font, pen.width, h)?);
-    live_text::top_of(g, font, base)
 }
 
 /// 판의 곡 한 줄, 제외한 곡은 줄을 흐리게 하고 재킷에 제외 표시
@@ -2898,17 +2869,7 @@ unsafe fn record_panel(p: &Paint, shown: Option<(D2D_RECT_F, f32)>, draw: impl F
 /// 제자리에서 `away`만큼 비켜서
 fn show_panel(p: &Paint, (image, alpha): &Panel, away: windows_numerics::Vector2) {
     let dc = &p.g.dc;
-    // 목록의 빛과 등급은 멈춘 화면에서도 움직여서 다 보일 땐 레이어를 안 씀
-    let faded = *alpha < 1.0;
-    unsafe {
-        if faded {
-            dc.PushLayer(&gfx::layer(*alpha, None), None);
-        }
-        dc.DrawImage(image, Some(&away), None, D2D1_INTERPOLATION_MODE_LINEAR, D2D1_COMPOSITE_MODE_SOURCE_OVER);
-        if faded {
-            dc.PopLayer();
-        }
-    }
+    gfx::faded(dc, *alpha, None, || unsafe { dc.DrawImage(image, Some(&away), None, D2D1_INTERPOLATION_MODE_LINEAR, D2D1_COMPOSITE_MODE_SOURCE_OVER) });
 }
 
 fn visible(list: &List, area: D2D_RECT_F, s: f32) -> impl Iterator<Item = side::Band> + '_ {

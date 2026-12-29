@@ -345,7 +345,7 @@ impl Gfx {
         unsafe {
             let dc = &self.dc;
             let size = D2D_SIZE_U { width: size.0 as u32, height: size.1 as u32 };
-            let props = bitmap_props(D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_BITMAP_OPTIONS_TARGET);
+            let props = bitmap_props(D2D1_BITMAP_OPTIONS_TARGET);
             let bmp = match dc.CreateBitmap(size, None, 0, &props) {
                 Ok(bmp) => bmp,
                 Err(e) if device_lost(&e) => return Err(e),
@@ -399,14 +399,7 @@ impl Gfx {
         // 다 그려지기 전엔 이 버퍼 마스크를 못 믿음, 실패하면 다음 차례에 다시 그림
         self.mask_keys.borrow_mut()[i].clear();
         self.paint_cell(self.size.1 + self.shine_height as f32, self.size.1, &windows_numerics::Matrix3x2::identity(), || {
-            // 다 보일 땐 창만 한 레이어를 안 엶
-            if a >= 1.0 {
-                return paint();
-            }
-            unsafe { self.dc.PushLayer(&layer(a, None), None) };
-            let r = paint();
-            unsafe { self.dc.PopLayer() };
-            r
+            faded(&self.dc, a, None, paint)
         })?;
         *self.mask_drawn.borrow_mut() = Some((i, key.to_vec()));
         Ok(())
@@ -493,7 +486,7 @@ impl Gfx {
     fn bind_target(&self) -> Result<()> {
         unsafe {
             let surface: IDXGISurface = self.swapchain.GetBuffer(0)?;
-            let props = bitmap_props(D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_BITMAP_OPTIONS_TARGET | D2D1_BITMAP_OPTIONS_CANNOT_DRAW);
+            let props = bitmap_props(D2D1_BITMAP_OPTIONS_TARGET | D2D1_BITMAP_OPTIONS_CANNOT_DRAW);
             let bmp = self.dc.CreateBitmapFromDxgiSurface(&surface, Some(&props))?;
             self.dc.SetTarget(&bmp);
         }
@@ -543,7 +536,7 @@ impl Gfx {
     }
 
     pub fn bitmap_from_bgra(&self, w: u32, h: u32, bgra: &[u8]) -> Result<ID2D1Bitmap1> {
-        let props = bitmap_props(D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_BITMAP_OPTIONS_NONE);
+        let props = bitmap_props(D2D1_BITMAP_OPTIONS_NONE);
         unsafe { self.dc.CreateBitmap(D2D_SIZE_U { width: w, height: h }, Some(bgra.as_ptr() as _), w * 4, &props) }
     }
 
@@ -1032,9 +1025,9 @@ fn caret_glow(w: usize, t: usize, h: f32) -> Vec<u8> {
 }
 
 /// 96 dpi BGRA 비트맵 속성
-pub fn bitmap_props(alpha: D2D1_ALPHA_MODE, options: D2D1_BITMAP_OPTIONS) -> D2D1_BITMAP_PROPERTIES1 {
+pub fn bitmap_props(options: D2D1_BITMAP_OPTIONS) -> D2D1_BITMAP_PROPERTIES1 {
     D2D1_BITMAP_PROPERTIES1 {
-        pixelFormat: D2D1_PIXEL_FORMAT { format: DXGI_FORMAT_B8G8R8A8_UNORM, alphaMode: alpha },
+        pixelFormat: D2D1_PIXEL_FORMAT { format: DXGI_FORMAT_B8G8R8A8_UNORM, alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED },
         dpiX: 96.0,
         dpiY: 96.0,
         bitmapOptions: options,
@@ -1082,6 +1075,22 @@ pub fn layer(opacity: f32, mask: Option<&ID2D1Geometry>) -> D2D1_LAYER_PARAMETER
         opacityBrush: std::mem::ManuallyDrop::new(None),
         layerOptions: D2D1_LAYER_OPTIONS1_NONE,
     }
+}
+
+/// `draw`로 그리는 것을 통째로 `alpha`만큼 흐림, 다 보일 땐 창만 한 레이어를 안 엶
+/// `bounds`는 레이어를 줄이는 데만 쓰여서 다 보일 땐 안 잘림
+pub fn faded<T>(dc: &ID2D1DeviceContext, alpha: f32, bounds: Option<D2D_RECT_F>, draw: impl FnOnce() -> T) -> T {
+    if alpha >= 1.0 {
+        return draw();
+    }
+    let mut look = layer(alpha, None);
+    if let Some(bounds) = bounds {
+        look.contentBounds = bounds;
+    }
+    unsafe { dc.PushLayer(&look, None) };
+    let drawn = draw();
+    unsafe { dc.PopLayer() };
+    drawn
 }
 
 /// 안을 `brush`의 불투명도만큼 비치게 하는 레이어, `bounds` 밖은 안 그림

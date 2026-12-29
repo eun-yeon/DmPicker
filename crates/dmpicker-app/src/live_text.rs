@@ -641,6 +641,13 @@ pub unsafe fn top_of(g: &Gfx, font: &IDWriteTextFormat, base: f32) -> Result<f32
     Ok(base.round() - crate::popup::baseline(&g.layout("0", font, WIDE, WIDE)?).round())
 }
 
+/// 번진 글과 또렷한 글이 같은 기준선에 놓이게 띠 가운데에서 맞춤
+pub unsafe fn centered_top(pen: &Pen, (top, h): (f32, f32)) -> Result<f32> {
+    let (g, font) = (pen.g, pen.font);
+    let base = top + (h - line_height(g, font)?) / 2.0 + crate::popup::baseline(&g.layout("0", font, pen.width, h)?);
+    top_of(g, font, base)
+}
+
 /// 숫자가 다 구른 뒤 한 줄의 폭 (px)
 pub unsafe fn width(g: &Gfx, font: &IDWriteTextFormat, text: &str) -> Result<f32> {
     advance(&g.layout_tabular(text, font, WIDE, WIDE)?)
@@ -885,17 +892,7 @@ impl LiveText {
         if !self.shone || !self.lines.iter().any(|l| l.lit) {
             return Ok(None);
         }
-        let dc = &pen.g.dc;
-        Ok(pen.g.paint_shine(xf, || {
-            if alpha < 1.0 {
-                dc.PushLayer(&gfx::layer(alpha, None), None);
-            }
-            let lit = self.draw_shone(pen, at);
-            if alpha < 1.0 {
-                dc.PopLayer();
-            }
-            lit
-        })?.flatten())
+        Ok(pen.g.paint_shine(xf, || gfx::faded(&pen.g.dc, alpha, None, || self.draw_shone(pen, at)))?.flatten())
     }
 
     unsafe fn draw_shone(&self, pen: &Pen, at: Vector2) -> Result<Option<Lit>> {

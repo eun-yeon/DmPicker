@@ -397,14 +397,7 @@ impl BadgeMotion {
     /// `arc_live`면 차오르는 호는 합성기가 그려서 트랙만 그림
     pub fn draw(&self, g: &Gfx, c: (f32, f32), s: f32, ride: &windows_numerics::Matrix3x2, arc_live: bool) -> Result<()> {
         for (face, k, a) in self.faces() {
-            if a < 1.0 {
-                unsafe { g.dc.PushLayer(&gfx::layer(a, None), None) };
-            }
-            let drawn = face.draw(g, c, s * k, ride, arc_live);
-            if a < 1.0 {
-                unsafe { g.dc.PopLayer() };
-            }
-            drawn?;
+            gfx::faded(&g.dc, a, None, || face.draw(g, c, s * k, ride, arc_live))?;
         }
         Ok(())
     }
@@ -1678,13 +1671,7 @@ impl Toast {
             let text = popup::soften_image(g, text, (1.0 - opacity) * SWAP.blur * s)?;
             let content = || -> Result<()> {
                 let put = |image: &ID2D1Image, a: f32| {
-                    if a < 1.0 {
-                        dc.PushLayer(&gfx::layer(a, None), None);
-                    }
-                    dc.DrawImage(image, None, None, D2D1_INTERPOLATION_MODE_LINEAR, D2D1_COMPOSITE_MODE_SOURCE_OVER);
-                    if a < 1.0 {
-                        dc.PopLayer();
-                    }
+                    gfx::faded(dc, a, None, || dc.DrawImage(image, None, None, D2D1_INTERPOLATION_MODE_LINEAR, D2D1_COMPOSITE_MODE_SOURCE_OVER));
                 };
                 dc.SetTransform(&page_xf);
                 put(&text, opacity);
