@@ -36,7 +36,7 @@ use crate::scene::Scene;
 const FADE_IN: f32 = 0.6;
 const FADE_OUT: f32 = 0.5;
 /// 시작 카드의 빛은 다른 시트로 겹쳐 바뀌는 카드보다 늦게 남지 않게
-const CARD_FADE_OUT: f32 = 0.2;
+const CARD_FADE_OUT: f32 = 0.1;
 /// 한 번 보여 주던 빛을 다시 켤 때 지금 모습에서 새 움직임으로 넘어가는 시간
 const CARRY: f32 = 0.4;
 /// 도는 빛 한 바퀴 (초)

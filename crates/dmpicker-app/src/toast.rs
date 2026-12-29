@@ -20,8 +20,8 @@ use windows_numerics::{Vector2, Vector3};
 use crate::anim::{open_scale, Ease, Spring, Tween, OPEN, OPEN_FADE, OPEN_KICK};
 use crate::beam::{self, Beam, Glow, Kind};
 use crate::gfx::{self, alpha_step, circle, rect, white, with_alpha, Gfx, BEARING, MARGIN, SUB, TEXT};
-use crate::live_text::{self, Align, LiveText, Pen, Shine, SWAP_LIT};
-use crate::popup::{self, badge_bitmaps, draw_jacket, glass_level, load_jacket, Badges, Crossfade, Popup, GLASS_SECS};
+use crate::live_text::{self, Align, LiveText, Pen, Shine, SWAP, SWAP_LIT};
+use crate::popup::{self, badge_bitmaps, draw_jacket, glass_level, load_jacket, Badges, Handoff, Popup, GLASS_SECS, ICON_SWAP_BLUR, ICON_SWAP_WAIT};
 use crate::scene::Scene;
 use crate::{sys, varchive};
 
@@ -65,6 +65,24 @@ pub(crate) struct BadgeMotion {
     /// 앞 알림과 섞이며 나타나는 끝 배지, 고리부터 그리면 색이 바뀌는 사이에 빈 고리가 보여서 처음부터 찬 원
     solid: bool,
     light: WaitLight,
+    /// 빠지는 배지만 그때 모습으로 남기고 지금 배지는 고리와 표시를 계속 움직임
+    /// 지금 배지는 `None`
+    handoff: Handoff<Option<BadgeFace>>,
+}
+
+#[derive(Clone, Copy)]
+struct BadgeFace {
+    badge: Badge,
+    ms: Option<f32>,
+    solid: bool,
+    arc: (f32, f32, f32),
+}
+
+impl BadgeFace {
+    fn look(self) -> (f32, f32, f32, f32, f32, f32) {
+        let look = self.ms.map_or((1.0, 1.0, 0.0, 1.0, 0.0, 0.0), morph);
+        if self.solid && self.ms.is_some() { (0.0, 0.0, 1.0, look.3, look.4, look.5) } else { look }
+    }
 }
 
 /// 진행 고리의 채움, 값이 드문드문 와도 다음 값이 올 때까지 이어서 흐름
@@ -283,7 +301,7 @@ fn lap_left(at: f32, near: f32) -> f32 {
 
 impl BadgeMotion {
     pub fn new() -> Self {
-        Self { badge: Badge::None, ring: Fill::new(0.0, Instant::now()), end_at: None, solid: false, light: WaitLight::new() }
+        Self { badge: Badge::None, ring: Fill::new(0.0, Instant::now()), end_at: None, solid: false, light: WaitLight::new(), handoff: Handoff::new(None) }
     }
 
     /// `snap`이면 고리를 바로 맞춤 (띄울 때, 진행이 아니던 배지에서)
@@ -323,12 +341,14 @@ impl BadgeMotion {
         }
     }
 
-    pub fn step(&mut self) {
-        self.step_when(true);
+    pub fn swap(&mut self) {
+        *self.handoff.current_mut() = Some(self.face());
+        self.handoff.push(None, ICON_SWAP_WAIT);
     }
 
     /// `ready`가 될 때까지는 고리가 다 차도 끝 배지로 안 넘어감
-    fn step_when(&mut self, ready: bool) {
+    pub fn step(&mut self, dt: f32, ready: bool) {
+        self.handoff.step(dt);
         if ready && self.filling() && self.ring.value() >= FULL {
             self.end_at = Some(Instant::now());
         }
@@ -352,7 +372,7 @@ impl BadgeMotion {
     /// 다시 그려야 하는 움직임, `arc_live`면 차오르는 고리는 합성기가 그림
     pub fn needs_draw(&self, arc_live: bool) -> bool {
         let morphing = self.end_at.is_some_and(|t| t.elapsed().as_secs_f32() * 1000.0 < self.badge.morph_ms());
-        morphing || (!arc_live && self.flowing())
+        self.handoff.moving() || morphing || (!arc_live && self.flowing())
     }
 
     /// 고리가 아직 차오르는 중, 끝 배지로 바뀌면 고리는 사라짐
@@ -360,15 +380,38 @@ impl BadgeMotion {
         self.end_at.is_none() && (self.ring.moving() || self.filling())
     }
 
-    /// 지금 순간의 [`morph`]
-    fn look(&self) -> (f32, f32, f32, f32, f32, f32) {
-        let look = self.end_at.map_or((1.0, 1.0, 0.0, 1.0, 0.0, 0.0), |t| morph(t.elapsed().as_secs_f32() * 1000.0));
-        if self.solid && self.end_at.is_some() { (0.0, 0.0, 1.0, look.3, look.4, look.5) } else { look }
+    fn face(&self) -> BadgeFace {
+        let ms = self.end_at.map(|t| t.elapsed().as_secs_f32() * 1000.0);
+        BadgeFace { badge: self.badge, ms, solid: self.solid, arc: self.light.arc(self.ring.value()) }
+    }
+
+    fn faces(&self) -> impl Iterator<Item = (BadgeFace, f32, f32)> + '_ {
+        let now = self.face();
+        self.handoff.parts().filter_map(move |(old, k, a, _)| {
+            let face = old.unwrap_or(now);
+            (face.badge != Badge::None).then_some((face, k, a))
+        })
     }
 
     /// `c`를 중심으로 배지를 그림 (`ride`가 창 좌표로 바꾸는 판 좌표), 배율 `s`
     /// `arc_live`면 차오르는 호는 합성기가 그려서 트랙만 그림
     pub fn draw(&self, g: &Gfx, c: (f32, f32), s: f32, ride: &windows_numerics::Matrix3x2, arc_live: bool) -> Result<()> {
+        for (face, k, a) in self.faces() {
+            if a < 1.0 {
+                unsafe { g.dc.PushLayer(&gfx::layer(a, None), None) };
+            }
+            let drawn = face.draw(g, c, s * k, ride, arc_live);
+            if a < 1.0 {
+                unsafe { g.dc.PopLayer() };
+            }
+            drawn?;
+        }
+        Ok(())
+    }
+}
+
+impl BadgeFace {
+    fn draw(self, g: &Gfx, c: (f32, f32), s: f32, ride: &windows_numerics::Matrix3x2, arc_live: bool) -> Result<()> {
         let dc = &g.dc;
         let (track_a, ring_a, disc_a, scale, hop, check) = self.look();
         // 배지 중심 기준으로 커지고 뛰어오른 뒤 판을 따라감
@@ -396,7 +439,7 @@ impl BadgeMotion {
                     None,
                 )
             };
-            let (from, fill, ink_a) = self.light.arc(self.ring.value());
+            let (from, fill, ink_a) = self.arc;
             if ring_a > 0.0 && fill > 0.0 && !arc_live {
                 let round = round()?;
                 // 같은 반지름이 이어지는 겹은 한 경로로 그림
@@ -440,8 +483,8 @@ impl BadgeMotion {
                 };
                 dc.FillEllipse(&circle(c.0, c.1, (BADGE / 2.0 + 1.0) * s), &g.brush(with_alpha(disc, alpha_step(disc_a)))?);
             }
-            if let (Badge::Warning, Some(at)) = (self.badge, self.end_at) {
-                let (alpha, size, lean) = sway(at.elapsed().as_secs_f32() * 1000.0);
+            if let (Badge::Warning, Some(ms)) = (self.badge, self.ms) {
+                let (alpha, size, lean) = sway(ms);
                 let (top, bottom, dot, wide, r) = BANG;
                 let on = |y: f32| gfx::pt(c.0, c.1 + y * s);
                 let turn = windows_numerics::Matrix3x2::rotation_around(lean, on(dot));
@@ -517,6 +560,54 @@ const ART_H: f32 = 54.0;
 /// 레이트 뒤에 붙는 배지 한 변
 const RATE_BADGE: f32 = 15.0;
 
+/// 레이트와 판정 글까지 한꺼번에 빠진 뒤 새 글이 들어옴
+struct Words {
+    last: Option<ID2D1Image>,
+    old: Option<(ID2D1Image, f32)>,
+    /// 새 글이 들어오기 전에는 음수
+    time: f32,
+}
+
+impl Words {
+    fn new() -> Self {
+        Self { last: None, old: None, time: SWAP.secs }
+    }
+
+    fn change(&mut self) {
+        // 아직 안 보인 글은 건너뛰고 빠지는 글과 남은 기다림을 이어감
+        if self.time <= 0.0 {
+            return;
+        }
+        // 배율이 바뀌어 앞 그림을 버렸으면 섞지 않고 바로 보임
+        if let Some(last) = self.last.take() {
+            self.old = Some((last, self.levels().1));
+            self.time = -SWAP.wait;
+        }
+    }
+
+    fn step(&mut self, dt: f32) {
+        self.time = (self.time + dt).min(SWAP.secs);
+        if self.time >= 0.0 {
+            self.old = None;
+        }
+    }
+
+    fn moving(&self) -> bool {
+        self.time < SWAP.secs
+    }
+
+    fn levels(&self) -> (f32, f32) {
+        if let Some((_, from)) = &self.old {
+            let gone = Ease::STANDARD.apply((SWAP.wait + self.time) / SWAP.secs);
+            (from * (1.0 - gone), 0.0)
+        } else if self.time <= 0.0 {
+            (0.0, 0.0)
+        } else {
+            (0.0, Ease::STANDARD.apply(self.time / SWAP.secs))
+        }
+    }
+}
+
 pub struct Toast {
     hwnd: HWND,
     art: Option<Art>,
@@ -528,7 +619,6 @@ pub struct Toast {
     glass_paused: bool, // 띄울 때 읽은 `sys::glass_paused`
     glass_fade: Tween,  // 유리 효과가 보이는 정도, 떠 있을 때 설정을 바꾸면 검색창과 같이 바뀜
     drawn_glass: f32,   // 마지막으로 그린 유리 효과 정도, 다르면 다시 그림
-    drawn_swap: f32,    // 마지막으로 그린 섞인 비율 (`swap`), 다르면 다시 그림
     gfx: Option<Gfx>,
     fonts: Option<[IDWriteTextFormat; 2]>, // 윗줄·아랫줄 글자, gfx와 같이 만들고 버림
     plate_fx: Option<gfx::PlateFx>,        // 캡슐 그림자와 판, gfx와 같이 만들고 버림
@@ -555,8 +645,10 @@ pub struct Toast {
     /// 두 줄짜리 메시지
     two: bool,
     motion: BadgeMotion,
-    /// 재킷, 배지, 글 자리가 바뀌는 알림은 앞 알림과 겹쳐 바꿈
-    swap: Crossfade,
+    words: Words,
+    /// 글이 빠지는 동안에도 재킷과 배지는 각자 가운데를 지키며 바뀜
+    /// 그림과 그 가운데, 그림 없는 알림은 `None`
+    pictures: Handoff<Option<(ID2D1Image, Vector2)>>,
     /// 지금 메시지를 띄운 때와 자동으로 숨기기까지 (`since`부터 잼)
     shown_at: Instant,
     hold: Option<Duration>,
@@ -951,7 +1043,6 @@ impl Toast {
             glass_paused: false,
             glass_fade: Tween::new(0.0),
             drawn_glass: 0.0,
-            drawn_swap: 1.0,
             gfx: None,
             fonts: None,
             plate_fx: None,
@@ -968,7 +1059,8 @@ impl Toast {
             tag: LiveText::new(SWAP_LIT),
             two: false,
             motion: BadgeMotion::new(),
-            swap: Crossfade::new(),
+            words: Words::new(),
+            pictures: Handoff::new(None),
             shown_at: Instant::now(),
             hold: None,
             after_fill: false,
@@ -1037,69 +1129,65 @@ impl Toast {
         }
         self.pick_side();
         let ringing = matches!(self.motion.badge, Badge::Progress(_)) || self.motion.filling();
-        // 재킷 자리엔 큰 고리가 못 들어가서 돌던 고리는 옛 그림으로 넘기고 배지를 새로 시작
-        let fresh = ringing && art.is_some();
+        // 진행을 잇지 않는 알림이면 합성기가 그리던 고리도 앞 그림과 같이 빠짐
+        let fresh = ringing && (art.is_some() || badge == Badge::None);
         let was_progress = !fresh && matches!(self.motion.badge, Badge::Progress(_));
         let snap = opening || !was_progress;
         let (line1, line2) = text.split_once('\n').map_or((text, None), |(a, b)| (a, Some(b)));
-        // 줄 수, 곡, 재킷 없는 알림의 배지 유무가 바뀌면 제자리 바꾸기를 안 함, 글 자리가 달라지거나 다른 곡의 숫자로 굴러감
-        let same_song = art.as_ref().map(|a| a.song) == self.art.as_ref().map(|a| a.song);
-        let same_lead = self.picture.is_some() || (badge == Badge::None) == (self.motion.badge == Badge::None);
-        // 배지가 붙은 레이트는 글 자리가 달라서 숫자를 굴리지 않음
-        let moved = opening || !same_song || line2.is_some() != self.two || !same_lead || art.as_ref().is_some_and(Art::marked) || self.marked();
+        let same_song = art.as_ref().map(|a| (a.song, &a.jackets)) == self.art.as_ref().map(|a| (a.song, &a.jackets));
+        let marks = |a: &Option<Art>| a.as_ref().map_or([None; 2], |a| a.marks);
+        let same_text = text == self.text && marks(&art) == marks(&self.art) && art.as_ref().and_then(|a| a.judge) == self.judge();
+        let lead = self.lead();
+        // 줄 수가 바뀌면 윗줄 자리가 달라져서 숫자를 굴리지 않음
+        let moved = opening || !same_song || line2.is_some() != self.two;
         // 진행 중인 일의 윗줄엔 빛 띠가 지나감
         let lit = matches!(badge, Badge::Progress(_));
         let bump = !opening && badge == Badge::None && text != self.text;
         // 똑같은 실패가 또 오면 달라지는 게 없어서 표시를 다시 그림
         let again = self.shown && matches!(badge, Badge::Warning | Badge::Failed) && badge == self.motion.badge && text == self.text;
         let changed = again || fresh || badge != self.motion.badge;
-        let restyled = art != self.art;
-        // 진행 고리는 결과 배지로 이어지며 바뀌어서 안 섞음, 완료 뒤 고리를 마저 채우는 동안도 같음
-        let swap = self.shown && (fresh || !ringing) && (changed || restyled || moved);
-        if swap {
-            // 합성기가 그리는 고리와 빛나는 글은 기록한 그림에 없어서, 앱이 그린 한 장을 옛 그림으로 씀
-            // 막 끝난 진행 글도 다 빠질 때까지는 합성기가 비춤
-            if fresh || self.judge().is_some() || self.lines[0].changing() {
-                let lights = self.lights.take();
-                let shone = lights.as_ref().is_some_and(|l| l.shine.is_some());
-                self.lines[0].set_shone(false);
-                self.tag.set_shone(false);
-                if let Some(l) = lights.as_ref().filter(|_| shone && self.judge().is_none()) {
-                    self.lines[0].set_band(l.run.beat_now());
-                }
-                self.render(false);
-                self.lines[0].set_shone(shone);
-                self.tag.set_shone(shone);
-                self.lights = lights;
+        // 진행을 잇는 동안은 숫자와 고리가 가던 대로 움직임
+        let swap = self.shown && (fresh || !ringing);
+        let new_picture = !same_song || (self.picture.is_none() && badge != self.motion.badge);
+        // 합성기가 그리는 고리와 빛나는 글은 기록한 그림에 없어서, 앱이 그린 한 장을 옛 그림으로 씀
+        // 막 끝난 진행 글도 다 빠질 때까지는 합성기가 비춤
+        if swap && (fresh || (!same_text && (self.judge().is_some() || self.lines[0].changing()))) {
+            let lights = self.lights.take();
+            let shone = lights.as_ref().is_some_and(|l| l.shine.is_some());
+            self.lines[0].set_shone(false);
+            self.tag.set_shone(false);
+            if let Some(l) = lights.as_ref().filter(|_| shone && self.judge().is_none()) {
+                self.lines[0].set_band(l.run.beat_now());
             }
-            self.swap.swap();
+            self.render(false);
+            self.lines[0].set_shone(shone);
+            self.tag.set_shone(shone);
+            self.lights = lights;
         }
-        if fresh {
-            self.motion = BadgeMotion::new();
+        if swap && new_picture {
+            // 그림이 없던 자리에는 앞 글이 다 빠진 뒤에 들어옴
+            let wait = if self.pictures.parts().any(|(part, ..)| part.is_some()) { ICON_SWAP_WAIT } else { SWAP.wait };
+            self.pictures.push(None, wait);
+            if fresh {
+                self.motion = BadgeMotion::new();
+            } else {
+                self.motion.handoff = Handoff::new(None);
+            }
+        } else if swap && changed {
+            self.motion.swap();
         }
         if changed {
             self.motion.solid = swap;
         }
-        if restyled {
-            self.art = art;
+        if !same_song {
             self.picture = None;
         }
-        let judge = self.judge().map_or("", Glow::judge_name);
-        self.tag.snap(judge, !judge.is_empty(), 0);
-        self.late = None;
+        self.art = art;
+        let bottom = line2.unwrap_or_default();
         let finishing = !moved && was_progress && badge.is_finish();
+        self.late = finishing.then(|| (line1.to_owned(), bottom.to_owned()));
         if !finishing {
             self.said = Instant::now();
-        }
-        if moved {
-            self.lines[0].snap(line1, lit, 0);
-            // 배지가 붙은 레이트는 조각을 나눠 따로 그림 (`draw_rates`)
-            self.lines[1].snap(if self.marked() { "" } else { line2.unwrap_or_default() }, false, 0);
-        } else if finishing {
-            self.late = Some((line1.to_owned(), line2.unwrap_or_default().to_owned()));
-        } else {
-            self.lines[0].set(line1, lit, 0);
-            self.lines[1].set(line2.unwrap_or_default(), false, 0);
         }
         self.two = line2.is_some();
         self.keep_beat();
@@ -1167,6 +1255,21 @@ impl Toast {
                 self.badges = badge_bitmaps(g, RATE_BADGE, scale);
             }
         }
+        let same_place = lead == self.lead();
+        let change_words = swap && !(same_text && same_place);
+        if moved || change_words || (swap && lit) {
+            if change_words {
+                self.words.change();
+            }
+            let judge = self.judge().map_or("", Glow::judge_name);
+            self.tag.snap(judge, !judge.is_empty(), 0);
+            self.lines[0].snap(line1, lit, 0);
+            // 배지가 붙은 레이트는 조각을 나눠 따로 그림 (`draw_rates`)
+            self.lines[1].snap(if self.marked() { "" } else { bottom }, false, 0);
+        } else if !swap && !finishing {
+            self.lines[0].set(line1, lit, 0);
+            self.lines[1].set(bottom, false, 0);
+        }
         let judge = self.judge();
         if let Some(s) = self.lights.as_ref().and_then(|l| l.shine.as_ref()) {
             let _ = s.tone(judge.map(Glow::judge_text));
@@ -1206,6 +1309,14 @@ impl Toast {
         }
     }
 
+    fn lead(&self) -> f32 {
+        match (&self.picture, self.motion.badge) {
+            (Some(_), _) => JACKET_TEXT_X,
+            (None, Badge::None) => INSET,
+            (None, _) => BADGE_TEXT_X,
+        }
+    }
+
     fn keep_beat(&mut self) {
         if let Some(l) = &self.lights {
             self.motion.light.keep_beat(l.run.laps());
@@ -1236,8 +1347,9 @@ impl Toast {
 
     /// 앞 알림 그림을 버리고 지금 내용만 남김
     fn end_swap(&mut self) {
-        self.swap.reset();
-        self.drawn_swap = 1.0;
+        self.words = Words::new();
+        self.pictures = Handoff::new(None);
+        self.motion.handoff = Handoff::new(None);
     }
 
     /// 다 사라진 빛의 움직임을 멈춤 (주기 타이머에서 부름)
@@ -1256,8 +1368,8 @@ impl Toast {
     fn needs_draw(&self) -> bool {
         let fading = self.opened_at.elapsed().as_secs_f32() < OPEN_FADE;
         let glass = self.glass_mix() != self.drawn_glass;
-        let swapping = self.swap.level() != self.drawn_swap;
-        !self.open.settled() || fading || glass || swapping || self.motion.needs_draw(self.arc_live()) || self.any_line(LiveText::stale)
+        !self.open.settled() || fading || glass || self.words.moving() || self.pictures.moving()
+            || self.motion.needs_draw(self.arc_live()) || self.any_line(LiveText::stale)
             || (self.gfx.is_some() && !self.arc_live() && self.motion.waiting())
     }
 
@@ -1287,7 +1399,7 @@ impl Toast {
 
     /// 프레임마다 볼 게 있음, 끝난 고리는 합성기가 그려도 배지로 넘어갈 때를 알려고 지켜봄
     pub fn animating(&self) -> bool {
-        self.shown && (self.needs_draw() || self.swap.animating() || self.motion.filling() || self.any_line(LiveText::animating))
+        self.shown && (self.needs_draw() || self.motion.filling() || self.any_line(LiveText::animating))
     }
 
     /// 애니메이션 한 프레임 ([`Toast::animating`] 동안 UI 루프에서 부름)
@@ -1303,7 +1415,10 @@ impl Toast {
         }
         let was_moving = !self.open.settled();
         self.open.step(dt);
-        self.motion.step_when(self.told());
+        let swapping = self.words.moving() || self.pictures.moving() || self.motion.handoff.moving();
+        self.words.step(dt);
+        self.pictures.step(dt);
+        self.motion.step(dt, self.told());
         if self.motion.end_at.is_some() {
             if let Some((line1, line2)) = self.late.take() {
                 self.lines[0].set(&line1, false, 0);
@@ -1326,7 +1441,7 @@ impl Toast {
         }
         // 링만 차오르는 동안엔 합성기가 그려서 앱은 안 그림
         // 멈춘 순간도 한 번 그림, 정수 px에 맞춘 캡슐로 끝나야 테두리가 선명함
-        if self.needs_draw() || (was_moving && self.open.settled()) {
+        if swapping || self.needs_draw() || (was_moving && self.open.settled()) {
             self.render(true);
         }
     }
@@ -1404,11 +1519,7 @@ impl Toast {
         let scaled = |k: f32| windows_numerics::Matrix3x2 { M11: k, M12: 0.0, M21: 0.0, M22: k, M31: cx * (1.0 - k), M32: cy * (1.0 - k) };
         let (page_xf, fit, ride) = (scaled(sx), scaled(k / sx), scaled(k));
         let (left, top, cw, ch) = (MARGIN * s, MARGIN * s, W * s, H * s);
-        let lead = match (&self.picture, self.motion.badge) {
-            (Some(_), _) => JACKET_TEXT_X,
-            (None, Badge::None) => INSET,
-            (None, _) => BADGE_TEXT_X,
-        };
+        let lead = self.lead();
         let (x0, tw) = (left + lead * s - BEARING, cw - (lead + INSET) * s);
         let pen = |font, tones| Pen { g, font, scale: s, tones, width: tw, align: Align::Left };
         let (pen1, pen2) = (pen(f1, &[TEXT]), pen(f2, &[SUB]));
@@ -1442,7 +1553,9 @@ impl Toast {
                         .map(|bmp| (still, bmp));
                 }
             }
-            let content = || -> Result<()> {
+            let (jl, jt) = (left + JACKET_X * s, top + (H - JACKET) / 2.0 * s);
+            let slot = gfx::rounded(rect(jl, jt, jl + JACKET * s, jt + JACKET * s), JACKET / 2.0 * s);
+            let words = || -> Result<()> {
                 dc.SetTransform(&fit);
                 self.lines[0].draw(&pen1, at1)?;
                 self.lines[1].draw(&pen2, at2)?;
@@ -1453,61 +1566,89 @@ impl Toast {
                 if let Some(pen3) = &pen3 {
                     self.tag.draw(pen3, at3)?;
                 }
+                Ok(())
+            };
+            let picture = || -> Result<()> {
+                dc.SetTransform(&fit);
                 if let Some(jacket) = &self.picture {
-                    let (jl, jt) = (left + JACKET_X * s, top + (H - JACKET) / 2.0 * s);
-                    let slot = gfx::rounded(rect(jl, jt, jl + JACKET * s, jt + JACKET * s), JACKET / 2.0 * s);
-                    if self.motion.badge == Badge::None {
-                        draw_jacket(g, jacket, &slot, 1.0)?;
-                    } else {
-                        let c = (left + MARK.0 * s, top + MARK.1 * s);
-                        let (_, _, shown, grow, hop, _) = self.motion.look();
-                        // 표시 둘레의 재킷을 비움, 판이 비쳐서 색을 칠해 띄우면 테두리로 보임
-                        let r = ((BADGE / 2.0 + 1.0) * MARK_SCALE * grow + 2.0) * s * shown;
+                    let c = (left + MARK.0 * s, top + MARK.1 * s);
+                    // 표시 둘레의 재킷을 비움, 판이 비쳐서 색을 칠해 띄우면 테두리로 보임
+                    // 빠지는 표시와 들어오는 표시의 둘레를 각각 비워야 겹친 자리도 뚫림
+                    let mut holes = 0;
+                    for (face, zoom, a) in self.motion.faces() {
+                        let (_, _, shown, grow, hop, _) = face.look();
+                        // 진하기까지 곱해야 다 빠질 때 구멍도 0이 됨
+                        let r = ((BADGE / 2.0 + 1.0) * MARK_SCALE * grow + 2.0) * s * shown * zoom * a;
                         // 재킷과 같은 자리에서 자르면 둥근 가장자리가 두 번 옅어짐
                         let all = g.factory.CreateRectangleGeometry(&rect(jl - s, jt - s, slot.rect.right + s, slot.rect.bottom + s))?.cast()?;
-                        let hole = g.factory.CreateEllipseGeometry(&circle(c.0, c.1 + hop * MARK_SCALE * s, r))?.cast()?;
+                        let hole = g.factory.CreateEllipseGeometry(&circle(c.0, c.1 + hop * MARK_SCALE * s * zoom, r))?.cast()?;
                         let rest: ID2D1Geometry = g.factory.CreateGeometryGroup(D2D1_FILL_MODE_ALTERNATE, &[Some(all), Some(hole)])?.cast()?;
                         dc.PushLayer(&gfx::layer(1.0, Some(&rest)), None);
-                        draw_jacket(g, jacket, &slot, 1.0)?;
-                        dc.PopLayer();
-                        self.motion.draw(g, c, s * MARK_SCALE, &fit, arc_live)?;
+                        holes += 1;
                     }
-                } else if self.motion.badge != Badge::None {
+                    draw_jacket(g, jacket, &slot, 1.0)?;
+                    for _ in 0..holes {
+                        dc.PopLayer();
+                    }
+                    self.motion.draw(g, c, s * MARK_SCALE, &fit, arc_live)?;
+                } else {
                     self.motion.draw(g, (left + BADGE_X * s, top + ch / 2.0), s, &fit, arc_live)?;
                 }
                 Ok(())
             };
-            // 판을 따라가는 변환은 그릴 때 씀, 섞이는 앞 알림도 지금 판과 같이 커지고 작아짐
-            let level = self.swap.level();
-            let (page, parts) = {
+            // 판을 따라가는 변환은 그릴 때 씀, 빠지는 그림도 지금 판과 같이 커지고 작아짐
+            {
                 let _home = gfx::Retarget(dc, dc.GetTarget()?);
-                let now = gfx::record(dc, content)?;
-                self.swap.compose(g, now)?
-            };
-            self.swap.last = parts;
+                self.words.last = Some(gfx::record(dc, words)?.cast()?);
+                if self.picture.is_some() || self.motion.badge != Badge::None {
+                    // 재킷과 큰 배지의 가운데는 같고 재킷이 열릴 때만 배율이 다름
+                    let at = gfx::pt((left + BADGE_X * s) * fit.M11 + fit.M31, cy);
+                    *self.pictures.current_mut() = Some((gfx::record(dc, picture)?.cast()?, at));
+                }
+            }
             if !present {
                 return Ok(());
             }
-            self.drawn_swap = level;
-            self.swap.retire();
-            let content = || {
+            let (fading, level) = self.words.levels();
+            let (text, opacity) = match &self.words.old {
+                Some((old, _)) => (old, fading),
+                None => (self.words.last.as_ref().unwrap(), level),
+            };
+            let text = popup::soften_image(g, text, (1.0 - opacity) * SWAP.blur * s)?;
+            let content = || -> Result<()> {
+                let put = |image: &ID2D1Image, a: f32| {
+                    if a < 1.0 {
+                        dc.PushLayer(&gfx::layer(a, None), None);
+                    }
+                    dc.DrawImage(image, None, None, D2D1_INTERPOLATION_MODE_LINEAR, D2D1_COMPOSITE_MODE_SOURCE_OVER);
+                    if a < 1.0 {
+                        dc.PopLayer();
+                    }
+                };
                 dc.SetTransform(&page_xf);
-                dc.DrawImage(&page, None, None, D2D1_INTERPOLATION_MODE_LINEAR, D2D1_COMPOSITE_MODE_SOURCE_OVER);
+                put(&text, opacity);
+                for (part, zoom, a, blur) in self.pictures.parts() {
+                    let Some((image, at)) = part else { continue };
+                    let image = popup::soften_image(g, image, ICON_SWAP_BLUR * s * blur / zoom)?;
+                    dc.SetTransform(&(windows_numerics::Matrix3x2::scale_around(zoom, zoom, *at) * page_xf));
+                    put(&image, a);
+                }
                 dc.SetTransform(&identity);
+                Ok(())
             };
             let d = gfx::Drawing::begin(dc, &identity);
             let plate = self.still.as_ref().filter(|_| resting).map(|(_, bmp)| bmp);
             g.begin_content(plate);
             if plate.is_some() {
                 // 글은 캡슐 밖으로 안 나가서 자르지 않아도 같은 그림
-                content();
+                content()?;
             } else {
                 // 그림자도 판과 같은 레이어 안이라 같이 페이드
                 dc.PushLayer(&gfx::layer(alpha, None), None);
                 gfx::draw_plates(g, plate_fx, &plates, None, &identity, glass)?;
                 let clip: ID2D1Geometry = g.factory.CreateRoundedRectangleGeometry(&shape)?.cast()?;
                 dc.PushLayer(&gfx::layer(1.0, Some(&clip)), None);
-                content();
+                content()?;
                 dc.PopLayer();
                 dc.PopLayer();
             }
@@ -1551,7 +1692,8 @@ impl Toast {
             let at = rect(shape.rect.left - 0.5, shape.rect.top - 0.5, shape.rect.right + 0.5, shape.rect.bottom + 0.5);
             // 배지 가운데를 캡슐과 같이 키움 (`ride`)
             let (bx, by) = (left + BADGE_X * s, top + ch / 2.0);
-            if let Err(e) = l.place(at, alpha, (cx + (bx - cx) * k, cy + (by - cy) * k), k, arc_live.then_some(alpha * self.drawn_swap)) {
+            let (zoom, a, _) = self.pictures.look();
+            if let Err(e) = l.place(at, alpha, (cx + (bx - cx) * k, cy + (by - cy) * k), k * zoom, arc_live.then_some(alpha * a)) {
                 eprintln!("toast lights: {e:?}");
             }
         }

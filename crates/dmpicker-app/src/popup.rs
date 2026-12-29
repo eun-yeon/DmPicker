@@ -99,10 +99,8 @@ pub(crate) const PANEL_SPRING: (f32, f32) = (330.0, 29.0);
 const ROW_FADE_SECS: f32 = 0.15;
 /// 목록·설정·검색 제외 스크롤 스프링 (stiffness, damping)
 pub(crate) const SCROLL_SPRING: (f32, f32) = (600.0, 46.0);
-/// 보기·탭·카드를 바꿀 때 옛 내용에서 새 내용으로 섞이는 시간 (`Crossfade`)
-pub(crate) const SWAP_SECS: f32 = 0.25;
-/// 필터와 설정을 오갈 때, 둘 다 줄이 빽빽해서 오래 섞으면 글자가 겹쳐 보임
-const SWAP_DENSE_SECS: f32 = 0.12;
+/// 겹쳐 바꾸는 시간 (`Crossfade`), 길면 두 화면의 글이 겹쳐 보임
+pub(crate) const SWAP_SECS: f32 = 0.12;
 /// 즐겨찾기 별 (`StarMotion`): 색과 채움은 켤 때도 끌 때도 이 시간에 바뀜, 눌림과 점 튀기는 켤 때만
 const STAR_FILL_SECS: f32 = 0.15;
 /// 눌림: 앞 30 %에 이 배율까지 줄었다 나머지에 돌아옴, 구간마다 넘쳤다 돌아옴
@@ -115,9 +113,9 @@ const SPARK_EASE: Ease = Ease(0.0, 0.0, 0.58, 1.0);
 /// 새 아이콘은 조금 뒤 반 크기로 번진 채 들어와 커지며 또렷해짐
 const ICON_SWAP_MIN: f32 = 0.5;
 /// 옛 아이콘이 30 %쯤 빠졌을 때 새 아이콘이 출발함
-const ICON_SWAP_WAIT: f32 = 0.05;
+pub(crate) const ICON_SWAP_WAIT: f32 = 0.05;
 /// 다 빠졌을 때 흐림 표준편차 (DIP), 채보 칸도 같음
-const ICON_SWAP_BLUR: f32 = 3.0;
+pub(crate) const ICON_SWAP_BLUR: f32 = 3.0;
 /// 들어온 게 멈췄다고 보는 차, 아이콘 배율로 0.05 %라 멈출 때 맞춰도 안 보임
 const ICON_SWAP_REST: f32 = 1e-3;
 /// 채보 칸 나타나고 사라지기 (`cond_shown`), 칸 오른쪽 가운데 기준으로 이 배율까지 줄며 번지고 흐려짐
@@ -605,7 +603,7 @@ impl StarMotion {
     }
 }
 
-/// 들어오고 빠지는 정도 0 .. 1 (`IconSwap`, `cond_shown`)
+/// 들어오고 빠지는 정도 0 .. 1 (`Handoff`, `cond_shown`)
 /// 열기 스프링이라 0과 1 사이를 0.15초에 지나고 들어올 땐 1을 10 % 넘었다 돌아옴
 /// 도중에 반대로 바꿔도 그 자리·속도에서 이어감
 #[derive(Clone, Copy)]
@@ -641,43 +639,49 @@ impl Presence {
         let a = self.0.value.clamp(0.0, 1.0);
         (a, 1.0 - a)
     }
+
+    /// (배율, 불투명도, 흐림 0 .. 1), 배율은 스프링이 넘치는 만큼 그대로 둠
+    pub(crate) fn icon_look(&self) -> (f32, f32, f32) {
+        let (a, blur) = self.look();
+        (ICON_SWAP_MIN + (1.0 - ICON_SWAP_MIN) * self.value(), a, blur)
+    }
 }
 
-/// 같은 자리에서 바뀌는 아이콘 하나 (`IconSwap`)
-struct SwapPart {
-    icon: Icon,
+struct SwapPart<T> {
+    item: T,
     shown: Presence,
     /// 들어오기 전 남은 시간 (초)
     wait: f32,
 }
 
-/// 같은 자리 아이콘 바꾸기 (바 왼쪽, 정렬 화살표), 마지막이 지금 아이콘이고 그 앞은 빠지는 중
-/// 빠지던 아이콘으로 되돌리면 그 자리에서 다시 들어옴
-struct IconSwap(Vec<SwapPart>);
+/// 마지막이 지금 그림이고 그 앞은 빠지는 중, 늘 하나 이상 있음
+pub(crate) struct Handoff<T>(Vec<SwapPart<T>>);
 
-impl IconSwap {
-    fn new(icon: Icon) -> Self {
-        Self(vec![SwapPart { icon, shown: Presence::new(1.0), wait: 0.0 }])
+impl<T> Handoff<T> {
+    pub(crate) fn new(item: T) -> Self {
+        Self(vec![SwapPart { item, shown: Presence::new(1.0), wait: 0.0 }])
     }
 
-    fn go(&mut self, icon: Icon) {
-        if self.0.last().is_some_and(|s| s.icon == icon) {
-            return;
-        }
-        // 아직 출발 안 한 아이콘은 안 보였으니 그냥 버림
+    fn leave(&mut self) {
+        // 아직 출발 안 한 그림은 안 보였으니 그냥 버림
         self.0.retain(|s| s.wait <= 0.0);
         self.0.iter_mut().for_each(|s| s.shown.go(false));
-        match self.0.iter().position(|s| s.icon == icon) {
-            Some(i) => {
-                let mut back = self.0.remove(i);
-                back.shown.go(true);
-                self.0.push(back);
-            }
-            None => self.0.push(SwapPart { icon, shown: Presence::new(0.0), wait: ICON_SWAP_WAIT }),
-        }
     }
 
-    fn step(&mut self, dt: f32) {
+    pub(crate) fn push(&mut self, item: T, wait: f32) {
+        self.leave();
+        self.0.push(SwapPart { item, shown: Presence::new(0.0), wait });
+    }
+
+    pub(crate) fn current_mut(&mut self) -> &mut T {
+        &mut self.0.last_mut().unwrap().item
+    }
+
+    pub(crate) fn look(&self) -> (f32, f32, f32) {
+        self.0.last().unwrap().shown.icon_look()
+    }
+
+    pub(crate) fn step(&mut self, dt: f32) {
         for s in &mut self.0 {
             if s.wait > 0.0 {
                 s.wait -= dt;
@@ -697,22 +701,39 @@ impl IconSwap {
         });
     }
 
-    /// 지금 아이콘, 목록은 늘 하나 이상
-    fn icon(&self) -> Icon {
-        self.0[self.0.len() - 1].icon
-    }
-
-    /// 바뀌는 중, 끝나면 지금 아이콘 하나만 1로 남음
-    fn moving(&self) -> bool {
+    pub(crate) fn moving(&self) -> bool {
         self.0.len() > 1 || self.0.last().is_some_and(|s| s.wait > 0.0 || s.shown.moving())
     }
 
-    /// 그릴 아이콘마다 (아이콘, 배율, 불투명도, 흐림 0 .. 1), 빠지는 것부터
-    fn parts(&self) -> impl Iterator<Item = (Icon, f32, f32, f32)> + '_ {
+    /// 빠지는 것부터 (그림, 배율, 불투명도, 흐림 0 .. 1)
+    pub(crate) fn parts(&self) -> impl Iterator<Item = (&T, f32, f32, f32)> + '_ {
         self.0.iter().filter(|s| s.shown.value() > 0.0).map(|s| {
-            let (a, blur) = s.shown.look();
-            (s.icon, ICON_SWAP_MIN + (1.0 - ICON_SWAP_MIN) * s.shown.value(), a, blur)
+            let (k, a, blur) = s.shown.icon_look();
+            (&s.item, k, a, blur)
         })
+    }
+}
+
+type IconSwap = Handoff<Icon>;
+
+impl IconSwap {
+    fn icon(&self) -> Icon {
+        self.0.last().unwrap().item
+    }
+
+    fn go(&mut self, icon: Icon) {
+        if self.icon() == icon {
+            return;
+        }
+        // 빠지던 아이콘으로 되돌리면 그 자리에서 다시 들어옴
+        if let Some(i) = self.0.iter().position(|s| s.item == icon) {
+            let mut back = self.0.remove(i);
+            self.leave();
+            back.shown.go(true);
+            self.0.push(back);
+        } else {
+            self.push(icon, ICON_SWAP_WAIT);
+        }
     }
 
     /// 바뀌는 동안 번지게 그릴 그림, 다 바뀌었으면 비어 있어 부른 쪽이 지금 아이콘을 바로 그림
@@ -721,7 +742,7 @@ impl IconSwap {
         if !self.moving() {
             return Ok(Vec::new());
         }
-        let draw = |(icon, k, a, b): (Icon, f32, f32, f32)| unsafe {
+        let draw = |(&icon, k, a, b): (&Icon, f32, f32, f32)| unsafe {
             soften(g, ICON_SWAP_BLUR * s * b, || g.fill_icon(icon, cx, cy, size * k, &g.brush(with_alpha(ink, alpha_step(a)))?))
         };
         self.parts().map(draw).collect()
@@ -771,9 +792,8 @@ impl SortArrows {
 
     /// 칸에 그릴 화살표마다 (아이콘, 배율, 불투명도), 빠지는 것부터
     fn parts(&self, cell: usize) -> impl Iterator<Item = (Icon, f32, f32)> + '_ {
-        let shown = self.shown[cell];
-        let (k, look) = (ICON_SWAP_MIN + (1.0 - ICON_SWAP_MIN) * shown.value(), shown.look().0);
-        self.swaps[cell].parts().map(move |(icon, s, a, _)| (icon, k * s, look * a))
+        let (k, look, _) = self.shown[cell].icon_look();
+        self.swaps[cell].parts().map(move |(&icon, s, a, _)| (icon, k * s, look * a))
     }
 }
 
@@ -1239,7 +1259,7 @@ impl<const N: usize, T: Copy + PartialEq> Beads<N, T> {
 
 /// 겹쳐 바꾸기: 지난 프레임에 보인 그림과 새 내용을 같은 자리에서 섞음
 /// 비율대로 더해서 양쪽에 같은 글자는 섞는 동안에도 진하기 그대로
-/// 보통 겹치기로 덮어 그리면 같은 글자가 50 ms쯤 69 %까지 옅어짐
+/// 그대로 덮어 그리면 같은 글자도 중간에 옅어짐
 pub(crate) struct Crossfade {
     /// 새 내용 비율 0 .. 1, 옛 그림은 나머지
     shown: Tween,
@@ -1259,10 +1279,6 @@ impl Crossfade {
     /// 옅은 내용부터 버린 합이 1/64 안일 때까지 버림
     /// 섞는 중에 연달아 바꿔도 몇 장만 남고, 남은 비율을 다시 나눠도 튐이 안 보임
     pub(crate) fn swap(&mut self) {
-        self.swap_in(SWAP_SECS);
-    }
-
-    fn swap_in(&mut self, secs: f32) {
         if !self.last.is_empty() {
             let mut old = std::mem::take(&mut self.last);
             old.sort_by(|a, b| a.1.total_cmp(&b.1));
@@ -1277,7 +1293,7 @@ impl Crossfade {
             self.old = old;
         }
         self.shown.snap(0.0);
-        self.shown.go(1.0, secs, Ease::DECEL);
+        self.shown.go(1.0, SWAP_SECS, Ease::DECEL);
     }
 
     /// 겹치지 않고 지금 내용만 바로 다 보임
@@ -1291,7 +1307,6 @@ impl Crossfade {
         !self.shown.done()
     }
 
-    /// 새 내용이 보이는 비율, 합성기가 따로 비추는 글을 같이 나타나게 할 때 씀
     pub(crate) fn level(&self) -> f32 {
         alpha_step(self.shown.value())
     }
@@ -1356,13 +1371,16 @@ pub(crate) unsafe fn draw_scrolled(dc: &gfx::DrawContext, rows: &ID2D1Image, are
 
 /// `draw`를 기록해 표준편차 `blur` px로 흐린 그림, 0이면 기록한 그대로
 /// 창에 그리는 중엔 타깃을 못 바꿔서 그 전에 부름
-/// 흐림이 줄고 느는 동안 축소 단계가 바뀌며 튀지 않게 품질 우선
 pub(crate) unsafe fn soften(g: &Gfx, blur: f32, draw: impl FnOnce() -> Result<()>) -> Result<ID2D1Image> {
-    let list = record(&g.dc, draw)?;
+    soften_image(g, &record(&g.dc, draw)?.cast()?, blur)
+}
+
+/// 흐림이 줄고 느는 동안 축소 단계가 바뀌며 튀지 않게 품질 우선
+pub(crate) unsafe fn soften_image(g: &Gfx, image: &ID2D1Image, blur: f32) -> Result<ID2D1Image> {
     if blur <= 0.0 {
-        return list.cast();
+        return Ok(image.clone());
     }
-    let fx = gfx::blurred(&g.dc, &list.cast()?, blur)?;
+    let fx = gfx::blurred(&g.dc, image, blur)?;
     gfx::set_u32(&fx, D2D1_GAUSSIANBLUR_PROP_OPTIMIZATION.0 as u32, D2D1_GAUSSIANBLUR_OPTIMIZATION_QUALITY.0 as u32)?;
     fx.GetOutput()
 }
@@ -3008,8 +3026,7 @@ impl Popup {
         let card = if sheet == Sheet::Card { self.card() } else { self.card_now };
         if sheet != self.sheet || card != self.card_now {
             if self.sheet_geom().alpha >= 0.5 {
-                let dense = [self.sheet, sheet].iter().all(|s| matches!(s, Sheet::Filter | Sheet::Settings));
-                self.sheet_swap.swap_in(if dense { SWAP_DENSE_SECS } else { SWAP_SECS });
+                self.sheet_swap.swap();
             } else {
                 self.sheet_swap.reset();
             }

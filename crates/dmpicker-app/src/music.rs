@@ -156,7 +156,7 @@ fn read_done(a: &mut App, result: Result<(), Stop>) {
         a.side.close();
         let message = match stop {
             Stop::Touched(why) => format!("읽기 중단\n{why}"),
-            Stop::Cancelled => "읽기 취소".into(),
+            Stop::Cancelled => "읽기 취소\n등록된 기록은 없어요".into(),
             Stop::Failed(reason) => format!("읽기 실패\n{reason}"),
         };
         a.toast.show(&message, Badge::Failed, Some(4.0));

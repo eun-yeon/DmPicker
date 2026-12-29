@@ -3032,7 +3032,7 @@ impl Window {
         self.contents.retire();
         self.list.scroll.lay(self.span(), self.mouse.is_some_and(|m| self.list.scroll.over(self.panel_point(m))));
         self.list.step(dt);
-        self.head.step();
+        self.head.step(dt, true);
         // 제목이 시트와 섞이는 중에 바꾸면 옛 제목이 툭 사라짐
         if !self.head.filling() && self.title_alpha.done() {
             self.say_late();
@@ -4094,6 +4094,9 @@ pub(crate) fn head_badge(model: &Model) -> toast::Badge {
 /// `rest`면 이미 본 결과라 바뀌는 움직임 없이 끝 모습
 fn sync_head(head: &mut BadgeMotion, badge: toast::Badge, opening: bool, rest: bool) {
     let snap = opening || !matches!(head.badge, toast::Badge::Progress(_));
+    if !opening && (head.end_at.is_some() || head.filling() && matches!(badge, toast::Badge::Progress(_))) && head.badge != badge {
+        head.swap();
+    }
     head.set(badge, snap);
     if rest {
         head.rest();
