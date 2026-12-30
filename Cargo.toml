@@ -4,7 +4,7 @@ members = ["crates/dmpicker-search", "crates/dmpicker-engine", "crates/dmpicker-
 
 [workspace.package]
 edition = "2021"
-version = "1.4.0"
+version = "1.4.1"
 
 [profile.release]
 opt-level = 3
