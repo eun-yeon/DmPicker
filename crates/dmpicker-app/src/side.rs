@@ -2065,6 +2065,8 @@ pub(crate) struct Window {
     /// 마우스가 올라간 버튼
     lit: Option<Command>,
     mouse: Option<(f32, f32)>,
+    /// 마지막으로 우클릭한 줄, 휠로 목록을 움직이면 비움
+    right_row: Option<Chart>,
     tracking: bool,
     /// 모델과 상관없이 다시 그릴 것 (버튼 호버, 휠)
     dirty: bool,
@@ -2147,6 +2149,7 @@ impl Window {
             glass: false,
             lit: None,
             mouse: None,
+            right_row: None,
             tracking: false,
             dirty: false,
             moving: false,
@@ -3698,7 +3701,14 @@ impl Window {
             WM_RBUTTONDOWN | WM_RBUTTONDBLCLK if self.dragging || self.list.scroll.held() || self.beads.down.is_some() => None,
             WM_RBUTTONDOWN | WM_RBUTTONDBLCLK if self.kind == Kind::Panel && !self.settings && self.sheet_swap.fresh() && self.contents.fresh() => {
                 self.mouse = Some(point);
-                self.row_at(at, self.list.scroll.value).map(Command::Toggle)
+                let index = self.row_at(at, self.list.scroll.value)?;
+                let chart = self.model.rows.get(index)?.chart();
+                // 첫 번째로 고치던 값이 저장되면 줄이 빠지거나 밀려서 두 번째가 그 자리에 온 다른 곡을 뒤집음
+                if msg == WM_RBUTTONDBLCLK && self.right_row.is_some_and(|first| first != chart) {
+                    return None;
+                }
+                self.right_row = Some(chart);
+                Some(Command::Toggle(index))
             }
             WM_RBUTTONUP if self.model.swipe.is_some() => {
                 self.end_swipe();
@@ -3710,6 +3720,7 @@ impl Window {
                 if !self.list.wheel(&self.model, ((wp.0 >> 16) as i16) as i32, row_h, self.page) {
                     return None;
                 }
+                self.right_row = None;
                 self.dirty = true;
                 // 멈췄을 때 커서 아래 오는 줄
                 let at = self.panel_point(self.mouse?);
