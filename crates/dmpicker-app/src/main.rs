@@ -1152,6 +1152,8 @@ fn main() -> Result<()> {
                 return Ok(());
             }
         };
+        // 그래픽 드라이버를 읽는 동안 아이콘을 올리면 둘이 같은 윈도우 폴더 함수에서 서로를 기다려 100번에 한 번쯤 멈춤
+        let tray = tray::Tray::new(Some(wndproc))?;
         gfx::prepare_graphics();
         let mut startup = update::preview(&store_dir(), &dir);
         startup.catalog.load_keywords(store_dir().join("keywords.json"));
@@ -1162,7 +1164,6 @@ fn main() -> Result<()> {
         let hwnd = sys::create_popup(w!("DmPickerPopup"), CS_DBLCLKS, APP_NAME, ex, Some(wndproc))?;
         POPUP.with(|c| c.set(hwnd));
         let toast = Toast::new(Some(wndproc))?;
-        let tray = tray::Tray::new(Some(wndproc))?;
 
         let titles = startup.catalog.titles();
         // 한쪽 모드에서 인식한 목록을 다른 모드에도 씀
