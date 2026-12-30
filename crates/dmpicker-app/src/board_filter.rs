@@ -12,7 +12,7 @@ use crate::catalog::DlcPack;
 use crate::gfx::{alpha_step, rect, white, DISABLED, FILL_HOVER, TEXT};
 use crate::playlist::Library;
 use crate::popup::{self, lay, Paint};
-use crate::recent_filter::{above, beside_rect, draw_line, draw_more, draw_row, highlight, nth_row, row_at, row_rect, rows_h, Flyouts, Opener, EDGE, MENU_W, STEP};
+use crate::recent_filter::{above, beside_rect, draw_line, draw_more, draw_row, highlight, nth_row, row_at, row_rect, rows_h, Flyouts, Opener, EDGE, MENU_W, NARROW, STEP};
 use crate::side::inside;
 use crate::upload::Chart;
 
@@ -33,8 +33,6 @@ const GROUPS: [(&str, &[&str]); 7] = [
     ("SPECIAL", &["CP"]),
 ];
 
-/// 레벨과 메모 판의 폭
-const NARROW: f32 = 136.0;
 /// 필터 초기화 줄, 위 구분선 위아래로 `EDGE`씩 띄움
 const RESET_Y: f32 = rows_h(Flyout::ALL.len()) + 1.0 + EDGE;
 const MENU_H: f32 = RESET_Y + STEP;

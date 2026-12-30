@@ -10,14 +10,13 @@ use crate::auto_record::Kind;
 use crate::gfx::{alpha_step, rect, white, DISABLED, FILL_HOVER, SUB, TEXT};
 use crate::icons::Icon;
 use crate::popup::{self, lay, Paint};
-use crate::recent_filter::{beside_rect, draw_check, draw_more, fade, highlight, nth_row, row_at, rows_h, Flyouts, GAP, MENU_W};
+use crate::recent_filter::{beside_rect, draw_check, draw_more, fade, highlight, nth_row, row_at, rows_h, Flyouts, GAP, MENU_W, NARROW};
 use crate::side::inside;
 
 const COUNT: usize = Kind::ALL.len();
 const MENU_H: f32 = rows_h(COUNT);
 const VERSUS: usize = Kind::Versus as usize;
 const JUDGES: [&str; 2] = ["노말 판정", "하드, 맥스 판정"];
-const JUDGE_W: f32 = 136.0;
 /// 버튼과 오른쪽 토글 사이
 const TOGGLE_GAP: f32 = 12.0;
 const ARROW: f32 = 14.0;
@@ -130,7 +129,7 @@ impl Menu {
     }
 
     fn judge_rect(&self, toggle: D2D_RECT_F, s: f32) -> D2D_RECT_F {
-        beside_rect(self.menu(toggle, s), (JUDGE_W, rows_h(JUDGES.len())), s)
+        beside_rect(self.menu(toggle, s), (NARROW, rows_h(JUDGES.len())), s)
     }
 
     pub fn judges(&self, toggle: D2D_RECT_F, s: f32) -> Option<(D2D_RECT_F, f32)> {
@@ -209,7 +208,7 @@ impl Menu {
 
     pub fn draw_judges(&self, p: &Paint, over: Option<Part>) -> Result<()> {
         for (i, name) in JUDGES.into_iter().enumerate() {
-            let r = nth_row(i, JUDGE_W, p.s);
+            let r = nth_row(i, NARROW, p.s);
             draw_check(p, r, name, self.marks[VERSUS + i].value(), over == Some(Part::Judge(i)))?;
         }
         Ok(())

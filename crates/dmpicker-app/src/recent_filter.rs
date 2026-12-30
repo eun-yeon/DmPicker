@@ -1,4 +1,4 @@
-//! 최근 등록 필터: 검색바 오른쪽 버튼 위로 메뉴가 뜨고, 버튼 줄과 날짜 줄에서는 옆에 고르는 판이 뜸
+//! 최근 등록 필터: 검색바 오른쪽 버튼 위로 메뉴가 뜨고, 줄마다 옆에 고르는 판이 뜸
 
 use std::collections::HashSet;
 use std::time::{Duration, Instant};
@@ -50,6 +50,15 @@ impl Filter {
         if on.len() == MODES { "전체".into() } else { on.join(", ") }
     }
 
+    /// 메뉴 줄에 적는 고른 판정, 줄 이름이 판정이라 뒷말은 뺌
+    fn judged(&self) -> &'static str {
+        match self.judge {
+            None => "전체",
+            Some(Judge::Standard) => "노말",
+            Some(Judge::Hard) => "하드",
+            Some(Judge::Max) => "맥스",
+        }
+    }
 }
 
 pub(crate) const JUDGES: [(Option<Judge>, &str); 4] =
@@ -58,15 +67,17 @@ pub(crate) const JUDGES: [(Option<Judge>, &str); 4] =
 /// 메뉴 줄에 머무르면 옆에 뜨는 판
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Flyout {
+    Judges,
     Modes,
     Dates,
 }
 
 impl Flyout {
-    const ALL: [Self; 2] = [Self::Modes, Self::Dates];
+    const ALL: [Self; 3] = [Self::Judges, Self::Modes, Self::Dates];
 
     fn size(self) -> (f32, f32) {
         match self {
+            Self::Judges => (NARROW, rows_h(JUDGES.len())),
             Self::Modes => (MODES_W, rows_h(MODES)),
             Self::Dates => DATES,
         }
@@ -78,9 +89,9 @@ pub enum Part {
     Button,
     /// 메뉴 빈 곳, 눌러도 안 닫힘
     Body,
-    Judge(usize),
     /// 옆에 판이 뜨는 줄
     More(Flyout),
+    Judge(usize),
     Mode(usize),
     /// 다음 달이면 참
     Month(bool),
@@ -94,10 +105,11 @@ const INSET: f32 = 12.0;
 pub const RADIUS: f32 = EDGE + lay::BUTTON_R;
 pub const MENU_W: f32 = 192.0;
 const MENU: (f32, f32) = (MENU_W, MORE_Y + STEP * Flyout::ALL.len() as f32);
-/// 판정 줄과 옆에 판이 뜨는 줄, 저마다 위 구분선 위아래로 `EDGE`씩 띄움, 맨 위는 등록한 수
-const JUDGE_Y: f32 = EDGE + STEP + 1.0 + EDGE;
-const MORE_Y: f32 = JUDGE_Y + STEP * JUDGES.len() as f32 + 1.0 + EDGE;
+/// 옆에 판이 뜨는 줄, 위 구분선 위아래로 `EDGE`씩 띄움, 맨 위는 등록한 수
+const MORE_Y: f32 = rows_h(1) + 1.0 + EDGE;
 const MODES_W: f32 = 96.0;
+/// 글이 짧은 옆 판의 폭
+pub const NARROW: f32 = 136.0;
 /// 검색바와 메뉴, 메뉴와 옆 판 사이
 pub const GAP: f32 = 8.0;
 pub const STEP: f32 = ROW + EDGE;
@@ -354,15 +366,15 @@ impl Menu {
     }
 
     /// 메뉴 왼쪽 위에서 본 줄 자리
-    fn judge(i: usize, s: f32) -> D2D_RECT_F {
-        row_rect(JUDGE_Y + STEP * i as f32, MENU_W, s)
-    }
-
     fn more(f: Flyout, s: f32) -> D2D_RECT_F {
         row_rect(MORE_Y + STEP * f as usize as f32, MENU_W, s)
     }
 
     /// 옆 판 왼쪽 위에서 본 줄 자리
+    fn judge(i: usize, s: f32) -> D2D_RECT_F {
+        nth_row(i, NARROW, s)
+    }
+
     fn mode(i: usize, s: f32) -> D2D_RECT_F {
         nth_row(i, MODES_W, s)
     }
@@ -419,8 +431,10 @@ impl Menu {
         let near = |r: D2D_RECT_F, at| inside(&rect(r.left - half, r.top - half, r.right + half, r.bottom + half), at);
         if let Some((f, (r, _))) = beside {
             let at = local(r);
-            if f == Flyout::Modes {
-                return Some((0..MODES).find(|&i| self.filter.turns(i) && near(Self::mode(i, s), at)).map_or(Part::Body, Part::Mode));
+            match f {
+                Flyout::Judges => return Some((0..JUDGES.len()).find(|&i| near(Self::judge(i, s), at)).map_or(Part::Body, Part::Judge)),
+                Flyout::Modes => return Some((0..MODES).find(|&i| self.filter.turns(i) && near(Self::mode(i, s), at)).map_or(Part::Body, Part::Mode)),
+                Flyout::Dates => {}
             }
             if let Some(next) = [false, true].into_iter().find(|&next| near(Self::arrow(next, s), at)) {
                 return Some(if self.turns(next) { Part::Month(next) } else { Part::Body });
@@ -428,8 +442,11 @@ impl Menu {
             return Some(self.cells().find(|&(i, n)| self.opens(n) && near(Self::cell(i, s), at)).map_or(Part::Body, |(_, n)| Part::Day(n)));
         }
         let (_, y) = local(Self::menu_rect(bar, s));
-        let mut rows = (0..JUDGES.len()).map(|i| (Self::judge(i, s), Part::Judge(i))).chain(Flyout::ALL.map(|f| (Self::more(f, s), Part::More(f))));
-        Some(rows.find(|(r, _)| (r.top - half..r.bottom + half).contains(&y)).map_or(Part::Body, |(_, part)| part))
+        let on = |f: &Flyout| {
+            let r = Self::more(*f, s);
+            (r.top - half..r.bottom + half).contains(&y)
+        };
+        Some(Flyout::ALL.into_iter().find(on).map_or(Part::Body, Part::More))
     }
 
     /// `bar`는 버튼까지 덮는 자리
@@ -487,14 +504,10 @@ impl Menu {
         count.show(&format!("{}개", self.count), false, 0, frame);
         let pen = Pen { g, font: &f.item, scale: p.s, tones: &[SUB], width: right(r) - left, align: Align::Right };
         unsafe { count.draw(&pen, pt(left, r.top + (r.bottom - r.top - live_text::line_height(g, &f.item)?) / 2.0))? };
-        for y in [JUDGE_Y, MORE_Y] {
-            draw_line(p, y, MENU.0)?;
-        }
-        for (i, (judge, name)) in JUDGES.into_iter().enumerate() {
-            draw_choice(p, Self::judge(i, p.s), name, self.filter.judge == judge, over == Some(Part::Judge(i)))?;
-        }
+        draw_line(p, MORE_Y, MENU.0)?;
         for more in Flyout::ALL {
             let (name, value) = match more {
+                Flyout::Judges => ("판정", self.filter.judged().into()),
                 Flyout::Modes => ("버튼", self.filter.modes()),
                 Flyout::Dates => ("날짜", day::name(self.filter.day.unwrap_or(self.today), self.today)),
             };
@@ -504,13 +517,15 @@ impl Menu {
     }
 
     pub fn draw_beside(&self, f: Flyout, p: &Paint, over: Option<Part>) -> Result<()> {
-        if f == Flyout::Dates {
-            return self.draw_dates(p, over);
+        match f {
+            Flyout::Judges => JUDGES.into_iter().enumerate().try_for_each(|(i, (judge, name))| {
+                draw_choice(p, Self::judge(i, p.s), name, self.filter.judge == judge, over == Some(Part::Judge(i)))
+            }),
+            Flyout::Modes => Mode::ALL.into_iter().enumerate().try_for_each(|(i, mode)| {
+                draw_check(p, Self::mode(i, p.s), mode.label(), self.modes[i].value(), over == Some(Part::Mode(i)))
+            }),
+            Flyout::Dates => self.draw_dates(p, over),
         }
-        for (i, mode) in Mode::ALL.into_iter().enumerate() {
-            draw_check(p, Self::mode(i, p.s), mode.label(), self.modes[i].value(), over == Some(Part::Mode(i)))?;
-        }
-        Ok(())
     }
 
     fn draw_dates(&self, p: &Paint, over: Option<Part>) -> Result<()> {
