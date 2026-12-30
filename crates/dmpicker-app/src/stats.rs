@@ -24,7 +24,7 @@ use crate::{day, sys};
 
 pub(crate) const DAYS: usize = 14;
 
-/// 제목 줄 아래에서 가장 높은 막대까지, 글과 막대와 선 사이는 모두 16
+/// 제목 줄 아래에서 막대 꼭대기까지, 글과 막대와 선 사이는 모두 16
 const CHART_Y: f32 = 64.5;
 const DATE_H: f32 = 24.0;
 /// 날짜 칸에서 가로선까지, 글 아래 남는 것과 더하면 16
@@ -40,6 +40,10 @@ const BAR_W: f32 = 28.0;
 /// 한 판만 친 날도 빈 날과 구별됨
 const SHORTEST: f32 = 6.0;
 const EMPTY_BAR: f32 = 2.0;
+/// 막대가 꼭대기에 닿는 판 수, 더 많이 친 날이나 레벨이 있으면 거기에 맞춤
+/// 한두 판만 쳐도 꽉 차 보이지 않게 함
+const FULL_DAY: usize = 10;
+const FULL_LEVEL: usize = 5;
 const BAR_R: f32 = 4.0;
 
 /// 막대 밝기, 고른 날은 글자색
@@ -269,12 +273,12 @@ impl Stats {
         }
         filter::fade(&mut self.tip.1, over.is_some());
         let (still, chosen, seam) = (std::mem::take(&mut self.still), self.chosen(), s.round());
-        let (most, tallest) = (self.counts.into_iter().max().unwrap_or(0), base_y(area, s) - area.top - (CHART_Y * s).round());
+        let (most, tallest) = (self.counts.into_iter().fold(FULL_DAY, usize::max), base_y(area, s) - area.top - (CHART_Y * s).round());
         for (i, (bar, &n)) in self.bars.iter_mut().zip(&self.counts).enumerate() {
             bar.target = height(n, most, tallest, s);
             self.lit[i].go((i == chosen) as u8 as f32, QUICK_SECS, Ease::STANDARD);
         }
-        let (most, (head, base)) = (self.sum.levels.iter().map(|n| n.iter().sum()).max().unwrap_or(0), levels_span(area, s));
+        let (most, (head, base)) = (self.sum.levels.iter().map(|n| n.iter().sum()).fold(FULL_LEVEL, usize::max), levels_span(area, s));
         for (bars, &by) in self.levels.iter_mut().zip(&self.sum.levels) {
             let parts = split(by, height(by.iter().sum(), most, base - head, s), seam);
             bars.iter_mut().zip(parts).for_each(|(bar, h)| bar.target = h);
@@ -465,7 +469,7 @@ fn put<'a>(p: &Paint<'a>, live: &LiveText, font: &'a IDWriteTextFormat, (left, r
     Ok(pen)
 }
 
-/// 가장 많은 `most`판이 `tallest` px일 때 `n`판의 높이
+/// 꼭대기에 닿는 `most`판이 `tallest` px일 때 `n`판의 높이
 fn height(n: usize, most: usize, tallest: f32, s: f32) -> f32 {
     if n == 0 { 0.0 } else { (tallest * n as f32 / most as f32).max(SHORTEST * s).round() }
 }
@@ -499,7 +503,7 @@ fn levels_y(area: D2D_RECT_F, s: f32) -> f32 {
     line_y(area, 0, s) + ((LINE_H - HEAD_H) / 2.0 * s).round()
 }
 
-/// 레벨 분포에서 가장 높은 막대의 위쪽과 바닥, 그 막대도 위에 판 수를 쓰고 머리글과 16 떨어짐
+/// 레벨 분포의 막대 꼭대기와 바닥, 꼭대기에 닿은 막대도 위에 판 수를 쓰고 머리글과 16 떨어짐
 fn levels_span(area: D2D_RECT_F, s: f32) -> (f32, f32) {
     let px = |v: f32| (v * s).round();
     let (label, gap) = (px(LEVEL_H), px(lay::CHIP_GAP));
