@@ -4352,6 +4352,11 @@ impl Popup {
         self.retarget_panel();
     }
 
+    /// 모든 곡의 팩, 게임 차례
+    pub(crate) fn all_packs(&self) -> Vec<DlcPack> {
+        self.catalog.dlc_packs(&self.songs().iter().map(|s| s.id).collect())
+    }
+
     /// 고를 수 있는 곡이 든 팩, 첫 인식 전엔 없음
     fn owned_packs(&self) -> Vec<DlcPack> {
         self.owned.as_ref().map(|ids| self.catalog.dlc_packs(ids)).unwrap_or_default()

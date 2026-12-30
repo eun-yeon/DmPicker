@@ -10,6 +10,7 @@ mod ban_pick;
 mod beam;
 mod blob;
 mod board;
+mod board_filter;
 mod catalog;
 mod client;
 mod count_tabs;

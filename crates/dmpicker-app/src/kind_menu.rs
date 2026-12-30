@@ -45,7 +45,7 @@ pub struct Menu {
     fade: Tween,
     /// 다 멈춘 모습까지 그림
     rested: bool,
-    side: Flyouts<usize, 1>,
+    side: Flyouts<usize>,
     /// 체크가 나타난 정도, 버서스 칸은 노말 판정이고 마지막 칸은 하드와 맥스 판정
     marks: [Tween; COUNT + 1],
     /// 고른 종류의 이름만큼 넓어져서 그릴 때 잼
@@ -190,7 +190,7 @@ impl Menu {
             let r = nth_row(i, MENU_W, p.s);
             let lit = over == Some(Part::Kind(i));
             if kind == Kind::Versus {
-                draw_more(p, r, kind.name(), self.judge_label(), lit || self.side.current.is_some())?;
+                draw_more(p, r, kind.name(), self.judge_label(), 1.0, lit || self.side.current.is_some())?;
             } else {
                 draw_check(p, r, kind.name(), self.marks[i].value(), lit)?;
             }

@@ -7,7 +7,7 @@ use dmpicker_engine::result::versus::Judge;
 use dmpicker_search::Mode;
 use windows::core::Result;
 use windows::Win32::Foundation::HWND;
-use windows::Win32::Graphics::Direct2D::Common::D2D_RECT_F;
+use windows::Win32::Graphics::Direct2D::Common::{D2D1_COLOR_F, D2D_RECT_F};
 
 use crate::anim::{Ease, Tween};
 use crate::day;
@@ -116,9 +116,9 @@ const GRACE: Duration = Duration::from_millis(300);
 const HOVER: Duration = Duration::from_millis(100);
 
 /// 같은 메뉴에서 옆 판을 바꿀 때 앞 판이 다 사라지기 전에 다음 판이 뜸
-pub struct Flyouts<T, const N: usize> {
+pub struct Flyouts<T> {
     pub current: Option<T>,
-    shown: [(T, Tween); N],
+    shown: Vec<(T, Tween)>,
     /// 마지막으로 본 커서
     cursor: (f32, f32),
     /// 판을 띄운 줄 위에서 마지막으로 본 커서, 여기서 판 양 끝까지의 세모 안이면 그쪽으로 가는 중
@@ -127,9 +127,9 @@ pub struct Flyouts<T, const N: usize> {
     next: Option<(Instant, Option<T>)>,
 }
 
-impl<T: Copy + Eq, const N: usize> Flyouts<T, N> {
-    pub fn new(rows: [T; N]) -> Self {
-        Self { current: None, shown: rows.map(|row| (row, Tween::new(0.0))), cursor: (0.0, 0.0), anchor: (0.0, 0.0), next: None }
+impl<T: Copy + Eq> Flyouts<T> {
+    pub fn new(rows: impl IntoIterator<Item = T>) -> Self {
+        Self { current: None, shown: rows.into_iter().map(|row| (row, Tween::new(0.0))).collect(), cursor: (0.0, 0.0), anchor: (0.0, 0.0), next: None }
     }
 
     pub fn show(&mut self, to: Option<T>) -> bool {
@@ -181,6 +181,11 @@ impl<T: Copy + Eq, const N: usize> Flyouts<T, N> {
         } else {
             self.show(None);
         }
+    }
+
+    /// 여기서 뜬 판에 커서가 있는 동안 그대로 둠
+    pub fn stay(&mut self, at: (f32, f32)) {
+        (self.cursor, self.next) = (at, None);
     }
 
     pub fn left(&mut self) {
@@ -268,7 +273,7 @@ pub struct Menu {
     pub count: usize,
     /// 모드마다 켜진 정도
     modes: [Tween; MODES],
-    side: Flyouts<Flyout, { Flyout::ALL.len() }>,
+    side: Flyouts<Flyout>,
     pub today: i32,
     /// 달력에 보이는 달의 1일
     month: i32,
@@ -481,12 +486,9 @@ impl Menu {
         p.text_line("등록한 성과", &f.item, (r.top, r.bottom - r.top), &sub, (left, right(r)))?;
         count.show(&format!("{}개", self.count), false, 0, frame);
         let pen = Pen { g, font: &f.item, scale: p.s, tones: &[SUB], width: right(r) - left, align: Align::Right };
-        unsafe {
-            count.draw(&pen, pt(left, r.top + (r.bottom - r.top - live_text::line_height(g, &f.item)?) / 2.0))?;
-            for y in [JUDGE_Y, MORE_Y] {
-                let y = p.px(y - EDGE - 1.0);
-                g.dc.FillRectangle(&rect(p.px(INSET), y, p.px(MENU.0 - INSET), y + p.s.round().max(1.0)), &g.brush(white(FILL_HOVER))?);
-            }
+        unsafe { count.draw(&pen, pt(left, r.top + (r.bottom - r.top - live_text::line_height(g, &f.item)?) / 2.0))? };
+        for y in [JUDGE_Y, MORE_Y] {
+            draw_line(p, y, MENU.0)?;
         }
         for (i, (judge, name)) in JUDGES.into_iter().enumerate() {
             draw_choice(p, Self::judge(i, p.s), name, self.filter.judge == judge, over == Some(Part::Judge(i)))?;
@@ -497,7 +499,7 @@ impl Menu {
                 Flyout::Dates => ("날짜", day::name(self.filter.day.unwrap_or(self.today), self.today)),
             };
             let lit = self.side.current == Some(more) || over == Some(Part::More(more));
-            draw_more(p, Self::more(more, p.s), name, &value, lit)?;
+            draw_more(p, Self::more(more, p.s), name, &value, 1.0, lit)?;
         }
         Ok(())
     }
@@ -568,37 +570,45 @@ pub fn row_at(menu: D2D_RECT_F, y: f32, rows: usize, s: f32) -> usize {
     (((y - menu.top - EDGE / 2.0 * s) / (STEP * s)) as usize).min(rows - 1)
 }
 
+/// 폭이 `width`인 메뉴에서 위쪽이 `top`인 줄 위의 구분선
+pub fn draw_line(p: &Paint, top: f32, width: f32) -> Result<()> {
+    let y = p.px(top - EDGE - 1.0);
+    unsafe { p.g.dc.FillRectangle(&rect(p.px(INSET), y, p.px(width - INSET), y + p.s.round().max(1.0)), &p.g.brush(white(FILL_HOVER))?) };
+    Ok(())
+}
+
 /// 하나만 고르는 메뉴 줄, 고른 줄에만 체크
 pub fn draw_choice(p: &Paint, r: D2D_RECT_F, name: &str, on: bool, lit: bool) -> Result<()> {
-    if lit {
-        highlight(p, r, FILL_HOVER)?;
-    }
-    let (left, right, size, ink) = (r.left + p.px(lay::PAD), r.right - p.px(lay::PAD), p.px(16.0), p.g.brush(TEXT)?);
-    p.text_line(name, &p.f.item, (r.top, r.bottom - r.top), &ink, (left, right))?;
-    if on {
-        p.g.fill_icon(Icon::Check, right - size / 2.0, (r.top + r.bottom) / 2.0, size, &ink)?;
-    }
-    Ok(())
+    draw_row(p, r, name, 1.0, on as u8 as f32, lit)
 }
 
 /// 따로따로 켜고 끄는 메뉴 줄, `on`은 켜진 정도
 pub fn draw_check(p: &Paint, r: D2D_RECT_F, name: &str, on: f32, lit: bool) -> Result<()> {
-    let (left, right) = (r.left + p.px(lay::PAD), r.right - p.px(lay::PAD));
+    draw_row(p, r, name, on, on, lit)
+}
+
+/// `bright`는 글이 밝은 정도, `check`는 체크가 보이는 정도
+pub fn draw_row(p: &Paint, r: D2D_RECT_F, name: &str, bright: f32, check: f32, lit: bool) -> Result<()> {
     if lit {
         highlight(p, r, FILL_HOVER)?;
     }
-    let (on, size) = (alpha_step(on), p.px(16.0));
-    p.text_line(name, &p.f.item, (r.top, r.bottom - r.top), &p.g.brush(white(FAINT.a + (TEXT.a - FAINT.a) * on))?, (left, right))?;
-    p.g.fill_icon(Icon::Check, right - size / 2.0, (r.top + r.bottom) / 2.0, size, &p.g.brush(white(TEXT.a * on))?)
+    let (left, right, size) = (r.left + p.px(lay::PAD), r.right - p.px(lay::PAD), p.px(16.0));
+    p.text_line(name, &p.f.item, (r.top, r.bottom - r.top), &p.g.brush(row_ink(bright))?, (left, right))?;
+    p.g.fill_icon(Icon::Check, right - size / 2.0, (r.top + r.bottom) / 2.0, size, &p.g.brush(white(TEXT.a * alpha_step(check)))?)
 }
 
-pub fn draw_more(p: &Paint, r: D2D_RECT_F, name: &str, value: &str, lit: bool) -> Result<()> {
+fn row_ink(bright: f32) -> D2D1_COLOR_F {
+    white(FAINT.a + (TEXT.a - FAINT.a) * alpha_step(bright))
+}
+
+/// 옆에 판이 뜨는 메뉴 줄
+pub fn draw_more(p: &Paint, r: D2D_RECT_F, name: &str, value: &str, bright: f32, lit: bool) -> Result<()> {
     if lit {
         highlight(p, r, FILL_HOVER)?;
     }
     let (left, right, size) = (r.left + p.px(lay::PAD), r.right - p.px(lay::PAD), p.px(14.0));
     let line = (r.top, r.bottom - r.top);
-    p.text_line(name, &p.f.item, line, &p.g.brush(TEXT)?, (left, right))?;
+    p.text_line(name, &p.f.item, line, &p.g.brush(row_ink(bright))?, (left, right))?;
     p.g.fill_icon(Icon::Forward, right - size / 2.0 + p.px(3.0), (r.top + r.bottom) / 2.0, size, &p.g.brush(SUB)?)?;
     draw_right(p.g, &p.f.item, line, right - size, value, SUB)
 }
