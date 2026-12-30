@@ -310,11 +310,6 @@ enum Hit {
 }
 
 impl Hit {
-    /// 난이도 줄은 메모 아이콘 위에서 눌러도 그 줄을 누른 것
-    fn target(self) -> Self {
-        if let Self::Song(song_page::Part::Memo(diff)) = self { Self::Song(song_page::Part::Diff(diff)) } else { self }
-    }
-
     /// 글을 치는 자리
     fn types(self) -> bool {
         matches!(self, Self::Search | Self::Song(song_page::Part::Note(song_notes::Part::Type(_))))
@@ -523,8 +518,8 @@ pub(crate) struct Window {
     hover: Option<Hit>,
     cursor: Option<(f32, f32)>,
     down: Option<Hit>,
-    /// 마지막으로 누른 게 선택 막대나 곡 줄이나 키워드의 ×
-    /// 이어서 온 두 번째 누름은 그새 바뀐 버튼이나 막대가 들어간 검색바, 새로 열린 곡 화면, 당겨 온 옆 키워드의 ×에 떨어져서 버림
+    /// 마지막으로 누른 게 선택 막대나 곡 줄이나 곡 화면에서 고르는 칸이나 키워드의 ×
+    /// 이어서 온 두 번째 누름은 그새 바뀐 버튼이나 막대가 들어간 검색바, 새로 열린 곡 화면, 굴러 온 옆 난이도, 당겨 온 옆 키워드의 ×에 떨어져서 버림
     fleeting: bool,
     /// 판정 이름을 지나가는 빛 띠 (초), `resting`이면 다 지나간 자리에서 쉼
     band: f32,
@@ -781,29 +776,17 @@ impl Window {
                 scroll.release(step);
             }
             let _ = unsafe { ReleaseCapture() };
-            self.aim();
         }
     }
 
-    /// 강조가 향할 칸, 화면은 뗄 때 바뀌어도 강조는 누를 때부터 가고 딴 데서 떼면 돌아옴
-    fn aim(&mut self) {
-        let (mut page, mut group, mut tab, mut day_tab, mut mode) = (self.page, self.group, self.played.tab, self.stats.tab, self.board.mode);
-        match self.down {
-            // 접은 메뉴의 설정은 하위 칸을 고르는 판만 띄움
-            Some(Hit::Page(to)) if to != Page::Settings || !self.look.folded => page = to,
-            // 톱니에서 뜬 판에서 고르면 화면도 설정으로 감
-            Some(Hit::Group(to)) => (page, group) = (Page::Settings, to),
-            Some(Hit::Tab(to)) if self.on_stats() => day_tab = to,
-            Some(Hit::Tab(to)) => tab = to,
-            Some(Hit::Mode(to)) => mode = to,
-            _ => {}
-        }
-        self.nav.target = page as usize as f32;
-        self.line.target = group as f32;
-        for (tabs, to) in [(&mut self.played.tabs.thumb, tab as f32), (&mut self.stats.tabs.thumb, day_tab as f32), (&mut self.board.tabs, mode.index() as f32)] {
-            if tabs.target() != to {
-                tabs.go(to);
-            }
+    /// 누르는 순간 고르는 칸, 강조만 먼저 보내면 딴 데서 뗄 때 되돌아옴
+    fn chooses(&self, hit: Hit) -> bool {
+        use song_page::Part;
+        match hit {
+            // 접은 메뉴의 톱니와 거기서 뜬 판은 다른 메뉴처럼 뗄 때 반응함
+            Hit::Page(page) => page != Page::Settings || !self.look.folded,
+            Hit::Group(_) => !self.choosing,
+            _ => matches!(hit, Hit::Tab(_) | Hit::Mode(_) | Hit::Stats(stats::Part::Day(_)) | Hit::Song(Part::Mode(_) | Part::Diff(_) | Part::Memo(_))),
         }
     }
 
@@ -1204,6 +1187,8 @@ impl Window {
                 use song_page::Part::{Diff, Memo, Mode};
                 if matches!(self.down, Some(Hit::Back | Hit::Forward | Hit::Close | Hit::Update | Hit::Page(_) | Hit::Group(_) | Hit::Song(Mode(_) | Diff(_) | Memo(_)))) {
                     self.release();
+                    // 두 번 눌렀으면 두 번째에 넘어가 버림
+                    self.fleeting = true;
                 }
                 if let Some(page) = self.song.as_mut().filter(|page| page.chart == chart) {
                     page.notes.tell(Slot::Memo, why);
@@ -3854,7 +3839,7 @@ pub(crate) fn message(a: &mut App, msg: u32, wp: WPARAM, lp: LPARAM) -> (Option<
         WM_LBUTTONDOWN | WM_LBUTTONDBLCLK => {
             w.wake();
             w.down = w.hit(sys::mouse_at(lp)).filter(|&h| h != Hit::Account || !a.menu.just_left());
-            w.fleeting = matches!(w.down, Some(Hit::Picks(_) | Hit::Row(_) | Hit::Song(song_page::Part::Note(song_notes::Part::Remove(_)))));
+            w.fleeting = matches!(w.down, Some(Hit::Picks(_) | Hit::Row(_) | Hit::Song(song_page::Part::Mode(_) | song_page::Part::Diff(_) | song_page::Part::Memo(_) | song_page::Part::Note(song_notes::Part::Remove(_)))));
             match w.down {
                 Some(Hit::Filter(Part::Button)) => w.filter.button.hold(sys::mouse_at(lp), w.hwnd),
                 Some(Hit::Sift(board_filter::Part::Button)) => w.board.menu.button.hold(sys::mouse_at(lp), w.hwnd),
@@ -3863,7 +3848,6 @@ pub(crate) fn message(a: &mut App, msg: u32, wp: WPARAM, lp: LPARAM) -> (Option<
                 },
                 None => {}
             }
-            w.aim();
             w.close_menus(w.down);
             // 목록을 내려 가며 더 고를 수 있게 스크롤 막대는 빼고 어디를 눌러도 고른 줄이 풀림
             // 검색바는 바로 넓어지면 긴 검색어가 커서 밑에서 밀려 글자가 골라지므로 뗄 때 풀림
@@ -3888,10 +3872,18 @@ pub(crate) fn message(a: &mut App, msg: u32, wp: WPARAM, lp: LPARAM) -> (Option<
             if w.down == Some(Hit::Scroll) {
                 w.press_bar(sys::mouse_at(lp).1);
             }
+            if w.down.is_some_and(|hit| w.chooses(hit)) {
+                // 메모를 못 쓰면 누른 것이 풀려서 안 넘어가고 까닭이 보임
+                if !w.unsaved.is_empty() {
+                    sync(a);
+                }
+                pressed = a.client.down;
+                a.client.release();
+            }
         }
         WM_LBUTTONUP => {
             w.wake();
-            pressed = w.down.filter(|&d| w.hit(sys::mouse_at(lp)).map(Hit::target) == Some(d.target()));
+            pressed = w.down.filter(|&d| w.hit(sys::mouse_at(lp)) == Some(d));
             if w.down == Some(Hit::Search) {
                 w.pick_all(false);
             }
