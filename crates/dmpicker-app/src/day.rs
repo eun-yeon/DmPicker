@@ -21,7 +21,7 @@ pub fn short(n: i32, today: i32) -> String {
 }
 
 /// "12월 20일 일요일"
-pub fn full(n: i32) -> String {
+fn full(n: i32) -> String {
     let (_, m, d) = date(n);
     format!("{m}월 {d}일 {}요일", WEEKDAYS[weekday(n)])
 }

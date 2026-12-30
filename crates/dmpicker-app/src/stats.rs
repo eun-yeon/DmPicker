@@ -6,15 +6,15 @@ use dmpicker_engine::result::versus::Judge;
 use dmpicker_engine::SongId;
 use dmpicker_search::{Diff, Song};
 use windows::core::Result;
-use windows::Win32::Graphics::Direct2D::Common::D2D_RECT_F;
+use windows::Win32::Graphics::Direct2D::Common::{D2D1_COLOR_F, D2D_RECT_F};
 use windows::Win32::Graphics::Direct2D::D2D1_ANTIALIAS_MODE_ALIASED;
 
 use crate::anim::{Ease, Spring, Tween};
 use crate::auto_record::Jobs;
 use crate::count_tabs::CountTabs;
-use crate::gfx::{self, alpha_step, rect, rounded, white, FAINT, FILL_HOVER, SUB, TEXT};
+use crate::gfx::{rect, rounded, white, FAINT, FILL_HOVER, SUB, TEXT};
 use crate::live_text::LiveText;
-use crate::popup::{self, lay, Paint, PANEL_SPRING, QUICK_SECS, TIP_H};
+use crate::popup::{self, lay, Paint, PANEL_SPRING, QUICK_SECS};
 use crate::recent_filter as filter;
 use crate::side::{self, inside};
 use crate::upload::{Chart, Entry};
@@ -25,7 +25,7 @@ use crate::{day, sys};
 /// 보여 주는 날, 친 판도 이만큼만 남김 (`scores`)
 pub(crate) const DAYS: usize = 10;
 
-/// 본문 맨 위에서 막대 꼭대기까지, 사이에 있는 탭의 위아래가 16씩
+/// 본문 맨 위에서 가장 높은 막대의 판 수까지, 사이에 있는 탭의 위아래가 16씩
 const CHART_Y: f32 = lay::INSET * 2.0 + lay::TAB_H;
 const DATE_H: f32 = 24.0;
 /// 날짜 칸에서 가로선까지, 글 아래 남는 것과 더하면 16
@@ -56,7 +56,7 @@ const LEVELS: usize = 15;
 const LEVEL_W: f32 = 12.0;
 const HEAD_H: f32 = 16.0;
 /// 숫자 한 줄, 글 위아래에 2씩 남아서 6을 띄우면 막대와 8 떨어짐
-const LEVEL_H: f32 = 12.0;
+const NUMBER_H: f32 = 12.0;
 /// 아래부터 쌓는 난이도, 막대가 가늘어서 밝기 차이를 크게 둠
 const STACK: [(&str, f32); 2] = [("SC", 0.55), ("패드", OTHER)];
 
@@ -120,6 +120,15 @@ fn mean_floor(floors: &[u16]) -> u16 {
     (at / 3 * 10 + at % 3 + 1) as u16
 }
 
+/// 마우스를 올리는 자리, 누르는 건 날뿐
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Part {
+    Day(usize),
+    Level(usize),
+    /// 판정 평균의 줄
+    Rate(usize),
+}
+
 pub(crate) struct Stats {
     /// 만들 때의 등록 내역 (`Jobs::serial`)과 친 판 수, 다시 만들어야 하면 없음
     made: Option<(usize, usize)>,
@@ -136,8 +145,6 @@ pub(crate) struct Stats {
     sum: Sum,
     /// 어느 버튼이든 센 판이 하나라도 있음
     pub any: bool,
-    /// 마우스가 올라간 날의 안내, 사라지는 동안에도 그 날
-    tip: (usize, Tween),
     /// 막대 높이 (px)
     bars: [Spring; DAYS],
     /// 고른 날인 정도
@@ -158,7 +165,6 @@ impl Stats {
             counts: [0; DAYS],
             sum: Sum::default(),
             any: false,
-            tip: (0, Tween::new(0.0)),
             bars: [Spring::new(0.0, PANEL_SPRING.0, PANEL_SPRING.1); DAYS],
             lit: [Tween::new(0.0); DAYS],
             still: true,
@@ -206,8 +212,8 @@ impl Stats {
             done.push((i, &d.entry));
         }
         self.any = days.iter().any(|day| !day.is_empty());
-        // 지나간 날에 남아 있지 않게 함, 고른 칸에서만 빈 날은 다른 칸과 견줄 수 있게 그대로 둠
-        self.day = self.day.filter(|&d| place(d).is_some_and(|i| !days[i].is_empty()));
+        // 고른 날이 밀려나면 오늘로
+        self.day = self.day.filter(|&d| place(d).is_some());
         let (chosen, tab) = (self.chosen(), self.tab);
         self.tabs.counts = std::array::from_fn(|tab| days[chosen].iter().filter(|play| holds(tab, play.0)).count());
         days.iter_mut().for_each(|day| day.retain(|play| holds(tab, play.0)));
@@ -227,7 +233,7 @@ impl Stats {
     }
 
     /// 다시 만드는 건 다음 `follow`에서
-    pub fn choose(&mut self, i: usize) {
+    fn choose(&mut self, i: usize) {
         if self.chosen() != i {
             self.day = Some(self.date(i)).filter(|&d| d != self.today);
             self.made = None;
@@ -245,28 +251,31 @@ impl Stats {
         }
     }
 
-    /// 누를 수 있는 날, 빈 날은 오늘만
-    /// 메뉴를 접으면 첫날의 자리가 메뉴까지 넓어져서 본문 안인지도 봄
-    pub fn at(&self, at: (f32, f32), area: D2D_RECT_F, s: f32) -> Option<usize> {
-        (0..DAYS).find(|&i| self.any && (self.counts[i] > 0 || i == DAYS - 1) && inside(&column(area, i, s), at)).filter(|_| inside(&area, at))
-    }
-
-    /// 판이 있는 레벨
-    pub fn level_at(&self, at: (f32, f32), area: D2D_RECT_F, s: f32) -> Option<usize> {
+    /// `area`는 그릴 때와 같은 자리
+    pub fn at(&self, at: (f32, f32), area: D2D_RECT_F, s: f32) -> Option<Part> {
+        // 메뉴를 접으면 첫날의 자리가 메뉴까지 넓어짐
+        if !self.any || !inside(&area, at) {
+            return None;
+        }
+        let days = (0..DAYS).filter(|&i| inside(&column(area, i, s), at)).map(Part::Day);
         let edge = |i: usize| ((level_left(area, i as f32 - 1.0, s) + (LEVEL_W * s).round() + level_left(area, i as f32, s)) / 2.0).round();
         let top = levels_y(area, s) + (HEAD_H * s).round();
-        (0..LEVELS).find(|&i| self.sum.levels[i] != [0; STACK.len()] && inside(&rect(edge(i), top, edge(i + 1), area.bottom), at))
+        let levels = (0..LEVELS).filter(|&i| self.sum.levels[i] != [0; STACK.len()] && inside(&rect(edge(i), top, edge(i + 1), area.bottom), at)).map(Part::Level);
+        let left = area.left + (lay::INSET * s).round();
+        let row = |i: usize| rect(left, line_y(area, i, s), left + (RATES_W * s).round(), line_y(area, i + 1, s));
+        let rates = (0..self.sum.rates.len()).filter(|&i| self.sum.rates[i].0 > 0 && inside(&row(i), at)).map(Part::Rate);
+        days.chain(levels).chain(rates).next()
     }
 
-    /// `area`는 그릴 때와 같은 자리
-    pub fn step(&mut self, dt: f32, area: D2D_RECT_F, s: f32, over: Option<usize>) {
-        // 옆 날로 옮기면 안내도 바로 따라감
-        if let Some(i) = over {
-            self.tip.0 = i;
+    pub fn press(&mut self, part: Part) {
+        if let Part::Day(i) = part {
+            self.choose(i);
         }
-        filter::fade(&mut self.tip.1, over.is_some());
+    }
+
+    pub fn step(&mut self, dt: f32, area: D2D_RECT_F, s: f32) {
         let (still, chosen) = (std::mem::take(&mut self.still), self.chosen());
-        let (most, tallest) = (self.counts.into_iter().fold(FULL_DAY, usize::max), base_y(area, s) - area.top - (CHART_Y * s).round());
+        let (most, tallest) = (self.counts.into_iter().fold(FULL_DAY, usize::max), tallest(area, s));
         for (i, (bar, &n)) in self.bars.iter_mut().zip(&self.counts).enumerate() {
             bar.target = height(n, most, tallest, s);
             self.lit[i].go((i == chosen) as u8 as f32, QUICK_SECS, Ease::STANDARD);
@@ -284,7 +293,7 @@ impl Stats {
     }
 
     pub fn moving(&self) -> bool {
-        !self.tip.1.done() || self.tabs.moving() || self.lit.iter().any(|t| !t.done()) || self.bars.iter().any(|bar| !bar.settled())
+        self.tabs.moving() || self.lit.iter().any(|t| !t.done()) || self.bars.iter().any(|bar| !bar.settled())
     }
 
     fn arrive(&mut self) {
@@ -299,12 +308,7 @@ impl Stats {
         self.still = true;
     }
 
-    /// 안내를 바로 지움
-    pub fn rest(&mut self) {
-        self.tip.1.snap(0.0);
-    }
-
-    pub fn draw(&self, p: &Paint, (area, tabs): (D2D_RECT_F, D2D_RECT_F), (day, level): (Option<usize>, Option<usize>), (counts, frame): (&mut [LiveText; side::TABS.len()], u64)) -> Result<()> {
+    pub fn draw(&self, p: &Paint, (area, tabs): (D2D_RECT_F, D2D_RECT_F), over: Option<Part>, (counts, frame): (&mut [LiveText; side::TABS.len()], u64)) -> Result<()> {
         if !self.any {
             return Ok(());
         }
@@ -314,7 +318,7 @@ impl Stats {
         for i in 0..DAYS {
             let (r, on) = (self.bar(area, i, p.s), self.lit[i].value());
             let ink = |rest: f32| {
-                let rest = if day == Some(i) { LIT } else { rest };
+                let rest = if over == Some(Part::Day(i)) { LIT } else { rest };
                 rest + (TEXT.a - rest) * on
             };
             let h = grown(&self.bars[i]);
@@ -323,12 +327,15 @@ impl Stats {
             let date = format!("{}일", day::date(self.date(i)).2);
             let place = rect(r.left - p.px(lay::PAD), r.bottom, r.right + p.px(lay::PAD), r.bottom + p.px(DATE_H));
             popup::draw_centered(g, &f.small, place, &date, white(FAINT.a + (TEXT.a - FAINT.a) * on))?;
+            if over == Some(Part::Day(i)) {
+                draw_count(p, r, self.counts[i], white(SUB.a + (TEXT.a - SUB.a) * on))?;
+            }
         }
-        self.draw_sums(p, area, (left, right), level)
+        self.draw_sums(p, area, (left, right), over)
     }
 
     /// 막대 아래 세 묶음: 판정 평균과 층, 레벨 분포, 이룬 것
-    fn draw_sums(&self, p: &Paint, area: D2D_RECT_F, (left, right): (f32, f32), level: Option<usize>) -> Result<()> {
+    fn draw_sums(&self, p: &Paint, area: D2D_RECT_F, (left, right): (f32, f32), over: Option<Part>) -> Result<()> {
         let (g, f, sum) = (p.g, p.f, &self.sum);
         let (gap, line) = (p.px(lay::INSET), p.px(1.0));
         let rule = line_y(area, 0, p.s) - line;
@@ -360,15 +367,17 @@ impl Stats {
             };
             let band = row(i, (left, first), name, &value, TEXT)?;
             p.text_line(&note, &f.small, band, &g.brush(FAINT)?, (left + p.measure(name, &f.item).round() + p.px(lay::CHIP_GAP), first))?;
+            if over == Some(Part::Rate(i)) {
+                popup::draw_right(g, &f.small, band, first - p.measure(&value, &f.item_bold).round() - p.px(lay::CHIP_GAP), "평균", FAINT)?;
+            }
         }
         for (i, (name, n)) in NEWS.into_iter().zip(sum.news).enumerate() {
             row(i, (last, right), name, &n.to_string(), if n > 0 { TEXT } else { FAINT })?;
         }
-        self.draw_levels(p, area, level)
+        self.draw_levels(p, area, over)
     }
 
-    /// 판 수는 마우스를 올린 레벨에만 씀
-    fn draw_levels(&self, p: &Paint, area: D2D_RECT_F, over: Option<usize>) -> Result<()> {
+    fn draw_levels(&self, p: &Paint, area: D2D_RECT_F, over: Option<Part>) -> Result<()> {
         let (g, f, levels, span) = (p.g, p.f, &self.sum.levels, levels_x(area, p.s));
         let head = (levels_y(area, p.s), p.px(HEAD_H));
         p.text_line("레벨 분포", &f.sub, head, &g.brush(SUB)?, span)?;
@@ -381,7 +390,7 @@ impl Stats {
             unsafe { g.dc.FillRoundedRectangle(&rounded(rect(x, y, x + dot, y + dot), p.px(2.0)), &g.brush(white(ink))?) };
             x -= p.px(lay::INSET);
         }
-        let (label, gap, half) = (p.px(LEVEL_H), p.px(lay::CHIP_GAP), p.px(lay::PAD));
+        let half = p.px(lay::PAD);
         let (top, base) = levels_span(area, p.s);
         let most = levels.iter().map(|n| n.iter().sum()).fold(FULL_LEVEL, usize::max);
         for (i, by) in levels.iter().enumerate() {
@@ -390,41 +399,18 @@ impl Stats {
             let [sc, pad] = split(*by, h, p.px(1.0));
             let left = level_left(area, i as f32, p.s);
             let bar = rect(left, base - h, left + p.px(LEVEL_W), base);
-            let place = |top: f32| rect(bar.left - half, top, bar.right + half, top + label);
-            popup::draw_centered(g, &f.small, place(base + gap), &(i + 1).to_string(), FAINT)?;
+            let below = base + p.px(lay::CHIP_GAP);
+            popup::draw_centered(g, &f.small, rect(bar.left - half, below, bar.right + half, below + p.px(NUMBER_H)), &(i + 1).to_string(), FAINT)?;
             draw_empty(p, bar, h, FILL_HOVER)?;
             let seam = if sc > 0.0 && pad > 0.0 { p.px(1.0) } else { 0.0 };
             for (part, (_, ink)) in [D2D_RECT_F { top: base - sc, ..bar }, D2D_RECT_F { bottom: base - sc - seam, ..bar }].into_iter().zip(STACK) {
                 draw_bar(p, bar, part, ink)?;
             }
-            if over == Some(i) {
-                popup::draw_centered(g, &f.small, place(bar.top - gap - label), &n.to_string(), SUB)?;
+            if over == Some(Part::Level(i)) {
+                draw_count(p, bar, n, SUB)?;
             }
         }
         Ok(())
-    }
-
-    /// 막대 위에 뜨는 날짜와 판 수
-    pub fn draw_tip(&self, p: &Paint, area: D2D_RECT_F) -> Result<()> {
-        let (i, shown) = (self.tip.0, alpha_step(self.tip.1.value()));
-        if shown == 0.0 {
-            return Ok(());
-        }
-        let (date, count, font) = (day::full(self.date(i)), format!("{}판", self.counts[i]), &p.f.sub);
-        let (pad, gap, date_w) = (p.px(lay::PAD), p.px(lay::CHIP_GAP), p.measure(&date, font).ceil());
-        let w = date_w + gap + p.measure(&count, font).ceil() + pad * 2.0;
-        let bar = self.bar(area, i, p.s);
-        let (min, max) = (area.left + p.px(lay::INSET), area.right - p.px(lay::INSET) - w);
-        let left = ((bar.left + bar.right - w) / 2.0).round().clamp(min, max);
-        // 높은 막대에선 위에 띄우면 탭을 덮어서 막대 끝에 걸침
-        let top = (bar.top - gap - p.px(TIP_H)).round().max(area.top + p.px(CHART_Y));
-        let r = rect(left, top, left + w, top + p.px(TIP_H));
-        gfx::faded(&p.g.dc, shown, None, || {
-            p.draw_over(r, lay::BUTTON_R)?;
-            let band = (r.top, r.bottom - r.top);
-            p.text_line(&date, font, band, &p.g.brush(TEXT)?, (r.left + pad, r.right))?;
-            p.text_line(&count, font, band, &p.g.brush(SUB)?, (r.left + pad + date_w + gap, r.right))
-        })
     }
 
     /// 그날의 막대, 빈 날은 낮은 막대
@@ -432,6 +418,12 @@ impl Stats {
         let (left, base) = (bar_left(area, i as f32, s), base_y(area, s));
         rect(left, base - grown(&self.bars[i]).max((EMPTY_BAR * s).round()), left + (BAR_W * s).round(), base)
     }
+}
+
+/// 마우스를 올린 막대 위의 판 수, 막대가 자라는 중에도 글은 픽셀에 맞춤
+fn draw_count(p: &Paint, bar: D2D_RECT_F, n: usize, ink: D2D1_COLOR_F) -> Result<()> {
+    let (half, bottom) = (p.px(lay::PAD), bar.top.round() - p.px(lay::CHIP_GAP));
+    popup::draw_centered(p.g, &p.f.small, rect(bar.left - half, bottom - p.px(NUMBER_H), bar.right + half, bottom), &n.to_string(), ink)
 }
 
 /// 꼭대기에 닿는 `most`판이 `tallest` px일 때 `n`판의 높이
@@ -464,6 +456,11 @@ fn base_y(area: D2D_RECT_F, s: f32) -> f32 {
     line_y(area, 0, s) - s.round() - ((DATE_H + DATE_GAP) * s).round()
 }
 
+/// 가장 높은 막대, 그 위에도 판 수가 들어감
+fn tallest(area: D2D_RECT_F, s: f32) -> f32 {
+    base_y(area, s) - area.top - [CHART_Y, NUMBER_H, lay::CHIP_GAP].map(|v| (v * s).round()).iter().sum::<f32>()
+}
+
 /// 레벨 분포의 머리글, 첫 줄의 글과 한 줄에 놓임
 fn levels_y(area: D2D_RECT_F, s: f32) -> f32 {
     line_y(area, 0, s) + ((LINE_H - HEAD_H) / 2.0 * s).round()
@@ -483,7 +480,7 @@ fn level_left(area: D2D_RECT_F, i: f32, s: f32) -> f32 {
 /// 레벨 분포의 막대 꼭대기와 바닥, 꼭대기에 닿은 막대도 위에 판 수를 쓰고 머리글과 16 떨어짐
 fn levels_span(area: D2D_RECT_F, s: f32) -> (f32, f32) {
     let px = |v: f32| (v * s).round();
-    let (label, gap) = (px(LEVEL_H), px(lay::CHIP_GAP));
+    let (label, gap) = (px(NUMBER_H), px(lay::CHIP_GAP));
     (levels_y(area, s) + px(HEAD_H) + label * 2.0 + gap, area.bottom - px(1.0) - px(lay::INSET) - label - gap)
 }
 

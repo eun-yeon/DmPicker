@@ -42,7 +42,7 @@ use crate::scroll::{Scroll, Span};
 use crate::side::{Band, List, Row, RowLook, RowState, Search};
 use crate::song_notes::{self, Slot};
 use crate::song_page::{self, SongPage};
-use crate::stats::Stats;
+use crate::stats::{self, Stats};
 use crate::swipe::Swipe;
 use crate::update::{DataNotice, Install, VersionLine};
 use crate::upload::Chart;
@@ -288,9 +288,7 @@ enum Hit {
     Mode(Mode),
     /// 성과표에서 모아 볼 것 (`Only::ALL` 차례), None이면 메뉴를 여닫는 버튼
     Only(Option<usize>),
-    /// 통계의 하루, 레벨은 올리면 판 수가 나올 뿐 누를 것은 없음
-    Day(usize),
-    Level(usize),
+    Stats(stats::Part),
     Row(RowId),
     Song(song_page::Part),
     MyPage,
@@ -941,7 +939,6 @@ impl Window {
     fn reset_menus(&mut self) {
         self.filter.reset();
         self.board.rest_button();
-        self.stats.rest();
         if let Some(song) = &mut self.song {
             song.settle();
         }
@@ -1732,11 +1729,8 @@ impl Window {
         if !first && self.on_board() {
             return self.board.at(at, self.rows_rect(), self.scale).map(|chart| Hit::Row(RowId::Cell(chart)));
         }
-        if let Some(day) = self.on_stats().then(|| self.stats.at(at, self.content_rect(), self.scale)).flatten() {
-            return (!first).then_some(Hit::Day(day));
-        }
-        if let Some(level) = self.on_stats().then(|| self.stats.level_at(at, self.content_rect(), self.scale)).flatten() {
-            return (!first).then_some(Hit::Level(level));
+        if !first && self.on_stats() {
+            return self.stats.at(at, self.content_rect(), self.scale).map(Hit::Stats);
         }
         if !first && self.on_list() {
             return self.row_at(at).and_then(|i| row_id(&self.listed().0.items[i])).map(Hit::Row);
@@ -2148,12 +2142,11 @@ impl Window {
         }
         self.board.step(dt, self.scale);
         if self.on_stats() {
-            let day = if let Some(Hit::Day(i)) = self.hover { Some(i) } else { None };
             // 쉬거나 안 보일 땐 창을 여러 번 그리지 않게 바로 바꿈
             if self.resting || !self.on_screen() {
                 self.stats.settle();
             }
-            self.stats.step(dt, self.content_rect(), self.scale, day);
+            self.stats.step(dt, self.content_rect(), self.scale);
         }
         if moving {
             self.look_again();
@@ -2865,13 +2858,8 @@ impl Window {
             self.played.tabs.draw(p, self.tabs_rect(), &mut live.played, self.frame)?;
         }
         if self.on_stats() {
-            let (day, level) = match self.over() {
-                Some(Hit::Day(i)) => (Some(i), None),
-                Some(Hit::Level(i)) => (None, Some(i)),
-                _ => (None, None),
-            };
-            self.stats.draw(p, (self.content_rect(), self.tabs_rect()), (day, level), (&mut live.stats, self.frame))?;
-            self.stats.draw_tip(p, self.content_rect())?;
+            let over = if let Some(Hit::Stats(part)) = self.over() { Some(part) } else { None };
+            self.stats.draw(p, (self.content_rect(), self.tabs_rect()), over, (&mut live.stats, self.frame))?;
         }
         if let Some(matches) = matches {
             self.draw_scrolled(p, matches)?;
@@ -3565,7 +3553,7 @@ fn press(a: &mut App, hit: Hit) -> Option<After> {
         Hit::Back | Hit::Forward => a.client.retrace(hit == Hit::Back),
         // 누를 때 이미 캐럿을 둠
         Hit::Search => {}
-        Hit::Info(_) | Hit::Level(_) | Hit::Scroll | Hit::Picks(pick_bar::Part::Body) | Hit::Chooser => {}
+        Hit::Info(_) | Hit::Scroll | Hit::Picks(pick_bar::Part::Body) | Hit::Chooser => {}
         Hit::Page(page) => a.client.press_page(page),
         Hit::Group(group) => a.client.go(Page::Settings, group),
         Hit::Account => {
@@ -3600,7 +3588,7 @@ fn press(a: &mut App, hit: Hit) -> Option<After> {
             button.set_open(!button.open);
         }
         Hit::Only(Some(i)) => a.client.board.pick(Only::ALL[i].0),
-        Hit::Day(i) => a.client.stats.choose(i),
+        Hit::Stats(part) => a.client.stats.press(part),
         Hit::Row(id) => a.client.open_row(id),
         Hit::Song(song_page::Part::Note(song_notes::Part::Remove(i))) => a.client.remove_word(&mut a.popup, i),
         Hit::Song(part) => return a.client.song.as_mut().and_then(|song| song.press(part)).map(After::Open),
