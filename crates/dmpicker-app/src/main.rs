@@ -735,7 +735,7 @@ pub(crate) fn flip(a: &mut App, toggle: popup::Toggle) {
     settings_chosen(a);
 }
 
-/// 버서스와 래더 자리에는 일반 판정, 그 다음에는 하드와 맥스 판정
+/// 버서스와 래더 자리에는 노말 판정, 그 다음에는 하드와 맥스 판정
 pub(crate) fn flip_kind(a: &mut App, i: usize) {
     let value = a.popup.auto_kinds.get_mut(i).unwrap_or(&mut a.popup.auto_hard_max);
     *value = !*value;

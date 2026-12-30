@@ -53,7 +53,7 @@ impl Filter {
 }
 
 const JUDGES: [(Option<Judge>, &str); 4] =
-    [(None, "모든 판정"), (Some(Judge::Standard), "일반 판정"), (Some(Judge::Hard), "하드 판정"), (Some(Judge::Max), "맥스 판정")];
+    [(None, "모든 판정"), (Some(Judge::Standard), "노말 판정"), (Some(Judge::Hard), "하드 판정"), (Some(Judge::Max), "맥스 판정")];
 
 /// 메뉴 줄에 머무르면 옆에 뜨는 판
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]

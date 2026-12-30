@@ -453,7 +453,7 @@ impl Versus {
             self.unread |= open;
             return;
         };
-        // 다른 창이 배지만 가리면 일반으로 읽힘, 한 라운드의 판정은 안 바뀌어서 먼저 본 배지를 따름
+        // 다른 창이 배지만 가리면 노말로 읽힘, 한 라운드의 판정은 안 바뀌어서 먼저 본 배지를 따름
         if let Some(last) = self.round.filter(|last| last.pattern == round.pattern && same(self.at)) {
             if round.judge == Judge::Standard {
                 round.judge = last.judge;

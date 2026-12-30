@@ -16,7 +16,7 @@ use crate::side::inside;
 const COUNT: usize = Kind::ALL.len();
 const MENU_H: f32 = rows_h(COUNT);
 const VERSUS: usize = Kind::Versus as usize;
-const JUDGES: [&str; 2] = ["일반 판정", "하드, 맥스 판정"];
+const JUDGES: [&str; 2] = ["노말 판정", "하드, 맥스 판정"];
 const JUDGE_W: f32 = 136.0;
 /// 버튼과 오른쪽 토글 사이
 const TOGGLE_GAP: f32 = 12.0;
@@ -46,7 +46,7 @@ pub struct Menu {
     /// 다 멈춘 모습까지 그림
     rested: bool,
     side: Flyouts<usize, 1>,
-    /// 체크가 나타난 정도, 버서스 칸은 일반 판정이고 마지막 칸은 하드와 맥스 판정
+    /// 체크가 나타난 정도, 버서스 칸은 노말 판정이고 마지막 칸은 하드와 맥스 판정
     marks: [Tween; COUNT + 1],
     /// 고른 종류의 이름만큼 넓어져서 그릴 때 잼
     width: Cell<f32>,

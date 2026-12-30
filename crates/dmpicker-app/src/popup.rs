@@ -1916,7 +1916,7 @@ pub struct Popup {
     /// 판 뒤로 흐린 게임 화면을 비침 (앱이 불러오고 저장함), 못 쓰는 PC에서도 값은 그대로 둠
     pub glass: bool,
     pub auto_record: bool,
-    /// 자동 등록할 종류 (`auto_record::Kind` 차례), 버서스와 래더는 일반 판정만
+    /// 자동 등록할 종류 (`auto_record::Kind` 차례), 버서스와 래더는 노말 판정만
     pub auto_kinds: [bool; crate::auto_record::Kind::ALL.len()],
     pub auto_hard_max: bool,
     /// 윈도우 11이라 켤 수 있음 (`sys::glass_supported`)
