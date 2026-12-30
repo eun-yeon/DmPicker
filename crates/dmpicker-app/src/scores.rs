@@ -8,6 +8,7 @@ use std::path::Path;
 use dmpicker_engine::result::versus::Judge;
 use serde_json::{json, Value};
 
+use crate::played::SAME_SECS;
 use crate::upload::{judge_code, Chart};
 use crate::{history, sys};
 
@@ -29,6 +30,11 @@ pub struct Score {
 }
 
 impl Score {
+    /// 가렸다 다시 보인 화면에서 또 읽은 그 판
+    pub fn same(&self, chart: Chart, at: u64) -> bool {
+        self.chart == chart && at.abs_diff(self.at) < SAME_SECS
+    }
+
     /// 파일에 남길 한 줄, `kind`는 친 곳, 레이트만 읽었으면 `score`가 없음
     pub fn line(&self, kind: &str, score: Option<u32>) -> String {
         let Chart { song, mode, diff } = self.chart;

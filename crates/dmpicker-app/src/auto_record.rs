@@ -27,7 +27,7 @@ use crate::toast::Art;
 use crate::upload::{self, Chart, Outcome, Problem};
 use crate::varchive::feat::{self, Before, Feats};
 use crate::varchive::SongRecords;
-use crate::{history, music, played, scores, side, stats, sys, toast, varchive, App, Badge};
+use crate::{history, music, scores, side, stats, sys, toast, varchive, App, Badge};
 
 pub const READY: u32 = WM_APP + 12;
 pub(crate) const NO_UPLOADS: &str = "등록한 기록 없음";
@@ -1116,10 +1116,9 @@ impl Jobs {
 
     /// 기록을 넘었는지와 상관없이 친 판으로 남기고 파일에 적을 줄을 돌려줌
     fn count(&mut self, item: &Entry) -> Option<String> {
-        // 선곡 화면에서 읽은 건 이번 판이 아닌 전 최고 기록일 수 있음
-        let entry = uncompared(item).filter(|_| item.source != LIST)?;
+        let entry = uncompared(item)?;
         let user = self.account?;
-        if self.scores.front().is_some_and(|last| last.chart == entry.chart && item.at.saturating_sub(last.at) < played::SAME_SECS) {
+        if self.scores.front().is_some_and(|last| last.same(entry.chart, item.at)) {
             return None;
         }
         let day = sys::local_day(item.at)?;

@@ -41,7 +41,7 @@ use crate::scroll::{Scroll, Span};
 use crate::side::{Band, List, Row, RowLook, RowState, Search};
 use crate::song_notes::{self, Slot};
 use crate::song_page::{self, SongPage};
-use crate::stats::Stats;
+use crate::stats::{self, Stats};
 use crate::swipe::Swipe;
 use crate::update::{DataNotice, Install, VersionLine};
 use crate::upload::Chart;
@@ -347,11 +347,12 @@ struct Live {
     played: [LiveText; TABS.len()],
     /// 최근 플레이에 보이는 판과 곡 줄의 지난 시간, 판이나 곡의 시각과 곡의 채보로 가림
     agos: BTreeMap<(u64, Option<Chart>), LiveText>,
+    stats: stats::Numbers,
 }
 
 impl Live {
     fn all(&mut self) -> impl Iterator<Item = &mut LiveText> {
-        let rows = self.played.iter_mut().chain(self.agos.values_mut());
+        let rows = self.played.iter_mut().chain(self.agos.values_mut()).chain(self.stats.all());
         self.switches.iter_mut().chain(&mut self.link).chain([&mut self.version, &mut self.update, &mut self.notice, &mut self.count, &mut self.picked]).chain(rows)
     }
 }
@@ -599,6 +600,7 @@ impl Window {
                 picked: LiveText::new(SWAP),
                 played: std::array::from_fn(|_| LiveText::new(SWAP)),
                 agos: BTreeMap::new(),
+                stats: stats::Numbers::new(),
             }),
             frame: 0,
             toggles: std::array::from_fn(|_| ToggleMotion::new()),
@@ -636,6 +638,7 @@ impl Window {
             }
             self.picks.snap(self.has_picks());
             self.live.get_mut().update.still();
+            self.stats.settle();
             // 이름 뒤에 쓰는 수의 폭도 다시 재서 바로 맞춤
             self.played.laid = 0;
         }
@@ -727,6 +730,7 @@ impl Window {
         // 접히며 빠지던 줄이 다시 열 때 나와서 이어 접히지 않게 목록을 새로 채움
         self.find.refind = true;
         self.reset_menus();
+        self.stats.settle();
         let _ = unsafe { ShowWindow(self.hwnd, SW_HIDE) };
         // 다시 열 때까지 그래픽 메모리를 안 쥐고 있음, 숨기기 전에 버리면 빈 창이 하얗게 비침
         self.drop_res();
@@ -1033,6 +1037,7 @@ impl Window {
         // 톱니에서 뜬 판은 왼쪽 메뉴에 딸린 거라 바뀐 화면 위에서 마저 사라짐
         let chooser = self.chooser;
         self.reset_menus();
+        self.stats.settle();
         self.chooser = chooser;
         self.song = chart.map(SongPage::new);
         (self.page, self.group) = (page, group);
@@ -2109,8 +2114,18 @@ impl Window {
             self.filter.step(dt, self.scale);
         }
         self.board.step(dt, self.scale);
-        let day = if let Some(Hit::Day(i)) = self.hover { Some(i) } else { None };
-        self.stats.step(day);
+        if self.on_stats() {
+            let day = if let Some(Hit::Day(i)) = self.hover { Some(i) } else { None };
+            // 쉬거나 안 보일 땐 창을 여러 번 그리지 않게 바로 바꿈
+            if self.resting || !self.on_screen() {
+                self.stats.settle();
+            }
+            // 막대가 바로 바뀔 땐 숫자도 안 굴림
+            if self.stats.still {
+                self.live.get_mut().stats.all().for_each(LiveText::still);
+            }
+            self.stats.step(dt, self.content_rect(), self.scale, day);
+        }
         if moving {
             self.look_again();
         }
@@ -2809,7 +2824,7 @@ impl Window {
         }
         if self.on_stats() {
             let over = if let Some(Hit::Day(i)) = self.over() { Some(i) } else { None };
-            self.stats.draw(p, self.content_rect(), over)?;
+            self.stats.draw(p, self.content_rect(), over, (&mut live.stats, self.frame))?;
             self.stats.draw_tip(p, self.content_rect())?;
         }
         if let Some(matches) = matches {

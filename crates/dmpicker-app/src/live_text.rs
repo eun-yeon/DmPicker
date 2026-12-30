@@ -886,6 +886,11 @@ impl LiveText {
         self.draw_where(pen, at, |l| !(self.shone && l.lit))
     }
 
+    /// 지금 보이는 폭 (px), 자리수가 바뀌는 동안에도 옆에 붙은 것이 같이 비켜남
+    pub unsafe fn reach(&self, pen: &Pen) -> Result<f32> {
+        self.lines.last().map_or(Ok(0.0), |line| Ok(measure(pen, line, self.own)?.width))
+    }
+
     /// 합성기가 빛 띠를 비추는 줄을 흰 글로 그리고 그 자리를 돌려줌, 없으면 None
     /// 띠가 있는 글끼리 바뀌는 동안엔 두 줄 자리를 보이는 만큼 섞어서 띠가 튀지 않음
     pub unsafe fn paint_shine(&self, pen: &Pen, at: Vector2, xf: &Matrix3x2, alpha: f32) -> Result<Option<Lit>> {
