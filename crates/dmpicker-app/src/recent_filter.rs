@@ -19,12 +19,14 @@ use crate::side::inside;
 use crate::varchive::upload::Entry;
 
 const MODES: usize = Mode::ALL.len();
+pub(crate) const JUDGES: [(Judge, &str); 3] = [(Judge::Standard, "노말 판정"), (Judge::Hard, "하드 판정"), (Judge::Max, "맥스 판정")];
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
 pub struct Filter {
-    pub judge: Option<Judge>,
+    /// 끈 판정, `JUDGES` 차례
+    pub judges_off: [bool; JUDGES.len()],
     /// 끈 모드, `Mode::ALL` 차례
-    pub off: [bool; MODES],
+    pub modes_off: [bool; MODES],
     /// 고른 날 (`day`), 없으면 오늘
     pub day: Option<i32>,
 }
@@ -36,33 +38,29 @@ impl Filter {
 
     /// 날짜는 달력에 표시할 다른 날도 세야 해서 따로 봄
     pub fn keeps(&self, e: &Entry) -> bool {
-        self.judge.is_none_or(|j| j == e.judge) && !self.off[e.chart.mode.index()]
+        !JUDGES.iter().zip(self.judges_off).any(|(j, off)| off && j.0 == e.judge) && !self.modes_off[e.chart.mode.index()]
     }
 
-    /// 다 끄면 볼 게 없어서 하나 남은 모드는 못 끔
-    fn turns(&self, mode: usize) -> bool {
-        self.off[mode] || self.off.iter().filter(|&&off| !off).count() > 1
+    /// 메뉴 줄에 적는 켠 판정, 줄 이름이 판정이라 뒷말은 뺌
+    fn judges(&self) -> String {
+        names(JUDGES.map(|j| j.1.trim_end_matches(" 판정")), self.judges_off)
     }
 
-    /// 메뉴 줄에 적는 켠 모드
     fn modes(&self) -> String {
-        let on: Vec<_> = Mode::ALL.into_iter().filter(|m| !self.off[m.index()]).map(Mode::label).collect();
-        if on.len() == MODES { "전체".into() } else { on.join(", ") }
-    }
-
-    /// 메뉴 줄에 적는 고른 판정, 줄 이름이 판정이라 뒷말은 뺌
-    fn judged(&self) -> &'static str {
-        match self.judge {
-            None => "전체",
-            Some(Judge::Standard) => "노말",
-            Some(Judge::Hard) => "하드",
-            Some(Judge::Max) => "맥스",
-        }
+        names(Mode::ALL.map(Mode::label), self.modes_off)
     }
 }
 
-pub(crate) const JUDGES: [(Option<Judge>, &str); 4] =
-    [(None, "모든 판정"), (Some(Judge::Standard), "노말 판정"), (Some(Judge::Hard), "하드 판정"), (Some(Judge::Max), "맥스 판정")];
+/// 다 끄면 볼 게 없어서 하나 남은 줄은 못 끔
+fn turns(off: &[bool], i: usize) -> bool {
+    off[i] || off.iter().filter(|&&off| !off).count() > 1
+}
+
+/// 메뉴 줄에 적는 켠 것들
+fn names<const N: usize>(all: [&str; N], off: [bool; N]) -> String {
+    let on: Vec<_> = all.into_iter().zip(off).filter(|(_, off)| !off).map(|(name, _)| name).collect();
+    if on.len() == N { "전체".into() } else { on.join(", ") }
+}
 
 /// 메뉴 줄에 머무르면 옆에 뜨는 판
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -288,7 +286,8 @@ pub struct Menu {
     pub marks: HashSet<i32>,
     /// 고른 조건으로 등록한 수, 못 보낸 기록은 뺌
     pub count: usize,
-    /// 모드마다 켜진 정도
+    /// 줄마다 켜진 정도
+    judges: [Tween; JUDGES.len()],
     modes: [Tween; MODES],
     side: Flyouts<Flyout>,
     pub today: i32,
@@ -303,6 +302,7 @@ impl Menu {
             button: Opener::new(place),
             marks: HashSet::new(),
             count: 0,
+            judges: [Tween::new(1.0); JUDGES.len()],
             modes: [Tween::new(1.0); MODES],
             side: Flyouts::new(),
             today: 0,
@@ -319,7 +319,8 @@ impl Menu {
     /// 창을 숨기거나 다른 화면으로 가면 움직임 없이 닫음
     pub fn reset(&mut self) {
         self.button.reset(self.filter.active());
-        self.modes = self.filter.off.map(|off| Tween::new(!off as u8 as f32));
+        self.judges = self.filter.judges_off.map(|off| Tween::new(!off as u8 as f32));
+        self.modes = self.filter.modes_off.map(|off| Tween::new(!off as u8 as f32));
         self.side = Flyouts::new();
     }
 
@@ -331,7 +332,7 @@ impl Menu {
     }
 
     fn settled(&self) -> bool {
-        self.modes.iter().all(Tween::done) && !self.side.moving()
+        self.judges.iter().chain(&self.modes).all(Tween::done) && !self.side.moving()
     }
 
     pub fn moving(&self) -> bool {
@@ -339,8 +340,9 @@ impl Menu {
     }
 
     pub fn step(&mut self, dt: f32, s: f32) {
-        for (mode, off) in self.modes.iter_mut().zip(self.filter.off) {
-            mode.go(!off as u8 as f32, popup::QUICK_SECS, popup::QUICK_EASE);
+        let judges = self.judges.iter_mut().zip(self.filter.judges_off);
+        for (mark, off) in judges.chain(self.modes.iter_mut().zip(self.filter.modes_off)) {
+            mark.go(!off as u8 as f32, popup::QUICK_SECS, popup::QUICK_EASE);
         }
         self.button.step(dt, self.filter.active(), self.settled(), s);
         if let Some(to) = self.side.due() {
@@ -432,8 +434,8 @@ impl Menu {
         if let Some((f, (r, _))) = beside {
             let at = local(r);
             match f {
-                Flyout::Judges => return Some((0..JUDGES.len()).find(|&i| near(Self::judge(i, s), at)).map_or(Part::Body, Part::Judge)),
-                Flyout::Modes => return Some((0..MODES).find(|&i| self.filter.turns(i) && near(Self::mode(i, s), at)).map_or(Part::Body, Part::Mode)),
+                Flyout::Judges => return Some((0..JUDGES.len()).find(|&i| turns(&self.filter.judges_off, i) && near(Self::judge(i, s), at)).map_or(Part::Body, Part::Judge)),
+                Flyout::Modes => return Some((0..MODES).find(|&i| turns(&self.filter.modes_off, i) && near(Self::mode(i, s), at)).map_or(Part::Body, Part::Mode)),
                 Flyout::Dates => {}
             }
             if let Some(next) = [false, true].into_iter().find(|&next| near(Self::arrow(next, s), at)) {
@@ -469,11 +471,8 @@ impl Menu {
             Part::Body => {}
             Part::More(f) => self.show(Some(f)),
             Part::Month(next) => self.month = self.next_month(if next { 1 } else { -1 }),
-            Part::Mode(i) => self.filter.off[i] = !self.filter.off[i],
-            Part::Judge(i) => {
-                self.filter.judge = JUDGES[i].0;
-                self.set_open(false);
-            }
+            Part::Judge(i) => self.filter.judges_off[i] = !self.filter.judges_off[i],
+            Part::Mode(i) => self.filter.modes_off[i] = !self.filter.modes_off[i],
             Part::Day(n) => {
                 self.filter.day = Some(n).filter(|&n| n != self.today);
                 self.set_open(false);
@@ -507,7 +506,7 @@ impl Menu {
         draw_line(p, MORE_Y, MENU.0)?;
         for more in Flyout::ALL {
             let (name, value) = match more {
-                Flyout::Judges => ("판정", self.filter.judged().into()),
+                Flyout::Judges => ("판정", self.filter.judges()),
                 Flyout::Modes => ("버튼", self.filter.modes()),
                 Flyout::Dates => ("날짜", day::name(self.filter.day.unwrap_or(self.today), self.today)),
             };
@@ -518,8 +517,8 @@ impl Menu {
 
     pub fn draw_beside(&self, f: Flyout, p: &Paint, over: Option<Part>) -> Result<()> {
         match f {
-            Flyout::Judges => JUDGES.into_iter().enumerate().try_for_each(|(i, (judge, name))| {
-                draw_choice(p, Self::judge(i, p.s), name, self.filter.judge == judge, over == Some(Part::Judge(i)))
+            Flyout::Judges => JUDGES.into_iter().enumerate().try_for_each(|(i, (_, name))| {
+                draw_check(p, Self::judge(i, p.s), name, self.judges[i].value(), over == Some(Part::Judge(i)))
             }),
             Flyout::Modes => Mode::ALL.into_iter().enumerate().try_for_each(|(i, mode)| {
                 draw_check(p, Self::mode(i, p.s), mode.label(), self.modes[i].value(), over == Some(Part::Mode(i)))

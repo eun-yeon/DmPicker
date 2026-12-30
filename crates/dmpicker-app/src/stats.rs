@@ -354,7 +354,7 @@ impl Stats {
             popup::draw_right(g, &f.item_bold, band, r, value, ink)?;
             Ok(band)
         };
-        let rates = filter::JUDGES[1..].iter().zip(sum.rates).map(|(&(_, name), (n, rate))| {
+        let rates = filter::JUDGES.iter().zip(sum.rates).map(|(&(_, name), (n, rate))| {
             // 반올림하면 하나라도 100%가 아닌 날에 100%로 보일 수 있음
             (name, (n > 0).then(|| (format!("{n}판"), Record::from_rate((rate / n) as u16, false).rate_text())))
         });
