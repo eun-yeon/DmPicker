@@ -58,7 +58,7 @@ impl Menu {
             open: false,
             fade: Tween::new(0.0),
             rested: true,
-            side: Flyouts::new([VERSUS]),
+            side: Flyouts::new(),
             marks: [Tween::new(1.0); COUNT + 1],
             width: Cell::new(0.0),
         }
@@ -76,7 +76,7 @@ impl Menu {
     pub fn reset(&mut self) {
         self.open = false;
         self.fade.snap(0.0);
-        self.side = Flyouts::new([VERSUS]);
+        self.side = Flyouts::new();
     }
 
     /// Esc, 닫을 게 없으면 거짓
@@ -134,7 +134,7 @@ impl Menu {
     }
 
     pub fn judges(&self, toggle: D2D_RECT_F, s: f32) -> Option<(D2D_RECT_F, f32)> {
-        self.side.alpha(VERSUS).map(|a| (self.judge_rect(toggle, s), a))
+        self.side.seen().map(|(_, alpha)| (self.judge_rect(toggle, s), alpha))
     }
 
     pub fn hit(&self, at: (f32, f32), toggle: D2D_RECT_F, s: f32) -> Option<Part> {
@@ -190,7 +190,7 @@ impl Menu {
             let r = nth_row(i, MENU_W, p.s);
             let lit = over == Some(Part::Kind(i));
             if kind == Kind::Versus {
-                draw_more(p, r, kind.name(), self.judge_label(), 1.0, lit || self.side.current.is_some())?;
+                draw_more(p, r, kind.name(), self.judge_label(), lit || self.side.holds(i))?;
             } else {
                 draw_check(p, r, kind.name(), self.marks[i].value(), lit)?;
             }

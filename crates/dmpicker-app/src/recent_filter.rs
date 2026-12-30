@@ -7,7 +7,7 @@ use dmpicker_engine::result::versus::Judge;
 use dmpicker_search::Mode;
 use windows::core::Result;
 use windows::Win32::Foundation::HWND;
-use windows::Win32::Graphics::Direct2D::Common::{D2D1_COLOR_F, D2D_RECT_F};
+use windows::Win32::Graphics::Direct2D::Common::D2D_RECT_F;
 
 use crate::anim::{Ease, Tween};
 use crate::day;
@@ -63,7 +63,7 @@ pub enum Flyout {
 }
 
 impl Flyout {
-    pub const ALL: [Self; 2] = [Self::Modes, Self::Dates];
+    const ALL: [Self; 2] = [Self::Modes, Self::Dates];
 
     fn size(self) -> (f32, f32) {
         match self {
@@ -112,24 +112,27 @@ const DATES: (f32, f32) = (STEP * 7.0 - EDGE + INSET * 2.0, DAYS_Y + STEP * 6.0 
 
 /// 옆 판 쪽으로 비스듬히 가는 동안은 다른 줄을 지나도 이만큼 안 닫힘
 const GRACE: Duration = Duration::from_millis(300);
-/// 줄에 이만큼 머무르면 옆에 뜸, 판정 줄로 지나가는 길엔 안 뜸
+/// 줄에 이만큼 머무르면 옆 판이 뜨거나 바뀌거나 닫힘, 스쳐 지나가는 줄엔 그대로
 const HOVER: Duration = Duration::from_millis(100);
 
-/// 같은 메뉴에서 옆 판을 바꿀 때 앞 판이 다 사라지기 전에 다음 판이 뜸
+/// 메뉴 옆에 뜨는 판 하나, 줄을 옮기면 다음 판으로 바로 바뀜
+/// 줄마다 따로 띄우면 앞 판이 지고 새 판이 뜨는 사이 뒤가 비쳐서 깜빡임
 pub struct Flyouts<T> {
     pub current: Option<T>,
-    shown: Vec<(T, Tween)>,
+    /// 판에 보이는 것, 사라지는 동안에도 남음
+    seen: Option<T>,
+    fade: Tween,
     /// 마지막으로 본 커서
     cursor: (f32, f32),
     /// 판을 띄운 줄 위에서 마지막으로 본 커서, 여기서 판 양 끝까지의 세모 안이면 그쪽으로 가는 중
     anchor: (f32, f32),
-    /// 옆 판을 바꿀 때와 바꿀 판, 없으면 닫음
-    next: Option<(Instant, Option<T>)>,
+    /// 바꾸려고 재기 시작한 때와 기다릴 시간, 바꿀 판, 판이 없으면 닫음
+    next: Option<(Instant, Duration, Option<T>)>,
 }
 
 impl<T: Copy + Eq> Flyouts<T> {
-    pub fn new(rows: impl IntoIterator<Item = T>) -> Self {
-        Self { current: None, shown: rows.into_iter().map(|row| (row, Tween::new(0.0))).collect(), cursor: (0.0, 0.0), anchor: (0.0, 0.0), next: None }
+    pub fn new() -> Self {
+        Self { current: None, seen: None, fade: Tween::new(0.0), cursor: (0.0, 0.0), anchor: (0.0, 0.0), next: None }
     }
 
     pub fn show(&mut self, to: Option<T>) -> bool {
@@ -138,49 +141,51 @@ impl<T: Copy + Eq> Flyouts<T> {
             return false;
         }
         // 가만히 있는 커서 밑에서 바뀌면 그 자리가 새 판으로 가는 출발점
-        (self.current, self.anchor) = (to, self.cursor);
-        for (row, shown) in &mut self.shown {
-            fade(shown, Some(*row) == to);
-        }
+        (self.current, self.seen, self.anchor) = (to, to.or(self.seen), self.cursor);
+        fade(&mut self.fade, to.is_some());
         true
     }
 
-    pub fn alpha(&self, row: T) -> Option<f32> {
-        let (_, shown) = self.shown.iter().find(|(r, _)| *r == row)?;
-        (self.current == Some(row) || !shown.done()).then(|| shown.value())
+    /// 조금이라도 보이는 판과 불투명도
+    pub fn seen(&self) -> Option<(T, f32)> {
+        self.seen.filter(|_| self.current.is_some() || !self.fade.done()).map(|row| (row, self.fade.value()))
     }
 
     pub fn moving(&self) -> bool {
-        self.next.is_some() || self.shown.iter().any(|(_, shown)| !shown.done())
+        self.next.is_some() || !self.fade.done()
     }
 
     pub fn due(&self) -> Option<Option<T>> {
-        self.next.filter(|n| Instant::now() >= n.0).map(|n| n.1)
+        self.next.filter(|n| n.0.elapsed() >= n.1).map(|n| n.2)
     }
 
-    /// 커서가 움직일 때마다 불러도 처음 잰 때보다 미뤄지지 않음
+    /// 판을 띄운 줄은 커서가 판에 있는 동안에도 밝음, 다른 줄이나 밖으로 나가면 판보다 먼저 꺼짐
+    pub fn holds(&self, row: T) -> bool {
+        self.current == Some(row) && self.next.is_none()
+    }
+
+    /// 커서가 움직일 때마다 불러도 처음 잰 때부터 셈
     fn plan(&mut self, to: Option<T>, wait: Duration) {
-        let at = Instant::now() + wait;
-        self.next = Some((self.next.filter(|n| n.1 == to).map_or(at, |n| n.0.min(at)), to));
+        let since = self.next.filter(|n| n.2 == to).map_or_else(Instant::now, |n| n.0);
+        self.next = Some((since, wait, to));
     }
 
-    pub fn track(&mut self, at: (f32, f32), row: Option<T>, beside: Option<D2D_RECT_F>, s: f32) {
+    /// `row`는 커서가 있는 줄에서 뜨는 판, `beside`는 떠 있는 판의 자리, 커서가 거기 있거나 그쪽으로 가는 중이면 참
+    pub fn track(&mut self, at: (f32, f32), row: Option<T>, beside: Option<D2D_RECT_F>, s: f32) -> bool {
         self.cursor = at;
         if row.is_some() && row == self.current {
             self.anchor = at;
         }
-        if row == self.current || beside.is_some_and(|r| inside(&r, at)) {
+        let gap = GAP * s;
+        // 메뉴와 판 사이 틈이나 판 위아래로 조금 벗어난 데서 멈춰도 안 닫힘
+        let within = beside.is_some_and(|r| inside(&rect(r.left, r.top - gap, r.right + gap, r.bottom + gap), at));
+        if within || row == self.current {
             self.next = None;
-            return;
+            return within;
         }
-        let heading = beside.is_some_and(|r| in_triangle(at, self.anchor, (r.right, r.top - GAP * s), (r.right, r.bottom + GAP * s)));
-        if heading {
-            self.plan(row, GRACE);
-        } else if row.is_some() {
-            self.plan(row, HOVER);
-        } else {
-            self.show(None);
-        }
+        let heading = beside.is_some_and(|r| in_triangle(at, self.anchor, (r.right, r.top - gap), (r.right, r.bottom + gap)));
+        self.plan(row, if heading { GRACE } else { HOVER });
+        heading
     }
 
     /// 여기서 뜬 판에 커서가 있는 동안 그대로 둠
@@ -287,7 +292,7 @@ impl Menu {
             marks: HashSet::new(),
             count: 0,
             modes: [Tween::new(1.0); MODES],
-            side: Flyouts::new(Flyout::ALL),
+            side: Flyouts::new(),
             today: 0,
             month: 0,
         }
@@ -303,7 +308,7 @@ impl Menu {
     pub fn reset(&mut self) {
         self.button.reset(self.filter.active());
         self.modes = self.filter.off.map(|off| Tween::new(!off as u8 as f32));
-        self.side = Flyouts::new(Flyout::ALL);
+        self.side = Flyouts::new();
     }
 
     fn show(&mut self, to: Option<Flyout>) {
@@ -344,8 +349,8 @@ impl Menu {
         self.button.shown().map(|alpha| (Self::menu_rect(bar, s), alpha))
     }
 
-    pub fn beside(&self, f: Flyout, bar: D2D_RECT_F, s: f32) -> Option<(D2D_RECT_F, f32)> {
-        self.side.alpha(f).map(|a| (Self::flyout_rect(f, bar, s), a))
+    pub fn beside(&self, bar: D2D_RECT_F, s: f32) -> Option<(Flyout, (D2D_RECT_F, f32))> {
+        self.side.seen().map(|(f, alpha)| (f, (Self::flyout_rect(f, bar, s), alpha)))
     }
 
     /// 메뉴 왼쪽 위에서 본 줄 자리
@@ -401,19 +406,18 @@ impl Menu {
             return Some(Part::Button);
         }
         // 사라지는 판도 다 사라질 때까지 뒤를 막음, 그동안 우클릭하면 가려진 줄이 골라짐
-        let covered = Flyout::ALL.into_iter().filter_map(|f| self.beside(f, bar, s)).chain(self.menu(bar, s)).any(|(r, _)| inside(&r, at));
-        if !covered {
+        let beside = self.beside(bar, s).filter(|(_, (r, _))| inside(r, at));
+        if beside.is_none() && !self.menu(bar, s).is_some_and(|(r, _)| inside(&r, at)) {
             return None;
         }
-        if !self.button.open {
+        if !self.button.open || beside.is_some() && self.side.current.is_none() {
             return Some(Part::Body);
         }
         let local = |r: D2D_RECT_F| (at.0 - r.left, at.1 - r.top);
         let half = EDGE / 2.0 * s;
         // 줄 사이도 가까운 줄로 침, 오갈 때 강조가 끊기지 않음
         let near = |r: D2D_RECT_F, at| inside(&rect(r.left - half, r.top - half, r.right + half, r.bottom + half), at);
-        let menu = Self::menu_rect(bar, s);
-        if let Some((f, r)) = self.side.current.map(|f| (f, Self::flyout_rect(f, bar, s))).filter(|(_, r)| inside(r, at)) {
+        if let Some((f, (r, _))) = beside {
             let at = local(r);
             if f == Flyout::Modes {
                 return Some((0..MODES).find(|&i| self.filter.turns(i) && near(Self::mode(i, s), at)).map_or(Part::Body, Part::Mode));
@@ -423,12 +427,9 @@ impl Menu {
             }
             return Some(self.cells().find(|&(i, n)| self.opens(n) && near(Self::cell(i, s), at)).map_or(Part::Body, |(_, n)| Part::Day(n)));
         }
-        if !inside(&menu, at) {
-            return Some(Part::Body);
-        }
-        let at = local(menu);
+        let (_, y) = local(Self::menu_rect(bar, s));
         let mut rows = (0..JUDGES.len()).map(|i| (Self::judge(i, s), Part::Judge(i))).chain(Flyout::ALL.map(|f| (Self::more(f, s), Part::More(f))));
-        Some(rows.find(|&(r, _)| near(r, at)).map_or(Part::Body, |(_, part)| part))
+        Some(rows.find(|(r, _)| (r.top - half..r.bottom + half).contains(&y)).map_or(Part::Body, |(_, part)| part))
     }
 
     /// `bar`는 버튼까지 덮는 자리
@@ -438,8 +439,7 @@ impl Menu {
             return;
         }
         let row = if let Some(Part::More(f)) = over { Some(f) } else { None };
-        let beside = self.side.current.map(|f| Self::flyout_rect(f, bar, s));
-        self.side.track(at, row, beside, s);
+        self.side.track(at, row, self.side.current.map(|f| Self::flyout_rect(f, bar, s)), s);
     }
 
     pub fn left(&mut self) {
@@ -498,8 +498,7 @@ impl Menu {
                 Flyout::Modes => ("버튼", self.filter.modes()),
                 Flyout::Dates => ("날짜", day::name(self.filter.day.unwrap_or(self.today), self.today)),
             };
-            let lit = self.side.current == Some(more) || over == Some(Part::More(more));
-            draw_more(p, Self::more(more, p.s), name, &value, 1.0, lit)?;
+            draw_more(p, Self::more(more, p.s), name, &value, over == Some(Part::More(more)) || self.side.holds(more))?;
         }
         Ok(())
     }
@@ -587,30 +586,29 @@ pub fn draw_check(p: &Paint, r: D2D_RECT_F, name: &str, on: f32, lit: bool) -> R
     draw_row(p, r, name, on, on, lit)
 }
 
-/// `bright`는 글이 밝은 정도, `check`는 체크가 보이는 정도
-pub fn draw_row(p: &Paint, r: D2D_RECT_F, name: &str, bright: f32, check: f32, lit: bool) -> Result<()> {
+/// 줄 바탕과 이름, `bright`는 글이 밝은 정도
+fn draw_name(p: &Paint, r: D2D_RECT_F, name: &str, bright: f32, lit: bool) -> Result<()> {
     if lit {
         highlight(p, r, FILL_HOVER)?;
     }
-    let (left, right, size) = (r.left + p.px(lay::PAD), r.right - p.px(lay::PAD), p.px(16.0));
-    p.text_line(name, &p.f.item, (r.top, r.bottom - r.top), &p.g.brush(row_ink(bright))?, (left, right))?;
-    p.g.fill_icon(Icon::Check, right - size / 2.0, (r.top + r.bottom) / 2.0, size, &p.g.brush(white(TEXT.a * alpha_step(check)))?)
+    let (left, right) = (r.left + p.px(lay::PAD), r.right - p.px(lay::PAD));
+    let ink = p.g.brush(white(FAINT.a + (TEXT.a - FAINT.a) * alpha_step(bright)))?;
+    p.text_line(name, &p.f.item, (r.top, r.bottom - r.top), &ink, (left, right))
 }
 
-fn row_ink(bright: f32) -> D2D1_COLOR_F {
-    white(FAINT.a + (TEXT.a - FAINT.a) * alpha_step(bright))
+/// 오른쪽에 체크가 있는 줄, `check`는 체크가 보이는 정도
+pub fn draw_row(p: &Paint, r: D2D_RECT_F, name: &str, bright: f32, check: f32, lit: bool) -> Result<()> {
+    draw_name(p, r, name, bright, lit)?;
+    let size = p.px(16.0);
+    p.g.fill_icon(Icon::Check, r.right - p.px(lay::PAD) - size / 2.0, (r.top + r.bottom) / 2.0, size, &p.g.brush(white(TEXT.a * alpha_step(check)))?)
 }
 
 /// 옆에 판이 뜨는 메뉴 줄
-pub fn draw_more(p: &Paint, r: D2D_RECT_F, name: &str, value: &str, bright: f32, lit: bool) -> Result<()> {
-    if lit {
-        highlight(p, r, FILL_HOVER)?;
-    }
-    let (left, right, size) = (r.left + p.px(lay::PAD), r.right - p.px(lay::PAD), p.px(14.0));
-    let line = (r.top, r.bottom - r.top);
-    p.text_line(name, &p.f.item, line, &p.g.brush(row_ink(bright))?, (left, right))?;
+pub fn draw_more(p: &Paint, r: D2D_RECT_F, name: &str, value: &str, lit: bool) -> Result<()> {
+    draw_name(p, r, name, 1.0, lit)?;
+    let (right, size) = (r.right - p.px(lay::PAD), p.px(14.0));
     p.g.fill_icon(Icon::Forward, right - size / 2.0 + p.px(3.0), (r.top + r.bottom) / 2.0, size, &p.g.brush(SUB)?)?;
-    draw_right(p.g, &p.f.item, line, right - size, value, SUB)
+    draw_right(p.g, &p.f.item, (r.top, r.bottom - r.top), right - size, value, SUB)
 }
 
 pub fn highlight(p: &Paint, r: D2D_RECT_F, a: f32) -> Result<()> {

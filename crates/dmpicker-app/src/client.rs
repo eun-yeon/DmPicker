@@ -37,7 +37,7 @@ use crate::live_text::{self, Align, LiveText, Pen, LIT_SECS, SWAP, SWAP_EASE};
 use crate::pick_bar;
 use crate::played::{self, Played};
 use crate::popup::{self, lay, Badges, Crossfade, Fonts, Paint, Popup, Presence, Toggle, ToggleMotion, Touch};
-use crate::recent_filter::{self as filter, Filter, Flyout, Opener, Part};
+use crate::recent_filter::{self as filter, Filter, Opener, Part};
 use crate::rise::Rise;
 use crate::scroll::{Scroll, Span};
 use crate::side::{Band, List, Row, RowLook, RowState, Search};
@@ -2484,7 +2484,7 @@ impl Window {
     /// 목록 위에 메뉴가 떠 있으면 `Mover`가 그 위로 올라와서 None
     fn keep_still(&mut self) -> Result<Option<Still>> {
         let (bar, s) = (self.full_field(), self.scale);
-        if self.chooser_rect().is_some() || self.on_board() && self.board.menu.button.shown().is_some() || self.filter.menu(bar, s).is_some() || Flyout::ALL.iter().any(|&f| self.filter.beside(f, bar, s).is_some()) {
+        if self.chooser_rect().is_some() || self.on_board() && self.board.menu.button.shown().is_some() || self.filter.menu(bar, s).is_some() || self.filter.beside(bar, s).is_some() {
             return Ok(None);
         }
         // 목록 위쪽 흐려지는 띠에서 줄 강조에 덧그리면 섞는 순서가 달라 조금 밝아짐
@@ -2719,8 +2719,9 @@ impl Window {
             None
         };
         let menu = record_panel(p, self.filter.menu(bar, p.s), || self.filter.draw_menu(p, over, (&mut live.count, self.frame)))?;
-        let [modes, dates] = Flyout::ALL.map(|f| record_panel(p, self.filter.beside(f, bar, p.s), || self.filter.draw_beside(f, p, over)));
-        Ok(Layers { edge: None, bar: field_bar, plate, button, picks, panels: [menu, modes?, dates?].into_iter().flatten().collect() })
+        let beside = self.filter.beside(bar, p.s);
+        let side = beside.map_or(Ok(None), |(f, shown)| record_panel(p, Some(shown), || self.filter.draw_beside(f, p, over)))?;
+        Ok(Layers { edge: None, bar: field_bar, plate, button, picks, panels: [menu, side].into_iter().flatten().collect() })
     }
 
     /// 강조할 칸, 다른 칸을 누르고 있으면 없음
