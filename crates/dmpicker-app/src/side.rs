@@ -3657,6 +3657,10 @@ impl Window {
                     }
                     return Some(cmd);
                 }
+                // 첫 번째로 칸이 열리면 그 자리에 맥스 콤보 배지가 나와서 두 번째가 켜 버림
+                if msg == WM_LBUTTONDBLCLK && self.kind == Kind::Panel && at.0 >= self.side_rect().right {
+                    return None;
+                }
                 if let Some(cmd) = self.cell_at(at) {
                     return Some(cmd);
                 }
