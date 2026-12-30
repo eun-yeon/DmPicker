@@ -11,10 +11,10 @@ use dmpicker_search::{Mode, Song};
 use windows::core::{w, Interface, Result, BOOL};
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows::Win32::Graphics::Direct2D::Common::{
-    D2D1_COLOR_F, D2D1_COMPOSITE_MODE_SOURCE_OVER, D2D1_FIGURE_BEGIN_FILLED, D2D1_FIGURE_END_CLOSED, D2D1_FILL_MODE_WINDING, D2D_RECT_F,
+    D2D1_COLOR_F, D2D1_COMPOSITE_MODE_SOURCE_OVER, D2D1_FIGURE_BEGIN_FILLED, D2D1_FIGURE_END_CLOSED, D2D1_FILL_MODE_WINDING, D2D1_GRADIENT_STOP, D2D_RECT_F,
 };
 use windows::Win32::Graphics::Direct2D::{
-    ID2D1Bitmap1, ID2D1CommandList, ID2D1Factory1, ID2D1Geometry, ID2D1Image, ID2D1PathGeometry1, ID2D1SolidColorBrush, D2D1_ANTIALIAS_MODE_ALIASED,
+    ID2D1Bitmap1, ID2D1Brush, ID2D1CommandList, ID2D1Factory1, ID2D1Geometry, ID2D1Image, ID2D1PathGeometry1, ID2D1SolidColorBrush, D2D1_ANTIALIAS_MODE_ALIASED,
     D2D1_DRAW_TEXT_OPTIONS_NONE, D2D1_INTERPOLATION_MODE_LINEAR, D2D1_INTERPOLATION_MODE_NEAREST_NEIGHBOR, D2D1_LAYER_PARAMETERS1,
 };
 use windows::Win32::Graphics::Dwm::{DwmExtendFrameIntoClientArea, DwmSetWindowAttribute, DWMWA_USE_IMMERSIVE_DARK_MODE};
@@ -73,6 +73,12 @@ const CLOSE_LIT: D2D1_COLOR_F = D2D1_COLOR_F { r: 196.0 / 255.0, g: 43.0 / 255.0
 const TITLE_X: f32 = lay::PAD * 2.0 + CELL * 3.0 + CELL_GAP * 2.0;
 /// 목록 위에 떠 있는 검색바, 양옆과 아래가 16
 const FIELD_H: f32 = 40.0;
+/// 검색바 밑을 지나는 줄을 흐리는 표준편차 (DIP), 더 작으면 글이 읽히고 더 크면 재킷 색이 넓게 번짐
+const EDGE_BLUR: f32 = 6.0;
+/// 그 위를 바탕색으로 덮는 정도, 흐리기만 하면 흰 글이 뿌연 얼룩으로 남음
+const EDGE_DIM: f32 = 0.6;
+/// 띠 위에서 다 진해지는 데까지 (DIP), 더 길면 필터 버튼 옆으로 숫자가 읽힘
+const EDGE_RAMP: f32 = 16.0;
 /// 성과표의 검색바 왼쪽에서 버튼을 고르는 판
 const MODES_W: f32 = 44.0 * 4.0;
 /// 검색바 위에 다 보이는 줄 수, 다음 줄부터는 검색바 뒤로 지나감
@@ -446,7 +452,7 @@ enum Moving {
 /// 멈춘 창에서 `Mover`를 뺀 그림
 struct Still {
     under: ID2D1Bitmap1,
-    /// 줄을 덮는 검색바와 그 자리
+    /// 줄을 덮는 검색바와 그 밑의 띠, 그 자리
     over: Option<(ID2D1Bitmap1, D2D_RECT_F)>,
 }
 
@@ -2382,10 +2388,9 @@ impl Window {
     /// 내용을 기록함, `whole`이 아니면 `Mover`를 빼고 검색바는 따로
     unsafe fn record_page(&self, p: &Paint, res: &Res, blob: Option<(ID2D1Geometry, bool)>, whole: bool) -> Result<(ID2D1CommandList, Option<ID2D1CommandList>)> {
         let (dc, s) = (&p.g.dc, p.s);
-        self.movers.borrow_mut().clear();
         // 기록하는 중엔 또 기록할 수 없어서 줄부터 따로
         let bare = if self.is_bare() { Some(self.record_bare(p)?) } else { None };
-        let layers = match blob {
+        let mut layers = match blob {
             Some(blob) => Some(self.layers(p, res, blob)?),
             None => None,
         };
@@ -2396,16 +2401,22 @@ impl Window {
             });
             list?.cast()
         };
+        let all_rows = |whole| listed(&|| if self.on_board() { self.draw_board(p, res, whole) } else { self.draw_rows(p, res, whole) });
+        let edge = self.edge_rect().filter(|_| layers.is_some());
+        // 장마다 흐리면 비싸서 멈춘 그림의 바 밑은 `Mover`까지 같이 흐린 채 멈춰 둠
+        let frozen = if edge.is_some() && !whole { Some(all_rows(true)?) } else { None };
+        self.movers.borrow_mut().clear();
         let matches = if self.on_matches() { Some(listed(&|| self.draw_matches(p, res))?) } else { None };
-        let rows = if self.on_board() {
-            Some(listed(&|| self.draw_board(p, res, whole))?)
-        } else if self.on_list() {
-            Some(listed(&|| self.draw_rows(p, res, whole))?)
+        let rows = if self.on_board() || self.on_list() {
+            Some(all_rows(whole)?)
         } else if self.on_stats() && bare.is_some() {
             Some(listed(&|| Ok(()))?)
         } else {
             None
         };
+        if let (Some(l), Some(area), Some(rows)) = (&mut layers, edge, frozen.as_ref().or(rows.as_ref())) {
+            l.edge = Some((area, self.soften_edge(p, rows, area)?));
+        }
         let body = match (&self.song, &rows) {
             (Some(song), _) => Some(gfx::record(dc, || self.draw_song(p, res, song))?.cast()?),
             (None, Some(rows)) => Some(gfx::record(dc, || self.draw_list(p, rows, layers.as_ref().filter(|_| whole)))?.cast()?),
@@ -2689,7 +2700,7 @@ impl Window {
             let over = if let Some(Hit::Sift(part)) = self.over() { Some(part) } else { None };
             let menu = &self.board.menu;
             let panels = menu.panels(self.full_field(), p.s).into_iter().filter_map(|(panel, r, alpha)| record_panel(p, Some((r, alpha)), || menu.draw(panel, p, over)).transpose());
-            return Ok(Layers { bar: field_bar, plate, button: None, picks: None, panels: panels.collect::<Result<_>>()? });
+            return Ok(Layers { edge: None, bar: field_bar, plate, button: None, picks: None, panels: panels.collect::<Result<_>>()? });
         }
         let over = if let Some(Hit::Filter(part)) = self.over() { Some(part) } else { None };
         let button = if apart {
@@ -2709,7 +2720,7 @@ impl Window {
         };
         let menu = record_panel(p, self.filter.menu(bar, p.s), || self.filter.draw_menu(p, over, (&mut live.count, self.frame)))?;
         let [modes, dates] = Flyout::ALL.map(|f| record_panel(p, self.filter.beside(f, bar, p.s), || self.filter.draw_beside(f, p, over)));
-        Ok(Layers { bar: field_bar, plate, button, picks, panels: [menu, modes?, dates?].into_iter().flatten().collect() })
+        Ok(Layers { edge: None, bar: field_bar, plate, button, picks, panels: [menu, modes?, dates?].into_iter().flatten().collect() })
     }
 
     /// 강조할 칸, 다른 칸을 누르고 있으면 없음
@@ -2727,7 +2738,48 @@ impl Window {
         Ok(())
     }
 
-    /// 검색바와 녹아 붙은 선택 막대와 필터 버튼
+    /// 다 보이는 마지막 줄 밑에서 창 아래 끝까지, 바가 뜨고 사라지는 만큼 같이 보임
+    fn edge_rect(&self) -> Option<D2D_RECT_F> {
+        (self.bar().is_some() && self.rise().alpha() > 0.0).then(|| D2D_RECT_F { top: self.bar_row().top - self.px(lay::PAD), ..self.content_rect() })
+    }
+
+    /// 바탕까지 불투명하게 흐림, 줄만 흐리면 밑의 또렷한 글이 그대로 비침
+    unsafe fn soften_edge(&self, p: &Paint, rows: &ID2D1Image, area: D2D_RECT_F) -> Result<ID2D1Image> {
+        let (dc, blur) = (&p.g.dc, EDGE_BLUR * p.s);
+        // 3배 밖은 번져 와도 안 보임
+        let out = (blur * 3.0).ceil();
+        let ground = rect(area.left - out, area.top - out, area.right + out, area.bottom + out);
+        let flat = gfx::record(dc, || {
+            dc.PushAxisAlignedClip(&ground, D2D1_ANTIALIAS_MODE_ALIASED);
+            dc.FillRectangle(&ground, &p.g.brush(TINT)?);
+            dc.DrawImage(rows, None, None, D2D1_INTERPOLATION_MODE_LINEAR, D2D1_COMPOSITE_MODE_SOURCE_OVER);
+            dc.PopAxisAlignedClip();
+            Ok(())
+        })?;
+        gfx::blurred(dc, &flat.cast()?, blur)?.GetOutput()
+    }
+
+    fn draw_edge(&self, p: &Paint, (area, soft): &(D2D_RECT_F, ID2D1Image)) -> Result<()> {
+        let (dc, shown) = (&p.g.dc, self.rise().alpha());
+        let ramp = |to: f32, color: D2D1_COLOR_F| -> Result<ID2D1Brush> {
+            // 곧게 진해지면 시작하는 자리가 선처럼 보임
+            let stops: [_; 6] = std::array::from_fn(|i| {
+                let t = i as f32 / 5.0;
+                D2D1_GRADIENT_STOP { position: t, color: with_alpha(color, to * t * t * (3.0 - 2.0 * t)) }
+            });
+            dc.gradient(&stops, gfx::pt(0.0, area.top), gfx::pt(0.0, area.top + p.px(EDGE_RAMP)))?.cast()
+        };
+        unsafe {
+            let mask = ramp(shown, white(1.0))?;
+            dc.PushLayer(&gfx::fade_layer(*area, &mask), None);
+            dc.DrawImage(soft, Some(&gfx::pt(area.left, area.top)), Some(area), D2D1_INTERPOLATION_MODE_LINEAR, D2D1_COMPOSITE_MODE_SOURCE_OVER);
+            dc.PopLayer();
+            dc.FillRectangle(area, &ramp(EDGE_DIM * shown, TINT)?);
+        }
+        Ok(())
+    }
+
+    /// 검색바와 녹아 붙은 선택 막대와 필터 버튼, 그 밑의 띠
     /// 바와 버튼이 한 모양이라 바에 호버 밝기를 넣으면 버튼까지 같이 깜빡임, 곡 검색 바처럼 안 넣음
     fn draw_field(&self, p: &Paint, l: &Layers) -> Result<()> {
         let (g, dc, r, whole) = (p.g, &p.g.dc, self.field(), self.full_field());
@@ -2744,6 +2796,9 @@ impl Window {
         };
         let rise = self.rise();
         let alpha = rise.alpha();
+        if let Some(edge) = &l.edge {
+            self.draw_edge(p, edge)?;
+        }
         if let Some(circle) = &l.button {
             draw_plate(g, circle)?;
             button()?;
@@ -2891,7 +2946,7 @@ impl Window {
     }
 
     fn draw_list(&self, p: &Paint, rows: &ID2D1Image, layers: Option<&Layers>) -> Result<()> {
-        // 줄은 떠 있는 검색바 뒤를 지나 창 아래 끝까지 이어짐, 끝을 흐리면 바 밑에서 끊겨 보임
+        // 줄은 떠 있는 검색바 뒤를 지나 창 아래 끝까지 이어짐, 여기서 끝을 투명하게 자르면 바 밑에서 끊겨 보임
         self.draw_scrolled(p, rows)?;
         if let Some(l) = layers {
             self.draw_field(p, l)?;
@@ -3286,6 +3341,8 @@ fn capsule(g: &Gfx, r: D2D_RECT_F) -> Result<ID2D1Geometry> {
 
 /// 바가 있는 화면에서 먼저 기록해 두는 그림, `bar`는 바와 선택 막대와 필터 버튼이 녹아 붙은 모양
 struct Layers {
+    /// 바 밑의 띠와 거기 비칠 흐린 줄
+    edge: Option<(D2D_RECT_F, ID2D1Image)>,
     bar: Field,
     /// 굴리는 동안 `bar` 대신 쓰는 그림
     plate: Option<Plate>,
