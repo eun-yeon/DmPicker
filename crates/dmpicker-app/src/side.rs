@@ -3718,6 +3718,7 @@ impl Window {
 
     /// 입력 칸을 누름: 조합 중인 글자는 확정하고 Shift를 누른 채면 선택을 넓힘, 떼기 전까지 끌면 선택
     fn start_drag(&mut self, at: (f32, f32)) {
+        self.link_focus = None;
         if self.model.search.finish(self.hwnd) {
             self.queue_search();
         }
