@@ -44,6 +44,7 @@ mod scene;
 mod scroll;
 mod shots;
 mod side;
+mod song_notes;
 mod song_page;
 mod stats;
 mod swipe;
@@ -707,6 +708,9 @@ fn stop_updates(a: &mut App) {
 fn stop_all(a: &mut App) {
     if let Some(job) = a.replace.take() { job.stop(); }
     a.popup.save_memo();
+    a.client.rest_memo();
+    a.client.save_memo(&mut a.popup);
+    a.popup.library_mut().retry_memos();
     a.auto = auto_record::Jobs::default();
     if let Some((cancel, _)) = &a.job { cancel.store(true, Ordering::Relaxed); }
     stop_updates(a);

@@ -235,14 +235,14 @@ impl Board {
     /// 판 왼쪽 위가 (0, 0)
     pub fn draw_menu(&self, p: &Paint, over: Option<usize>) -> Result<()> {
         for (i, (only, name)) in Only::ALL.into_iter().enumerate() {
-            filter::draw_choice(p, filter::row_rect(filter::EDGE + filter::STEP * i as f32, filter::MENU_W, p.s), name, self.only == only, over == Some(i))?;
+            filter::draw_choice(p, filter::nth_row(i, filter::MENU_W, p.s), name, self.only == only, over == Some(i))?;
         }
         Ok(())
     }
 }
 
 /// 메뉴 높이 (DIP)
-pub(crate) const MENU_H: f32 = filter::EDGE + filter::STEP * Only::ALL.len() as f32;
+pub(crate) const MENU_H: f32 = filter::rows_h(Only::ALL.len());
 
 /// 두 칸 가운데 `half`번째, 강조가 깔리는 자리
 pub(crate) fn cell_rect((left, right): (f32, f32), half: usize, (top, bottom): (f32, f32), s: f32) -> D2D_RECT_F {

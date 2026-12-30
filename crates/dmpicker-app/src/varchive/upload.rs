@@ -88,6 +88,11 @@ impl Entry {
         }
     }
 
+    /// 전 기록보다 오른 레이트, 전 값을 모르면 0
+    pub(crate) fn risen(&self) -> u16 {
+        self.previous.as_ref().map_or(0, |old| self.rate.saturating_sub(old.rate()))
+    }
+
     /// 레이트는 그대로고 MAX COMBO만 새로 붙음
     pub(crate) fn only_combo(&self) -> bool {
         self.previous.as_ref().is_some_and(|old| old.rate() >= self.rate)

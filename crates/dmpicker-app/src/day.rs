@@ -20,8 +20,13 @@ pub fn short(n: i32, today: i32) -> String {
     }
 }
 
+/// "12월 20일 일요일"
+pub fn full(n: i32) -> String {
+    let (_, m, d) = date(n);
+    format!("{m}월 {d}일 {}요일", WEEKDAYS[weekday(n)])
+}
+
 /// 요일까지, 다른 해는 글이 길어서 뺌
 pub fn name(n: i32, today: i32) -> String {
-    let short = short(n, today);
-    if today - n > 1 && date(n).0 == date(today).0 { format!("{short} {}요일", WEEKDAYS[weekday(n)]) } else { short }
+    if today - n > 1 && date(n).0 == date(today).0 { full(n) } else { short(n, today) }
 }

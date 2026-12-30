@@ -67,7 +67,7 @@ impl Flyout {
 
     fn size(self) -> (f32, f32) {
         match self {
-            Self::Modes => (MODES_W, EDGE + STEP * MODES as f32),
+            Self::Modes => (MODES_W, rows_h(MODES)),
             Self::Dates => DATES,
         }
     }
@@ -296,15 +296,9 @@ impl Menu {
 
     /// 창을 숨기거나 다른 화면으로 가면 움직임 없이 닫음
     pub fn reset(&mut self) {
-        *self = Self {
-            filter: self.filter,
-            today: self.today,
-            marks: std::mem::take(&mut self.marks),
-            count: self.count,
-            modes: self.filter.off.map(|off| Tween::new(!off as u8 as f32)),
-            ..Self::new(self.button.beads.place)
-        };
-        self.button.beads.snap_fill([self.filter.active()]);
+        self.button.reset(self.filter.active());
+        self.modes = self.filter.off.map(|off| Tween::new(!off as u8 as f32));
+        self.side = Flyouts::new(Flyout::ALL);
     }
 
     fn show(&mut self, to: Option<Flyout>) {
@@ -360,7 +354,7 @@ impl Menu {
 
     /// 옆 판 왼쪽 위에서 본 줄 자리
     fn mode(i: usize, s: f32) -> D2D_RECT_F {
-        row_rect(EDGE + STEP * i as f32, MODES_W, s)
+        nth_row(i, MODES_W, s)
     }
 
     /// 앞뒤 달 버튼, 아래 금요일과 토요일 열의 칸과 같은 폭
@@ -557,6 +551,16 @@ impl Menu {
 pub fn row_rect(top: f32, width: f32, s: f32) -> D2D_RECT_F {
     let px = |v: f32| (v * s).round();
     rect(px(EDGE), px(top), px(width - EDGE), px(top) + px(ROW))
+}
+
+/// 줄만 있는 판의 `i`번째 줄
+pub fn nth_row(i: usize, width: f32, s: f32) -> D2D_RECT_F {
+    row_rect(rows_h(i), width, s)
+}
+
+/// 줄만 `rows`개 있는 판의 높이 (DIP)
+pub const fn rows_h(rows: usize) -> f32 {
+    EDGE + STEP * rows as f32
 }
 
 /// 줄만 `rows`개 있는 판에서 높이 `y`에 가까운 줄, 줄 사이도 쳐서 오갈 때 강조가 끊기지 않음

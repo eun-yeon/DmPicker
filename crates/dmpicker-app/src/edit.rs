@@ -13,6 +13,8 @@ pub struct Editor {
     caret: usize,
     /// 선택의 다른 쪽 끝, 캐럿과 같으면 선택 없음
     anchor: usize,
+    /// 넣은 글이 남은 칸보다 길어 뒤가 빠짐, 본 쪽이 끔
+    pub over: bool,
 }
 
 fn is_space(g: &str) -> bool {
@@ -32,7 +34,7 @@ impl Default for Editor {
 
 impl Editor {
     pub fn new(limit: usize) -> Self {
-        Self { text: String::new(), caret: 0, anchor: 0, limit }
+        Self { text: String::new(), caret: 0, anchor: 0, limit, over: false }
     }
 
     pub fn text(&self) -> &str {
@@ -54,6 +56,10 @@ impl Editor {
 
     pub fn clear(&mut self) {
         *self = Self::new(self.limit);
+    }
+
+    pub fn full(&self) -> bool {
+        self.text.graphemes(true).count() >= self.limit
     }
 
     fn prev(&self, i: usize) -> usize {
@@ -137,6 +143,7 @@ impl Editor {
         let (a, b) = self.selection().unwrap_or((self.caret, self.caret));
         let kept = self.text[..a].graphemes(true).count() + self.text[b..].graphemes(true).count();
         let end = s.grapheme_indices(true).nth(self.limit.saturating_sub(kept)).map_or(s.len(), |(i, _)| i);
+        self.over |= end < s.len();
         self.text.replace_range(a..b, &s[..end]);
         self.land(a + end);
     }

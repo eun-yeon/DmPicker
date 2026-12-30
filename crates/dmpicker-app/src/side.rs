@@ -41,7 +41,7 @@ use crate::tier;
 use crate::toast::{self, BadgeMotion};
 use crate::upload::{self, Chart, Entry, Plan, Problem, Progress};
 use crate::varchive::feat::Feats;
-use crate::varchive::{self, Badge, Cache, Record};
+use crate::varchive::{self, Badge, Cache};
 
 pub const TITLE: &str = "성과 등록";
 
@@ -207,9 +207,9 @@ impl Row {
             RowState::Failed(reason) => return reason.clone(),
             _ => {}
         }
-        match &entry.previous {
-            Some(old) if old.rate() < entry.rate => format!("+{:.2}", (entry.rate - old.rate()) as f64 / 100.0),
-            _ => entry.news().into(),
+        match entry.risen() {
+            0 => entry.news().into(),
+            risen => format!("+{:.2}", f64::from(risen) / 100.0),
         }
     }
 }
@@ -321,8 +321,9 @@ impl Search {
                 Some(false)
             }
             WM_IME_COMPOSITION => {
+                let old = self.text();
                 popup::take_composition(hwnd, lp.0 as u32, &mut self.edit, &mut self.preedit);
-                Some(true)
+                Some(self.edit.over || self.text() != old)
             }
             WM_IME_ENDCOMPOSITION if !self.preedit.is_empty() => {
                 self.preedit.clear();
@@ -1132,17 +1133,17 @@ impl RowLook {
         }
     }
 
-    /// 하루 동안 `before`에서 `after`가 된 채보, 레이트가 안 올랐거나 전 기록을 모르면 새 레이트만
-    pub fn rise(chart: Chart, title: String, level: Option<u8>, floor: Option<f32>, before: Option<&Record>, after: &Record) -> Self {
-        let (new, before) = (after.rate_text(), before.filter(|old| old.rate() < after.rate()));
+    /// 등록 한 번으로 오른 채보, 레이트가 안 올랐거나 전 기록을 모르면 새 레이트만
+    pub fn rise(entry: &upload::Entry, (title, level, floor): (String, Option<u8>, Option<f32>)) -> Self {
+        let (risen, new, [old, after]) = (entry.risen(), entry.merged().rate_text(), entry.marks());
         let lit = new.len();
-        let sub = before.map_or(new.clone(), |old| format!("{}{}{new}", old.rate_text(), upload::RATE_ARROW));
-        let mut look = Self::plain(chart, (title, sub), level, floor.filter(|_| before.is_none()), String::new());
-        if let Some(old) = before {
-            let gain = format!("+{:.2}%", f32::from(after.rate() - old.rate()) / 100.0);
+        let sub = if risen > 0 { entry.change_text() } else { new };
+        let mut look = Self::plain(entry.chart, (title, sub), level, floor.filter(|_| risen == 0), String::new());
+        if risen > 0 {
+            let gain = format!("+{:.2}%", f32::from(risen) / 100.0);
             look.gain = std::mem::replace(&mut look.chart, gain);
         }
-        Self { lit, marks: [before.and_then(Record::badge), after.badge()], ..look }
+        Self { lit, marks: [old.filter(|_| risen > 0), after], ..look }
     }
 
     /// 배지와 이룬 것이 없는 줄, `sub`는 제목 아래, `floor`는 난이도 앞, `end`는 난이도 아래

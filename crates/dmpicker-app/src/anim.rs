@@ -108,6 +108,16 @@ impl Ease {
     }
 }
 
+/// 한도를 넘긴 글자 수가 좌우로 흔들리는 시간
+pub const SHAKE_SECS: f32 = 0.28;
+
+/// 흔들기 시작한 지 `t`초일 때 비켜난 거리 (DIP)
+pub fn shake(t: f32) -> f32 {
+    const STOPS: [(f32, f32); 5] = [(0.0, 0.0), (0.08, 6.0), (0.16, -6.0), (0.22, 4.0), (SHAKE_SECS, 0.0)];
+    let Some(leg) = STOPS.windows(2).find(|leg| t < leg[1].0) else { return 0.0 };
+    leg[0].1 + (leg[1].1 - leg[0].1) * Ease::OUT.apply((t - leg[0].0) / (leg[1].0 - leg[0].0))
+}
+
 #[derive(Clone, Copy, Debug)]
 pub struct Tween {
     from: f32,

@@ -43,8 +43,14 @@ mod presets;
 mod reorder;
 
 const LIMIT: usize = 50;
-/// 곡 메모 최대 길이 (화면 글자), 줄이 글자보다 많을 수 없어 줄 수 한도로도 씀
-const MEMO_LIMIT: usize = 100;
+/// 채보 메모와 키워드 하나의 최대 길이 (화면 글자), 메모는 어느 창에서나 한 줄에 다 보임
+pub(crate) const MEMO_LIMIT: usize = 30;
+pub(crate) const KEYWORD_LIMIT: usize = 15;
+pub(crate) const KEYWORD_LONG: &str = "키워드 하나에 15자까지";
+pub(crate) const KEYWORD_HINT: &str = "추가할 키워드";
+pub(crate) const MEMO_HINT: &str = "메모";
+/// 키워드나 메모를 적어 둔 게 없음
+pub(crate) const NOTHING_YET: &str = "아직 없음";
 pub(crate) const NO_MATCH: &str = "일치하는 곡 없음";
 const NO_HIDDEN_SONGS: &str = "숨긴 곡 없음";
 const EXCLUDE_TITLE: &str = "검색 제외";
@@ -249,15 +255,14 @@ pub(crate) mod lay {
     /// 플레이리스트 결과 아래 칸의 글 줄 높이와 줄 수 한도, 넘는 코멘트는 말줄임
     pub const NOTE_LINE: f32 = 19.0;
     pub const NOTE_LINES: usize = 5;
-    /// 메모 오른쪽에 비워 두는 글자 수 자리, 가장 긴 `100/100`과 사이 16
-    pub const COUNT_W: f32 = 60.0;
     /// 아래 칸 위아래 여백, 줄 높이 안 여백까지 더하면 글자 위아래가 16으로 같음 (= 양옆)
     pub const FOOT_PAD: f32 = 12.0;
 }
 
+#[derive(Clone)]
 pub(crate) struct Fonts {
     pub input: IDWriteTextFormat,
-    placeholder: IDWriteTextFormat,
+    pub placeholder: IDWriteTextFormat,
     /// 창 제목, 곡 제목과 크기가 같고 덜 굵음
     pub page: IDWriteTextFormat,
     pub title: IDWriteTextFormat,
@@ -286,6 +291,11 @@ impl Fonts {
     /// 입력 글이 목록 글과 같은 크기 (`Paint::draw_input`), 작은 입력 칸만 있는 창
     pub fn with_small_input(self) -> Self {
         Self { input: self.item_regular.clone(), placeholder: self.item_regular.clone(), ..self }
+    }
+
+    /// 적어 둔 글을 제자리에서 고치는 칸, 치기 시작하거나 끝낼 때 글 굵기가 안 바뀜
+    pub fn in_place(&self) -> Self {
+        Self { input: self.item.clone(), ..self.clone() }
     }
 }
 
@@ -2165,7 +2175,7 @@ struct SheetGeom {
 struct Foot {
     /// 고른 항목의 효과·목표 점수
     meta: Option<String>,
-    /// 코멘트나 곡 메모, 없으면 플레이리스트 이름과 곡 수
+    /// 코멘트나 채보 메모, 없으면 플레이리스트 이름과 곡 수
     note: String,
     /// 이름과 곡 수만 보조색
     comment: bool,
@@ -3136,6 +3146,19 @@ impl Popup {
         &self.library
     }
 
+    pub(crate) fn library_mut(&mut self) -> &mut Library {
+        &mut self.library
+    }
+
+    /// 곡의 키워드를 고쳐 저장, 못 하면 이유
+    pub(crate) fn change_keywords(&mut self, song: u32, change: impl FnOnce(&mut Vec<String>)) -> std::result::Result<(), &'static str> {
+        let Some(i) = self.catalog.songs.iter().position(|s| s.id == song) else { return Ok(()) };
+        let mut words = self.catalog.songs[i].user_keys.clone();
+        change(&mut words);
+        self.find_rev += 1;
+        self.catalog.save_keywords(i, words)
+    }
+
     /// 동명곡 구분에는 검색에서 숨긴 곡도 필요함
     pub(crate) fn songs(&self) -> &[Song] {
         &self.catalog.songs
@@ -3235,7 +3258,6 @@ impl Popup {
         // 별 버튼은 완료 왼쪽 8에 30 x 30, 같은 줄 가운데
         let fav_r = done.left - self.px(8.0);
         let fav = rect(fav_r - self.px(30.0), done.top, fav_r, done.bottom);
-        let (h, gap) = (self.px(lay::CHIP_H), self.px(lay::CHIP_GAP));
         // 목록 줄이 없는 시트라 탭도 줄 강조(8)가 아니라 재킷·버튼·칩과 같은 16 정렬선
         let (l, r) = (self.px(lay::MARGIN + lay::INSET), self.px(lay::MARGIN + lay::W - lay::INSET));
         let band = self.sheet_tabs_rect();
@@ -3248,22 +3270,8 @@ impl Popup {
         let body_top = charts.map_or(tabs.bottom, |(c, _)| c.bottom) + self.px(lay::GAP);
         // 메모 탭에선 칩의 클릭 영역도 남기지 않음
         let words = self.keyword_song().filter(|_| memo.is_none()).map_or(&[][..], |s| &s.user_keys[..]);
-        let flow = self.chip_flow(words.iter().map(String::as_str));
-        // 줄 한도를 넘는 칩은 안 그림, 추가할 땐 막으니 파일을 직접 고친 경우뿐
-        let lines = flow.last().map_or(1, |&(.., line)| line + 1).min(lay::CHIP_LINES);
-        let chips: Vec<_> = flow
-            .into_iter()
-            .take_while(|&(.., line)| line < lay::CHIP_LINES)
-            .map(|(x, cw, line)| {
-                let t = body_top + (h + gap) * line as f32;
-                let (bx, by) = (x + cw - self.px(24.0), t + ((h - self.px(20.0)) / 2.0).round());
-                (rect(x, t, x + cw, t + h), rect(bx, by, bx + self.px(20.0), by + self.px(20.0)))
-            })
-            .collect();
-        let end = body_top + h + match &memo {
-            Some(text) => self.px(lay::NOTE_LINE * (self.note_lines(text, MEMO_LIMIT, lay::COUNT_W) - 1) as f32),
-            None => (h + gap) * (lines - 1) as f32,
-        };
+        let chips = lay_chips(words, |w| self.measure(w, |f| &f.item), (l, r), body_top, self.scale);
+        let end = chips.last().map_or(body_top + self.px(lay::CHIP_H), |(chip, _)| chip.bottom);
         let note = end + self.px(12.0);
         // 눈에 보이는 끝에서 판 아래까지 양옆과 같은 16
         // 바탕 없는 글은 줄 높이 안에 이미 8이 비어 있어서 8만 더함
@@ -3405,28 +3413,6 @@ impl Popup {
         self.head_h(s) + self.px(lay::PAD)
     }
 
-    /// 칩 자리: 16 정렬선 사이를 흐르며 줄바꿈, 칩마다 (왼쪽, 너비, 줄)
-    /// 시트 배치 (`keyword_layout`)와 추가할 자리 검사가 같이 씀
-    fn chip_flow<'a>(&self, words: impl IntoIterator<Item = &'a str>) -> Vec<(f32, f32, usize)> {
-        let (l, r) = (self.px(lay::MARGIN + lay::INSET), self.px(lay::MARGIN + lay::W - lay::INSET));
-        let gap = self.px(lay::CHIP_GAP);
-        let (mut x, mut line) = (l, 0);
-        words
-            .into_iter()
-            .map(|w| {
-                // 글 왼쪽 10, 글 뒤 4 띄우고 20 x 20 × 버튼, 오른쪽 4, 한 줄보다 긴 글은 말줄임
-                let cw = (self.px(10.0) + self.measure(w, |f| &f.item).ceil() + self.px(28.0)).min(r - l);
-                if x > l && x + cw > r {
-                    line += 1;
-                    x = l;
-                }
-                let at = (x, cw, line);
-                x += cw + gap;
-                at
-            })
-            .collect()
-    }
-
     /// 단축키 버튼 글, 새 조합을 기다리는 중이면 안내
     fn hotkey_text(&self) -> String {
         if self.hotkey_wait.is_some() {
@@ -3535,23 +3521,22 @@ impl Popup {
                 format!("{}  ·  {}곡", data.name, data.entries.len())
             }
         };
-        // 일반 목록에서 다섯 줄부터는 커서 아래 곡이 밀림
-        let lines = self.note_lines(&note, if data.is_some() { lay::NOTE_LINES } else { 4 }, 0.0);
+        let lines = self.note_lines(&note);
         Some(Foot { meta, note, comment: comment.is_some(), lines })
     }
 
-    fn note_lines(&self, text: &str, limit: usize, tail: f32) -> usize {
-        let lines = self.note_layout(text, limit, tail).and_then(|l| {
+    fn note_lines(&self, text: &str) -> usize {
+        let lines = self.note_layout(text, lay::NOTE_LINES).and_then(|l| {
             let mut m = DWRITE_TEXT_METRICS::default();
             unsafe { l.GetMetrics(&mut m) }.ok().map(|_| m.lineCount as usize)
         });
-        lines.unwrap_or_else(|| text.lines().count()).clamp(1, limit)
+        lines.unwrap_or_else(|| text.lines().count()).clamp(1, lay::NOTE_LINES)
     }
 
-    /// 가려진 줄도 줄 수에 들어가서 높이와 말줄임에 같은 한도를 씀, `tail`은 오른쪽에 비울 폭
-    fn note_layout(&self, text: &str, limit: usize, tail: f32) -> Option<IDWriteTextLayout> {
+    /// 가려진 줄도 줄 수에 들어가서 높이와 말줄임에 같은 한도를 씀
+    fn note_layout(&self, text: &str, limit: usize) -> Option<IDWriteTextLayout> {
         let (g, f) = (self.gfx.as_ref()?, self.fonts.as_ref()?);
-        let (l, r) = (self.px(lay::MARGIN + lay::INSET), self.px(lay::MARGIN + lay::W - lay::INSET - tail));
+        let (l, r) = (self.px(lay::MARGIN + lay::INSET), self.px(lay::MARGIN + lay::W - lay::INSET));
         let lh = lay::NOTE_LINE * self.scale;
         // 반 줄 여유를 둬야 소수점 오차로 마지막 줄이 안 잘림
         let layout = g.layout(text, &f.item, r - l, lh * (limit as f32 + 0.5)).ok()?;
@@ -4097,30 +4082,38 @@ impl Popup {
         }
     }
 
+    /// `word`를 `song`의 키워드로 못 넣는 까닭
+    pub(crate) fn keyword_problem(&self, song: &Song, word: &str, measure: impl Fn(&str) -> f32, s: f32) -> Option<&'static str> {
+        let norm = dmpicker_search::normalize(word);
+        if norm.is_empty() {
+            return Some("글자나 숫자 필요");
+        }
+        if self.catalog.parse_filter(word).is_some() || self.catalog.has_syntax(word) {
+            return Some("sc15나 bpm150 같은 조건 검색어는 키워드로 쓸 수 없음");
+        }
+        if song.user_keys.iter().any(|k| dmpicker_search::normalize(k) == norm) {
+            return Some("이미 있는 키워드");
+        }
+        if word.graphemes(true).count() > KEYWORD_LIMIT {
+            return Some(KEYWORD_LONG);
+        }
+        // 줄 한도를 넘은 칩은 안 보여서 ×로도 Backspace 표시로도 못 지움, 검색창보다 좁은 앱 창에 맞춤
+        // 모니터 배율마다 반올림이 달라 줄이 다르게 바뀌어서 조금 더 좁게 봄
+        let words = song.user_keys.iter().map(String::as_str).chain([word]);
+        let full = chip_flow(words, measure, (0.0, ((crate::song_notes::INNER_W - lay::INSET) * s).round()), s).any(|(.., line)| line >= lay::CHIP_LINES);
+        full.then_some("키워드를 더 넣을 수 없음")
+    }
+
     /// 입력을 검사하고 저장, 되면 입력 칸만 비워 이어서 넣을 수 있게 함
     fn try_add_keyword(&mut self, input: &str) -> bool {
         let Some(song) = self.keyword_song() else { return false };
         let word = input.trim();
-        let norm = dmpicker_search::normalize(word);
-        let why = if norm.is_empty() {
-            Some("글자나 숫자 필요")
-        } else if self.catalog.parse_filter(word).is_some() || self.catalog.has_syntax(word) {
-            Some("sc15나 bpm150 같은 조건 검색어는 키워드로 쓸 수 없음")
-        } else if song.user_keys.iter().any(|k| dmpicker_search::normalize(k) == norm) {
-            Some("이미 있는 키워드")
-        } else if self.chip_flow(song.user_keys.iter().map(String::as_str).chain([word])).last().is_some_and(|&(.., line)| line >= lay::CHIP_LINES) {
-            // 줄 한도를 넘은 칩은 안 보여서 ×로도 Backspace 표시로도 못 지움
-            Some("키워드를 더 넣을 수 없음")
-        } else {
-            None
-        };
+        let why = self.keyword_problem(song, word, |w| self.measure(w, |f| &f.item), self.scale);
         if why.is_some() {
             self.set_keyword_note(why);
             return false;
         }
-        let mut words = song.user_keys.clone();
-        words.push(word.to_owned());
-        let saved = self.save_keywords(words);
+        let saved = self.save_keywords(|words| words.push(word.to_owned()));
         if saved {
             self.clear_input();
         }
@@ -4129,20 +4122,13 @@ impl Popup {
 
     /// `i`번째 키워드를 지움
     fn delete_keyword(&mut self, i: usize) -> bool {
-        let Some(song) = self.keyword_song() else { return false };
-        let mut words = song.user_keys.clone();
-        if i >= words.len() {
-            return false;
-        }
-        words.remove(i);
-        self.save_keywords(words)
+        self.save_keywords(|words| remove_word(words, i))
     }
 
-    /// 바꾼 키워드 목록을 저장, 못 하면 이유를 보여 주고 칩은 그대로
-    fn save_keywords(&mut self, words: Vec<String>) -> bool {
-        let Some(k) = &self.keyword_edit else { return false };
-        let saved = self.catalog.save_keywords(k.song, words);
-        self.find_rev += 1;
+    /// 키워드를 고쳐 저장, 못 하면 이유를 보여 주고 칩은 그대로
+    fn save_keywords(&mut self, change: impl FnOnce(&mut Vec<String>)) -> bool {
+        let Some(id) = self.keyword_song().map(|song| song.id) else { return false };
+        let saved = self.change_keywords(id, change);
         // 히스토리 뒤에 숨은 원래 검색도 돌아갈 때 다시 찾음
         // 플레이리스트 결과는 키워드와 상관없어서 다시 받지 않음
         if let Some(h) = self.list_edit.as_mut().filter(|h| saved.is_ok() && playlist::id(h.edit.text()).is_none()) {
@@ -6163,8 +6149,8 @@ impl Popup {
                 ExcludeTab::Songs => "숨길 곡 찾기",
             },
             View::Rolls => "나온 곡에서 찾기",
-            View::Keywords if self.memo_tab() => "채보 메모",
-            View::Keywords => "추가할 키워드",
+            View::Keywords if self.memo_tab() => MEMO_HINT,
+            View::Keywords => KEYWORD_HINT,
             View::Preset => "프리셋 이름",
             View::History if self.history_tab == HistoryTab::Presets => "프리셋에서 찾기",
             View::History if self.history_tab == HistoryTab::Favorites => "즐겨찾기에서 찾기",
@@ -7297,44 +7283,27 @@ impl Popup {
 
     fn draw_keywords(&self, song: &Song, kl: &KeywordLayout, (l0, r0): (f32, f32)) -> Result<()> {
         let (g, f) = (self.gfx.as_ref().unwrap(), self.fonts.as_ref().unwrap());
-        let dc = &g.dc;
-        let (text_b, faint_b) = (g.brush(TEXT)?, g.brush(FAINT)?);
         let h = self.px(lay::CHIP_H);
-        unsafe {
-            if kl.memo.as_ref().map_or(song.user_keys.is_empty(), String::is_empty) {
-                self.text_line("아직 없음", &f.item_regular, kl.body_top, h, &faint_b, (l0, r0))?;
-            }
-            if let Some((mode, diff)) = kl.charts {
-                draw_segments(g, f, mode, &Mode::ALL.map(Mode::label), self.seg[SEG_MEMO_MODE].ends(), lay::SEG_R, self.scale)?;
-                let now = self.keyword_edit.as_ref().map_or(self.mode_choice, |k| k.chart.0);
-                let cells = Diff::ALL.map(|d| (d.label(), if song.level(now, d).is_some() { 1.0 } else { 0.0 })).to_vec();
-                let seg = Segments { cells, thumb: self.seg[SEG_MEMO_DIFF].ends(), thumb_a: 1.0, arrows: None, tails: &[] };
-                draw_segment_set(g, f, diff, &seg, lay::SEG_R, self.scale)?;
-            }
-            if let Some(text) = kl.memo.as_ref().filter(|t| !t.is_empty()) {
-                if let Some(l) = self.note_layout(text, MEMO_LIMIT, lay::COUNT_W) {
-                    let y = kl.body_top + (h - self.px(lay::NOTE_LINE)) / 2.0;
-                    dc.DrawTextLayout(gfx::pt(l0 - BEARING, y), &l, &text_b, D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT);
-                }
-                // 줄이 늘어도 안 움직이게 첫 줄 끝에 둠
-                let count = format!("{}/{MEMO_LIMIT}", text.graphemes(true).count().min(MEMO_LIMIT));
-                draw_right(g, &f.sub, (kl.body_top, h), r0, &count, SUB)?;
-            }
-            // 한 번 더 Backspace를 누르면 지울 칩은 진하게, ×는 호버하거나 지울 칩이면 밝게
-            let mark = self.keyword_remove_mark();
-            for (i, ((c, b), word)) in kl.chips.iter().zip(&song.user_keys).enumerate() {
-                let marked = mark == Some(i);
-                dc.FillRoundedRectangle(&rounded(*c, self.px(lay::BUTTON_R)), &g.brush(white(if marked { FILL_STRONG } else { FILL_HOVER }))?);
-                let wx = c.left + self.px(10.0);
-                let wl = g.layout(word, &f.item, b.left - self.px(4.0) - wx, c.bottom - c.top)?;
-                wl.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER)?;
-                dc.DrawTextLayout(gfx::pt(wx, c.top), &wl, &text_b, D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT);
-                let xb = if marked || self.hover == Hit::RemoveKeyword(i) { &text_b } else { &faint_b };
-                g.fill_icon(Icon::Remove, (b.left + b.right) / 2.0, (b.top + b.bottom) / 2.0, self.px(lay::CHIP_X), xb)?;
-            }
-            if let Some(message) = self.keyword_note() {
-                self.text_line(message, &f.sub, kl.note, self.px(16.0), &g.brush(SUB)?, (l0, r0))?;
-            }
+        if kl.memo.as_ref().map_or(song.user_keys.is_empty(), String::is_empty) {
+            self.text_line(NOTHING_YET, &f.item_regular, kl.body_top, h, &g.brush(FAINT)?, (l0, r0))?;
+        }
+        if let Some((mode, diff)) = kl.charts {
+            draw_segments(g, f, mode, &Mode::ALL.map(Mode::label), self.seg[SEG_MEMO_MODE].ends(), lay::SEG_R, self.scale)?;
+            let now = self.keyword_edit.as_ref().map_or(self.mode_choice, |k| k.chart.0);
+            let cells = Diff::ALL.map(|d| (d.label(), if song.level(now, d).is_some() { 1.0 } else { 0.0 })).to_vec();
+            let seg = Segments { cells, thumb: self.seg[SEG_MEMO_DIFF].ends(), thumb_a: 1.0, arrows: None, tails: &[] };
+            draw_segment_set(g, f, diff, &seg, lay::SEG_R, self.scale)?;
+        }
+        if let Some(text) = &kl.memo {
+            let count = memo_count(text);
+            let end = r0 - self.measure(&count, |f| &f.sub).ceil() - self.px(lay::INSET);
+            self.text_line(text, &f.item, kl.body_top, h, &g.brush(TEXT)?, (l0, end))?;
+            draw_right(g, &f.sub, (kl.body_top, h), r0, &count, SUB)?;
+        }
+        let over = if let Hit::RemoveKeyword(i) = self.hover { Some(i) } else { None };
+        self.paint().draw_chips(&kl.chips, &song.user_keys, self.keyword_remove_mark(), over)?;
+        if let Some(message) = self.keyword_note() {
+            self.text_line(message, &f.sub, kl.note, self.px(16.0), &g.brush(SUB)?, (l0, r0))?;
         }
         Ok(())
     }
@@ -7660,7 +7629,7 @@ impl Popup {
                         self.text_line(meta, &f.sub, y, self.px(16.0), &floor_b, (l0, r0))?;
                         y += self.px(20.0);
                     }
-                    if let Some(nl) = self.note_layout(&foot.note, foot.lines, 0.0) {
+                    if let Some(nl) = self.note_layout(&foot.note, foot.lines) {
                         let nb = if foot.comment { &text_b } else { &sub_b };
                         dc.DrawTextLayout(gfx::pt(l0t, y), &nl, nb, D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT);
                     }
@@ -7922,6 +7891,25 @@ pub(crate) struct Paint<'a> {
 impl Paint<'_> {
     pub fn px(&self, v: f32) -> f32 {
         (v * self.s).round()
+    }
+
+    /// 키워드 칩, `lit`은 한 번 더 Backspace를 누르면 지울 칩, ×는 호버해도 (`over`) 밝음
+    pub fn draw_chips(&self, chips: &[(D2D_RECT_F, D2D_RECT_F)], words: &[String], lit: Option<usize>, over: Option<usize>) -> Result<()> {
+        let (g, font) = (self.g, &self.f.item);
+        let (text_b, faint_b) = (g.brush(TEXT)?, g.brush(FAINT)?);
+        for (i, ((c, b), word)) in chips.iter().zip(words).enumerate() {
+            let on = lit == Some(i);
+            let x = c.left + self.px(CHIP_PAD);
+            unsafe {
+                g.dc.FillRoundedRectangle(&rounded(*c, self.px(lay::BUTTON_R)), &g.brush(white(if on { FILL_STRONG } else { FILL_HOVER }))?);
+                let l = g.layout(word, font, b.left - self.px(4.0) - x, c.bottom - c.top)?;
+                l.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER)?;
+                g.dc.DrawTextLayout(gfx::pt(x, c.top), &l, &text_b, D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT);
+            }
+            let ink = if on || over == Some(i) { &text_b } else { &faint_b };
+            g.fill_icon(Icon::Remove, (b.left + b.right) / 2.0, (b.top + b.bottom) / 2.0, self.px(lay::CHIP_X), ink)?;
+        }
+        Ok(())
     }
 
     /// `font`로 쓴 `text`의 너비, 끝 공백 포함
@@ -8463,6 +8451,53 @@ pub(crate) fn draw_centered(g: &Gfx, font: &IDWriteTextFormat, r: D2D_RECT_F, la
 /// 글자 크기에 견준 대문자와 숫자의 키
 pub(crate) const CAP_H: f32 = 0.727;
 
+/// 칩 왼쪽 끝에서 글까지
+const CHIP_PAD: f32 = 10.0;
+
+/// 누른 사이 다른 창에서 먼저 지웠으면 없는 칩일 수 있음
+pub(crate) fn remove_word(words: &mut Vec<String>, i: usize) {
+    if i < words.len() {
+        words.remove(i);
+    }
+}
+
+/// 칩 자리: `l`과 `r` 사이를 흐르며 줄바꿈, 칩마다 (왼쪽, 너비, 줄)
+fn chip_flow<'a>(words: impl Iterator<Item = &'a str> + 'a, measure: impl Fn(&str) -> f32 + 'a, (l, r): (f32, f32), s: f32) -> impl Iterator<Item = (f32, f32, usize)> + 'a {
+    let px = move |v: f32| (v * s).round();
+    let (mut x, mut line) = (l, 0);
+    words.map(move |w| {
+        // 글 뒤 4 띄우고 20 x 20 × 버튼, 오른쪽 4, 한 줄보다 긴 글은 말줄임
+        let cw = (px(CHIP_PAD) + measure(w).ceil() + px(28.0)).min(r - l);
+        if x > l && x + cw > r {
+            line += 1;
+            x = l;
+        }
+        let at = (x, cw, line);
+        x += cw + px(lay::CHIP_GAP);
+        at
+    })
+}
+
+/// 키워드마다 칩과 그 안의 × 버튼, 첫 줄 위쪽이 `top`
+/// 줄 한도를 넘는 칩은 뺌, 추가할 땐 막으니 파일을 직접 고쳤거나 예전에 넓은 시트를 꽉 채워 둔 경우뿐
+pub(crate) fn lay_chips(words: &[String], measure: impl Fn(&str) -> f32, span: (f32, f32), top: f32, s: f32) -> Vec<(D2D_RECT_F, D2D_RECT_F)> {
+    let px = |v: f32| (v * s).round();
+    let (h, side) = (px(lay::CHIP_H), px(20.0));
+    chip_flow(words.iter().map(String::as_str), measure, span, s)
+        .take_while(|&(.., line)| line < lay::CHIP_LINES)
+        .map(|(x, w, line)| {
+            let t = top + (h + px(lay::CHIP_GAP)) * line as f32;
+            let (bx, by) = (x + w - px(24.0), t + ((h - side) / 2.0).round());
+            (rect(x, t, x + w, t + h), rect(bx, by, bx + side, by + side))
+        })
+        .collect()
+}
+
+/// 메모에 쓴 글자 수와 한도
+pub(crate) fn memo_count(text: &str) -> String {
+    format!("{}/{MEMO_LIMIT}", text.graphemes(true).count().min(MEMO_LIMIT))
+}
+
 pub(crate) fn draw_right(g: &Gfx, font: &IDWriteTextFormat, (top, h): (f32, f32), right: f32, text: &str, ink: D2D1_COLOR_F) -> Result<()> {
     let l = g.layout(text, font, right, h)?;
     unsafe {
@@ -8715,6 +8750,12 @@ pub(crate) fn take_composition(hwnd: HWND, flags: u32, edit: &mut Editor, preedi
             preedit.clear();
         }
         let _ = ImmReleaseContext(hwnd, himc);
+    }
+    // 조합하는 동안 보이던 글자가 확정할 때 한도에 걸려 사라지지 않게 처음부터 안 받음
+    if !preedit.is_empty() && edit.full() {
+        preedit.clear();
+        edit.over = true;
+        notify_composition(hwnd, CPS_CANCEL);
     }
     result
 }
