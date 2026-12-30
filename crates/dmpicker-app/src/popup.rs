@@ -6426,6 +6426,8 @@ impl Popup {
                 let moved = view != self.view && y >= self.panel_top();
                 let acts = match hit {
                     Hit::Row(_) => !(grab && grabbed),
+                    // 풀린 줄이 접히면 다음 곡의 버튼이 같은 자리로 올라옴
+                    Hit::ExcludeButton(_) => !self.exclude_filtered,
                     hit => matches!(hit, Hit::CardButton | Hit::RemoveKeyword(_) | Hit::FilterControl(Reset | Token | Refresh)),
                 };
                 if msg == WM_LBUTTONDBLCLK && (moved || acts) {
