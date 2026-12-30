@@ -5321,9 +5321,16 @@ impl Popup {
             Ok(data) => self.library.update(data),
             Err(Failure::NotFound) => {
                 self.library.forget(&reply.id);
-                self.fill_history();
-                if self.view == View::History {
-                    self.retarget_panel();
+                if self.view == View::History && self.history_tab == HistoryTab::Recent {
+                    // 표시 중인 사본을 다시 만들면 뒤에 있던 플레이리스트의 번호가 달라짐
+                    let gone = (0..self.history.len()).find(|&i| self.history_playlist(i).is_some_and(|(id, ..)| id == reply.id.as_str()));
+                    if let Some(i) = gone {
+                        let selected = self.history.get(self.selected).copied();
+                        let scroll = self.scroll - usize::from(i < self.scroll);
+                        self.history.remove(i);
+                        self.refill_rows(selected.map(|row| (row, scroll)));
+                        self.retarget_panel();
+                    }
                 }
                 if let Some(p) = self.playlist.as_mut().filter(|p| p.id == reply.id) {
                     p.data = None;
