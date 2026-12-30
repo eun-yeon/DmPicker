@@ -423,7 +423,7 @@ fn count_feats(boards: [&Board; 4], steps: &[Step], mut found: impl FnMut(usize,
 
 /// `after`에서 등록을 하나씩 되돌렸다가 차례로 다시 넣으며 그때마다 이룬 것을 봄
 /// 승급은 처음과 끝만 견줘서 마지막 등록에 붙임, 한꺼번에 많이 올리면 거쳐 간 티어가 줄줄이 나옴
-fn feats(last: Board, steps: &[Step], places: &Places, now: impl FnOnce() -> Option<Now>) -> Vec<Feats> {
+fn feats(last: &Board, steps: &[Step], places: &Places, now: impl FnOnce() -> Option<Now>) -> Vec<Feats> {
     let mut board = last.clone();
     for step in steps.iter().rev() {
         let key = (step.chart.song, step.chart.diff);
@@ -435,12 +435,12 @@ fn feats(last: Board, steps: &[Step], places: &Places, now: impl FnOnce() -> Opt
     let mut is = top(&board);
     let first = sum(&is);
     // 티어 점수는 TOP 50 합이 올라야 바뀌어서 그때만 받음
-    let now = (sum(&top(&last)) > first + 1e-6).then(now).flatten();
+    let now = (sum(&top(last)) > first + 1e-6).then(now).flatten();
     let mut all: Vec<Feats> = Vec::with_capacity(steps.len());
     for (i, step) in steps.iter().enumerate() {
         let key = (step.chart.song, step.chart.diff);
         let mut feats = Feats::default();
-        if let Some(result) = result(&last, steps, i) {
+        if let Some(result) = result(last, steps, i) {
             let old = board.clone();
             board.insert(key, result);
             if let Some(&place) = places.get(&key) {
@@ -482,7 +482,7 @@ pub fn look(user: u64, done: &[(Chart, Before)], songs: &[Song], get: impl Fn(&s
         let (at, steps): (Vec<usize>, Vec<Step>) =
             at.iter().zip(&steps).filter(|(_, s)| s.chart.mode == mode).map(|(&i, s)| (i, Step { ..*s })).unzip();
         let now = || now(&get(&format!("{SITE}/api/v2/open-token/archive/tier/{}", button(mode)))?, user);
-        Some(at.into_iter().zip(feats(board.clone(), &steps, &places(board, songs, mode), now)).collect::<Vec<_>>())
+        Some(at.into_iter().zip(feats(board, &steps, &places(board, songs, mode), now)).collect::<Vec<_>>())
     });
     for (i, feats) in found.into_iter().flatten().flatten() {
         all[i] = feats;

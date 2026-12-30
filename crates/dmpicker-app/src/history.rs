@@ -88,8 +88,8 @@ fn feats_line((user, at, chart, rate, max_combo): Key, feats: &Feats) -> String 
 pub fn chart(v: &Value) -> Option<Chart> {
     Some(Chart {
         song: v["song"].as_u64()?.try_into().ok()?,
-        mode: Mode::ALL.into_iter().find(|m| v["mode"] == m.label())?,
-        diff: Diff::ALL.into_iter().find(|d| v["diff"] == d.label())?,
+        mode: Mode::parse(v["mode"].as_str()?).ok()?,
+        diff: Diff::parse(v["diff"].as_str()?).ok()?,
     })
 }
 

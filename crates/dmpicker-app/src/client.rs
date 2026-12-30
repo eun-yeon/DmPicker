@@ -1626,15 +1626,13 @@ impl Window {
 
     fn info_rect(&self, i: usize) -> Option<D2D_RECT_F> {
         SWITCHES[i].tip()?;
-        let res = self.res.as_ref()?;
-        let p = Paint { g: &res.gfx, f: &res.fonts, s: self.scale };
+        let p = self.pen()?;
         Some(p.info_rect(SWITCHES[i].name(), self.menu_w() + p.px(lay::INSET), (p.px(self.switch_top(i) - 2.0), p.px(20.0))))
     }
 
     /// 바로 위 줄의 종류 버튼과 같은 모양
     fn folder_button(&self) -> Option<D2D_RECT_F> {
-        let res = self.res.as_ref()?;
-        let p = Paint { g: &res.gfx, f: &res.fonts, s: self.scale };
+        let p = self.pen()?;
         Some(kind_menu::beside(self.switch_rect(SHOTS), p.measure(FOLDER, &p.f.item).ceil() + p.px(lay::PAD) * 2.0, self.scale))
     }
 
@@ -2062,9 +2060,7 @@ impl Window {
         }
         self.lay_bars();
         // 멈춘 커서 밑에 손잡이나 검색바가 생기거나 없어짐
-        if let Some(at) = self.cursor.filter(|_| self.down.is_none()) {
-            self.point(at);
-        }
+        self.look_again();
     }
 
     // ---------------------------------------------------------------- 줄 고르기

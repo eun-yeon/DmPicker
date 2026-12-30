@@ -1117,6 +1117,13 @@ pub fn rect(l: f32, t: f32, r: f32, b: f32) -> D2D_RECT_F {
     D2D_RECT_F { left: l, top: t, right: r, bottom: b }
 }
 
+/// 가운데 기준
+pub fn scaled(r: D2D_RECT_F, (sx, sy): (f32, f32)) -> D2D_RECT_F {
+    let (cx, cy) = ((r.left + r.right) / 2.0, (r.top + r.bottom) / 2.0);
+    let (w, h) = ((r.right - r.left) * sx / 2.0, (r.bottom - r.top) * sy / 2.0);
+    rect(cx - w, cy - h, cx + w, cy + h)
+}
+
 pub fn rrect(l: f32, t: f32, r: f32, b: f32, rad: f32) -> D2D1_ROUNDED_RECT {
     rounded(rect(l, t, r, b), rad)
 }

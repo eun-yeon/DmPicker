@@ -2914,10 +2914,7 @@ impl Window {
     /// 지금 바: 검색창처럼 톱니 버튼에 내준 만큼 줄고, 열리는 동안 가운데 기준으로 커짐
     fn bar_now(&self) -> D2D_RECT_F {
         let r = self.bar_rest();
-        let w = r.right - r.left - self.beads.bar_cut(self.scale);
-        let (sx, sy) = open_scale(self.open.value);
-        let (cx, cy, h) = (r.left + w / 2.0, (r.top + r.bottom) / 2.0, r.bottom - r.top);
-        rect(cx - w * sx / 2.0, cy - h * sy / 2.0, cx + w * sx / 2.0, cy + h * sy / 2.0)
+        gfx::scaled(D2D_RECT_F { right: r.right - self.beads.bar_cut(self.scale), ..r }, open_scale(self.open.value))
     }
 
     /// 회원 확인이 필요하면 보기 전환 자리에서 바로 연결
@@ -3013,9 +3010,7 @@ impl Window {
             return;
         }
         self.card_h.step(dt);
-        if self.card_h.settled_to(popup::PANEL_REST) {
-            self.card_h.snap(self.card_h.target);
-        }
+        self.card_h.land_in(popup::PANEL_REST);
         // 톱니 버튼은 설정이 열려 있으면 늘 나오고 목록을 고를 수 없으면 들어감, 아니면 머무름을 따라감
         let force = if self.settings {
             Some(true)
@@ -3039,9 +3034,7 @@ impl Window {
         }
         self.button.step(dt);
         self.detail.h.step(dt);
-        if self.detail.h.settled_to(popup::PANEL_REST) {
-            self.detail.h.snap(self.detail.h.target);
-        }
+        self.detail.h.land_in(popup::PANEL_REST);
         if let Some(hl) = self.list.hl_top(self.px(lay::ROW_H)) {
             self.detail.top = self.detail_top(hl);
         }

@@ -4,7 +4,7 @@ use windows::Win32::Graphics::Direct2D::Common::D2D_RECT_F;
 use windows_numerics::Matrix3x2;
 
 use crate::anim::{Ease, Spring, Tween, OPEN_FADE, OPEN_KICK};
-use crate::gfx::{alpha_step, rect};
+use crate::gfx::{alpha_step, scaled};
 use crate::popup::{CLOSE_SCALE, CLOSE_SECS, OPEN_SPRING};
 
 pub struct Rise {
@@ -71,10 +71,7 @@ impl Rise {
 
     /// 다 떴을 때 `r`인 바의 지금 자리, 게임 위 창 (`open_scale`)보다 세로로 덜 납작하게 시작함
     pub fn place(&self, r: D2D_RECT_F) -> D2D_RECT_F {
-        let (sx, sy) = (0.90 + 0.10 * self.open.value, 0.70 + 0.30 * self.open.value);
-        let (cx, cy) = ((r.left + r.right) / 2.0, (r.top + r.bottom) / 2.0);
-        let (w, h) = ((r.right - r.left) * sx / 2.0, (r.bottom - r.top) * sy / 2.0);
-        rect(cx - w, cy - h, cx + w, cy + h)
+        scaled(r, (0.90 + 0.10 * self.open.value, 0.70 + 0.30 * self.open.value))
     }
 
     /// 사라지며 (`x`, `y`) 쪽으로 줄어드는 변환

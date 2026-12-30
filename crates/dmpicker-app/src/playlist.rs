@@ -90,11 +90,10 @@ impl Playlist {
             .as_array()?
             .iter()
             .filter_map(|e| {
-                let (mode, diff) = (e.get("buttonMode")?.as_str()?, e.get("patternType")?.as_str()?);
                 let pattern = Pattern {
                     title: u32::try_from(e.get("title")?.as_u64()?).ok()?,
-                    mode: Mode::ALL.into_iter().find(|m| m.label() == mode)?,
-                    diff: Diff::ALL.into_iter().find(|d| d.label() == diff)?,
+                    mode: Mode::parse(e.get("buttonMode")?.as_str()?).ok()?,
+                    diff: Diff::parse(e.get("patternType")?.as_str()?).ok()?,
                 };
                 if !seen.insert(pattern) {
                     return None;

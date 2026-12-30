@@ -327,10 +327,8 @@ fn apply_settings(p: &mut Popup, v: &serde_json::Value) {
     p.music_count = v["music_count"].as_u64().unwrap_or_default() as usize;
     p.music_uploaded_at = v["music_uploaded_at"].as_u64().unwrap_or_default();
     p.music_tabs = v["music_tabs"].as_u64().unwrap_or_default() as usize;
-    if let Some(m) = v["mode"].as_str() {
-        if let Some(m) = dmpicker_search::Mode::from_label(m) {
-            p.mode_choice = m;
-        }
+    if let Some(m) = v["mode"].as_str().and_then(dmpicker_search::Mode::from_label) {
+        p.mode_choice = m;
     }
     if let Some(d) = v["diff"].as_str().and_then(dmpicker_search::Diff::from_label) {
         p.diff_choice = d;
@@ -338,15 +336,9 @@ fn apply_settings(p: &mut Popup, v: &serde_json::Value) {
     if let Some(k) = v["hotkey"].as_str().and_then(Hotkey::parse) {
         p.hotkey = k;
     }
-    if let Some(b) = v["keep_query"].as_bool() {
-        p.keep_query = b;
-    }
-    if let Some(b) = v["show_dlc"].as_bool() {
-        p.show_dlc = b;
-    }
-    if let Some(b) = v["glass"].as_bool() {
-        p.glass = b;
-    }
+    p.keep_query = v["keep_query"].as_bool().unwrap_or(p.keep_query);
+    p.show_dlc = v["show_dlc"].as_bool().unwrap_or(p.show_dlc);
+    p.glass = v["glass"].as_bool().unwrap_or(p.glass);
     p.menu_folded = v["menu_folded"].as_bool().unwrap_or(false);
     p.broadcast = v["broadcast"].as_bool().unwrap_or(false);
     p.animate = v["animate"].as_bool().unwrap_or(true);

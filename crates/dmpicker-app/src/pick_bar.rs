@@ -85,9 +85,7 @@ impl Bar {
         self.open.target = (on && self.bead.shown(0) > 0.0) as u8 as f32;
         self.open.step(dt);
         // 막대 폭만큼 곱해지는 값이라 조금만 남아도 멈출 때 튐
-        if self.open.settled_to(1e-3) {
-            self.open.snap(self.open.target);
-        }
+        self.open.land_in(1e-3);
         self.count_w.run(dt);
     }
 

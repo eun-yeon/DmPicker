@@ -6,7 +6,7 @@ use std::path::Path;
 use std::sync::mpsc::{self, Receiver};
 use std::sync::OnceLock;
 
-use dmpicker_engine::Rect;
+use dmpicker_engine::{capture, Rect};
 use windows::core::{s, w, Result, HSTRING, PCWSTR};
 use windows::Win32::Foundation::{COLORREF, FILETIME, HWND, LPARAM, POINT, RECT, SYSTEMTIME, WPARAM};
 use windows::Win32::Graphics::Gdi::*;
@@ -84,7 +84,7 @@ pub fn glass_paused() -> Option<GlassPause> {
 }
 
 pub fn find_game() -> Option<HWND> {
-    dmpicker_engine::capture::find_game_window().map(|h| h.raw())
+    capture::find_game_window().map(|h| h.raw())
 }
 
 /// `class`를 등록하고 그 클래스로 테두리 없는 최상위 창을 숨긴 채 만듦
@@ -194,20 +194,10 @@ pub fn set_clipboard_text(owner: HWND, text: &str) -> bool {
 
 /// 게임 창의 클라이언트 영역, 화면 (물리 픽셀) 좌표, 게임이 없거나 최소화했으면 None
 pub fn game_rect() -> Option<RECT> {
-    let h = find_game()?;
-    unsafe {
-        // 최소화한 창은 화면 밖 좌표라 거기 맞춰 띄우면 안 보임
-        if IsIconic(h).as_bool() {
-            return None;
-        }
-        let mut rc = RECT::default();
-        GetClientRect(h, &mut rc).ok()?;
-        let mut p = POINT { x: 0, y: 0 };
-        if !ClientToScreen(h, &mut p).as_bool() {
-            return None;
-        }
-        Some(RECT { left: p.x, top: p.y, right: p.x + rc.right, bottom: p.y + rc.bottom })
-    }
+    // 최소화한 창은 화면 밖 좌표라 거기 맞춰 띄우면 안 보임
+    let game = capture::find_game_window().filter(|game| !game.is_minimized())?;
+    let r = capture::client_rect_screen(game)?;
+    Some(RECT { left: r.x, top: r.y, right: r.x + r.w, bottom: r.y + r.h })
 }
 
 pub fn monitor_for_rect(rc: &RECT) -> HMONITOR {

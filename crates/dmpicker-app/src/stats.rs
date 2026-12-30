@@ -286,9 +286,7 @@ impl Stats {
         self.tabs.step(dt);
         for bar in &mut self.bars {
             bar.step(dt);
-            if bar.settled_to(0.1) {
-                bar.snap(bar.target);
-            }
+            bar.land_in(0.1);
         }
     }
 

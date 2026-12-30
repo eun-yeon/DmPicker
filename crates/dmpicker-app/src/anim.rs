@@ -50,7 +50,17 @@ impl Spring {
     /// `step`하고 다 왔으면 목표에 딱 맞춤
     pub fn run(&mut self, dt: f32) {
         self.step(dt);
+        self.land();
+    }
+
+    pub fn land(&mut self) {
         if self.settled() {
+            self.snap(self.target);
+        }
+    }
+
+    pub fn land_in(&mut self, eps: f32) {
+        if self.settled_to(eps) {
             self.snap(self.target);
         }
     }

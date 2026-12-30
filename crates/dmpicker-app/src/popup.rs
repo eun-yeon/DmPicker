@@ -1005,15 +1005,9 @@ impl<const N: usize, T: Copy + PartialEq> Beads<N, T> {
 
     /// 멈춘 스프링은 목표 값 그대로, 쉬는 버튼은 정확히 1배·0이라 정확한 원
     pub(crate) fn rest(&mut self) {
-        for sp in &mut self.reveal {
-            if sp.settled() {
-                sp.snap(sp.target);
-            }
-        }
+        self.reveal.iter_mut().for_each(Spring::land);
         for sp in self.press.iter_mut().chain(&mut self.stretch).chain([&mut self.nudge]) {
-            if sp.settled_to(BEAD_REST) {
-                sp.snap(sp.target);
-            }
+            sp.land_in(BEAD_REST);
         }
     }
 
@@ -2749,15 +2743,9 @@ impl Popup {
     /// 움직이는 동안엔 안 맞춤, 맞추면 1 px씩 계단처럼 튐
     /// 버튼 배율·늘어남도 멈추면 정확히 1배·0이라 쉬는 버튼은 정확한 원
     fn rest_on_pixels(&mut self) {
-        if self.open_s.settled() {
-            self.open_s.snap(self.open_s.target);
-        }
-        if self.sel_y.settled() {
-            self.sel_y.snap(self.sel_y.target);
-        }
-        if self.panel_h.settled_to(PANEL_REST) {
-            self.panel_h.snap(self.panel_h.target);
-        }
+        self.open_s.land();
+        self.sel_y.land();
+        self.panel_h.land_in(PANEL_REST);
         self.beads.rest();
     }
 
@@ -3015,9 +3003,7 @@ impl Popup {
         let m = self.px(lay::MARGIN);
         let w = self.px(lay::W) - self.beads.bar_cut(self.scale);
         let h = self.px(lay::BAR_H);
-        let (sx, sy) = open_scale(self.open_s.value);
-        let (cx, cy) = (m + w / 2.0, m + h / 2.0);
-        rect(cx - w * sx / 2.0, cy - h * sy / 2.0, cx + w * sx / 2.0, cy + h * sy / 2.0)
+        gfx::scaled(rect(m, m, m + w, m + h), open_scale(self.open_s.value))
     }
 
     fn panel_top(&self) -> f32 {
