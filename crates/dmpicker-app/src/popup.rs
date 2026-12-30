@@ -8639,8 +8639,12 @@ pub(crate) fn draw_segments(
 /// 칸 글 뒤에 `tails` px씩 비워 둔 `draw_segments`, 거기 따로 그릴 것까지 한 덩어리로 칸 가운데에 옴
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn draw_segments_beside(g: &Gfx, f: &Fonts, r: D2D_RECT_F, labels: &[&str], thumb: (f32, f32), rad: f32, s: f32, tails: &[f32]) -> Result<()> {
-    let seg = Segments { cells: labels.iter().map(|&l| (l, 1.0)).collect(), thumb, thumb_a: 1.0, arrows: None, tails };
-    draw_segment_set(g, f, r, &seg, rad, s)
+    draw_segment_set(g, f, r, &Segments::plain(labels, thumb, tails), rad, s)
+}
+
+/// 트랙 대신 이미 그린 판 위에 놓는 `draw_segments`
+pub(crate) fn draw_segments_on_plate(g: &Gfx, f: &Fonts, r: D2D_RECT_F, labels: &[&str], thumb: (f32, f32), rad: f32, s: f32) -> Result<()> {
+    draw_segment_cells(g, f, r, &Segments::plain(labels, thumb, &[]), rad, s)
 }
 
 /// 세그먼트 컨트롤 재료: 칸마다 (글, 쓸 수 있는 정도 0 흐림 .. 1), 움직이는 손잡이 양 끝 (칸 단위)과 불투명도
@@ -8653,6 +8657,12 @@ struct Segments<'a> {
     tails: &'a [f32],
 }
 
+impl<'a> Segments<'a> {
+    fn plain(labels: &[&'a str], thumb: (f32, f32), tails: &'a [f32]) -> Self {
+        Self { cells: labels.iter().map(|&l| (l, 1.0)).collect(), thumb, thumb_a: 1.0, arrows: None, tails }
+    }
+}
+
 /// 손잡이 양 끝 (칸 단위)이 칸 `i`를 덮는 정도 0 .. 1
 fn seg_cover((left, right): (f32, f32), i: usize) -> f32 {
     (right.min(i as f32 + 1.0) - left.max(i as f32)).clamp(0.0, 1.0)
@@ -8660,11 +8670,14 @@ fn seg_cover((left, right): (f32, f32), i: usize) -> f32 {
 
 /// `draw_segments`에 흐린 칸·손잡이 불투명도·정렬 방향 화살표를 더한 것 (필터 시트)
 fn draw_segment_set(g: &Gfx, f: &Fonts, r: D2D_RECT_F, seg: &Segments, rad: f32, s: f32) -> Result<()> {
+    unsafe { g.dc.FillRoundedRectangle(&rounded(r, rad * s), &g.brush(white(FILL_TRACK))?) };
+    draw_segment_cells(g, f, r, seg, rad, s)
+}
+
+fn draw_segment_cells(g: &Gfx, f: &Fonts, r: D2D_RECT_F, seg: &Segments, rad: f32, s: f32) -> Result<()> {
     unsafe {
         let dc = &g.dc;
         let rad = rad * s;
-        let track = g.brush(white(FILL_TRACK))?;
-        dc.FillRoundedRectangle(&rounded(r, rad), &track);
         let n = seg.cells.len();
         let w = (r.right - r.left) / n as f32;
         let inset = (3.0 * s).round();

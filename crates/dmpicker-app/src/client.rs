@@ -71,6 +71,8 @@ const CLOSE_LIT: D2D1_COLOR_F = D2D1_COLOR_F { r: 196.0 / 255.0, g: 43.0 / 255.0
 const TITLE_X: f32 = lay::PAD * 2.0 + CELL * 3.0 + CELL_GAP * 2.0;
 /// 목록 위에 떠 있는 검색바, 양옆과 아래가 16
 pub(crate) const FIELD_H: f32 = 40.0;
+/// 성과표의 검색바 왼쪽에서 버튼을 고르는 판
+const MODES_W: f32 = 44.0 * 4.0;
 /// 검색바 위에 다 보이는 줄 수, 다음 줄부터는 검색바 뒤로 지나감
 const ROWS: usize = 10;
 /// 휠 한 칸이 한 줄이라 어디서 멈춰도 제목 줄 아래와 검색바 위의 여백이 같음
@@ -1401,17 +1403,29 @@ impl Window {
 
     /// 필터 버튼까지 덮는 검색바 자리
     fn full_field(&self) -> D2D_RECT_F {
+        let r = self.bar_row();
+        let left = if self.on_board() { self.modes_rect().right + self.px(lay::BTN_GAP) } else { r.left };
+        rect(left, r.top, r.right, r.bottom)
+    }
+
+    fn modes_rect(&self) -> D2D_RECT_F {
+        let r = self.bar_row();
+        rect(r.left, r.top, r.left + self.px(MODES_W), r.bottom)
+    }
+
+    /// 검색바와 그 옆의 것이 놓이는 줄
+    fn bar_row(&self) -> D2D_RECT_F {
         let bottom = self.px(H - lay::INSET);
         rect(self.menu_w() + self.px(lay::INSET), bottom - self.px(FIELD_H), self.px(W - lay::INSET), bottom)
     }
 
     /// 검색바를 그림으로 둘 때의 자리, 테두리가 바 밖으로 조금 나감
     fn field_area(&self, p: &Paint) -> D2D_RECT_F {
-        let (r, out) = (self.full_field(), p.px(lay::INSET));
+        let (r, out) = (self.bar_row(), p.px(lay::INSET));
         rect(r.left - out, r.top - out, r.right + out, r.bottom + out)
     }
 
-    /// 검색바 글 자리의 왼쪽과 폭, 아이콘 가운데는 둥근 끝의 중심이고 글은 곡 제목과 같은 세로선
+    /// 검색바 글 자리의 왼쪽과 폭, 아이콘 가운데는 둥근 끝의 중심이고 바가 줄 왼쪽 끝에서 시작하면 글은 곡 제목과 같은 세로선
     fn field_text(&self) -> (f32, f32) {
         let r = self.field();
         if self.song.is_some() {
@@ -1484,7 +1498,7 @@ impl Window {
         self.page == Page::Board && self.song.is_none()
     }
 
-    /// 곡 데이터가 아직 없으면 성과표에 버튼 손잡이와 검색바도 없음
+    /// 곡 데이터가 아직 없으면 성과표에 버튼을 고르는 판과 검색바도 없음
     fn has_modes(&self) -> bool {
         self.on_board() && self.board.any
     }
@@ -1690,8 +1704,9 @@ impl Window {
         if self.tabbed() && inside(tabs) {
             return Some(Hit::Tab(popup::segment_at(&tabs, at.0, TABS.len())));
         }
-        if self.has_modes() && inside(tabs) {
-            return Some(Hit::Mode(Mode::ALL[popup::segment_at(&tabs, at.0, Mode::ALL.len())]));
+        let modes = self.modes_rect();
+        if self.has_modes() && inside(modes) {
+            return Some(Hit::Mode(Mode::ALL[popup::segment_at(&modes, at.0, Mode::ALL.len())]));
         }
         if self.scroll().is_some_and(|scroll| scroll.over(at)) {
             return Some(Hit::Scroll);
@@ -1700,7 +1715,7 @@ impl Window {
             return Some(Hit::Notice);
         }
         if !first && self.on_board() {
-            return self.board.at(at, self.rows_rect(), self.px(lay::ROW_H), self.scale).map(|chart| Hit::Row(RowId::Cell(chart)));
+            return self.board.at(at, self.rows_rect(), self.scale).map(|chart| Hit::Row(RowId::Cell(chart)));
         }
         if let Some(day) = self.on_stats().then(|| self.stats.at(at, self.content_rect(), self.scale)).flatten() {
             return (!first).then_some(Hit::Day(day));
@@ -1806,7 +1821,7 @@ impl Window {
 
     /// 목록이 시작하는 자리 (DIP), 이 위로 올라간 줄은 가려짐
     fn list_edge(&self) -> f32 {
-        if self.tabbed() || self.has_modes() {
+        if self.tabbed() {
             PLAYED_TOP
         } else {
             BAR_H
@@ -1848,8 +1863,8 @@ impl Window {
         if self.on_matches() {
             Some((&mut self.played.scroll, step, step, end))
         } else if self.on_board() {
-            let end = self.board.end(TABBED_ROWS, row_h);
-            Some((&mut self.board.scroll, row_h, row_h * TABBED_ROWS as f32, end))
+            let end = self.board.end(ROWS, row_h);
+            Some((&mut self.board.scroll, row_h, row_h * ROWS as f32, end))
         } else {
             None
         }
@@ -1865,7 +1880,7 @@ impl Window {
 
     /// 바와 검색바 사이에 다 보이는 줄
     fn rows_rect(&self) -> D2D_RECT_F {
-        let (top, rows) = (self.list_top(), if self.on_board() { TABBED_ROWS } else { self.listed().1 });
+        let (top, rows) = (self.list_top(), self.listed().1);
         rect(self.menu_w(), top, self.px(W), top + self.px(lay::ROW_H) * rows as f32)
     }
 
@@ -2182,7 +2197,7 @@ impl Window {
         } else if self.on_matches() {
             self.seen_matches().flat_map(|(m, _)| &m.songs).filter_map(|(look, _)| Some(look.as_ref()?.song)).collect()
         } else if self.on_board() {
-            self.board.seen(area, self.list_top(), self.px(lay::ROW_H)).flat_map(|(i, _)| self.board.charts(i)).map(|chart| chart.song).collect()
+            self.board.seen(area, self.list_top(), self.scale).flat_map(|(i, _)| self.board.charts(i)).map(|chart| chart.song).collect()
         } else if self.on_list() {
             let list = self.listed().0;
             visible(list, area, s).map(|b| list.items[b.index].look.song).collect()
@@ -2255,8 +2270,8 @@ impl Window {
         let apart = self.alone && self.on_recent() && (!self.rise.on || self.rise.alpha() < 1.0);
         let shape = match kind {
             Page::Recent => self.filter.button.beads.geometry_with(p.g, bar, picks, !apart, s)?.cast()?,
-            Page::Board => self.board.button.beads.geometry_with(p.g, bar, None, true, s)?.cast()?,
-            _ => unsafe { p.g.factory.CreateRoundedRectangleGeometry(&rounded(bar, (bar.bottom - bar.top) / 2.0))? }.cast()?,
+            Page::Board => self.board.button.beads.geometry(p.g, bar, s)?.cast()?,
+            _ => capsule(p.g, bar)?,
         };
         Ok(Some((shape, apart)))
     }
@@ -2284,7 +2299,7 @@ impl Window {
                         let at = self.field_area(p);
                         *image = g.cache_bitmap((at.right - at.left, at.bottom - at.top), || {
                             unsafe { g.dc.SetTransform(&windows_numerics::Matrix3x2::translation(-at.left, -at.top)) };
-                            draw_plate(g, &field)
+                            self.draw_field_plate(g, &field)
                         })?.map(|bmp| (bmp, at));
                     }
                 }
@@ -2320,7 +2335,7 @@ impl Window {
                 }
             }
         } else if self.on_board() {
-            for (i, _) in self.board.seen(area, self.list_top(), row_h) {
+            for (i, _) in self.board.seen(area, self.list_top(), self.scale) {
                 keep((i as u64, 0), None, false, row_h, 0.0, &|| self.board.draw_line(p, i, (0.0, width), 0.0, |song| res.jacket(song), res.jacket_badges.as_ref()).map(|_| None))?;
             }
         } else {
@@ -2689,6 +2704,16 @@ impl Window {
         self.hover.filter(|&hit| self.lit(hit))
     }
 
+    /// 검색바와 그 옆에서 버튼을 고르는 판의 바탕
+    fn draw_field_plate(&self, g: &Gfx, bar: &Field) -> Result<()> {
+        draw_plate(g, bar)?;
+        if self.has_modes() {
+            let r = self.modes_rect();
+            draw_plate(g, &(capsule(g, r)?, (r.top, r.bottom)))?;
+        }
+        Ok(())
+    }
+
     /// 검색바와 녹아 붙은 선택 막대와 필터 버튼
     /// 바와 버튼이 한 모양이라 바에 호버 밝기를 넣으면 버튼까지 같이 깜빡임, 곡 검색 바처럼 안 넣음
     fn draw_field(&self, p: &Paint, l: &Layers) -> Result<()> {
@@ -2721,13 +2746,16 @@ impl Window {
         unsafe { dc.SetTransform(&at) };
         match &l.plate {
             Some((image, at)) => unsafe { dc.DrawBitmap(image, Some(at), 1.0, D2D1_INTERPOLATION_MODE_NEAREST_NEIGHBOR, None, None) },
-            None => draw_plate(g, &l.bar)?,
+            None => self.draw_field_plate(g, &l.bar)?,
         }
         if l.button.is_none() {
             button()?;
         }
         g.fill_icon(Icon::Search, r.left + half, r.top + half, p.px(CELL_ICON), &g.brush(SUB)?)?;
         self.find().draw(p, r, self.field_text(), side::SEARCH_HINT, self.caret())?;
+        if self.has_modes() {
+            popup::draw_segments_on_plate(g, p.f, self.modes_rect(), &Mode::ALL.map(Mode::label), self.board.tabs.ends(), FIELD_H / 2.0, p.s)?;
+        }
         l.picks.iter().for_each(|panel| show_panel(p, panel, gfx::pt(0.0, 0.0)));
         unsafe { dc.SetTransform(&still) };
         if alpha < 1.0 {
@@ -2818,9 +2846,6 @@ impl Window {
         }
         if self.tabbed() {
             self.draw_tabs(p, &mut live.played)?;
-        }
-        if self.has_modes() {
-            popup::draw_segments(g, f, self.tabs_rect(), &Mode::ALL.map(Mode::label), self.board.tabs.ends(), lay::SEG_R, p.s)?;
         }
         if self.on_stats() {
             let over = if let Some(Hit::Day(i)) = self.over() { Some(i) } else { None };
@@ -2915,7 +2940,7 @@ impl Window {
 
     fn draw_board(&self, p: &Paint, res: &Res) -> Result<()> {
         let (area, row_h, rolled) = (self.list_rect(), p.px(lay::ROW_H), res.rolled.borrow());
-        for (i, y) in self.board.seen(area, self.list_top(), row_h) {
+        for (i, y) in self.board.seen(area, self.list_top(), self.scale) {
             for (half, chart) in self.board.charts(i).enumerate() {
                 if let Some(fill) = self.row_fill(RowId::Cell(chart)) {
                     light(p, board::cell_rect((area.left, area.right), half, (y, y + row_h), p.s), fill)?;
@@ -3267,6 +3292,10 @@ struct MatchLook {
     songs: [(Option<RowLook>, bool); 5],
 }
 
+fn capsule(g: &Gfx, r: D2D_RECT_F) -> Result<ID2D1Geometry> {
+    unsafe { g.factory.CreateRoundedRectangleGeometry(&rounded(r, (r.bottom - r.top) / 2.0))? }.cast()
+}
+
 /// 바가 있는 화면에서 먼저 기록해 두는 그림, `bar`는 바와 선택 막대와 필터 버튼이 녹아 붙은 모양
 struct Layers {
     bar: Field,
@@ -3488,7 +3517,7 @@ fn refresh(a: &mut App) {
     }
     c.follow_played(played, popup, varchive::now());
     let row_h = c.px(lay::ROW_H);
-    let turned = c.on_board() && c.board.follow(popup, TABBED_ROWS, row_h)
+    let turned = c.on_board() && c.board.follow(popup, ROWS, row_h)
         || c.on_stats() && c.stats.follow(auto, member, today, popup.songs());
     if turned {
         c.wake();

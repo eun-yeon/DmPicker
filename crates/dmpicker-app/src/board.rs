@@ -194,9 +194,16 @@ impl Board {
         }
     }
 
+    /// 줄을 올려 그리는 거리 (px)
+    /// 맨 위에선 첫 층 이름의 위 여백이 양옆과 같게 더 올려 두고, 한 줄 내리는 동안 제자리로 돌아옴
+    fn lift(&self, s: f32) -> f32 {
+        let (at, row_h) = (self.scroll.value, (lay::ROW_H * s).round());
+        (at + (HEAD_Y * s).round() * (1.0 - at / row_h).clamp(0.0, 1.0)).round()
+    }
+
     /// 조금이라도 보이는 줄의 번호와 위쪽, `top`은 첫 줄 자리
-    pub fn seen(&self, area: D2D_RECT_F, top: f32, row_h: f32) -> impl Iterator<Item = (usize, f32)> {
-        let top = top - self.scroll.drawn();
+    pub fn seen(&self, area: D2D_RECT_F, top: f32, s: f32) -> impl Iterator<Item = (usize, f32)> {
+        let (top, row_h) = (top - self.lift(s), (lay::ROW_H * s).round());
         let first = ((area.top - top) / row_h).floor().max(0.0) as usize;
         (first..self.lines.len()).map(move |i| (i, top + row_h * i as f32)).take_while(move |&(_, y)| y < area.bottom)
     }
@@ -207,13 +214,14 @@ impl Board {
     }
 
     /// 다 보이는 줄 `rows` 안에서만
-    pub fn at(&self, at: (f32, f32), rows: D2D_RECT_F, row_h: f32, s: f32) -> Option<Chart> {
+    pub fn at(&self, at: (f32, f32), rows: D2D_RECT_F, s: f32) -> Option<Chart> {
         if !inside(&rows, at) {
             return None;
         }
-        let line = ((at.1 - rows.top + self.scroll.drawn()) / row_h) as usize;
+        let row_h = (lay::ROW_H * s).round();
+        let (line, _) = self.seen(rows, rows.top, s).find(|&(_, y)| (y..y + row_h).contains(&at.1) && y + row_h <= rows.bottom)?;
         let half = (0..2).find(|&i| inside(&cell_rect((rows.left, rows.right), i, (at.1, at.1 + 1.0), s), at))?;
-        (line < self.lines.len()).then(|| self.charts(line).nth(half))?
+        self.charts(line).nth(half)
     }
 
     pub fn draw_line<'a>(&self, p: &Paint, i: usize, (left, right): (f32, f32), y: f32, jacket: impl Fn(SongId) -> Option<&'a ID2D1Bitmap1>, badges: Option<&Badges>) -> Result<()> {
