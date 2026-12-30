@@ -46,7 +46,6 @@ pub(crate) enum Part {
 }
 
 /// 줄이 놓이는 자리: 내용의 왼쪽, 키워드 줄과 메모 줄의 위쪽
-/// 위쪽은 다 더한 뒤 한 번만 반올림하게 소수까지
 #[derive(Clone, Copy)]
 pub(crate) struct Spot {
     pub x: f32,
@@ -246,22 +245,22 @@ impl Notes {
     pub fn place(&self, at: Spot, s: f32) -> D2D_RECT_F {
         let px = |v: f32| (v * s).round();
         if self.field == Some(Slot::Memo) {
-            let top = at.memo.round();
+            let top = at.memo;
             return rect(at.x, top, at.x + px(MEMO_W), top + px(lay::CHIP_H));
         }
-        let ((x, y), r) = ((at.x, at.words.round()), self.entry);
+        let ((x, y), r) = ((at.x, at.words), self.entry);
         rect(x + r.left, y + r.top, x + r.right, y + r.bottom)
     }
 
     pub fn hit(&self, to: (f32, f32), at: Spot, s: f32) -> Option<Part> {
         let px = |v: f32| (v * s).round();
-        if inside(&rect(at.x, at.memo.round(), at.x + px(MEMO_W), at.memo.round() + px(lay::CHIP_H)), to) {
+        if inside(&rect(at.x, at.memo, at.x + px(MEMO_W), at.memo + px(lay::CHIP_H)), to) {
             return Some(Part::Type(Slot::Memo));
         }
         if !inside(&self.room(at, 0.0, s), to) {
             return None;
         }
-        let own = (to.0 - at.x, to.1 - at.words.round());
+        let own = (to.0 - at.x, to.1 - at.words);
         Some(match self.chips.iter().position(|(chip, _)| inside(chip, own)) {
             Some(i) if inside(&self.chips[i].1, own) => Part::Remove(i),
             Some(_) => Part::Chip,
@@ -271,7 +270,7 @@ impl Notes {
 
     /// 칩이 보이는 칸, 왼쪽은 `out`만큼 더 넓음
     fn room(&self, at: Spot, out: f32, s: f32) -> D2D_RECT_F {
-        rect(at.x - (out * s).round(), at.words.round(), at.x + (WORDS_W * s).round(), (at.words + self.body.value * s).round())
+        rect(at.x - (out * s).round(), at.words, at.x + (WORDS_W * s).round(), at.memo - (lay::INSET * s).round())
     }
 
     /// `memo_fonts`는 적어 둔 글과 굵기가 같은 입력 글꼴, `caret`이면 캐럿이 보이는 차례, `end`는 줄의 오른쪽 끝
@@ -282,14 +281,14 @@ impl Notes {
         let room = self.room(at, lay::PAD, p.s);
         let drawn = unsafe {
             dc.PushAxisAlignedClip(&room, D2D1_ANTIALIAS_MODE_ALIASED);
-            dc.SetTransform(&windows_numerics::Matrix3x2::translation(at.x, at.words.round()));
+            dc.SetTransform(&windows_numerics::Matrix3x2::translation(at.x, at.words));
             let drawn = self.draw_words(p, words, if let Some(Part::Remove(i)) = over { Some(i) } else { None }, caret && typing(Slot::Word));
             dc.SetTransform(&windows_numerics::Matrix3x2::identity());
             dc.PopAxisAlignedClip();
             drawn
         };
         drawn?;
-        self.draw_memo(&Paint { f: memo_fonts, ..*p }, (at.x, end), (at.memo.round(), p.px(lay::CHIP_H)), memo, caret && typing(Slot::Memo))
+        self.draw_memo(&Paint { f: memo_fonts, ..*p }, (at.x, end), (at.memo, p.px(lay::CHIP_H)), memo, caret && typing(Slot::Memo))
     }
 
     fn draw_words(&self, p: &Paint, words: &[String], over: Option<usize>, caret: bool) -> Result<()> {

@@ -94,6 +94,12 @@ pub(crate) struct SongPage {
     below: bool,
 }
 
+/// 특성 칸 높이가 `tags`일 때 화면 위에서 키워드 줄까지 (px)
+/// 멈춘 자리마다 정수라야 굴리는 동안 위의 특성과 같은 때에 한 px씩 움직임
+fn words_y(tags: f32, s: f32) -> f32 {
+    ((TAGS_Y + TAGS_H + lay::INSET) * s).round() + (tags - TAGS_H) / TAG_ROW * (TAG_ROW * s).round()
+}
+
 impl SongPage {
     pub fn new(chart: Chart) -> Self {
         let mut page = Self {
@@ -177,9 +183,12 @@ impl SongPage {
 
     /// 키워드와 메모가 놓이는 자리
     pub fn spot(&self, area: D2D_RECT_F, s: f32) -> Spot {
-        let words = area.top + (TAGS_Y + self.tags.value + lay::INSET) * s;
+        // 줄 높이와 스크롤이 같이 줄 때 따로 반올림하면 서 있어야 할 줄이 1 px씩 떨림
+        // 딱 반 픽셀이면 위로, 그만큼 굴린 특성도 위로 감
+        let snap = |y: f32| (y - 0.5).ceil();
+        let words = area.top + self.scroll.drawn() - self.scroll.value + words_y(self.tags.value, s);
         let x = line_rect(area, 0.0, s).left + (LINE_PAD * s).round() + (NAME_W * s).round();
-        Spot { x, words, memo: words + (self.notes.height() + lay::INSET) * s }
+        Spot { x, words: snap(words), memo: snap(words + self.notes.height() * s + (lay::INSET * s).round()) }
     }
 
     /// 특성 `row`째 줄이 보이는 정도, 키워드가 막대에서 떨어진 만큼이라 서로 안 겹침
@@ -189,14 +198,14 @@ impl SongPage {
 
     /// 다 늘어났을 때 화면 전체의 높이
     pub fn full(&self, s: f32) -> f32 {
-        let notes = self.tags.target + lay::INSET + self.notes.full() + lay::INSET + lay::CHIP_H;
-        ((TAGS_Y + notes + lay::INSET + lay::CHIP_H + lay::INSET) * s).round()
+        let row = ((lay::CHIP_H + lay::INSET) * s).round();
+        (words_y(self.tags.target, s) + self.notes.full() * s + (lay::INSET * s).round() + row * 2.0).round()
     }
 
     /// 평면 채보 버튼, 메모 아래에서 내용과 같은 세로선
     fn flat_rect(&self, area: D2D_RECT_F, s: f32) -> D2D_RECT_F {
         let Spot { x, memo, .. } = self.spot(area, s);
-        let top = (memo + (lay::CHIP_H + lay::INSET) * s).round();
+        let top = memo + ((lay::CHIP_H + lay::INSET) * s).round();
         rect(x, top, x + (FLAT_W * s).round(), top + (lay::CHIP_H * s).round())
     }
 
@@ -219,10 +228,10 @@ impl SongPage {
         }
         self.tags.target = TAGS_H + TAG_ROW * (rows - 1) as f32;
         let moved = self.notes.lay(p, &song.user_keys) || moved;
-        let (view, words) = (area.bottom - area.top, TAGS_Y + self.tags.target + lay::INSET);
+        let (view, words) = (area.bottom - area.top, words_y(self.tags.target, p.s));
         let end = (self.full(p.s) - view).max(0.0);
         if let Some((top, bottom)) = self.notes.follow() {
-            self.scroll.reveal(((words + top) * p.s, (words + bottom) * p.s), p.px(lay::INSET), view, end);
+            self.scroll.reveal((words + top * p.s, words + bottom * p.s), p.px(lay::INSET), view, end);
         }
         // 줄이 줄어든 만큼 올라옴
         self.scroll.target = self.scroll.target.min(end);
@@ -310,9 +319,9 @@ impl SongPage {
     fn draw_rows(&self, p: &Paint, memo_fonts: &Fonts, area: D2D_RECT_F, song: &Song, over: Option<Part>, caret: bool) -> Result<()> {
         let (g, spot) = (p.g, self.spot(area, p.s));
         let right = area.right - p.px(lay::INSET) - p.px(LINE_PAD);
-        let (top, memo, chip) = (area.top + p.px(TAGS_Y), spot.memo.round(), p.px(lay::CHIP_H));
+        let (top, memo, chip) = (area.top + p.px(TAGS_Y), spot.memo, p.px(lay::CHIP_H));
         let name_b = g.brush(TEXT)?;
-        for (name, band) in [("패턴 특성", (top, p.px(TAG_H))), ("키워드", (spot.words.round(), chip)), ("메모", (memo, chip)), ("채보", (self.flat_rect(area, p.s).top, chip))] {
+        for (name, band) in [("패턴 특성", (top, p.px(TAG_H))), ("키워드", (spot.words, chip)), ("메모", (memo, chip)), ("채보", (self.flat_rect(area, p.s).top, chip))] {
             p.text_line(name, &p.f.item_bold, band, &name_b, (spot.x - p.px(NAME_W), spot.x))?;
         }
         self.draw_tags(p, (spot.x, right), area.top, song)?;
@@ -366,7 +375,8 @@ impl SongPage {
     fn draw_tags(&self, p: &Paint, (left, right): (f32, f32), top: f32, song: &Song) -> Result<()> {
         let (gap, now) = (p.px(TAG_GAP), (self.chart.mode, self.chart.diff));
         let column = |i: usize| left + ((right - left + gap) * i as f32 / TAGS as f32).round();
-        for ((mode, diff), first) in [(now, true), (self.tall.unwrap_or(now), false)] {
+        let below = (self.shown(1) > 0.0).then(|| (self.tall.unwrap_or(now), false));
+        for ((mode, diff), first) in [(now, true)].into_iter().chain(below) {
             let (tags, hues) = (traits::strongest(song.pattern_tags(mode, diff)), traits::hues(diff));
             for (i, (name, level)) in tags.into_iter().enumerate().filter(|(i, _)| (*i < TAGS) == first) {
                 let shown = self.shown(i / TAGS);
@@ -374,7 +384,7 @@ impl SongPage {
                     break;
                 }
                 let (x, end) = (column(i % TAGS), column(i % TAGS + 1));
-                let bar = (top + (TAGS_Y + TAG_ROW * (i / TAGS) as f32 + TAGS_H) * p.s).round();
+                let bar = top + p.px(TAGS_Y + TAGS_H) + p.px(TAG_ROW) * (i / TAGS) as f32;
                 let ink = with_alpha(traits::ink(SUB, level), shown);
                 p.text_line(name, &p.f.sub, (bar - p.px(TAGS_H), p.px(TAG_H)), &p.g.brush(ink)?, (x, end))?;
                 traits::draw_bar(p.g, rect(x, bar - p.px(BAR_H), end - gap, bar), p.px(BAR_GAP), level, hues, shown)?;
