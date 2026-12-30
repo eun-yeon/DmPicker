@@ -34,6 +34,7 @@ pub struct Origin {
 pub struct Saved {
     pub user: u64,
     pub at: u64,
+    pub played: Option<u64>,
     pub entry: Entry,
     pub feats: Feats,
 }
@@ -84,37 +85,47 @@ fn feats_line((user, at, chart, rate, max_combo): Key, feats: &Feats) -> String 
     format!("{v}\n")
 }
 
+pub fn chart(v: &Value) -> Option<Chart> {
+    Some(Chart {
+        song: v["song"].as_u64()?.try_into().ok()?,
+        mode: Mode::ALL.into_iter().find(|m| v["mode"] == m.label())?,
+        diff: Diff::ALL.into_iter().find(|d| v["diff"] == d.label())?,
+    })
+}
+
+pub fn judge(v: &Value) -> Option<Judge> {
+    match &v["judge"] {
+        Value::Null => Some(Judge::Standard),
+        code => [Judge::Hard, Judge::Max].into_iter().find(|&j| judge_code(j).is_some_and(|c| code == c)),
+    }
+}
+
+pub fn rate(v: &Value) -> Option<u16> {
+    v["rate"].as_u64().and_then(|n| u16::try_from(n).ok()).filter(|n| *n <= 10_000)
+}
+
 fn parse(raw: &[u8]) -> Option<Line> {
     let v: Value = serde_json::from_slice(raw).ok()?;
     if v["v"].as_u64()? != 1 {
         return None;
     }
-    let rate = |v: &Value| v["rate"].as_u64().and_then(|n| u16::try_from(n).ok()).filter(|n| *n <= 10_000);
-    let chart = Chart {
-        song: v["song"].as_u64()?.try_into().ok()?,
-        mode: Mode::ALL.into_iter().find(|m| v["mode"] == m.label())?,
-        diff: Diff::ALL.into_iter().find(|d| v["diff"] == d.label())?,
-    };
+    let chart = chart(&v)?;
     let (user, at) = (v["user"].as_u64()?, v["at"].as_u64()?);
     if let Some(feats) = v.get("feats") {
         let key = (user, at, chart, v["of"][0].as_u64()?.try_into().ok()?, v["of"][1].as_bool()?);
         return Some(Line::Feats(key, Feats::parse(feats)?));
     }
-    let judge = match &v["judge"] {
-        Value::Null => Judge::Standard,
-        code => [Judge::Hard, Judge::Max].into_iter().find(|&j| judge_code(j).is_some_and(|c| code == c))?,
-    };
     let previous = match &v["old"] {
         Value::Null => None,
         old => Some(Record::from_rate(rate(old)?, old["maxCombo"].as_bool()?)),
     };
-    let entry = Entry { chart, judge, rate: rate(&v)?, max_combo: v["maxCombo"].as_bool()?, previous, replaces: v["replaces"].as_bool()? };
-    Some(Line::Record(Saved { user, at, entry, feats: Feats::default() }))
+    let entry = Entry { chart, judge: judge(&v)?, rate: rate(&v)?, max_combo: v["maxCombo"].as_bool()?, previous, replaces: v["replaces"].as_bool()? };
+    Some(Line::Record(Saved { user, at, played: v["played"].as_u64(), entry, feats: Feats::default() }))
 }
 
 /// 서버가 갱신했다고 답한 직후에 등록한 스레드가 부름, 창에 알리기 전에 앱이 꺼져도 남음
 pub fn append(store: &Path, user: u64, at: u64, entry: &Entry, origin: &Origin) {
-    if let Err(e) = write(&store.join(FILE), &line(user, at, entry, origin)) {
+    if let Err(e) = append_line(&store.join(FILE), &line(user, at, entry, origin)) {
         eprintln!("등록 내역 저장 실패 {e}");
     }
 }
@@ -136,12 +147,12 @@ pub fn achieve(store: &Path, feats: &[(Key, Feats)]) {
     if lines.is_empty() {
         return;
     }
-    if let Err(e) = write(&store.join(FILE), &lines) {
+    if let Err(e) = append_line(&store.join(FILE), &lines) {
         eprintln!("달성 내역 저장 실패 {e}");
     }
 }
 
-fn write(path: &Path, line: &str) -> io::Result<()> {
+pub fn append_line(path: &Path, line: &str) -> io::Result<()> {
     let mut file = OpenOptions::new().read(true).append(true).create(true).open(path)?;
     let mut last = *b"\n";
     if file.seek(SeekFrom::End(0))? > 0 {

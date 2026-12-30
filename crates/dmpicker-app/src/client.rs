@@ -1,4 +1,4 @@
-//! 게임이 꺼져 있어도 트레이에서 열어 두는 창: 왼쪽 메뉴로 최근 등록, 최근 플레이, 성과표, 분석, 설정을 오감
+//! 게임이 꺼져 있어도 트레이에서 열어 두는 창: 왼쪽 메뉴로 최근 등록, 최근 플레이, 성과표, 통계, 설정을 오감
 
 use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, HashMap};
@@ -41,7 +41,7 @@ use crate::scroll::{Scroll, Span};
 use crate::side::{Band, List, Row, RowLook, RowState, Search};
 use crate::song_notes::{self, Slot};
 use crate::song_page::{self, SongPage};
-use crate::stats::{self, Stats};
+use crate::stats::Stats;
 use crate::swipe::Swipe;
 use crate::update::{DataNotice, Install, VersionLine};
 use crate::upload::Chart;
@@ -89,8 +89,6 @@ const _: () = assert!(PLAYED_TOP - BAR_H == lay::ROW_H);
 /// 손잡이 아래에서 시작하는 목록에 다 보이는 줄 수
 const TABBED_ROWS: usize = ROWS - 1;
 const NONE_TODAY: &str = "오늘 등록한 기록 없음";
-/// 분석은 검색바가 없어서 줄이 창 아래 여백까지 내려옴
-const _: () = assert!(BAR_H + stats::LIST_Y + lay::PAD * 2.0 + lay::ROW_H * stats::ROWS as f32 == H);
 /// 판 하나: 지난 시간 줄과 곡 줄 다섯
 const MATCH_H: f32 = CELL + lay::ROW_H * 5.0;
 const MATCH_STEP: f32 = MATCH_H + lay::PAD;
@@ -121,7 +119,7 @@ const PAGES: [(Page, Icon, &str); 5] = [
     (Page::Recent, Icon::History, "최근 등록"),
     (Page::Played, Icon::Played, played::NAME),
     (Page::Board, Icon::Note, "성과표"),
-    (Page::Stats, Icon::Chart, "분석"),
+    (Page::Stats, Icon::Chart, "통계"),
     (Page::Settings, Icon::Settings, "설정"),
 ];
 
@@ -287,7 +285,7 @@ enum Hit {
     Mode(Mode),
     /// 성과표에서 모아 볼 것 (`Only::ALL` 차례), None이면 메뉴를 여닫는 버튼
     Only(Option<usize>),
-    /// 분석의 막대
+    /// 통계의 막대
     Day(usize),
     Row(RowId),
     Song(song_page::Part),
@@ -1420,7 +1418,7 @@ impl Window {
 
     /// 검색바가 있는 화면, 기록이 없어 아직 안 뜬 것도 침 (`has_bar`)
     fn bar(&self) -> Option<Page> {
-        (self.on_recent() || self.on_plays() || self.has_modes()).then_some(self.page)
+        (self.on_list() || self.has_modes()).then_some(self.page)
     }
 
     /// 등록하거나 친 기록이 없으면 찾을 것도 없어서 검색바가 없음, 그동안 친 글도 안 받음
@@ -1492,7 +1490,7 @@ impl Window {
 
     /// `List`에 담은 줄이 보임
     fn on_list(&self) -> bool {
-        self.on_recent() || self.on_plays() || self.on_stats()
+        self.on_recent() || self.on_plays()
     }
 
     /// 설정에서 최근 플레이를 끄면 손잡이도 없음
@@ -1523,13 +1521,16 @@ impl Window {
         if self.on_board() {
             return self.board.is_empty();
         }
+        if self.on_stats() {
+            return !self.stats.any;
+        }
         let list = self.listed().0;
         self.on_list() && list.rows() == 0 && visible(list, self.list_rect(), self.scale).next().is_none()
     }
 
     /// 곡 데이터 안내가 나올 수 있는 자리, 검색으로 안 나온 건 데이터가 없어서가 아님
     fn has_notice(&self) -> bool {
-        self.is_bare() && !self.has_bar() && !(self.on_stats() && self.stats.any)
+        self.is_bare() && !self.has_bar()
     }
 
     /// 안내가 바뀌는 중
@@ -1802,8 +1803,6 @@ impl Window {
     fn list_edge(&self) -> f32 {
         if self.tabbed() || self.has_modes() {
             PLAYED_TOP
-        } else if self.on_stats() && self.stats.any {
-            BAR_H + stats::LIST_Y
         } else {
             BAR_H
         }
@@ -1820,21 +1819,21 @@ impl Window {
 
     /// 지금 화면의 목록과 다 보이는 줄 수
     fn listed(&self) -> (&List, usize) {
-        if self.on_plays() { (&self.played.list, TABBED_ROWS) } else if self.on_stats() { (&self.stats.list, stats::ROWS) } else { (&self.list, ROWS) }
+        if self.on_plays() { (&self.played.list, TABBED_ROWS) } else { (&self.list, ROWS) }
     }
 
     fn listed_mut(&mut self) -> &mut List {
         if self.on_plays() { &mut self.played.list } else { &mut self.list }
     }
 
-    /// 지금 화면에서 내리는 것, 분석은 늘 다 보여서 없음
+    /// 지금 화면에서 내리는 것, 통계는 늘 다 보여서 없음
     fn scroll(&self) -> Option<&Scroll> {
         if self.on_matches() {
             Some(&self.played.scroll)
         } else if self.on_board() {
             Some(&self.board.scroll)
         } else {
-            (self.on_recent() || self.on_plays()).then(|| &self.listed().0.scroll)
+            self.on_list().then(|| &self.listed().0.scroll)
         }
     }
 
@@ -1852,7 +1851,7 @@ impl Window {
     }
 
     fn span(&self) -> Option<Span> {
-        (self.on_recent() || self.on_plays() || self.on_board()).then(|| {
+        (self.on_list() || self.on_board()).then(|| {
             let row_h = self.px(lay::ROW_H);
             let full = if self.on_board() { self.board.full(row_h) } else { self.listed().0.full(row_h) };
             Span::new(self.rows_rect(), full, self.scale)
@@ -2169,9 +2168,11 @@ impl Window {
             self.seen_matches().flat_map(|(m, _)| &m.songs).filter_map(|(look, _)| Some(look.as_ref()?.song)).collect()
         } else if self.on_board() {
             self.board.seen(area, self.list_top(), self.px(lay::ROW_H)).flat_map(|(i, _)| self.board.charts(i)).map(|chart| chart.song).collect()
-        } else {
+        } else if self.on_list() {
             let list = self.listed().0;
             visible(list, area, s).map(|b| list.items[b.index].look.song).collect()
+        } else {
+            Vec::new()
         };
         if let Some(res) = &mut self.res {
             if res.jackets.len() > ROWS * 8 {
@@ -2346,6 +2347,8 @@ impl Window {
             Some(listed(&|| self.draw_board(p, res))?)
         } else if self.on_list() {
             Some(listed(&|| self.draw_rows(p, res, whole))?)
+        } else if self.on_stats() && bare.is_some() {
+            Some(listed(&|| Ok(()))?)
         } else {
             None
         };
@@ -2855,7 +2858,7 @@ impl Window {
         } else if let (why, None) = self.look.switches[AUTO] {
             why
         } else if self.on_stats() {
-            if self.stats.any { NONE_TODAY } else { auto_record::NO_UPLOADS }
+            if self.look.switches[AUTO].1 == Some(true) { "플레이한 판 없음" } else { "설정에서 자동 성과 등록을 켜면 사용 가능" }
         } else if self.rise.on {
             popup::NO_MATCH
         } else if !self.alone || self.filter.filter.day.is_some() {
@@ -3301,7 +3304,7 @@ fn visible(list: &List, area: D2D_RECT_F, s: f32) -> impl Iterator<Item = side::
 }
 
 /// 곡 제목과 그 채보의 레벨, 층수
-pub(crate) fn about(chart: Chart, song: Option<&Song>) -> (String, Option<u8>, Option<f32>) {
+fn about(chart: Chart, song: Option<&Song>) -> (String, Option<u8>, Option<f32>) {
     // 새 곡이 나온 뒤에 친 기록을 옛 곡 데이터로 열 수 있음, 데이터를 받으면 폴더가 바뀌어 다시 만듦
     let Some(song) = song else { return (popup::unknown_song(chart.song), None, None) };
     (song.name.clone(), song.level(chart.mode, chart.diff), song.floor(chart.mode, chart.diff))
@@ -3471,7 +3474,7 @@ fn refresh(a: &mut App) {
     c.follow_played(played, popup, varchive::now());
     let row_h = c.px(lay::ROW_H);
     let turned = c.on_board() && c.board.follow(popup, TABBED_ROWS, row_h)
-        || c.on_stats() && c.stats.follow(auto.done(member), (auto.serial, member, today), popup.songs(), row_h);
+        || c.on_stats() && c.stats.follow(auto, member, today, popup.songs());
     if turned {
         c.wake();
         if let Some(res) = &c.res {

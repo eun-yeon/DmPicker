@@ -41,6 +41,7 @@ mod record_filter;
 mod replace;
 mod rise;
 mod scene;
+mod scores;
 mod scroll;
 mod shots;
 mod side;

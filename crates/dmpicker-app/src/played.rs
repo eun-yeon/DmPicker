@@ -14,7 +14,7 @@ const MATCHES: usize = 200;
 const PLAYS: usize = 1000;
 
 /// 한 곡이 이보다 길어서 그 안에 같은 곡이 또 뜨면 가렸다 다시 보인 완료창이나 밴픽
-const SAME_SECS: u64 = 60;
+pub const SAME_SECS: u64 = 60;
 
 /// 밴픽에 나온 곡과 내가 제외했는지, 못 읽은 곡은 None
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]

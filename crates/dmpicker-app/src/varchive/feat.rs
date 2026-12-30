@@ -177,7 +177,7 @@ pub enum Feat {
     Top(Option<u8>, u8, u32),
 }
 
-fn floor_text(floor: u16) -> String {
+pub(crate) fn floor_text(floor: u16) -> String {
     format!("{}.{}층", floor / 10, floor % 10)
 }
 

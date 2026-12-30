@@ -1133,19 +1133,6 @@ impl RowLook {
         }
     }
 
-    /// 등록 한 번으로 오른 채보, 레이트가 안 올랐거나 전 기록을 모르면 새 레이트만
-    pub fn rise(entry: &upload::Entry, (title, level, floor): (String, Option<u8>, Option<f32>)) -> Self {
-        let (risen, new, [old, after]) = (entry.risen(), entry.merged().rate_text(), entry.marks());
-        let lit = new.len();
-        let sub = if risen > 0 { entry.change_text() } else { new };
-        let mut look = Self::plain(entry.chart, (title, sub), level, floor.filter(|_| risen == 0), String::new());
-        if risen > 0 {
-            let gain = format!("+{:.2}%", f32::from(risen) / 100.0);
-            look.gain = std::mem::replace(&mut look.chart, gain);
-        }
-        Self { lit, marks: [old.filter(|_| risen > 0), after], ..look }
-    }
-
     /// 배지와 이룬 것이 없는 줄, `sub`는 제목 아래, `floor`는 난이도 앞, `end`는 난이도 아래
     pub fn plain(chart: Chart, (title, sub): (String, String), level: Option<u8>, floor: Option<f32>, end: String) -> Self {
         Self {

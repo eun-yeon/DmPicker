@@ -22,11 +22,12 @@ use crate::beam::Glow;
 use crate::driver::{frame_method, original, Prover};
 use crate::http::FailureKind;
 use crate::shots::{self, Shot};
+use crate::scores::Score;
 use crate::toast::Art;
 use crate::upload::{self, Chart, Outcome, Problem};
 use crate::varchive::feat::{self, Before, Feats};
 use crate::varchive::SongRecords;
-use crate::{history, music, side, sys, toast, varchive, App, Badge};
+use crate::{history, music, played, scores, side, stats, sys, toast, varchive, App, Badge};
 
 pub const READY: u32 = WM_APP + 12;
 pub(crate) const NO_UPLOADS: &str = "등록한 기록 없음";
@@ -93,6 +94,11 @@ struct Entry {
 impl Entry {
     fn new(kind: Kind, pattern: Pattern, judge: Judge, record: Record, source: &'static str) -> Self {
         Self { kind, pattern, judge, record, source, at: 0, shot: Shot::default(), tried: false }
+    }
+
+    /// 레이트로 줄이기 전 점수, 끝난 판에서 바로 읽었으면 모름
+    fn score(&self) -> Option<u32> {
+        (self.source != ROUND).then_some(self.record.score)
     }
 
     fn allowed(&self, kinds: [bool; Kind::ALL.len()], hard_max: bool) -> bool {
@@ -174,8 +180,8 @@ impl Watch {
 
     /// 완료창이 안 보임, `recent`는 본 지 얼마 안 됐는지
     fn away(&mut self, recent: bool) {
-        // 적은 온라인 결과를 커서나 레벨 업 창이 잠깐 가려도 다시 적지 않게 기억함
-        if self.online && self.written && recent {
+        // 적은 완료창을 커서나 레벨 업 창이 잠깐 가려도 다시 적지 않게 기억함
+        if self.written && recent {
             return;
         }
         self.passed();
@@ -913,6 +919,8 @@ pub struct Done {
     at: u64,
     /// 등록하거나 못 보낸 날 (`day`)
     pub day: i32,
+    /// 친 때, 성과 등록 창에서 올렸으면 없음
+    pub played: Option<u64>,
     pub entry: upload::Entry,
     pub failed: Option<String>,
     pub feats: Feats,
@@ -920,7 +928,7 @@ pub struct Done {
 
 impl Done {
     fn new(user: Option<u64>, at: u64, entry: upload::Entry, failed: Option<String>) -> Self {
-        Self { id: 0, user, at, day: sys::local_day(at).unwrap_or_default(), entry, failed, feats: Feats::default() }
+        Self { id: 0, user, at, day: sys::local_day(at).unwrap_or_default(), played: None, entry, failed, feats: Feats::default() }
     }
 
     /// 파일에 남은 그 기록, 전 기록은 파일에 레이트로만 남아 점수와 다를 수 있어서 안 견줌
@@ -931,7 +939,7 @@ impl Done {
 }
 
 fn saved(raw: &[u8]) -> Vec<Done> {
-    history::parse_all(raw).map(|s| Done { feats: s.feats, ..Done::new(Some(s.user), s.at, s.entry, None) }).collect()
+    history::parse_all(raw).map(|s| Done { feats: s.feats, played: s.played, ..Done::new(Some(s.user), s.at, s.entry, None) }).collect()
 }
 
 /// 이룬 것을 아직 안 센 등록
@@ -963,8 +971,10 @@ pub struct Jobs {
     unsaved: Arc<AtomicBool>,
     /// 이 앱으로 등록한 기록, 최근 것부터, 못 보낸 줄은 앱을 끄면 사라짐
     done: VecDeque<Done>,
-    /// 켜기 전까지 등록한 기록을 푸는 중, 창을 열 때 받음 (`take_history`)
-    old: Option<thread::JoinHandle<Vec<Done>>>,
+    /// 끝까지 친 판, 최근 것부터, 켜기 전 판은 통계에 보이는 날까지만
+    pub scores: VecDeque<Score>,
+    /// 켜기 전까지 등록한 기록과 친 판을 푸는 중, 창을 열 때 받음 (`take_history`)
+    old: Option<thread::JoinHandle<(Vec<Done>, Vec<Score>)>>,
     /// `done`이 바뀔 때마다 늘어남
     pub serial: usize,
     fresh: Vec<Fresh>,
@@ -1036,8 +1046,9 @@ impl Jobs {
     }
 
     /// 서버가 갱신한 기록, 등록 직전 기록을 모르면 이룬 것을 못 셈
-    pub fn registered(&mut self, user: u64, at: u64, entry: &upload::Entry, before: Before) {
+    pub fn registered(&mut self, user: u64, (at, played): (u64, Option<u64>), entry: &upload::Entry, before: Before) {
         self.log(Some(user), at, entry, None);
+        self.done[0].played = played;
         // 하드와 맥스는 조회 API가 안 줘서 못 셈
         if entry.judge == Judge::Standard {
             self.fresh.push(Fresh { user, id: self.serial, chart: entry.chart, before });
@@ -1086,18 +1097,36 @@ impl Jobs {
 
     /// 파일은 바로 읽고 푸는 건 다른 스레드에 맡김, 그 뒤에 덧붙는 기록은 따로 알려서 (`music::logger`) 두 번 안 들어감
     pub fn load_history(&mut self, store: &Path) {
-        let raw = history::read(store);
-        self.old = Some(thread::spawn(move || saved(&raw)));
+        let (raw, plays) = (history::read(store), scores::read(store));
+        let first = sys::local_day(varchive::now()).unwrap_or_default() + 1 - stats::DAYS as i32;
+        self.old = Some(thread::spawn(move || (saved(&raw), scores::since(&plays, first).collect())));
     }
 
     /// 덜 풀렸으면 기다림, 창이 먼저 뜨면 빈 목록이 잠깐 보임
     pub fn take_history(&mut self) {
         if let Some(old) = self.old.take() {
-            for done in old.join().unwrap_or_default() {
+            let (done, scores) = old.join().unwrap_or_default();
+            for done in done {
                 self.serial += 1;
                 self.done.push_back(Done { id: self.serial, ..done });
             }
+            self.scores.extend(scores);
         }
+    }
+
+    /// 기록을 넘었는지와 상관없이 친 판으로 남기고 파일에 적을 줄을 돌려줌
+    fn count(&mut self, item: &Entry) -> Option<String> {
+        // 선곡 화면에서 읽은 건 이번 판이 아닌 전 최고 기록일 수 있음
+        let entry = uncompared(item).filter(|_| item.source != LIST)?;
+        let user = self.account?;
+        if self.scores.front().is_some_and(|last| last.chart == entry.chart && item.at.saturating_sub(last.at) < played::SAME_SECS) {
+            return None;
+        }
+        let day = sys::local_day(item.at)?;
+        let score = Score { user, at: item.at, day, chart: entry.chart, judge: entry.judge, rate: entry.rate, max_combo: entry.max_combo };
+        let line = score.line(item.kind.key(), item.score());
+        self.scores.push_front(score);
+        Some(line)
     }
 
     pub fn load_judges(&mut self, store: &Path) {
@@ -1391,8 +1420,8 @@ pub fn sync(a: &mut App) {
         a.auto.settle(&a.popup.records);
     }
     let account = a.auto.account;
-    let kinds = Kind::enabled(a.popup.auto_kinds, a.popup.auto_hard_max);
-    let register = account.is_some() && kinds.contains(&true);
+    // 종류를 다 꺼도 통계에 넣을 점수는 읽음
+    let register = account.is_some();
     let Some(refs) = a.refs.as_ref().filter(|_| register || a.popup.played) else {
         a.auto.monitor = None;
         return;
@@ -1429,7 +1458,7 @@ fn start_next(a: &mut App) {
     let Some(path) = &a.popup.account_path else { return };
     let Some((item, mut entry, better)) = a.auto.next(&a.popup.records) else { return };
     let (path, token, log) = (path.clone(), a.popup.records.token.clone(), music::logger(a));
-    let origin = history::Origin { source: item.source, played: Some(item.at), score: (item.source != ROUND).then_some(item.record.score) };
+    let origin = history::Origin { source: item.source, played: Some(item.at), score: item.score() };
     let body = upload::single_body(&entry, a.popup.songs());
     let (send, rx) = sys::channel(a.popup.hwnd.0 as isize, READY);
     let before = a.popup.records.song(entry.chart.song, entry.chart.mode);
@@ -1483,7 +1512,7 @@ pub(crate) fn go_on(a: &mut App) {
     });
 }
 
-pub(crate) fn registered(a: &mut App, user: u64, at: u64, entry: &upload::Entry, before: Before) {
+pub(crate) fn registered(a: &mut App, user: u64, at: (u64, Option<u64>), entry: &upload::Entry, before: Before) {
     let serial = a.auto.serial;
     a.auto.registered(user, at, entry, before);
     a.auto.held = a.auto.soon() && !a.side.model.busy() && a.client.hold(serial);
@@ -1589,6 +1618,11 @@ pub fn receive(a: &mut App) {
         }
     }
     while let Some(item) = a.auto.monitor.as_ref().and_then(|m| m.rx.try_recv().ok()) {
+        // 자동 등록을 끈 종류의 판도 통계에는 들어감
+        if let Some(line) = a.auto.count(&item) {
+            let store = a.store.clone();
+            thread::spawn(move || scores::append(&store, &line));
+        }
         if !item.allowed(a.popup.auto_kinds, a.popup.auto_hard_max) {
             continue;
         }
