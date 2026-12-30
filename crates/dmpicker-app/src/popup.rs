@@ -3140,7 +3140,8 @@ impl Popup {
 
     /// 곡의 키워드를 고쳐 저장, 못 하면 이유
     pub(crate) fn change_keywords(&mut self, song: u32, change: impl FnOnce(&mut Vec<String>)) -> std::result::Result<(), &'static str> {
-        let Some(i) = self.catalog.songs.iter().position(|s| s.id == song) else { return Ok(()) };
+        // 곡 화면을 연 채 그 곡이 없는 데이터로 바뀔 수 있음, 된 것으로 치면 친 글이 사라짐
+        let Some(i) = self.catalog.songs.iter().position(|s| s.id == song) else { return Err(crate::keywords::SAVE_FAILED) };
         let mut words = self.catalog.songs[i].user_keys.clone();
         change(&mut words);
         self.find_rev += 1;

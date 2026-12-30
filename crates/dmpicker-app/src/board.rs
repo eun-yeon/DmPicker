@@ -18,7 +18,7 @@ use crate::popup::{self, lay, Badges, Paint, Popup, SegThumb};
 use crate::scroll::Scroll;
 use crate::side::inside;
 use crate::upload::Chart;
-use crate::varchive::{Badge, Record};
+use crate::varchive::{feat::floor_text, Badge, Record};
 
 /// 층 이름은 줄 하나 높이의 아래쪽에 붙음, 높이가 같아야 어디까지 굴려도 줄이 반쯤 걸치지 않음
 const HEAD_Y: f32 = 20.0;
@@ -293,16 +293,17 @@ fn lay_out(songs: &[Song], mode: Mode, records: Option<&Records>, keep: impl Fn(
         if !keep(chart, song, level) {
             continue;
         }
-        let floor = song.floor(mode, diff).map(|f| (f * 10.0).round() as i32);
+        let floor = song.floor(mode, diff).map(|f| (f * 10.0).round() as u16);
         let record = records.and_then(|r| r.get(&(song.id, diff)));
         found.push(((floor, if floor.is_none() { level } else { 0 }, record.map(Record::rate)), chart, song, level, record));
     }
     found.sort_by(|a, b| b.0.cmp(&a.0));
     let (mut lines, mut cells) = (Vec::new(), Vec::with_capacity(found.len()));
     for group in found.chunk_by(|a, b| a.0.0 == b.0.0) {
-        let played = group.iter().filter(|(.., record)| record.is_some()).count();
-        let name = group[0].0.0.map_or("층수 없음".into(), |f| format!("{}.{}층", f / 10, f % 10));
-        lines.push(Line::Head(name, format!("{}개 중 {played}개 기록", group.len())));
+        let (all, played) = (group.len(), group.iter().filter(|(.., record)| record.is_some()).count());
+        // 연결 전이나 받기 전에 0개라고 하면 기록이 없는 것으로 읽힘
+        let note = if records.is_some() { format!("{all}개 중 {played}개 기록") } else { format!("{all}개") };
+        lines.push(Line::Head(group[0].0.0.map_or_else(|| "층수 없음".into(), floor_text), note));
         for pair in group.chunks(2) {
             let first = cells.len();
             cells.extend(pair.iter().map(|(_, chart, song, level, record)| Cell {

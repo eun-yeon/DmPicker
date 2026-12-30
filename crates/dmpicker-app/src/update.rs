@@ -377,7 +377,7 @@ impl Install {
 
     pub fn description(self, text: &str) -> &str {
         match self {
-            Self::Blocked => "못 보낸 기록을 먼저 등록해 주세요",
+            Self::Blocked => "기록을 먼저 등록해 주세요",
             Self::Downloading => "업데이트 받는 중",
             Self::Retry => http::CHECK_INTERNET,
             Self::Page => "릴리즈 페이지에서 받아 주세요",
@@ -393,7 +393,7 @@ impl Install {
     fn line(self, state: &str, newer: Option<Version>) -> VersionLine {
         let state = match self {
             Self::Downloading => return VersionLine { note: self.description(state).into(), checking: true, install: self, newer },
-            Self::Blocked => "못 보낸 기록 등록 후 업데이트 가능",
+            Self::Blocked => "기록 등록 후 업데이트 가능",
             Self::Retry | Self::Page => "업데이트 실패",
             _ => state,
         };
