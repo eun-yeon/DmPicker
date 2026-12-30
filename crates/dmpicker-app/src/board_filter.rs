@@ -288,7 +288,8 @@ impl Menu {
 
     pub fn step(&mut self, dt: f32, s: f32) {
         if self.button.shown().is_some() {
-            for part in self.picks() {
+            // 묶음 줄엔 체크 대신 고른 수를 적음
+            for part in self.picks().into_iter().filter(|part| !matches!(part, Part::Side(Flyout::Packs, _))) {
                 let to = self.on(part) as u8 as f32;
                 self.marks.entry(part).or_insert_with(|| Tween::new(to)).go(to, popup::QUICK_SECS, popup::QUICK_EASE);
             }

@@ -456,6 +456,7 @@ pub(crate) struct Window {
     res: Option<Res>,
     /// 마지막으로 다 그린 모습, 다시 그리면 버림
     still: Option<Still>,
+    capsule: Option<(D2D_RECT_F, ID2D1Geometry)>,
     /// 마지막으로 그린 줄에서 보이는 것
     movers: RefCell<Vec<Mover>>,
     look: Look,
@@ -559,6 +560,7 @@ impl Window {
             hwnd,
             res: None,
             still: None,
+            capsule: None,
             movers: RefCell::default(),
             look: Look::default(),
             notice: None,
@@ -753,6 +755,7 @@ impl Window {
         self.board.menu.button.beads.drop_path();
         self.live.get_mut().all().for_each(LiveText::unbind);
         self.live.get_mut().update_icon = None;
+        self.capsule = None;
         self.res = None;
     }
 
@@ -1666,7 +1669,7 @@ impl Window {
         }
         let recent = self.on_recent();
         // 메뉴가 떠 있거나 고른 줄이 있을 때 누르면 그것부터 닫거나 풀고 끝남
-        let first = self.filter.button.open || self.board.menu.button.open || self.choosing || self.has_picks();
+        let first = self.filter.button.open || self.board.menu.button.open || self.choosing || recent && self.has_picks();
         if self.has_modes() {
             if let Some(part) = self.board.menu.hit(at, self.full_field(), self.scale) {
                 return Some(Hit::Sift(part));
@@ -2282,7 +2285,15 @@ impl Window {
         let shape = match kind {
             Page::Recent => self.filter.button.beads.geometry_with(p.g, bar, picks, !apart, s)?.cast()?,
             Page::Board => self.board.menu.button.beads.geometry(p.g, bar, s)?.cast()?,
-            _ => capsule(p.g, bar)?,
+            _ => match &self.capsule {
+                // 새로 만들면 같은 자리여도 딴 모양으로 쳐서 굴리는 동안 저장한 바탕을 못 씀
+                Some((last, shape)) if *last == bar => shape.clone(),
+                _ => {
+                    let shape = capsule(p.g, bar)?;
+                    self.capsule = Some((bar, shape.clone()));
+                    shape
+                }
+            },
         };
         Ok(Some((shape, apart)))
     }
@@ -3051,7 +3062,8 @@ impl Window {
                 if self.on_plays() {
                     self.draw_ago((it.id as u64, Some(it.chart())), |ago| side::draw_gain(p, (ago, self.frame), row, right, loose, alpha))?;
                 }
-                let name = row.judge.map(|judge| Mover { what: Moving::Name(judge), at: (loose.name, loose.base), alpha });
+                // 위로 다 넘어간 이름까지 넣으면 안 보이는 빛 때문에 계속 그림
+                let name = row.judge.filter(|_| loose.base > area.top).map(|judge| Mover { what: Moving::Name(judge), at: (loose.name, loose.base), alpha });
                 let emblem = emblem.filter(|_| seen).map(|art| Mover { what: Moving::Tier(art), at: side::emblem_at(p, left, b.y), alpha: it.feats_alpha() });
                 for m in name.into_iter().chain(emblem) {
                     if whole {
