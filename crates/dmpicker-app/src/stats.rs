@@ -24,17 +24,14 @@ use crate::{day, sys};
 
 pub(crate) const DAYS: usize = 14;
 
-/// 아래 자리는 모두 제목 줄 아래에서 잼, 글과 막대와 선 사이는 16
+/// 제목 줄 아래에서 가장 높은 막대까지, 글과 막대와 선 사이는 모두 16
 const CHART_Y: f32 = 64.5;
-/// 배율이 1.5면 가로선이 2 px이라 반 올려야 선 위아래 틈이 같음
-const BASE_Y: f32 = 329.5;
 const DATE_H: f32 = 24.0;
-/// 가로선 아래쪽, 날짜 글과 아랫줄 글에서 16씩
-const RULE_Y: f32 = 364.0;
-/// 아래 세 묶음의 첫 줄, 넷째 줄의 글 아래가 창 끝에서 16
-const ROWS_Y: f32 = 362.0;
-/// 레벨 분포의 머리글, 첫 줄의 글과 한 줄에 놓임
-const LEVELS_Y: f32 = ROWS_Y + (lay::ROW_H - HEAD_H) / 2.0;
+/// 날짜 칸에서 가로선까지, 글 아래 남는 것과 더하면 16
+const DATE_GAP: f32 = 9.4;
+/// 아래 세 묶음의 줄, 글 위아래가 16
+const LINES: usize = 4;
+const LINE_H: f32 = 44.0;
 /// 양옆 묶음의 폭, 세로선과는 16 띄움
 const RATES_W: f32 = 176.0;
 const NEWS_W: f32 = 104.0;
@@ -58,7 +55,7 @@ const LEVEL_H: f32 = 12.0;
 /// 아래부터 쌓는 난이도, 막대가 가늘어서 밝기 차이를 크게 둠
 const STACK: [(&str, f32); 2] = [("SC", 0.55), ("패드", OTHER)];
 
-const NEWS: [&str; 4] = ["신규 기록", "기록 갱신", "신규 맥콤", "신규 퍼펙트"];
+const NEWS: [&str; LINES] = ["신규 기록", "기록 갱신", "신규 맥콤", "신규 퍼펙트"];
 /// 그날 안 친 판정과 층
 const NONE: &str = "–";
 
@@ -126,7 +123,7 @@ fn mean_floor(floors: &[u16]) -> u16 {
 pub(crate) struct Numbers {
     total: LiveText,
     /// 왼쪽 묶음의 이름 옆 글과 값
-    means: [[LiveText; 2]; 4],
+    means: [[LiveText; 2]; LINES],
     news: [LiveText; NEWS.len()],
     stack: [LiveText; STACK.len()],
     levels: [LiveText; LEVELS],
@@ -272,7 +269,7 @@ impl Stats {
         }
         filter::fade(&mut self.tip.1, over.is_some());
         let (still, chosen, seam) = (std::mem::take(&mut self.still), self.chosen(), s.round());
-        let (most, tallest) = (self.counts.into_iter().max().unwrap_or(0), (BASE_Y * s).round() - (CHART_Y * s).round());
+        let (most, tallest) = (self.counts.into_iter().max().unwrap_or(0), base_y(area, s) - area.top - (CHART_Y * s).round());
         for (i, (bar, &n)) in self.bars.iter_mut().zip(&self.counts).enumerate() {
             bar.target = height(n, most, tallest, s);
             self.lit[i].go((i == chosen) as u8 as f32, QUICK_SECS, Ease::STANDARD);
@@ -361,7 +358,7 @@ impl Stats {
     fn draw_sums(&self, p: &Paint, area: D2D_RECT_F, (left, right): (f32, f32), (numbers, frame): (&mut Numbers, u64)) -> Result<()> {
         let (g, f, sum) = (p.g, p.f, &self.sum);
         let (gap, line) = (p.px(lay::INSET), p.px(1.0));
-        let rule = area.top + p.px(RULE_Y) - line;
+        let rule = line_y(area, 0, p.s) - line;
         let (first, last) = (left + p.px(RATES_W), right - p.px(NEWS_W));
         let cuts = [first + gap, last - gap - line];
         let (sub_b, line_b) = (g.brush(SUB)?, g.brush(white(FILL_HOVER))?);
@@ -370,10 +367,9 @@ impl Stats {
             cuts.iter().for_each(|&x| g.dc.FillRectangle(&rect(x, rule + line, x + line, area.bottom), &line_b));
         }
         let row = |i: usize, (l, r): (f32, f32), name: &str, live: &mut LiveText, (value, lit): (&str, bool)| -> Result<(f32, f32)> {
-            let band = (area.top + p.px(ROWS_Y + lay::ROW_H * i as f32), p.px(lay::ROW_H));
+            let band = (line_y(area, i, p.s), p.px(LINE_H));
             if i > 0 {
-                let y = band.0 - (line / 2.0).floor();
-                unsafe { g.dc.FillRectangle(&rect(l, y, r, y + line), &line_b) };
+                unsafe { g.dc.FillRectangle(&rect(l, band.0 - line, r, band.0), &line_b) };
             }
             p.text_line(name, &f.item, band, &sub_b, (l, r))?;
             live.show(value, false, if lit { BRIGHT } else { DIM }, frame);
@@ -399,7 +395,7 @@ impl Stats {
 
     fn draw_levels(&self, p: &Paint, area: D2D_RECT_F, (left, right): (f32, f32), (numbers, frame): (&mut Numbers, u64)) -> Result<()> {
         let (g, f, levels) = (p.g, p.f, &self.sum.levels);
-        let head = (area.top + p.px(LEVELS_Y), p.px(HEAD_H));
+        let head = (levels_y(area, p.s), p.px(HEAD_H));
         p.text_line("레벨 분포", &f.sub, head, &g.brush(SUB)?, (left, right))?;
         let (dot, mut x) = (p.px(lay::PAD), right);
         for (i, ((name, ink), live)) in STACK.into_iter().zip(&mut numbers.stack).enumerate().rev() {
@@ -457,7 +453,7 @@ impl Stats {
 
     /// 그날의 막대, 빈 날은 낮은 막대
     fn bar(&self, area: D2D_RECT_F, i: usize, s: f32) -> D2D_RECT_F {
-        let (left, base) = (bar_left(area, i as f32, s), area.top + (BASE_Y * s).round());
+        let (left, base) = (bar_left(area, i as f32, s), base_y(area, s));
         rect(left, base - grown(&self.bars[i]).max((EMPTY_BAR * s).round()), left + (BAR_W * s).round(), base)
     }
 }
@@ -487,11 +483,27 @@ fn split([sc, pad]: [usize; STACK.len()], h: f32, seam: f32) -> [f32; STACK.len(
     [sc, h - sc]
 }
 
+/// 아래 세 묶음에서 `i`번째 줄의 위쪽, 줄마다 바로 위에 가로선이 있음
+/// 창 아래 끝도 윈도우가 선 하나 두께의 테두리로 덮어서 그만큼 비움
+fn line_y(area: D2D_RECT_F, i: usize, s: f32) -> f32 {
+    area.bottom - ((LINE_H * s).round() + s.round()) * (LINES - i) as f32
+}
+
+/// 날마다 하나인 막대의 바닥
+fn base_y(area: D2D_RECT_F, s: f32) -> f32 {
+    line_y(area, 0, s) - s.round() - ((DATE_H + DATE_GAP) * s).round()
+}
+
+/// 레벨 분포의 머리글, 첫 줄의 글과 한 줄에 놓임
+fn levels_y(area: D2D_RECT_F, s: f32) -> f32 {
+    line_y(area, 0, s) + ((LINE_H - HEAD_H) / 2.0 * s).round()
+}
+
 /// 레벨 분포에서 가장 높은 막대의 위쪽과 바닥, 그 막대도 위에 판 수를 쓰고 머리글과 16 떨어짐
 fn levels_span(area: D2D_RECT_F, s: f32) -> (f32, f32) {
     let px = |v: f32| (v * s).round();
     let (label, gap) = (px(LEVEL_H), px(lay::CHIP_GAP));
-    (area.top + px(LEVELS_Y) + px(HEAD_H) + label * 2.0 + gap, area.bottom - px(lay::INSET) - label - gap)
+    (levels_y(area, s) + px(HEAD_H) + label * 2.0 + gap, area.bottom - px(1.0) - px(lay::INSET) - label - gap)
 }
 
 /// 바닥에 깔린 낮은 막대에서 자란 막대 `h` px에 안 가린 만큼, `bar`의 높이는 안 봄
@@ -524,5 +536,5 @@ fn bar_left(area: D2D_RECT_F, i: f32, s: f32) -> f32 {
 fn column(area: D2D_RECT_F, i: usize, s: f32) -> D2D_RECT_F {
     let (px, i) = (|v: f32| (v * s).round(), i as f32);
     let edge = |i: f32| ((bar_left(area, i - 1.0, s) + px(BAR_W) + bar_left(area, i, s)) / 2.0).round();
-    rect(edge(i), area.top + px(CHART_Y), edge(i + 1.0), area.top + px(BASE_Y + DATE_H))
+    rect(edge(i), area.top + px(CHART_Y), edge(i + 1.0), base_y(area, s) + px(DATE_H))
 }
