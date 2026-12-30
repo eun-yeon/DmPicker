@@ -6426,7 +6426,7 @@ impl Popup {
                 let moved = view != self.view && y >= self.panel_top();
                 let acts = match hit {
                     Hit::Row(_) => !(grab && grabbed),
-                    hit => matches!(hit, Hit::CardButton | Hit::FilterControl(Reset | Token | Refresh)),
+                    hit => matches!(hit, Hit::CardButton | Hit::RemoveKeyword(_) | Hit::FilterControl(Reset | Token | Refresh)),
                 };
                 if msg == WM_LBUTTONDBLCLK && (moved || acts) {
                     return Some((0, Action::None));
