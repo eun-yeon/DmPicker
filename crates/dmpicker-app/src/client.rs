@@ -3644,6 +3644,7 @@ fn press(a: &mut App, hit: Hit) -> Option<After> {
             let ids: Vec<_> = a.client.picked().collect();
             if let Err(e) = a.auto.remove(&a.store, &ids) {
                 eprintln!("등록 내역을 지우지 못함 {e}");
+                crate::save_failed(a, "등록 내역 삭제 실패");
             }
         }
         Hit::Tab(tab) if a.client.on_stats() => a.client.stats.pick(tab),
