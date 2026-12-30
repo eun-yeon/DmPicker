@@ -2406,6 +2406,10 @@ impl Window {
         } else {
             None
         };
+        // 검색바 밑을 흐릴 때 창 밖의 픽셀까지 써서 창 아래로 벗어난 글자도 그려야 함
+        // 글자 기준선이 창 아래로 18 DIP 넘게 내려가면 빛이 바뀌어도 화면 차이는 255단계 중 1단계 이하
+        let limit = self.list_rect().bottom + p.px(18.0);
+        self.movers.borrow_mut().retain(|m| matches!(m.what, Moving::Tier(_)) || m.at.1 < limit);
         if let (Some(l), Some(area), Some(rows)) = (&mut layers, edge, frozen.as_ref().or(rows.as_ref())) {
             l.edge = Some((area, self.soften_edge(p, rows, area)?));
         }
