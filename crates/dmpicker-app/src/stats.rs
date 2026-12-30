@@ -371,6 +371,10 @@ impl Stats {
         }
         let row = |i: usize, (l, r): (f32, f32), name: &str, live: &mut LiveText, (value, lit): (&str, bool)| -> Result<(f32, f32)> {
             let band = (area.top + p.px(ROWS_Y + lay::ROW_H * i as f32), p.px(lay::ROW_H));
+            if i > 0 {
+                let y = band.0 - (line / 2.0).floor();
+                unsafe { g.dc.FillRectangle(&rect(l, y, r, y + line), &line_b) };
+            }
             p.text_line(name, &f.item, band, &sub_b, (l, r))?;
             live.show(value, false, if lit { BRIGHT } else { DIM }, frame);
             put(p, live, &f.item_bold, (l, r), band, Align::Right)?;
