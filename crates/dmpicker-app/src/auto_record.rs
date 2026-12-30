@@ -1115,6 +1115,8 @@ impl Jobs {
 
     /// 기록을 넘었는지와 상관없이 친 판으로 남기고 파일에 적을 줄을 돌려줌
     fn count(&mut self, item: &Entry) -> Option<String> {
+        // 창 없이 다시 켜면 아직 안 합쳐져서 끄기 전에 센 판을 또 셈
+        self.take_history();
         let entry = uncompared(item)?;
         let user = self.account?;
         if self.scores.front().is_some_and(|last| last.same(entry.chart, item.at)) {
@@ -1123,6 +1125,9 @@ impl Jobs {
         let day = sys::local_day(item.at)?;
         let score = Score { user, at: item.at, day, chart: entry.chart, judge: entry.judge, rate: entry.rate, max_combo: entry.max_combo };
         let line = score.line(item.kind.key(), item.score());
+        // 파일과 같이 새 판을 남길 때만 지난 판을 버림
+        let first = scores::first_day();
+        self.scores.retain(|s| s.day >= first);
         self.scores.push_front(score);
         Some(line)
     }
@@ -1156,8 +1161,8 @@ impl Jobs {
         Some(entry)
     }
 
-    fn remember(&mut self, entry: &upload::Entry, updated: bool, store: &Path) {
-        let Some((code, user)) = upload::judge_code(entry.judge).zip(self.account) else { return };
+    fn remember(&mut self, user: u64, entry: &upload::Entry, updated: bool, store: &Path) {
+        let Some(code) = upload::judge_code(entry.judge) else { return };
         let key = judge_key(user, entry.chart, code);
         let (rate, had, known) = self.judged.get(&key).copied().unwrap_or((0, false, true));
         // 맥스 콤보만 새로 붙어도 갱신됐다고 답해서, 모르던 전 레이트는 여전히 모름
@@ -1539,7 +1544,7 @@ fn received(a: &mut App, user: u64, mut item: Entry, entry: upload::Entry, reply
         shots::save(std::mem::take(&mut item.shot), entry.judge, item.at, a.auto.unsaved.clone());
     }
     // 파일을 잠깐 못 읽은 것까지 연결 해제로 치면 자동 등록이 꺼진 채 남음
-    if matches!(reply, Err(Problem::AccountMismatch)) {
+    if matches!(reply, Err(Problem::AccountMismatch)) && a.auto.account == Some(user) {
         crate::recheck_account(a);
         // 파일이 다른 회원 것이면 여기서 연결이 끊김, 말없이 멈추면 안 됨
         if a.auto.account != Some(user) {
@@ -1560,12 +1565,12 @@ fn received(a: &mut App, user: u64, mut item: Entry, entry: upload::Entry, reply
     // 보내는 사이에 끈 종류나 판정이면 실패해도 다시 안 보냄
     a.auto.keep(a.popup.auto_kinds, a.popup.auto_hard_max);
     if let Ok(Outcome::Success(updated)) = reply {
-        if updated {
+        if updated && a.auto.account == Some(user) {
             a.popup.music_uploaded_at = varchive::now();
             crate::save_settings(a);
         }
-        a.auto.remember(&entry, updated, &a.store);
-        if entry.judge == Judge::Standard {
+        a.auto.remember(user, &entry, updated, &a.store);
+        if entry.judge == Judge::Standard && a.popup.records.verified_member() == Some(user) {
             if updated {
                 entry.apply(&mut a.popup.records);
                 records_changed(a);
@@ -1599,15 +1604,14 @@ pub fn receive(a: &mut App) {
                     && latest.clone().is_some_and(|latest| a.popup.records.replace_song(song, mode, &before, latest)) {
                     records_changed(a);
                 }
+                match reply {
+                    Some(reply) => received(a, user, item, entry, reply),
+                    None if a.auto.account == Some(user) => a.auto.already(&item, &entry, Instant::now()),
+                    None => a.auto.late(user, item, &entry, None, latest.as_ref()),
+                }
                 if a.auto.account != Some(user) {
-                    a.auto.late(user, item, &entry, reply.as_ref(), latest.as_ref());
                     // 답이 늦는 사이 받은 조회에 이미 있으면 등록된 것
                     a.auto.settle(&a.popup.records);
-                    a.auto.keep(a.popup.auto_kinds, a.popup.auto_hard_max);
-                } else if let Some(reply) = reply {
-                    received(a, user, item, entry, reply);
-                } else {
-                    a.auto.already(&item, &entry, Instant::now());
                 }
                 if a.popup.visible {
                     let _ = a.popup.render();

@@ -130,8 +130,9 @@ pub enum Part {
 }
 
 pub(crate) struct Stats {
-    /// 만들 때의 등록 내역 (`Jobs::serial`)과 친 판 수, 다시 만들어야 하면 없음
-    made: Option<(usize, usize)>,
+    /// 만들 때의 등록 내역 (`Jobs::serial`), 친 판 수와 마지막 판의 때, 다시 만들어야 하면 없음
+    /// 지난 판이 빠지면 새 판이 들어와도 수가 같을 수 있음
+    made: Option<(usize, usize, Option<u64>)>,
     member: Option<u64>,
     /// 고른 날, 없으면 오늘
     day: Option<i32>,
@@ -178,7 +179,7 @@ impl Stats {
 
     /// 보는 동안 친 판과 등록 내역을 따라감, 다시 만들었으면 참
     pub fn follow(&mut self, jobs: &Jobs, member: Option<u64>, today: i32, songs: &[Song]) -> bool {
-        let made = Some((jobs.serial, jobs.scores.len()));
+        let made = Some((jobs.serial, jobs.scores.len(), jobs.scores.front().map(|s| s.at)));
         if (self.made, self.member, self.today) == (made, member, today) {
             return false;
         }
