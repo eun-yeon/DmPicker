@@ -491,10 +491,11 @@ pub fn look(user: u64, done: &[(Chart, Before)], songs: &[Song], get: impl Fn(&s
     let from = done.iter().rposition(|(_, before)| before.is_none()).map_or(0, |last| at.partition_point(|&i| i < last));
     let (at, steps) = (&at[from..], &steps[from..]);
     // 레이트만 오른 등록은 채보 수가 그대로라 다른 버튼은 안 받음
+    // 바뀐 버튼을 하나라도 못 받으면 나머지를 받아도 채보 수를 셀 수 없음
     let more = |(i, step): (usize, &Step)| {
         boards.0[step.chart.mode.index()].as_ref().is_some_and(|b| COUNT.iter().any(|&goal| passed(goal, step.before, result(b, steps, i))))
     };
-    if steps.iter().enumerate().any(more) {
+    if steps.iter().enumerate().any(more) && Mode::ALL.into_iter().all(|mode| !changed(mode) || boards.0[mode.index()].is_some()) {
         let rest = Boards::fetch(user, |mode| !changed(mode), &get);
         for (board, rest) in boards.0.iter_mut().zip(rest.0) {
             *board = board.take().or(rest);
