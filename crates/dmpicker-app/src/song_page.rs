@@ -1,19 +1,21 @@
 //! 앱 창의 목록에서 여는 곡 화면
-//! 난이도별 레벨과 층수, 내 기록, 고른 채보의 특성과 평면 채보 버튼, 난이도 줄을 우클릭하면 키워드와 메모를 고치는 판
+//! 난이도별 레벨과 층수, 내 기록, 고른 채보의 특성과 평면 채보 버튼, 곡의 키워드와 고른 채보의 메모
 
 use dmpicker_search::{Diff, Mode, Song};
 use windows::core::Result;
 use windows::Win32::Graphics::Direct2D::Common::D2D_RECT_F;
+use windows::Win32::Graphics::Direct2D::D2D1_ANTIALIAS_MODE_ALIASED;
 
 use crate::anim::{Spring, Tween};
 use crate::catalog::chart_text;
 use crate::client::encode;
-use crate::gfx::{alpha_step, rect, rounded, white, DISABLED, FAINT, FILL_HOVER, FILL_SELECTED, FILL_TRACK, SUB, TEXT};
+use crate::gfx::{alpha_step, rect, rounded, white, BEARING, DISABLED, FAINT, FILL_HOVER, FILL_SELECTED, FILL_TRACK, SUB, TEXT};
 use crate::icons::Icon;
 use crate::popup::{self, lay, Fonts, Paint, SegThumb, Touch, QUICK_EASE, QUICK_SECS};
 use crate::recent_filter::fade;
 use crate::side::{inside, Pictures};
-use crate::song_notes::{self, Notes};
+use crate::scroll::Scroll;
+use crate::song_notes::{self, Notes, Spot};
 use crate::traits;
 use crate::upload::Chart;
 use crate::varchive::SongRecords;
@@ -27,8 +29,11 @@ const LINE_GAP: f32 = lay::ROW_H - LINE_H;
 /// 줄 바탕 안의 글, 바탕이 없는 특성도 같은 세로선
 const LINE_PAD: f32 = 10.0;
 const RULE_Y: f32 = LINES_Y + lay::ROW_H * Diff::ALL.len() as f32 - LINE_GAP + lay::INSET;
+/// 줄 왼쪽의 이름 칸, 내용은 모두 같은 세로선에서 시작함
+const NAME_W: f32 = 64.0;
 /// 글자 위가 비어 있어서 선에서 13만 띄워야 눈에 16으로 보임
 const TAGS_Y: f32 = RULE_Y + 14.0;
+const TAGS_H: f32 = BAR_Y + BAR_H;
 /// 메뉴를 접고 펴도 한 줄에 일곱, 칸 폭만 난이도 줄을 따라감
 /// 폭에 맞춰 개수를 바꾸면 움직이는 도중에 아랫줄 특성이 윗줄로 건너뜀
 const TAGS: usize = 7;
@@ -39,9 +44,9 @@ const TAG_H: f32 = 16.0;
 const BAR_Y: f32 = 19.0;
 const BAR_H: f32 = 5.0;
 const BAR_GAP: f32 = 2.0;
-const FLAT_W: f32 = 122.0;
-const FLAT_ICON: f32 = 14.0;
-const FLAT_GAP: f32 = 5.0;
+/// 글 앞 여백은 키워드 칩과 같고 (`popup::lay_chips`) 글 뒤도 그만큼 남는 폭
+const FLAT_W: f32 = 76.0;
+const FLAT_PAD: f32 = 10.0;
 /// 메모를 적은 난이도의 표시
 const MEMO_ICON: f32 = 14.0;
 
@@ -53,7 +58,7 @@ pub(crate) enum Part {
     Flat,
     /// 난이도 줄의 메모 아이콘, 올리면 메모가 뜨고 누르면 그 줄을 고름
     Memo(Diff),
-    /// 키워드와 메모를 고치는 판 안
+    /// 키워드와 메모
     Note(song_notes::Part),
 }
 
@@ -69,6 +74,12 @@ pub(crate) struct SongPage {
     records: [SongRecords; 4],
     memos: Memos,
     pub notes: Notes,
+    /// 특성 줄의 높이, 특성이 일곱보다 많으면 두 줄
+    tags: Spring,
+    /// 처음 여는 곡은 줄이 늘어나는 모습 없이 바로 보임
+    laid: bool,
+    /// 키워드가 많아 창을 넘으면 화면 전체를 굴림
+    pub scroll: Scroll,
     thumb: SegThumb,
     /// 고른 줄의 바탕이 있는 난이도
     line: Spring,
@@ -78,6 +89,8 @@ pub(crate) struct SongPage {
     icons: [Option<D2D_RECT_F>; 4],
     /// 메모를 보이는 난이도, 사라지는 동안에도 그대로
     tip: (Diff, Tween),
+    /// 메모를 아이콘 아래에 띄움
+    below: bool,
 }
 
 impl SongPage {
@@ -89,11 +102,15 @@ impl SongPage {
             records: Default::default(),
             memos: Default::default(),
             notes: Notes::new(),
+            tags: Spring::new(TAGS_H, popup::PANEL_SPRING.0, popup::PANEL_SPRING.1),
+            laid: false,
+            scroll: Scroll::new(),
             thumb: SegThumb::new(),
             line: popup::SEL_SPRING,
             flat: Tween::new(0.0),
             icons: [None; 4],
             tip: (chart.diff, Tween::new(0.0)),
+            below: false,
         };
         page.thumb.snap(chart.mode.index() as f32);
         page.line.snap(chart.diff.index() as f32);
@@ -121,19 +138,24 @@ impl SongPage {
     }
 
     /// `over`는 커서가 올라간 메모 아이콘의 난이도
-    pub fn step(&mut self, dt: f32, over: Option<Diff>) {
-        // 옆 줄로 옮기면 바로 따라가고, 판을 열면 거기에도 메모가 있어서 거둠
-        if let Some(diff) = over {
+    pub fn step(&mut self, dt: f32, over: Option<Diff>, s: f32) {
+        // 뜰 때 자리를 정함, 굴리는 동안 반대쪽으로 안 튐
+        if let Some(diff) = over.filter(|&diff| self.tip.1.target() == 0.0 || self.tip.0 != diff) {
+            let top = LINES_Y + lay::ROW_H * diff.index() as f32 + (LINE_H - MEMO_ICON) / 2.0 - self.scroll.target / s;
+            // 첫 줄은 위에 띄우면 버튼 칸을 덮음
+            self.below = diff == Diff::NM || top < popup::TIP_H + lay::CHIP_GAP;
             self.tip.0 = diff;
         }
-        fade(&mut self.tip.1, over.is_some() && !self.notes.open);
+        fade(&mut self.tip.1, over.is_some());
         self.thumb.step(dt);
         self.line.step(dt);
+        self.tags.run(dt);
         self.notes.step(dt);
+        self.scroll.step(dt);
     }
 
     pub fn moving(&self) -> bool {
-        !self.thumb.settled() || !self.line.settled_to(1e-3) || !self.flat.done() || !self.tip.1.done() || self.notes.moving()
+        !self.thumb.settled() || !self.line.settled_to(1e-3) || !self.tags.settled() || !self.flat.done() || !self.tip.1.done() || self.notes.moving() || self.scroll.moving()
     }
 
     /// 고른 채보에 적어 둔 메모
@@ -141,18 +163,35 @@ impl SongPage {
         self.memos[self.chart.mode.index()][self.chart.diff.index()].as_deref().unwrap_or_default()
     }
 
-    /// 움직이던 판과 안내를 다 움직인 모습으로
+    /// 움직이던 줄과 안내를 다 움직인 모습으로
     pub fn settle(&mut self) {
+        self.tags.snap(self.tags.target);
         self.notes.settle();
+        self.scroll.snap(self.scroll.target);
         self.tip.1.snap(0.0);
     }
 
-    /// 키워드와 메모를 고치는 판의 자리와 불투명도
-    pub fn panel(&self, area: D2D_RECT_F, s: f32) -> Option<(D2D_RECT_F, f32)> {
-        self.notes.panel(|at| line_rect(area, at, s), area.bottom - (lay::INSET * s).round(), s)
+    /// 키워드와 메모가 놓이는 자리
+    pub fn spot(&self, area: D2D_RECT_F, s: f32) -> Spot {
+        let words = area.top + (TAGS_Y + self.tags.value + lay::INSET) * s;
+        let x = line_rect(area, 0.0, s).left + (LINE_PAD * s).round() + (NAME_W * s).round();
+        Spot { x, words, memo: words + (self.notes.height() + lay::INSET) * s }
     }
 
-    /// 그리기 전에 판의 칩과 메모 아이콘 자리를 잼, 달라졌으면 참
+    /// 다 늘어났을 때 화면 전체의 높이
+    pub fn full(&self, s: f32) -> f32 {
+        let notes = self.tags.target + lay::INSET + self.notes.full() + lay::INSET + lay::CHIP_H;
+        ((TAGS_Y + notes + lay::INSET + lay::CHIP_H + lay::INSET) * s).round()
+    }
+
+    /// 평면 채보 버튼, 메모 아래에서 내용과 같은 세로선
+    fn flat_rect(&self, area: D2D_RECT_F, s: f32) -> D2D_RECT_F {
+        let Spot { x, memo, .. } = self.spot(area, s);
+        let top = (memo + (lay::CHIP_H + lay::INSET) * s).round();
+        rect(x, top, x + (FLAT_W * s).round(), top + (lay::CHIP_H * s).round())
+    }
+
+    /// 그리기 전에 칩과 메모 아이콘 자리를 잼, 달라졌으면 참
     pub fn lay(&mut self, p: &Paint, area: D2D_RECT_F) -> bool {
         let Some(song) = &self.song else { return false };
         let mode = self.chart.mode;
@@ -165,7 +204,25 @@ impl SongPage {
         });
         let moved = self.icons != icons;
         self.icons = icons;
-        self.notes.lay(p, &song.user_keys) || moved
+        let rows = song.pattern_tags(mode, self.chart.diff).map_or(1, |tags| tags.len().max(1)).div_ceil(TAGS);
+        self.tags.target = TAGS_H + TAG_ROW * (rows - 1) as f32;
+        let moved = self.notes.lay(p, &song.user_keys) || moved;
+        let (view, words) = (area.bottom - area.top, TAGS_Y + self.tags.target + lay::INSET);
+        let (end, was) = ((self.full(p.s) - view).max(0.0), self.scroll.target);
+        if let Some((top, bottom)) = self.notes.follow() {
+            self.scroll.reveal(((words + top) * p.s, (words + bottom) * p.s), p.px(lay::INSET), view, end);
+        }
+        // 줄이 줄어든 만큼 올라옴
+        self.scroll.target = self.scroll.target.min(end);
+        if self.scroll.target != was {
+            // 줄이 늘고 주는 것과 같은 빠르기라야 한 덩어리로 움직임
+            self.scroll.tune(popup::PANEL_SPRING);
+        }
+        if !self.laid {
+            self.laid = true;
+            self.settle();
+        }
+        moved
     }
 
     fn choose(&mut self, chart: Chart) {
@@ -203,9 +260,6 @@ impl SongPage {
 
     pub fn hit(&self, at: (f32, f32), area: D2D_RECT_F, s: f32) -> Option<Part> {
         let song = self.song.as_ref()?;
-        if let Some((r, _)) = self.panel(area, s).filter(|(r, _)| inside(r, at)) {
-            return Some(Part::Note(self.notes.hit(at, r, s)));
-        }
         let tabs = tabs_rect(area, s);
         if inside(&tabs, at) {
             return Some(Part::Mode(Mode::ALL[popup::segment_at(&tabs, at.0, Mode::ALL.len())]));
@@ -221,11 +275,12 @@ impl SongPage {
             inside(&rect(r.left, r.top - half, r.right, r.bottom + half), at)
         });
         line.map(Part::Diff)
-            .or_else(|| (self.flat_slug().is_some() && inside(&flat_rect(area, s), at)).then_some(Part::Flat))
+            .or_else(|| self.notes.hit(at, self.spot(area, s), s).map(Part::Note))
+            .or_else(|| (self.flat_slug().is_some() && inside(&self.flat_rect(area, s), at)).then_some(Part::Flat))
     }
 
-    /// `flat`은 평면 채보 버튼
-    pub fn draw(&self, p: &Paint, area: D2D_RECT_F, pictures: Pictures, over: Option<Part>, flat: Touch) -> Result<()> {
+    /// `flat`은 평면 채보 버튼, `memo_fonts`와 `caret`은 키워드와 메모 (`Notes::draw`)
+    pub fn draw(&self, p: &Paint, memo_fonts: &Fonts, area: D2D_RECT_F, pictures: Pictures, over: Option<Part>, flat: Touch, caret: bool) -> Result<()> {
         let Some(song) = &self.song else { return Ok(()) };
         self.draw_head(p, area, song, pictures)?;
         popup::draw_segments(p.g, p.f, tabs_rect(area, p.s), &Mode::ALL.map(Mode::label), self.thumb.ends(), lay::SEG_R, p.s)?;
@@ -236,18 +291,30 @@ impl SongPage {
         }
         let top = area.top + p.px(RULE_Y);
         unsafe { p.g.dc.FillRectangle(&rect(line.left, top, line.right, top + p.px(1.0)), &p.g.brush(white(FILL_HOVER))?) };
-        self.draw_tags(p, (line.left + p.px(LINE_PAD), line.right - p.px(LINE_PAD)), area.top, song)?;
-        self.draw_flat(p, flat_rect(area, p.s), flat)?;
+        self.draw_rows(p, memo_fonts, area, song, over, caret)?;
+        self.draw_flat(p, self.flat_rect(area, p.s), flat)?;
         let (diff, tip) = &self.tip;
         let (Some(icon), Some(memo)) = (self.icons[diff.index()], &self.memos[self.chart.mode.index()][diff.index()]) else { return Ok(()) };
-        // 첫 줄은 위에 띄우면 버튼 칸을 덮음
-        p.draw_tip(memo, icon, *diff == Diff::NM, tip.value())
+        p.draw_tip(memo, icon, self.below, tip.value())
     }
 
-    /// 판 왼쪽 위가 (0, 0)이고 크기가 `size`
-    pub fn draw_notes(&self, p: &Paint, memo_fonts: &Fonts, size: (f32, f32), over: Option<Part>, caret: bool) -> Result<()> {
-        let Some(song) = &self.song else { return Ok(()) };
-        self.notes.draw(p, memo_fonts, size, (&song.user_keys, self.memo()), if let Some(Part::Note(part)) = over { Some(part) } else { None }, caret)
+    /// 줄 이름과, 특성과 키워드와 메모
+    fn draw_rows(&self, p: &Paint, memo_fonts: &Fonts, area: D2D_RECT_F, song: &Song, over: Option<Part>, caret: bool) -> Result<()> {
+        let (g, spot) = (p.g, self.spot(area, p.s));
+        let (left, right) = (spot.x - p.px(NAME_W), area.right - p.px(lay::INSET) - p.px(LINE_PAD));
+        let (top, memo, chip) = (area.top + p.px(TAGS_Y), spot.memo.round(), p.px(lay::CHIP_H));
+        let name_b = g.brush(TEXT)?;
+        for (name, band) in [("패턴 특성", (top, p.px(TAG_H))), ("키워드", (spot.words.round(), chip)), ("메모", (memo, chip)), ("채보", (self.flat_rect(area, p.s).top, chip))] {
+            p.text_line(name, &p.f.item_bold, band, &name_b, (left, spot.x))?;
+        }
+        unsafe {
+            // 둘째 줄은 아래 줄이 내려간 만큼만 보임
+            g.dc.PushAxisAlignedClip(&rect(left, top, right, (area.top + (TAGS_Y + self.tags.value) * p.s).round()), D2D1_ANTIALIAS_MODE_ALIASED);
+            let drawn = self.draw_tags(p, (spot.x, right), area.top, song);
+            g.dc.PopAxisAlignedClip();
+            drawn?;
+        }
+        self.notes.draw(p, memo_fonts, spot, right, (&song.user_keys, self.memo()), if let Some(Part::Note(part)) = over { Some(part) } else { None }, caret)
     }
 
     /// 목록 줄과 같은 자리에 곡, 오른쪽엔 채보마다 다르지 않은 것
@@ -300,10 +367,10 @@ impl SongPage {
         let column = |i: usize| left + ((right - left + gap) * i as f32 / TAGS as f32).round();
         for (i, (name, level)) in tags.into_iter().enumerate() {
             let (x, end) = (column(i % TAGS), column(i % TAGS + 1));
-            let y = top + p.px(TAGS_Y + TAG_ROW * (i / TAGS) as f32);
-            p.text_line(name, &p.f.sub, (y, p.px(TAG_H)), &p.g.brush(traits::ink(SUB, level))?, (x, end))?;
-            let bar = y + p.px(BAR_Y);
-            traits::draw_bar(p.g, rect(x, bar, end - gap, bar + p.px(BAR_H)), p.px(BAR_GAP), level, hues, 1.0)?;
+            // 줄 높이와 똑같이 다 더한 뒤 반올림해야 배율 1.25에서 둘째 줄 막대가 안 잘림
+            let bar = (top + (TAGS_Y + TAG_ROW * (i / TAGS) as f32 + TAGS_H) * p.s).round();
+            p.text_line(name, &p.f.sub, (bar - p.px(TAGS_H), p.px(TAG_H)), &p.g.brush(traits::ink(SUB, level))?, (x, end))?;
+            traits::draw_bar(p.g, rect(x, bar - p.px(BAR_H), end - gap, bar), p.px(BAR_GAP), level, hues, 1.0)?;
         }
         Ok(())
     }
@@ -312,12 +379,11 @@ impl SongPage {
         let (g, on) = (p.g, self.flat.value());
         let fill = alpha_step(mix(FILL_TRACK, touch.fill(), on));
         unsafe { g.dc.FillRoundedRectangle(&rounded(r, p.px(lay::BUTTON_R)), &g.brush(white(fill))?) };
-        let ink = g.brush(white(alpha_step(mix(DISABLED.a, TEXT.a, on))))?;
-        let label = if self.flat_slug().is_some() { "평면 채보 보기" } else { "평면 채보 없음" };
-        let (w, icon) = (p.measure(label, &p.f.item) + p.px(FLAT_GAP), p.px(FLAT_ICON));
-        let x = ((r.left + r.right - w - icon) / 2.0).round();
-        p.text_line(label, &p.f.item, (r.top, r.bottom - r.top), &ink, (x, r.right))?;
-        g.fill_icon(Icon::External, x + w + icon / 2.0, (r.top + r.bottom) / 2.0, icon, &ink)
+        let ink = |to: f32| g.brush(white(alpha_step(mix(DISABLED.a, to, on))));
+        // 없을 때 "없음"으로 쓰면 난이도 줄의 "채보 없음"과 헷갈려서 흐리게만 함
+        // 칩의 글은 글자 앞 빈틈을 안 빼고 그림
+        let x = r.left + p.px(FLAT_PAD) + BEARING;
+        p.text_line("이지투패턴", &p.f.item, (r.top, r.bottom - r.top), &ink(TEXT.a)?, (x, r.right))
     }
 }
 
@@ -333,11 +399,6 @@ fn tabs_rect(area: D2D_RECT_F, s: f32) -> D2D_RECT_F {
 fn line_rect(area: D2D_RECT_F, at: f32, s: f32) -> D2D_RECT_F {
     let (inset, top) = ((lay::INSET * s).round(), area.top + ((LINES_Y + lay::ROW_H * at) * s).round());
     rect(area.left + inset, top, area.right - inset, top + (LINE_H * s).round())
-}
-
-fn flat_rect(area: D2D_RECT_F, s: f32) -> D2D_RECT_F {
-    let (right, bottom) = (area.right - (lay::INSET * s).round(), area.bottom - (lay::INSET * s).round());
-    rect(right - (FLAT_W * s).round(), bottom - (lay::BUTTON_H * s).round(), right, bottom)
 }
 
 /// 난이도 줄 `r` 앞쪽의 이름과, 층수와 그 왼쪽, 둘 다의 오른쪽 끝

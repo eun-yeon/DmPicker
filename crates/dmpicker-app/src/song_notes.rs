@@ -1,5 +1,5 @@
-//! 곡 화면에서 난이도 줄을 우클릭하면 그 줄 아래에 뜨는 판
-//! 윗줄은 곡의 키워드, 아랫줄은 그 채보의 메모, 둘 다 앱 창 검색바처럼 바로 침
+//! 곡 화면 아래에 펼쳐 둔 곡의 키워드와 고른 채보의 메모
+//! 누른 자리에서 바로 침
 
 use std::time::{Duration, Instant};
 
@@ -7,29 +7,24 @@ use windows::core::Result;
 use windows::Win32::Graphics::Direct2D::Common::{D2D1_COLOR_F, D2D_RECT_F};
 use windows::Win32::Graphics::Direct2D::D2D1_ANTIALIAS_MODE_ALIASED;
 
-use crate::anim::{shake, Spring, Tween, SHAKE_SECS};
-use crate::client::{Find, CELL_ICON, FIELD_H};
+use crate::anim::{shake, Spring, SHAKE_SECS};
+use crate::client::Find;
 use crate::edit::Editor;
-use crate::gfx::{rect, white, BEARING, FAINT, FILL_HOVER, SUB, TEXT};
-use crate::icons::Icon;
+use crate::gfx::{rect, BEARING, FAINT, SUB, TEXT};
 use crate::popup::{self, lay, Fonts, Paint, KEYWORD_LIMIT, KEYWORD_LONG, MEMO_LIMIT};
-use crate::recent_filter::fade;
 use crate::side::inside;
 
-/// 양옆 여백을 뺀 폭, 메모를 다 채워도 글자 수 앞에 한눈에 보임
-pub(crate) const INNER_W: f32 = 416.0;
-/// 윗줄과 아랫줄의 글, 아이콘이 칩과 같은 세로선에서 시작함
-const TEXT_X: f32 = lay::INSET + CELL_ICON + 8.0;
+/// 왼쪽 메뉴를 접고 펴도 칩이 줄을 옮기지 않게 폭은 그대로
+const WORDS_W: f32 = 580.0;
 const MEMO_W: f32 = 344.0;
-const CHIPS_Y: f32 = FIELD_H + lay::INSET;
-/// 난이도 줄과 판 사이, 8이면 HD에 띄웠을 때 뒤의 특성 막대가 판 밑으로 2만 삐져나옴
-const DROP: f32 = 12.0;
-/// 칩 아래부터 판 끝까지
-const FOOT_H: f32 = lay::INSET + FIELD_H;
+/// 마지막 칩에서 치는 글까지, 남은 폭이 이보다 좁으면 다음 줄에서 침
+const ENTRY_GAP: f32 = 10.0;
+const ENTRY_MIN: f32 = 120.0;
+/// 안내 글은 캐럿 자리만큼 오른쪽에 그려짐 (`Paint::draw_input`)
+const HINT_X: f32 = 2.0;
 /// 칩 아래에 나오는 까닭 한 줄
-const WHY_Y: f32 = 12.0;
+const WHY_Y: f32 = 6.0;
 const WHY_LINE: f32 = 16.0;
-const WHY_H: f32 = WHY_Y + WHY_LINE - 3.0;
 /// 작은 글이라 밝은 빨강이라야 읽힘
 const COUNT_RED: D2D1_COLOR_F = D2D1_COLOR_F { r: 245.0 / 255.0, g: 133.0 / 255.0, b: 143.0 / 255.0, a: 1.0 };
 const RED_FOR: Duration = Duration::from_secs(3);
@@ -46,26 +41,34 @@ pub(crate) enum Part {
     Remove(usize),
     /// 글을 치는 줄
     Type(Slot),
-    /// 판의 빈 자리, 사라지는 판도 뒤의 줄을 막음
-    Body,
+    /// 칩의 글, 눌러도 아무 일 없음
+    Chip,
+}
+
+/// 줄이 놓이는 자리: 내용의 왼쪽, 키워드 줄과 메모 줄의 위쪽
+/// 위쪽은 다 더한 뒤 한 번만 반올림하게 소수까지
+#[derive(Clone, Copy)]
+pub(crate) struct Spot {
+    pub x: f32,
+    pub words: f32,
+    pub memo: f32,
 }
 
 pub(crate) struct Notes {
-    pub open: bool,
-    fade: Tween,
-    /// 딸린 난이도 줄, 연 채로 다른 줄에 띄우면 고른 줄 바탕과 같이 옮겨 감
-    line: Spring,
     /// 치는 중인 줄
     pub field: Option<Slot>,
     /// 아직 안 넣은 키워드, 메모를 적고 와도 남음
     word: Find,
     memo: Find,
-    /// 키워드 칩과 ×의 자리, 판 왼쪽 위에서 잼
+    /// 키워드 칩과 ×, 치는 글의 자리, 첫 칩의 왼쪽 위에서 잼
     chips: Vec<(D2D_RECT_F, D2D_RECT_F)>,
-    /// 칩과 까닭의 높이, 배율이 바뀌어도 이어지게 DIP
+    entry: D2D_RECT_F,
+    /// 보이는 키워드 줄의 높이, 배율이 바뀌어도 이어지게 DIP
     body: Spring,
+    /// 치는 자리가 창 밖이면 따라 굴림
+    follow: bool,
     /// 넣거나 저장하지 못한 까닭
-    pub why: Option<&'static str>,
+    pub why: Option<(Slot, &'static str)>,
     /// 한 번 더 Backspace를 누르면 지울 키워드
     lit: Option<usize>,
     /// 메모가 한도를 넘어 글자 수가 흔들리기 시작한 때와 마지막으로 넘은 때, 빨강은 그 뒤로 조금 더 남음
@@ -84,14 +87,13 @@ fn find(limit: usize, text: &str) -> Find {
 impl Notes {
     pub fn new() -> Self {
         Self {
-            open: false,
-            fade: Tween::new(0.0),
-            line: popup::SEL_SPRING,
             field: None,
             word: find(KEYWORD_LIMIT, ""),
             memo: find(MEMO_LIMIT, ""),
             chips: Vec::new(),
-            body: Spring::new(0.0, popup::PANEL_SPRING.0, popup::PANEL_SPRING.1),
+            entry: D2D_RECT_F::default(),
+            body: Spring::new(lay::CHIP_H, popup::PANEL_SPRING.0, popup::PANEL_SPRING.1),
+            follow: false,
             why: None,
             lit: None,
             over: None,
@@ -99,45 +101,30 @@ impl Notes {
     }
 
     pub fn step(&mut self, dt: f32) {
-        self.body.step(dt);
-        self.line.step(dt);
+        self.body.run(dt);
         self.over = self.over.filter(|(_, last)| last.elapsed() < RED_FOR);
     }
 
     pub fn moving(&self) -> bool {
-        !self.fade.done() || self.shown() && !(self.body.settled() && self.line.settled_to(1e-3)) || self.over.is_some_and(|(from, _)| from.elapsed().as_secs_f32() < SHAKE_SECS)
+        !self.body.settled() || self.over.is_some_and(|(from, _)| from.elapsed().as_secs_f32() < SHAKE_SECS)
     }
 
-    /// 움직이던 판을 다 움직인 모습으로
+    /// 움직이던 줄을 다 움직인 모습으로
     pub fn settle(&mut self) {
-        self.fade.snap(self.fade.target());
         self.body.snap(self.body.target);
-        self.line.snap(self.line.target);
     }
 
-    fn shown(&self) -> bool {
-        self.open || !self.fade.done()
+    /// 보이는 키워드 줄의 높이
+    pub fn height(&self) -> f32 {
+        self.body.value
     }
 
-    /// `line`번째 난이도 줄 아래에 띄우고 키워드부터 침
-    pub fn show(&mut self, line: f32) {
-        if self.shown() {
-            self.line.target = line;
-        } else {
-            self.line.snap(line);
-        }
-        if !self.open {
-            self.word = find(KEYWORD_LIMIT, "");
-        }
-        self.open = true;
-        fade(&mut self.fade, true);
-        self.start(Slot::Word, "");
-    }
-
-    pub fn hide(&mut self) {
-        self.calm();
-        (self.open, self.field) = (false, None);
-        fade(&mut self.fade, false);
+    /// 그만 침, 넣지 않은 키워드와 까닭은 버리고 그런 게 있었으면 참
+    pub fn stop(&mut self) -> bool {
+        let left = self.field.is_some() || self.why.is_some() || !self.word.search.text().is_empty();
+        self.take_word();
+        self.field = None;
+        left
     }
 
     /// 넣지 못했다는 표시를 거둠
@@ -158,14 +145,16 @@ impl Notes {
     pub fn start(&mut self, field: Slot, memo: &str) {
         self.calm();
         self.field = Some(field);
+        self.follow = true;
         if field == Slot::Memo {
             self.memo = find(MEMO_LIMIT, memo);
         }
     }
 
-    /// 친 키워드를 넣어서 줄을 비움
+    /// 친 키워드를 넣어서 줄을 비움, 이어서 칠 자리가 다음 줄로 넘어갈 수 있음
     pub fn take_word(&mut self) {
         self.calm();
+        self.follow = true;
         self.word = find(KEYWORD_LIMIT, "");
     }
 
@@ -180,10 +169,11 @@ impl Notes {
     /// 글이 바뀜, 한도를 넘겨 다 못 들어갔으면 까닭을 보이거나 글자 수를 흔듦
     pub fn typed(&mut self) {
         let (now, old) = (Instant::now(), self.over);
+        self.follow = true;
         let over = std::mem::take(&mut self.find_mut().search.edit.over);
         self.calm();
         match self.field.filter(|_| over) {
-            Some(Slot::Word) => self.why = Some(KEYWORD_LONG),
+            Some(Slot::Word) => self.why = Some((Slot::Word, KEYWORD_LONG)),
             // 키를 누르고 있으면 글자마다 또 흔들려서, 빨강이 남은 동안엔 빨강만 이어 감
             Some(Slot::Memo) => self.over = Some((old.map_or(now, |(from, _)| from), now)),
             None => {}
@@ -198,6 +188,7 @@ impl Notes {
         }
         self.calm();
         self.lit = Some(last);
+        self.follow = true;
         None
     }
 
@@ -211,100 +202,123 @@ impl Notes {
         self.chips.clear();
     }
 
-    /// 그리기 전에 칩과 판의 높이를 잼, 칩 자리가 달라졌으면 참
+    /// 넣거나 저장하지 못한 까닭을 그 줄에 보임
+    pub fn tell(&mut self, slot: Slot, why: &'static str) {
+        self.calm();
+        self.why = Some((slot, why));
+        self.follow = true;
+    }
+
+    fn told(&self, slot: Slot) -> Option<&'static str> {
+        self.why.filter(|(to, _)| *to == slot).map(|(_, why)| why)
+    }
+
+    /// 그리기 전에 칩 자리와 줄의 높이를 잼, 칩 자리가 달라졌으면 참
     pub fn lay(&mut self, p: &Paint, words: &[String]) -> bool {
-        let (left, top) = (p.px(lay::INSET), p.px(CHIPS_Y));
-        let chips = popup::lay_chips(words, |word| p.measure(word, &p.f.item), (left, left + p.px(INNER_W)), top, p.s);
-        // 키워드가 없어도 없다는 글이 한 줄을 차지함
-        let bottom = chips.last().map_or(top + p.px(lay::CHIP_H), |(chip, _)| chip.bottom);
-        self.body.target = (bottom - top + if self.why.is_some() { p.px(WHY_H) } else { 0.0 }) / p.s;
-        if !self.shown() {
-            self.body.snap(self.body.target);
-        }
+        let (wide, h) = (p.px(WORDS_W), p.px(lay::CHIP_H));
+        let chips = popup::lay_chips(words, |word| p.measure(word, &p.f.item), (0.0, wide), 0.0, p.s);
+        self.entry = chips.last().map_or(rect(0.0, 0.0, wide, h), |(chip, _)| {
+            let left = chip.right + p.px(ENTRY_GAP);
+            let next = chip.bottom + p.px(lay::CHIP_GAP);
+            if wide - left < p.px(ENTRY_MIN) { rect(0.0, next, wide, next + h) } else { rect(left, chip.top, wide, chip.bottom) }
+        });
+        let told = if self.told(Slot::Word).is_some() { p.px(WHY_Y + WHY_LINE) } else { 0.0 };
+        self.body.target = (self.entry.bottom + told) / p.s;
         let moved = self.chips != chips;
         self.chips = chips;
         moved
     }
 
-    /// 조금이라도 보이는 판의 자리와 불투명도, `line`은 몇 번째 난이도 줄의 자리, `bottom`은 판이 내려갈 수 있는 끝
-    pub fn panel(&self, line: impl Fn(f32) -> D2D_RECT_F, bottom: f32, s: f32) -> Option<(D2D_RECT_F, f32)> {
-        self.shown().then(|| {
-            let px = |v: f32| (v * s).round();
-            let (line, h) = (line(self.line.value), px(CHIPS_Y) + px(self.body.value) + px(FOOT_H));
-            let top = (line.bottom + px(DROP)).min(bottom - h);
-            (rect(line.left, top, line.left + px(INNER_W) + px(lay::INSET) * 2.0, top + h), self.fade.value())
+    /// 다 늘어났을 때 키워드 줄의 높이
+    pub fn full(&self) -> f32 {
+        self.body.target
+    }
+
+    /// 새로 치기 시작했거나 글이 바뀌었으면 보여야 할 위와 아래, 키워드 줄 위쪽에서 잼
+    /// 메모를 못 쓴 까닭은 키워드로 옮겨 간 뒤에 나와서 치는 줄보다 먼저
+    pub fn follow(&mut self) -> Option<(f32, f32)> {
+        let slot = self.why.map(|(slot, _)| slot).or(self.field).filter(|_| std::mem::take(&mut self.follow))?;
+        let full = self.full();
+        Some(if slot == Slot::Memo { (full + lay::INSET, full + lay::INSET + lay::CHIP_H) } else { (full - lay::CHIP_H, full) })
+    }
+
+    /// 지금 글을 치는 자리
+    pub fn place(&self, at: Spot, s: f32) -> D2D_RECT_F {
+        let px = |v: f32| (v * s).round();
+        if self.field == Some(Slot::Memo) {
+            let top = at.memo.round();
+            return rect(at.x, top, at.x + px(MEMO_W), top + px(lay::CHIP_H));
+        }
+        let ((x, y), r) = ((at.x, at.words.round()), self.entry);
+        rect(x + r.left, y + r.top, x + r.right, y + r.bottom)
+    }
+
+    pub fn hit(&self, to: (f32, f32), at: Spot, s: f32) -> Option<Part> {
+        let px = |v: f32| (v * s).round();
+        if inside(&rect(at.x, at.memo.round(), at.x + px(MEMO_W), at.memo.round() + px(lay::CHIP_H)), to) {
+            return Some(Part::Type(Slot::Memo));
+        }
+        if !inside(&self.room(at, 0.0, s), to) {
+            return None;
+        }
+        let own = (to.0 - at.x, to.1 - at.words.round());
+        Some(match self.chips.iter().position(|(chip, _)| inside(chip, own)) {
+            Some(i) if inside(&self.chips[i].1, own) => Part::Remove(i),
+            Some(_) => Part::Chip,
+            None => Part::Type(Slot::Word),
         })
     }
 
-    /// 판 `r`에서 지금 글을 치는 자리
-    pub fn place(&self, r: D2D_RECT_F, s: f32) -> D2D_RECT_F {
-        let px = |v: f32| (v * s).round();
-        let (left, h) = (r.left + px(TEXT_X), px(FIELD_H));
-        if self.field == Some(Slot::Memo) {
-            rect(left, r.bottom - h, left + px(MEMO_W), r.bottom)
-        } else {
-            rect(left, r.top, r.right - px(lay::INSET), r.top + h)
-        }
+    /// 칩이 보이는 칸, 왼쪽은 `out`만큼 더 넓음
+    fn room(&self, at: Spot, out: f32, s: f32) -> D2D_RECT_F {
+        rect(at.x - (out * s).round(), at.words.round(), at.x + (WORDS_W * s).round(), (at.words + self.body.value * s).round())
     }
 
-    pub fn hit(&self, at: (f32, f32), r: D2D_RECT_F, s: f32) -> Part {
-        let h = (FIELD_H * s).round();
-        let own = (at.0 - r.left, at.1 - r.top);
-        if !self.open {
-            Part::Body
-        } else if own.1 < h {
-            Part::Type(Slot::Word)
-        } else if at.1 >= r.bottom - h {
-            Part::Type(Slot::Memo)
-        } else {
-            self.chips.iter().position(|(_, close)| inside(close, own)).map_or(Part::Body, Part::Remove)
-        }
+    /// `memo_fonts`는 적어 둔 글과 굵기가 같은 입력 글꼴, `caret`이면 캐럿이 보이는 차례, `end`는 줄의 오른쪽 끝
+    pub fn draw(&self, p: &Paint, memo_fonts: &Fonts, at: Spot, end: f32, (words, memo): (&[String], &str), over: Option<Part>, caret: bool) -> Result<()> {
+        let dc = &p.g.dc;
+        let typing = |field| self.field == Some(field);
+        // 새 줄은 메모가 내려간 만큼만 보임, 캐럿은 글보다 조금 왼쪽에 섬
+        let room = self.room(at, lay::PAD, p.s);
+        let drawn = unsafe {
+            dc.PushAxisAlignedClip(&room, D2D1_ANTIALIAS_MODE_ALIASED);
+            dc.SetTransform(&windows_numerics::Matrix3x2::translation(at.x, at.words.round()));
+            let drawn = self.draw_words(p, words, if let Some(Part::Remove(i)) = over { Some(i) } else { None }, caret && typing(Slot::Word));
+            dc.SetTransform(&windows_numerics::Matrix3x2::identity());
+            dc.PopAxisAlignedClip();
+            drawn
+        };
+        drawn?;
+        self.draw_memo(&Paint { f: memo_fonts, ..*p }, (at.x, end), (at.memo.round(), p.px(lay::CHIP_H)), memo, caret && typing(Slot::Memo))
     }
 
-    /// 판 왼쪽 위가 (0, 0)이고 크기가 `size`, `memo_fonts`는 적어 둔 글과 굵기가 같은 입력 글꼴, `caret`이면 캐럿이 보이는 차례
-    pub fn draw(&self, p: &Paint, memo_fonts: &Fonts, (w, h): (f32, f32), (words, memo): (&[String], &str), over: Option<Part>, caret: bool) -> Result<()> {
-        let g = p.g;
-        let (left, x, line_h) = (p.px(lay::INSET), p.px(TEXT_X), p.px(FIELD_H));
-        let (right, foot, typing) = (w - left, h - line_h, |field| self.field == Some(field));
-        let icon = |icon: Icon, top: f32| g.fill_icon(icon, left + p.px(CELL_ICON) / 2.0, top + line_h / 2.0, p.px(CELL_ICON), &g.brush(SUB)?);
-        icon(Icon::Keyword, 0.0)?;
-        self.word.draw(p, rect(0.0, 0.0, w, line_h), (x, right - x), popup::KEYWORD_HINT, caret && typing(Slot::Word))?;
-        icon(Icon::Memo, foot)?;
-        self.draw_memo(&Paint { f: memo_fonts, ..*p }, (x, right), (foot, line_h), memo, caret && typing(Slot::Memo))?;
-        let edge = p.px(1.0);
-        for top in [line_h - edge, foot] {
-            unsafe { g.dc.FillRectangle(&rect(edge, top, w - edge, top + edge), &g.brush(white(FILL_HOVER))?) };
-        }
-        // 줄이 늘 때 새 칩은 판이 늘어난 만큼만 보임
-        unsafe { g.dc.PushAxisAlignedClip(&rect(0.0, line_h, w, foot), D2D1_ANTIALIAS_MODE_ALIASED) };
-        let drawn = self.draw_chips(p, words, if let Some(Part::Remove(i)) = over { Some(i) } else { None }, (left, right));
-        unsafe { g.dc.PopAxisAlignedClip() };
-        drawn
-    }
-
-    fn draw_chips(&self, p: &Paint, words: &[String], over: Option<usize>, span: (f32, f32)) -> Result<()> {
-        let g = p.g;
-        if words.is_empty() {
-            p.text_line(popup::NOTHING_YET, &p.f.placeholder, (p.px(CHIPS_Y), p.px(lay::CHIP_H)), &g.brush(FAINT)?, span)?;
-        }
+    fn draw_words(&self, p: &Paint, words: &[String], over: Option<usize>, caret: bool) -> Result<()> {
         p.draw_chips(&self.chips, words, self.lit, over)?;
-        let Some(why) = self.why else { return Ok(()) };
-        let bottom = self.chips.last().map_or(p.px(CHIPS_Y) + p.px(lay::CHIP_H), |(chip, _)| chip.bottom);
-        p.text_line(why, &p.f.sub, (bottom + p.px(WHY_Y), p.px(WHY_LINE)), &g.brush(SUB)?, span)
+        draw_find(&self.word, p, self.entry, popup::KEYWORD_HINT, caret)?;
+        let Some(why) = self.told(Slot::Word) else { return Ok(()) };
+        p.text_line(why, &p.f.sub, (self.entry.bottom + p.px(WHY_Y), p.px(WHY_LINE)), &p.g.brush(SUB)?, (0.0, p.px(WORDS_W)))
     }
 
-    fn draw_memo(&self, p: &Paint, (x, right): (f32, f32), (top, h): (f32, f32), memo: &str, caret: bool) -> Result<()> {
-        let g = p.g;
-        let typing = self.field == Some(Slot::Memo);
-        // 넘긴 글자 수는 빨간 동안 옆으로 흔들림
-        let shaken = self.over.map(|(from, _)| shake(from.elapsed().as_secs_f32()));
-        let typed = typing.then(|| self.memo.search.text());
-        let count = popup::memo_count(typed.as_deref().unwrap_or(memo));
-        popup::draw_right(g, &p.f.sub, (top, h), right + BEARING + shaken.unwrap_or(0.0) * p.s, &count, if shaken.is_some() { COUNT_RED } else { SUB })?;
-        let end = x + p.px(MEMO_W);
-        if !typing && !memo.is_empty() {
-            return p.text_line(memo, &p.f.item, (top, h), &g.brush(TEXT)?, (x + BEARING, end));
+    fn draw_memo(&self, p: &Paint, (x, end): (f32, f32), band: (f32, f32), memo: &str, caret: bool) -> Result<()> {
+        let field = rect(x, band.0, x + p.px(MEMO_W), band.0 + band.1);
+        if self.field == Some(Slot::Memo) {
+            draw_find(&self.memo, p, field, popup::NOTHING_YET, caret)?;
+            // 넘긴 글자 수는 빨간 동안 옆으로 흔들림
+            let shaken = self.over.map(|(from, _)| shake(from.elapsed().as_secs_f32()) * p.s);
+            let count = popup::memo_count(&self.memo.search.text());
+            let left = field.right + p.px(lay::PAD) + shaken.unwrap_or(0.0);
+            return p.text_line(&count, &p.f.sub, band, &p.g.brush(if shaken.is_some() { COUNT_RED } else { SUB })?, (left, end));
         }
-        self.memo.draw(p, rect(0.0, top, end, top + h), (x, end - x), popup::MEMO_HINT, caret)
+        let (text, font, ink) = if memo.is_empty() { (popup::NOTHING_YET, &p.f.placeholder, FAINT) } else { (memo, &p.f.item, TEXT) };
+        p.text_line(text, font, band, &p.g.brush(ink)?, (x, field.right))?;
+        let Some(why) = self.told(Slot::Memo) else { return Ok(()) };
+        let left = (x + p.measure(text, font)).min(field.right).round() + p.px(lay::PAD);
+        p.text_line(why, &p.f.sub, band, &p.g.brush(SUB)?, (left, end))
     }
+}
+
+/// 치는 글이나 안내 글이 `r`의 왼쪽에 맞음, 안내 글은 캐럿 자리만큼 밀려 있어서 되돌림
+fn draw_find(find: &Find, p: &Paint, r: D2D_RECT_F, hint: &str, caret: bool) -> Result<()> {
+    let left = r.left - BEARING - if find.search.text().is_empty() { p.px(HINT_X) } else { 0.0 };
+    find.draw(p, r, (left, r.right - left), hint, caret)
 }

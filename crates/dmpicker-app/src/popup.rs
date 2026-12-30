@@ -47,8 +47,10 @@ const LIMIT: usize = 50;
 pub(crate) const MEMO_LIMIT: usize = 30;
 pub(crate) const KEYWORD_LIMIT: usize = 15;
 pub(crate) const KEYWORD_LONG: &str = "키워드 하나에 15자까지";
+/// 검색창 시트에서 칩이 놓이는 폭
+const KEYWORDS_W: f32 = lay::W - lay::INSET * 2.0;
 pub(crate) const KEYWORD_HINT: &str = "추가할 키워드";
-pub(crate) const MEMO_HINT: &str = "메모";
+const MEMO_HINT: &str = "메모";
 /// 키워드나 메모를 적어 둔 게 없음
 pub(crate) const NOTHING_YET: &str = "아직 없음";
 pub(crate) const NO_MATCH: &str = "일치하는 곡 없음";
@@ -4097,10 +4099,10 @@ impl Popup {
         if word.graphemes(true).count() > KEYWORD_LIMIT {
             return Some(KEYWORD_LONG);
         }
-        // 줄 한도를 넘은 칩은 안 보여서 ×로도 Backspace 표시로도 못 지움, 검색창보다 좁은 앱 창에 맞춤
+        // 줄 한도를 넘은 칩은 안 보여서 ×로도 Backspace 표시로도 못 지움, 앱 창보다 좁은 검색창에 맞춤
         // 모니터 배율마다 반올림이 달라 줄이 다르게 바뀌어서 조금 더 좁게 봄
         let words = song.user_keys.iter().map(String::as_str).chain([word]);
-        let full = chip_flow(words, measure, (0.0, ((crate::song_notes::INNER_W - lay::INSET) * s).round()), s).any(|(.., line)| line >= lay::CHIP_LINES);
+        let full = chip_flow(words, measure, (0.0, ((KEYWORDS_W - lay::INSET) * s).round()), s).any(|(.., line)| line >= lay::CHIP_LINES);
         full.then_some("키워드를 더 넣을 수 없음")
     }
 
@@ -8484,7 +8486,7 @@ fn chip_flow<'a>(words: impl Iterator<Item = &'a str> + 'a, measure: impl Fn(&st
 }
 
 /// 키워드마다 칩과 그 안의 × 버튼, 첫 줄 위쪽이 `top`
-/// 줄 한도를 넘는 칩은 뺌, 추가할 땐 막으니 파일을 직접 고쳤거나 예전에 넓은 시트를 꽉 채워 둔 경우뿐
+/// 줄 한도를 넘는 칩은 뺌, 추가할 땐 막으니 파일을 직접 고친 경우뿐
 pub(crate) fn lay_chips(words: &[String], measure: impl Fn(&str) -> f32, span: (f32, f32), top: f32, s: f32) -> Vec<(D2D_RECT_F, D2D_RECT_F)> {
     let px = |v: f32| (v * s).round();
     let (h, side) = (px(lay::CHIP_H), px(20.0));

@@ -7,7 +7,7 @@ use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 use dmpicker_engine::SongId;
-use dmpicker_search::{Diff, Mode, Song};
+use dmpicker_search::{Mode, Song};
 use windows::core::{w, Interface, Result, BOOL};
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows::Win32::Graphics::Direct2D::Common::{
@@ -56,7 +56,7 @@ const W: f32 = 904.0;
 /// 제목 줄 버튼과 메뉴 칸이 같은 크기, 둘레가 사방 8이고 사이는 4
 const CELL: f32 = 28.0;
 const CELL_GAP: f32 = 4.0;
-pub(crate) const CELL_ICON: f32 = 18.0;
+const CELL_ICON: f32 = 18.0;
 /// 직접 그리는 제목 줄, 접은 메뉴 폭과 같음
 const BAR_H: f32 = CELL + lay::PAD * 2.0;
 /// 왼쪽 메뉴, 접으면 아이콘만 남고 아이콘 자리는 그대로
@@ -72,7 +72,7 @@ const CLOSE_LIT: D2D1_COLOR_F = D2D1_COLOR_F { r: 196.0 / 255.0, g: 43.0 / 255.0
 /// 메뉴를 접었을 때 제목 왼쪽, 왼쪽 버튼 셋에서 8 띄움
 const TITLE_X: f32 = lay::PAD * 2.0 + CELL * 3.0 + CELL_GAP * 2.0;
 /// 목록 위에 떠 있는 검색바, 양옆과 아래가 16
-pub(crate) const FIELD_H: f32 = 40.0;
+const FIELD_H: f32 = 40.0;
 /// 성과표의 검색바 왼쪽에서 버튼을 고르는 판
 const MODES_W: f32 = 44.0 * 4.0;
 /// 검색바 위에 다 보이는 줄 수, 다음 줄부터는 검색바 뒤로 지나감
@@ -362,7 +362,7 @@ impl Live {
 struct Res {
     gfx: Gfx,
     fonts: Fonts,
-    /// 곡 화면의 판, 적은 글을 그 자리에서 고침
+    /// 곡 화면의 메모, 고치는 동안에도 적어 둔 글과 굵기가 같음
     note_fonts: Fonts,
     badges: Option<Badges>,
     /// 재킷에 걸치는 배지
@@ -639,6 +639,9 @@ impl Window {
             self.played.list.rescale(was.0, now.0, TABBED_ROWS);
             for (scroll, was, now) in [(&mut self.played.scroll, was.1, now.1), (&mut self.board.scroll, was.0, now.0)] {
                 scroll.snap((scroll.target / was * now).round());
+            }
+            if let Some(song) = &mut self.song {
+                song.scroll.snap((song.scroll.target / was.0 * now.0).round());
             }
             self.picks.snap(self.has_picks());
             self.live.get_mut().update.still();
@@ -1099,7 +1102,7 @@ impl Window {
     /// 입력을 시작하거나 끝냄
     fn focus(&mut self, on: bool) {
         self.typing = on;
-        // 열린 메뉴가 찾은 결과나 키워드와 메모 판을 가림
+        // 열린 메뉴가 찾은 결과를 가림
         if on {
             self.close_menus(None);
         }
@@ -1146,38 +1149,18 @@ impl Window {
         self.focus(false);
     }
 
-    /// 곡 화면의 난이도 줄 아래에 키워드와 메모를 고치는 판을 띄움
-    fn open_notes(&mut self, diff: Diff) {
-        if self.song.as_ref().is_some_and(|song| song.notes.open && song.chart.diff == diff) {
-            return;
-        }
-        // 저장에 실패해 다시 뜨는 판이면, 닫으려고 누른 난이도가 떼면서 골라져 판이 그 채보로 바뀜
-        self.release();
-        // 치던 줄이 그대로면 한글 후보 창이 옛 자리에 남음
-        self.finish();
-        self.rest_memo();
-        let Some(song) = &mut self.song else { return };
-        song.press(song_page::Part::Diff(diff));
-        song.notes.show(diff.index() as f32);
-        self.focus(true);
-    }
-
-    /// 그 판을 닫음, 넣지 않은 키워드는 버림
+    /// 키워드와 메모를 그만 침, 넣지 않은 키워드는 버림
     fn close_notes(&mut self) {
         self.rest_memo();
-        if self.song.as_ref().is_none_or(|song| !song.notes.open) {
-            return;
-        }
-        if self.typing {
+        if self.song.as_ref().is_some_and(|song| song.notes.field.is_some()) {
             self.end_typing();
         }
-        if let Some(song) = &mut self.song {
-            song.notes.hide();
+        if self.song.as_mut().is_some_and(|song| song.notes.stop()) {
+            self.wake();
         }
-        self.wake();
     }
 
-    /// 판에서 `field`를 치기 시작함, 치던 줄이면 이어서 침
+    /// 곡 화면의 `field`를 치기 시작함, 치던 줄이면 이어서 침
     fn write_note(&mut self, field: Slot) {
         // 조합 중이던 글자는 치던 줄에 들어감
         self.finish();
@@ -1211,22 +1194,20 @@ impl Window {
     pub fn save_memo(&mut self, popup: &mut Popup) {
         for (chart, text) in std::mem::take(&mut self.unsaved) {
             if let Err(why) = popup.library_mut().set_memo(chart.song, chart.mode, chart.diff, &text) {
-                self.tell_why(chart.song, why);
+                // 다른 채보나 화면, 닫기를 눌러 끝냈으면 떼면서 넘어가 까닭이 안 보임
+                use song_page::Part::{Diff, Memo, Mode};
+                if matches!(self.down, Some(Hit::Back | Hit::Forward | Hit::Close | Hit::Update | Hit::Page(_) | Hit::Group(_) | Hit::Song(Mode(_) | Diff(_) | Memo(_)))) {
+                    self.release();
+                }
+                if let Some(page) = self.song.as_mut().filter(|page| page.chart == chart) {
+                    page.notes.tell(Slot::Memo, why);
+                }
+                self.wake();
             }
         }
     }
 
-    /// 저장하지 못한 까닭을 판에 보임, 닫히던 판도 다시 뜸
-    fn tell_why(&mut self, song: SongId, why: &'static str) {
-        // 창을 숨기며 저장한 것이면 보일 데가 없음
-        let Some(diff) = self.song.as_ref().filter(|page| self.shown && page.chart.song == song).map(|page| page.chart.diff) else { return };
-        self.open_notes(diff);
-        if let Some(page) = &mut self.song {
-            page.notes.why = Some(why);
-        }
-    }
-
-    /// 친 키워드를 넣고 이어서 침, 빈 줄이면 판을 닫음
+    /// 친 키워드를 넣고 이어서 침, 빈 줄이면 그만 침
     fn enter_word(&mut self, popup: &mut Popup) {
         let (word, Some(id)) = (self.find().search.text().trim().to_owned(), self.song.as_ref().map(|song| song.chart.song)) else { return };
         if word.is_empty() {
@@ -1235,11 +1216,9 @@ impl Window {
         let measure = |word: &str| self.pen().map_or(0.0, |p| p.measure(word, &p.f.item));
         let why = popup.song(id).and_then(|song| popup.keyword_problem(song, &word, measure, self.scale)).or_else(|| popup.change_keywords(id, |words| words.push(word)).err());
         let Some(song) = &mut self.song else { return };
-        if why.is_some() {
-            song.notes.calm();
-            song.notes.why = why;
-        } else {
-            song.notes.take_word();
+        match why {
+            Some(why) => song.notes.tell(Slot::Word, why),
+            None => song.notes.take_word(),
         }
         self.focus(true);
     }
@@ -1247,19 +1226,18 @@ impl Window {
     fn remove_word(&mut self, popup: &mut Popup, i: usize) {
         let Some(song) = &mut self.song else { return };
         song.notes.calm();
-        let id = song.chart.song;
-        if let Err(why) = popup.change_keywords(id, |words| popup::remove_word(words, i)) {
-            self.tell_why(id, why);
+        if let Err(why) = popup.change_keywords(song.chart.song, |words| popup::remove_word(words, i)) {
+            song.notes.tell(Slot::Word, why);
         }
     }
 
-    /// 판이 떠 있을 때만 다른 뜻인 키, 처리했으면 참, `held`는 누른 채 반복된 것
+    /// 키워드나 메모를 칠 때만 다른 뜻인 키, 처리했으면 참, `held`는 누른 채 반복된 것
     fn note_key(&mut self, popup: &mut Popup, key: VIRTUAL_KEY, held: bool) -> bool {
-        let Some(notes) = self.song.as_mut().map(|song| &mut song.notes).filter(|notes| notes.open) else { return false };
+        let Some(notes) = self.song.as_mut().map(|song| &mut song.notes).filter(|notes| notes.field.is_some()) else { return false };
         match (key, notes.field) {
             (VK_ESCAPE, _) => self.close_notes(),
             (VK_RETURN, Some(Slot::Memo)) => self.rest_memo(),
-            // 누른 채 두면 키워드를 넣자마자 판까지 닫힘
+            // 누른 채 두면 키워드를 넣자마자 그만 치게 됨
             (VK_RETURN, Some(Slot::Word)) => if !held { self.enter_word(popup) },
             (VK_BACK, Some(Slot::Word)) if notes.find().search.text().is_empty() => {
                 if let Some(i) = (!held).then(|| notes.back()).flatten() {
@@ -1392,7 +1370,7 @@ impl Window {
     /// 글을 치는 자리
     fn field(&self) -> D2D_RECT_F {
         if let Some(song) = &self.song {
-            return song.notes.place(song.panel(self.content_rect(), self.scale).unwrap_or_default().0, self.scale);
+            return song.notes.place(song.spot(self.song_area(), self.scale), self.scale);
         }
         let r = self.wide_field();
         self.rise().place(rect(r.left, r.top, r.right - self.picks.cut(self.scale), r.bottom))
@@ -1432,7 +1410,8 @@ impl Window {
     fn field_text(&self) -> (f32, f32) {
         let r = self.field();
         if self.song.is_some() {
-            return (r.left, r.right - r.left);
+            let x = r.left - BEARING;
+            return (x, r.right - x);
         }
         let x = r.left + self.px((FIELD_H + CELL_ICON) / 2.0 + 13.0);
         (x, r.right - self.px(FIELD_H / 2.0) - x)
@@ -1448,7 +1427,7 @@ impl Window {
         self.bar().is_some() && self.rise().on
     }
 
-    /// 곡 화면은 검색바가 없고 키워드와 메모를 고치는 판에서만 침
+    /// 곡 화면은 검색바가 없고 키워드와 메모를 눌러야 침
     fn can_type(&self) -> bool {
         self.song.as_ref().map_or_else(|| self.has_bar(), |song| song.notes.field.is_some())
     }
@@ -1691,7 +1670,10 @@ impl Window {
             return Some(if self.choosing { Hit::Group(filter::row_at(menu, at.1, GROUPS.len(), self.scale)) } else { Hit::Chooser });
         }
         if let Some(song) = &self.song {
-            return song.hit(at, self.content_rect(), self.scale).map(Hit::Song);
+            if song.scroll.over(at) {
+                return Some(Hit::Scroll);
+            }
+            return song.hit(at, self.song_area(), self.scale).filter(|_| inside(self.content_rect())).map(Hit::Song);
         }
         let recent = self.on_recent();
         // 메뉴가 떠 있거나 고른 줄이 있을 때 누르면 그것부터 닫거나 풀고 끝남
@@ -1817,6 +1799,15 @@ impl Window {
         self.played.list.scroll.lay(span.filter(|_| plays), on_bar);
         self.played.scroll.lay(self.matches_span(), on_bar);
         self.board.scroll.lay(span.filter(|_| board), on_bar);
+        self.lay_song_bar();
+    }
+
+    /// 칩을 재야 전체 높이가 나와서 잰 뒤에도 부름
+    fn lay_song_bar(&mut self) {
+        let (area, s, on_bar) = (self.content_rect(), self.scale, self.hover == Some(Hit::Scroll));
+        if let Some(song) = &mut self.song {
+            song.scroll.lay(Some(Span::new(area, song.full(s), s)), on_bar);
+        }
     }
 
     /// 목록을 끝까지 내린 자리, 마지막 줄이 떠 있는 바 위까지 올라옴
@@ -1827,6 +1818,12 @@ impl Window {
     /// 손잡이와 곡 화면은 제목 줄 바로 아래부터
     fn content_rect(&self) -> D2D_RECT_F {
         rect(self.menu_w(), self.px(BAR_H), self.px(W), self.px(H))
+    }
+
+    /// 굴린 만큼 올라간 곡 화면
+    fn song_area(&self) -> D2D_RECT_F {
+        let (r, up) = (self.content_rect(), self.song.as_ref().map_or(0.0, |song| song.scroll.drawn()));
+        rect(r.left, r.top - up, r.right, r.bottom - up)
     }
 
     /// 목록이 시작하는 자리 (DIP), 이 위로 올라간 줄은 가려짐
@@ -1858,7 +1855,9 @@ impl Window {
 
     /// 지금 화면에서 내리는 것, 통계는 늘 다 보여서 없음
     fn scroll(&self) -> Option<&Scroll> {
-        if self.on_matches() {
+        if let Some(song) = &self.song {
+            Some(&song.scroll)
+        } else if self.on_matches() {
             Some(&self.played.scroll)
         } else if self.on_board() {
             Some(&self.board.scroll)
@@ -1867,10 +1866,16 @@ impl Window {
         }
     }
 
-    /// 높이가 다 같은 칸으로 내리는 것과 한 칸, 한 화면, 끝까지 내린 자리
+    /// `List`가 아닌 것의 굴린 자리와 한 칸, 한 화면, 끝까지 내린 자리
     fn stepped(&mut self) -> Option<(&mut Scroll, f32, f32, f32)> {
         let (row_h, step, end) = (self.px(lay::ROW_H), self.px(MATCH_STEP), self.matches_end());
-        if self.on_matches() {
+        let (area, s) = (self.content_rect(), self.scale);
+        if self.song.is_some() {
+            let view = area.bottom - area.top;
+            let song = self.song.as_mut()?;
+            let end = (song.full(s) - view).max(0.0);
+            Some((&mut song.scroll, row_h, view - row_h, end))
+        } else if self.on_matches() {
             Some((&mut self.played.scroll, step, step, end))
         } else if self.on_board() {
             let end = self.board.end(ROWS, row_h);
@@ -1905,8 +1910,16 @@ impl Window {
         self.visit(Place { chart: Some(chart), ..self.place() });
     }
 
+    /// 밝혀 둔 키워드가 창 밖으로 나간 뒤 Backspace에 지워지지 않게 표시를 거둠
+    fn unmark_word(&mut self) {
+        if let Some(song) = &mut self.song {
+            song.notes.unmark();
+        }
+    }
+
     fn scroll_by(&mut self, delta: i32) -> bool {
         self.wake();
+        self.unmark_word();
         if let Some((scroll, step, _, end)) = self.stepped() {
             let (steps, was) = (scroll.steps(delta), scroll.target);
             scroll.go(was + steps as f32 * step, end);
@@ -1919,6 +1932,7 @@ impl Window {
 
     /// 막대를 잡거나, 막대가 없는 데를 눌러 한 화면 넘김
     fn press_bar(&mut self, y: f32) {
+        self.unmark_word();
         if let Some((scroll, _, page, end)) = self.stepped() {
             let pages = scroll.press(y) as f32;
             scroll.go(scroll.target + pages * page, end);
@@ -2121,7 +2135,7 @@ impl Window {
         let fading = self.rise().moving() || self.telling() || self.swap.animating() || !self.groups.done() || !self.chooser.done() || self.song_moving() || self.stats.moving();
         let memo = if let Some(Hit::Song(song_page::Part::Memo(diff))) = self.hover { Some(diff) } else { None };
         if let Some(song) = &mut self.song {
-            song.step(dt, memo);
+            song.step(dt, memo, self.scale);
         }
         self.toggles.iter_mut().for_each(|t| t.step(dt));
         self.kinds.step();
@@ -2254,7 +2268,7 @@ impl Window {
 
     /// 글 폭을 잰 뒤의 검색바 모양, 필터 버튼이 바에서 떨어져 있으면 true
     fn lay_field(&mut self) -> Result<Option<(ID2D1Geometry, bool)>> {
-        let (tabbed, stats, area, s) = (self.tabbed(), self.on_stats(), self.content_rect(), self.scale);
+        let (tabbed, stats, area, s) = (self.tabbed(), self.on_stats(), self.song_area(), self.scale);
         let Some(res) = &self.res else { return Ok(None) };
         let p = Paint { g: &res.gfx, f: &res.fonts, s };
         self.picks.lay(&p)?;
@@ -2265,8 +2279,10 @@ impl Window {
             self.stats.tabs.lay(&p, self.frame)?;
         }
         if let Some(song) = &mut self.song {
+            let moved = song.lay(&p, area);
+            self.lay_song_bar();
             // 칩이 옮겨 와서 가만히 있는 커서 밑이 바뀜
-            if song.lay(&p, area) {
+            if moved {
                 self.look_again();
             }
             return Ok(None);
@@ -2287,8 +2303,8 @@ impl Window {
     /// 굴리는 동안 보이는 줄과 검색바를 구워 둠
     fn bake(&self, p: &Paint, res: &Res, blob: Option<&(ID2D1Geometry, bool)>) -> Result<()> {
         let mut rolled = res.rolled.borrow_mut();
-        // 왼쪽 메뉴를 접고 펴는 동안엔 너비가 매 장 달라서 구워도 못 씀
-        if !self.scroll().is_some_and(Scroll::rolling) || !self.menu.settled_to(1e-3) {
+        // 왼쪽 메뉴를 접고 펴는 동안엔 너비가 매 장 달라서 구워도 못 쓰고, 곡 화면엔 구울 줄이 없음
+        if self.song.is_some() || !self.scroll().is_some_and(Scroll::rolling) || !self.menu.settled_to(1e-3) {
             *rolled = None;
             return Ok(());
         }
@@ -2399,18 +2415,10 @@ impl Window {
         let toggle = self.switch_rect(AUTO);
         let kinds = record_panel(p, self.kinds.panel(toggle, s), || self.kinds.draw(p, over))?;
         let judges = record_panel(p, self.kinds.judges(toggle, s), || self.kinds.draw_judges(p, over))?;
-        let notes = match &self.song {
-            Some(song) => {
-                let (shown, over) = (song.panel(self.content_rect(), s), if let Some(Hit::Song(part)) = self.over() { Some(part) } else { None });
-                let size = shown.map_or((0.0, 0.0), |(r, _)| (r.right - r.left, r.bottom - r.top));
-                record_panel(p, shown, || song.draw_notes(p, &res.note_fonts, size, over, self.caret()))?
-            }
-            None => None,
-        };
         let chooser = record_panel(p, self.chooser_rect().map(|r| (r, self.chooser.value())), || self.draw_chooser(p))?;
         let page = gfx::record(dc, || {
             self.draw_page(p, body.as_ref(), matches.as_ref())?;
-            [kinds, judges, notes, chooser].iter().flatten().for_each(|panel| show_panel(p, panel, gfx::pt(0.0, 0.0)));
+            [kinds, judges, chooser].iter().flatten().for_each(|panel| show_panel(p, panel, gfx::pt(0.0, 0.0)));
             Ok(())
         })?;
         let field = match &layers {
@@ -2872,7 +2880,8 @@ impl Window {
 
     fn draw_song(&self, p: &Paint, res: &Res, song: &SongPage) -> Result<()> {
         let over = if let Some(Hit::Song(part)) = self.over() { Some(part) } else { None };
-        song.draw(p, self.content_rect(), (res.jacket(song.chart.song), res.badges.as_ref()), over, self.touch(Hit::Song(song_page::Part::Flat)))
+        song.draw(p, &res.note_fonts, self.song_area(), (res.jacket(song.chart.song), res.badges.as_ref()), over, self.touch(Hit::Song(song_page::Part::Flat)), self.caret())?;
+        song.scroll.draw(p.g)
     }
 
     /// 내린 그림과 그 막대
@@ -3708,8 +3717,10 @@ pub(crate) fn message(a: &mut App, msg: u32, wp: WPARAM, lp: LPARAM) -> (Option<
         // 창을 끄는 동안엔 프레임이 안 돌아서 페이드 중이던 것도 반쯤 흐려진 채 멈춤
         WM_NCLBUTTONDOWN => {
             w.close_notes();
-            w.reset_menus();
-            w.paint();
+            // 저장하기 전에 그리면 끄는 내내 고치기 전 메모가 보임
+            sync(a);
+            a.client.reset_menus();
+            a.client.paint();
             return (None, None);
         }
         WM_DISPLAYCHANGE => w.refit(),
@@ -3781,12 +3792,6 @@ pub(crate) fn message(a: &mut App, msg: u32, wp: WPARAM, lp: LPARAM) -> (Option<
             w.release();
             w.follow(sys::mouse_at(lp));
         }
-        // 검색창에서 곡 줄을 우클릭하는 것처럼 난이도 줄이면 키워드와 메모 판이 뜸
-        WM_RBUTTONUP if w.song.is_some() && w.down.is_none() => match w.hit(sys::mouse_at(lp)) {
-            Some(Hit::Song(song_page::Part::Diff(diff) | song_page::Part::Memo(diff))) => w.open_notes(diff),
-            Some(Hit::Song(song_page::Part::Note(_))) => {}
-            _ => w.close_notes(),
-        },
         WM_LBUTTONDOWN | WM_LBUTTONDBLCLK | WM_LBUTTONUP if w.swipe.is_some() => {}
         // 연결하면 붙여넣기 자리에 연결 해제가 와서 두 번 누르면 바로 풀림, 마이페이지와 폴더와 릴리즈 페이지와 평면 채보는 두 번 열림
         // 필터를 고르면 메뉴가 닫히고 그 뒤에 있던 줄이 옴
@@ -3815,7 +3820,7 @@ pub(crate) fn message(a: &mut App, msg: u32, wp: WPARAM, lp: LPARAM) -> (Option<
             }
             match w.down {
                 Some(Hit::Song(song_page::Part::Note(song_notes::Part::Type(field)))) => w.write_note(field),
-                Some(Hit::Song(song_page::Part::Note(_))) => {}
+                Some(Hit::Song(song_page::Part::Note(_)) | Hit::Scroll) => {}
                 _ => w.close_notes(),
             }
             if w.typing && w.song.is_none() || w.down == Some(Hit::Search) {
@@ -3900,7 +3905,7 @@ pub(crate) fn message(a: &mut App, msg: u32, wp: WPARAM, lp: LPARAM) -> (Option<
             }
             VK_ESCAPE => w.hide(),
             key if w.can_type() && w.edit_key(key) => {}
-            VK_UP | VK_DOWN if w.filter.button.open || w.board.menu.button.open || w.kinds.open || w.choosing || w.song.as_ref().is_some_and(|song| song.notes.open) => {}
+            VK_UP | VK_DOWN if w.filter.button.open || w.board.menu.button.open || w.kinds.open || w.choosing => {}
             key @ (VK_UP | VK_DOWN) if !w.typing => {
                 pressed = w.beside(key == VK_DOWN);
             }
