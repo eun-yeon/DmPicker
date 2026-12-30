@@ -1022,7 +1022,7 @@ const DETAIL_PLATE: usize = 2;
 /// 세 줄 판은 지나간 줄이 있으면 맨 윗줄이 절반쯤 흐려져 줄이 흘러가는 창처럼 보임
 const PREVIEW_FADE: f32 = 28.0;
 const CONFIRM_ROWS: usize = 7;
-const TABS: [&str; 5] = ["전체", "4B", "5B", "6B", "8B"];
+pub(crate) const TABS: [&str; 5] = ["전체", "4B", "5B", "6B", "8B"];
 /// 바 오른쪽 보기 전환: 전체, 신규 기록만, 오른 기록만
 const VIEWS: [&str; 3] = ["전체", "신규", "갱신"];
 pub(crate) const SELECT_ALL: &str = "전체 선택";

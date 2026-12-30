@@ -12,6 +12,7 @@ mod blob;
 mod board;
 mod catalog;
 mod client;
+mod count_tabs;
 mod day;
 mod driver;
 use driver::music_data;

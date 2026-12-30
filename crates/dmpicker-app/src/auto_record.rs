@@ -27,7 +27,7 @@ use crate::toast::Art;
 use crate::upload::{self, Chart, Outcome, Problem};
 use crate::varchive::feat::{self, Before, Feats};
 use crate::varchive::SongRecords;
-use crate::{history, music, scores, side, stats, sys, toast, varchive, App, Badge};
+use crate::{history, music, scores, side, sys, toast, varchive, App, Badge};
 
 pub const READY: u32 = WM_APP + 12;
 pub(crate) const NO_UPLOADS: &str = "등록한 기록 없음";
@@ -1098,8 +1098,7 @@ impl Jobs {
     /// 파일은 바로 읽고 푸는 건 다른 스레드에 맡김, 그 뒤에 덧붙는 기록은 따로 알려서 (`music::logger`) 두 번 안 들어감
     pub fn load_history(&mut self, store: &Path) {
         let (raw, plays) = (history::read(store), scores::read(store));
-        let first = sys::local_day(varchive::now()).unwrap_or_default() + 1 - stats::DAYS as i32;
-        self.old = Some(thread::spawn(move || (saved(&raw), scores::since(&plays, first).collect())));
+        self.old = Some(thread::spawn(move || (saved(&raw), scores::since(&plays, scores::first_day()).collect())));
     }
 
     /// 덜 풀렸으면 기다림, 창이 먼저 뜨면 빈 목록이 잠깐 보임

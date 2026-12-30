@@ -28,20 +28,21 @@ use windows::Win32::UI::WindowsAndMessaging::*;
 use crate::anim::{Ease, Spring, Tween};
 use crate::beam::Glow;
 use crate::board::{self, Board, Only};
+use crate::count_tabs::CountTabs;
 use crate::gfx::{self, alpha_step, rect, rounded, rrect, white, with_alpha, Gfx, Retarget, BEARING, DISABLED, FAINT, FILL_FRAME, FILL_HOVER, FILL_SELECTED, SUB, TEXT, TINT};
 use crate::icons::Icon;
 use crate::kind_menu;
 use crate::live_text::{self, Align, LiveText, Pen, LIT_SECS, SWAP, SWAP_EASE};
 use crate::pick_bar;
 use crate::played::{self, Played};
-use crate::popup::{self, lay, Badges, Crossfade, Fonts, Paint, Popup, Presence, SegThumb, Toggle, ToggleMotion, Touch};
+use crate::popup::{self, lay, Badges, Crossfade, Fonts, Paint, Popup, Presence, Toggle, ToggleMotion, Touch};
 use crate::recent_filter::{self as filter, Filter, Flyout, Opener, Part};
 use crate::rise::Rise;
 use crate::scroll::{Scroll, Span};
 use crate::side::{Band, List, Row, RowLook, RowState, Search};
 use crate::song_notes::{self, Slot};
 use crate::song_page::{self, SongPage};
-use crate::stats::{self, Stats};
+use crate::stats::Stats;
 use crate::swipe::Swipe;
 use crate::update::{DataNotice, Install, VersionLine};
 use crate::upload::Chart;
@@ -281,14 +282,15 @@ enum Hit {
     Account,
     Filter(Part),
     Picks(pick_bar::Part),
-    /// 최근 플레이의 칸 (`TABS` 차례)
+    /// 맨 위 넓은 탭의 칸
     Tab(usize),
     /// 성과표의 버튼
     Mode(Mode),
     /// 성과표에서 모아 볼 것 (`Only::ALL` 차례), None이면 메뉴를 여닫는 버튼
     Only(Option<usize>),
-    /// 통계의 막대
+    /// 통계의 하루, 레벨은 올리면 판 수가 나올 뿐 누를 것은 없음
     Day(usize),
+    Level(usize),
     Row(RowId),
     Song(song_page::Part),
     MyPage,
@@ -349,12 +351,12 @@ struct Live {
     played: [LiveText; TABS.len()],
     /// 최근 플레이에 보이는 판과 곡 줄의 지난 시간, 판이나 곡의 시각과 곡의 채보로 가림
     agos: BTreeMap<(u64, Option<Chart>), LiveText>,
-    stats: stats::Numbers,
+    stats: [LiveText; side::TABS.len()],
 }
 
 impl Live {
     fn all(&mut self) -> impl Iterator<Item = &mut LiveText> {
-        let rows = self.played.iter_mut().chain(self.agos.values_mut()).chain(self.stats.all());
+        let rows = self.played.iter_mut().chain(self.agos.values_mut()).chain(&mut self.stats);
         self.switches.iter_mut().chain(&mut self.link).chain([&mut self.version, &mut self.update, &mut self.notice, &mut self.count, &mut self.picked]).chain(rows)
     }
 }
@@ -602,7 +604,7 @@ impl Window {
                 picked: LiveText::new(SWAP),
                 played: std::array::from_fn(|_| LiveText::new(SWAP)),
                 agos: BTreeMap::new(),
-                stats: stats::Numbers::new(),
+                stats: std::array::from_fn(|_| LiveText::new(SWAP)),
             }),
             frame: 0,
             toggles: std::array::from_fn(|_| ToggleMotion::new()),
@@ -641,8 +643,7 @@ impl Window {
             self.picks.snap(self.has_picks());
             self.live.get_mut().update.still();
             self.stats.settle();
-            // 이름 뒤에 쓰는 수의 폭도 다시 재서 바로 맞춤
-            self.played.laid = 0;
+            self.played.tabs.forget();
         }
         (self.px(W) as i32, self.px(H) as i32)
     }
@@ -692,7 +693,8 @@ impl Window {
                 }
                 self.settle_notice();
                 self.groups.snap((self.page == Page::Settings) as u8 as f32);
-                self.played.tabs.snap(self.played.tab as f32);
+                self.played.tabs.thumb.snap(self.played.tab as f32);
+                self.stats.tabs.thumb.snap(self.stats.tab as f32);
                 self.board.tabs.snap(self.board.mode.index() as f32);
                 for i in 0..self.inks.len() {
                     self.inks[i].snap(self.ink(i));
@@ -776,19 +778,20 @@ impl Window {
 
     /// 강조가 향할 칸, 화면은 뗄 때 바뀌어도 강조는 누를 때부터 가고 딴 데서 떼면 돌아옴
     fn aim(&mut self) {
-        let (mut page, mut group, mut tab, mut mode) = (self.page, self.group, self.played.tab, self.board.mode);
+        let (mut page, mut group, mut tab, mut day_tab, mut mode) = (self.page, self.group, self.played.tab, self.stats.tab, self.board.mode);
         match self.down {
             // 접은 메뉴의 설정은 하위 칸을 고르는 판만 띄움
             Some(Hit::Page(to)) if to != Page::Settings || !self.look.folded => page = to,
             // 톱니에서 뜬 판에서 고르면 화면도 설정으로 감
             Some(Hit::Group(to)) => (page, group) = (Page::Settings, to),
+            Some(Hit::Tab(to)) if self.on_stats() => day_tab = to,
             Some(Hit::Tab(to)) => tab = to,
             Some(Hit::Mode(to)) => mode = to,
             _ => {}
         }
         self.nav.target = page as usize as f32;
         self.line.target = group as f32;
-        for (tabs, to) in [(&mut self.played.tabs, tab as f32), (&mut self.board.tabs, mode.index() as f32)] {
+        for (tabs, to) in [(&mut self.played.tabs.thumb, tab as f32), (&mut self.stats.tabs.thumb, day_tab as f32), (&mut self.board.tabs, mode.index() as f32)] {
             if tabs.target() != to {
                 tabs.go(to);
             }
@@ -1050,7 +1053,8 @@ impl Window {
         } else {
             self.line.target = group as f32;
         }
-        self.played.tabs.snap(self.played.tab as f32);
+        self.played.tabs.thumb.snap(self.played.tab as f32);
+        self.stats.tabs.thumb.snap(self.stats.tab as f32);
         self.board.tabs.snap(self.board.mode.index() as f32);
         self.lay_bars();
         // 키로 옮기면 멈춘 커서 밑에 하위 칸이 생기거나 없어짐
@@ -1517,6 +1521,17 @@ impl Window {
         self.played_shown() && self.played.made.on
     }
 
+    /// 맨 위 넓은 탭의 칸 수, 없는 화면은 0
+    fn tab_count(&self) -> usize {
+        if self.tabbed() {
+            TABS.len()
+        } else if self.on_stats() && self.stats.any {
+            side::TABS.len()
+        } else {
+            0
+        }
+    }
+
     fn tabs_rect(&self) -> D2D_RECT_F {
         rect(self.menu_w() + self.px(lay::INSET), self.px(TABS_TOP), self.px(W - lay::INSET), self.px(TABS_TOP + lay::TAB_H))
     }
@@ -1700,9 +1715,9 @@ impl Window {
         if let Some(part) = self.picks.hit(at, self.wide_field(), self.scale).filter(|_| recent) {
             return Some(Hit::Picks(part));
         }
-        let tabs = self.tabs_rect();
-        if self.tabbed() && inside(tabs) {
-            return Some(Hit::Tab(popup::segment_at(&tabs, at.0, TABS.len())));
+        let (tabs, cells) = (self.tabs_rect(), self.tab_count());
+        if cells > 0 && inside(tabs) {
+            return Some(Hit::Tab(popup::segment_at(&tabs, at.0, cells)));
         }
         let modes = self.modes_rect();
         if self.has_modes() && inside(modes) {
@@ -1719,6 +1734,9 @@ impl Window {
         }
         if let Some(day) = self.on_stats().then(|| self.stats.at(at, self.content_rect(), self.scale)).flatten() {
             return (!first).then_some(Hit::Day(day));
+        }
+        if let Some(level) = self.on_stats().then(|| self.stats.level_at(at, self.content_rect(), self.scale)).flatten() {
+            return (!first).then_some(Hit::Level(level));
         }
         if !first && self.on_list() {
             return self.row_at(at).and_then(|i| row_id(&self.listed().0.items[i])).map(Hit::Row);
@@ -1956,7 +1974,7 @@ impl Window {
             self.end_search();
             self.played.rise.rest();
             self.played.tab = tab;
-            self.played.tabs.go(tab as f32);
+            self.played.tabs.thumb.go(tab as f32);
         }
     }
 
@@ -1990,7 +2008,7 @@ impl Window {
         let songs: HashMap<_, _> = popup.songs().iter().map(|s| (s.id, s)).collect();
         let (row_h, step) = (self.px(lay::ROW_H), self.px(MATCH_STEP));
         let view = &mut self.played;
-        view.counts = [played.matches.len(), played.plays.len()];
+        view.tabs.counts = [played.matches.len(), played.plays.len()];
         if tab == PLAYS {
             view.rise.go(!played.plays.is_empty(), watched);
             // 찾은 결과는 처음부터 보임
@@ -2135,10 +2153,6 @@ impl Window {
             if self.resting || !self.on_screen() {
                 self.stats.settle();
             }
-            // 막대가 바로 바뀔 땐 숫자도 안 굴림
-            if self.stats.still {
-                self.live.get_mut().stats.all().for_each(LiveText::still);
-            }
             self.stats.step(dt, self.content_rect(), self.scale, day);
         }
         if moving {
@@ -2249,12 +2263,15 @@ impl Window {
 
     /// 글 폭을 잰 뒤의 검색바 모양, 필터 버튼이 바에서 떨어져 있으면 true
     fn lay_field(&mut self) -> Result<Option<(ID2D1Geometry, bool)>> {
-        let (tabbed, area, s) = (self.tabbed(), self.content_rect(), self.scale);
+        let (tabbed, stats, area, s) = (self.tabbed(), self.on_stats(), self.content_rect(), self.scale);
         let Some(res) = &self.res else { return Ok(None) };
         let p = Paint { g: &res.gfx, f: &res.fonts, s };
         self.picks.lay(&p)?;
         if tabbed {
-            self.played.lay(&p, self.frame)?;
+            self.played.tabs.lay(&p, self.frame)?;
+        }
+        if stats {
+            self.stats.tabs.lay(&p, self.frame)?;
         }
         if let Some(song) = &mut self.song {
             // 칩이 옮겨 와서 가만히 있는 커서 밑이 바뀜
@@ -2845,11 +2862,15 @@ impl Window {
             self.look.link.draw(p, (&self.sheet(), lay::ROW_H), (&mut live.link, self.frame), |b| self.touch(Hit::Link(b)))?;
         }
         if self.tabbed() {
-            self.draw_tabs(p, &mut live.played)?;
+            self.played.tabs.draw(p, self.tabs_rect(), &mut live.played, self.frame)?;
         }
         if self.on_stats() {
-            let over = if let Some(Hit::Day(i)) = self.over() { Some(i) } else { None };
-            self.stats.draw(p, self.content_rect(), over, (&mut live.stats, self.frame))?;
+            let (day, level) = match self.over() {
+                Some(Hit::Day(i)) => (Some(i), None),
+                Some(Hit::Level(i)) => (None, Some(i)),
+                _ => (None, None),
+            };
+            self.stats.draw(p, (self.content_rect(), self.tabs_rect()), (day, level), (&mut live.stats, self.frame))?;
             self.stats.draw_tip(p, self.content_rect())?;
         }
         if let Some(matches) = matches {
@@ -3033,20 +3054,6 @@ impl Window {
         Ok(())
     }
 
-    /// 최근 플레이의 손잡이, 쌓인 수는 이름 뒤에 작게
-    fn draw_tabs(&self, p: &Paint, counts: &mut [LiveText; TABS.len()]) -> Result<()> {
-        let (g, f, r, view) = (p.g, p.f, self.tabs_rect(), &self.played);
-        popup::draw_segments_beside(g, f, r, &TABS, view.tabs.ends(), lay::SEG_R, p.s, &view.tails.map(|tail| tail.value))?;
-        let cell = (r.right - r.left) / TABS.len() as f32;
-        for (i, live) in counts.iter_mut().enumerate().filter(|&(i, _)| view.counts[i] > 0) {
-            live.show(&view.counts[i].to_string(), false, 0, self.frame);
-            let end = r.left + cell * (i as f32 + 0.5) + (p.measure(TABS[i], &f.item_bold) - view.tails[i].value) / 2.0;
-            let pen = Pen { g, font: &f.small, scale: p.s, tones: &[SUB], width: cell, align: Align::Left };
-            unsafe { live.draw(&pen, gfx::pt(end + p.px(lay::CHIP_GAP), (r.top + r.bottom - live_text::line_height(g, &f.small)?) / 2.0))? };
-        }
-        Ok(())
-    }
-
     /// 최근 플레이의 지난 시간 글, 분이 바뀌면 숫자만 구름
     fn draw_ago<T>(&self, row: (u64, Option<Chart>), draw: impl FnOnce(&mut LiveText) -> Result<T>) -> Result<T> {
         let mut live = self.live.borrow_mut();
@@ -3195,13 +3202,8 @@ struct PlayedView {
     made: PlayedMade,
     /// 고른 칸, 다른 화면에 다녀오거나 창을 닫았다 열어도 그대로
     tab: usize,
-    tabs: SegThumb,
-    /// 쌓인 판과 곡 수
-    counts: [usize; TABS.len()],
-    /// 이름 뒤에 그 수가 차지하는 폭 (px), 자리수가 바뀌면 이름이 이어서 비켜남
-    tails: [Spring; TABS.len()],
-    /// 그 폭을 마지막으로 잰 프레임 번호, 0이면 아직 안 잼
-    laid: u64,
+    /// 쌓인 판과 곡 수가 붙음
+    tabs: CountTabs<{ TABS.len() }>,
     matches: Vec<MatchLook>,
     /// 다른 화면에 가 있음
     away: bool,
@@ -3221,10 +3223,7 @@ impl PlayedView {
         Self {
             made: PlayedMade::default(),
             tab: 0,
-            tabs: SegThumb::new(),
-            counts: [0; TABS.len()],
-            tails: [Spring::new(0.0, popup::PANEL_SPRING.0, popup::PANEL_SPRING.1); TABS.len()],
-            laid: 0,
+            tabs: CountTabs::new(TABS),
             matches: Vec::new(),
             away: false,
             newest: None,
@@ -3253,22 +3252,10 @@ impl PlayedView {
         self.scroll.step(dt);
         self.tabs.step(dt);
         self.bans.iter_mut().for_each(|ban| ban.step(dt));
-        self.tails.iter_mut().for_each(|tail| tail.run(dt));
     }
 
     fn moving(&self) -> bool {
-        self.list.moving() || self.scroll.moving() || !self.tabs.settled() || self.tails.iter().any(|tail| !tail.settled()) || self.bans.iter().any(Presence::moving)
-    }
-
-    /// 그리기 전에 수의 폭을 재 둠, 바로 앞 프레임에 안 보였으면 이름이 움직이지 않고 제자리에 나옴
-    fn lay(&mut self, p: &Paint, frame: u64) -> Result<()> {
-        let shown = self.laid > 0 && self.laid + 1 >= frame;
-        self.laid = frame;
-        for (tail, count) in self.tails.iter_mut().zip(self.counts) {
-            let w = if count > 0 { p.px(lay::CHIP_GAP) + unsafe { live_text::width(p.g, &p.f.small, &count.to_string())? } } else { 0.0 };
-            if shown { tail.target = w } else { tail.snap(w) }
-        }
-        Ok(())
+        self.list.moving() || self.scroll.moving() || self.tabs.moving() || self.bans.iter().any(Presence::moving)
     }
 }
 
@@ -3578,7 +3565,7 @@ fn press(a: &mut App, hit: Hit) -> Option<After> {
         Hit::Back | Hit::Forward => a.client.retrace(hit == Hit::Back),
         // 누를 때 이미 캐럿을 둠
         Hit::Search => {}
-        Hit::Info(_) | Hit::Scroll | Hit::Picks(pick_bar::Part::Body) | Hit::Chooser => {}
+        Hit::Info(_) | Hit::Level(_) | Hit::Scroll | Hit::Picks(pick_bar::Part::Body) | Hit::Chooser => {}
         Hit::Page(page) => a.client.press_page(page),
         Hit::Group(group) => a.client.go(Page::Settings, group),
         Hit::Account => {
@@ -3602,6 +3589,7 @@ fn press(a: &mut App, hit: Hit) -> Option<After> {
                 eprintln!("등록 내역을 지우지 못함 {e}");
             }
         }
+        Hit::Tab(tab) if a.client.on_stats() => a.client.stats.pick(tab),
         Hit::Tab(tab) => a.client.pick_tab(tab),
         Hit::Mode(mode) => {
             let row_h = a.client.px(lay::ROW_H);

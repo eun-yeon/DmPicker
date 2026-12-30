@@ -1,21 +1,21 @@
 //! 끝까지 친 판마다 읽은 점수, 기록을 못 넘은 판도 남음
-//! 등록 내역 (`history`)처럼 파일 하나에 한 줄씩 덧붙임
+//! 등록 내역 (`history`)처럼 파일 하나에 한 줄씩 덧붙이고, 통계에 안 보이게 된 날은 버림
 
-use std::fs::File;
-use std::io::{self, Read, Seek, SeekFrom};
+use std::io;
 use std::path::Path;
+use std::sync::Mutex;
 
 use dmpicker_engine::result::versus::Judge;
 use serde_json::{json, Value};
 
 use crate::played::SAME_SECS;
 use crate::upload::{judge_code, Chart};
-use crate::{history, sys};
+use crate::{history, stats, sys, varchive};
 
 const FILE: &str = "play-scores.jsonl";
 
-/// 켤 때 파일 끝에서 읽는 바이트, 하루 수백 판씩 쳐도 통계에 보이는 날은 다 들어감
-const TAIL: u64 = 1 << 20;
+/// 다시 쓰는 사이에 덧붙은 판이 사라지지 않게 함
+static LOCK: Mutex<()> = Mutex::new(());
 
 pub struct Score {
     pub user: u64,
@@ -69,24 +69,34 @@ impl Score {
     }
 }
 
+/// 통계에 보이는 첫날
+pub fn first_day() -> i32 {
+    sys::local_day(varchive::now()).unwrap_or_default() + 1 - stats::DAYS as i32
+}
+
+/// 지난 판은 새 판을 남길 때만 버림, 켤 때 버리면 PC 시계가 잠깐 틀린 날 켜기만 해도 다 지워짐
 pub fn append(store: &Path, line: &str) {
-    if let Err(e) = history::append_line(&store.join(FILE), line) {
+    let _guard = LOCK.lock();
+    let path = store.join(FILE);
+    if let Err(e) = history::append_line(&path, line).and_then(|()| drop_old(&path, first_day())) {
         eprintln!("친 점수 저장 실패 {e}");
     }
 }
 
+/// `first`일보다 먼저 친 판을 뺌, 깨진 줄과 모르는 형식은 그대로 남김
+fn drop_old(path: &Path, first: i32) -> io::Result<()> {
+    let raw = std::fs::read(path)?;
+    let kept: Vec<&[u8]> = raw.split_inclusive(|&b| b == b'\n').filter(|line| Score::parse(line).is_none_or(|s| s.day >= first)).collect();
+    let kept = kept.concat();
+    if kept.len() == raw.len() { Ok(()) } else { sys::save_file(path, &kept) }
+}
+
 pub fn read(store: &Path) -> Vec<u8> {
-    let tail = || -> io::Result<Vec<u8>> {
-        let mut file = File::open(store.join(FILE))?;
-        file.seek(SeekFrom::Start(file.metadata()?.len().saturating_sub(TAIL)))?;
-        let mut raw = Vec::new();
-        file.read_to_end(&mut raw)?;
-        Ok(raw)
-    };
-    tail().unwrap_or_default()
+    std::fs::read(store.join(FILE)).unwrap_or_default()
 }
 
 /// `first`일부터 친 판, 최근 것부터, 잘리거나 깨진 줄은 건너뜀
+/// PC 시계가 틀렸던 날의 줄이 사이에 낄 수 있어서 끝까지 봄
 pub fn since(raw: &[u8], first: i32) -> impl Iterator<Item = Score> + '_ {
-    raw.rsplit(|&b| b == b'\n').filter_map(Score::parse).take_while(move |s| s.day >= first)
+    raw.rsplit(|&b| b == b'\n').filter_map(Score::parse).filter(move |s| s.day >= first)
 }
