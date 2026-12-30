@@ -361,11 +361,13 @@ pub struct LiveText {
     face: Cell<u64>,
     /// 숫자 폭을 하나로 맞추지 않음 (`own_widths`)
     own: bool,
+    /// 줄이 안 바뀔 때 마지막으로 차지한 폭 (DIP, `room`)
+    room: Cell<f32>,
 }
 
 impl LiveText {
     pub fn new(swap: Swap) -> Self {
-        LiveText { own: false, lines: Vec::new(), swap, frame: 0, drawn: Cell::new(0), pen: RefCell::new(None), soft: RefCell::new(Vec::new()), lit_at: Instant::now(), shone: false, face: Cell::new(0) }
+        LiveText { own: false, room: Cell::new(0.0), lines: Vec::new(), swap, frame: 0, drawn: Cell::new(0), pen: RefCell::new(None), soft: RefCell::new(Vec::new()), lit_at: Instant::now(), shone: false, face: Cell::new(0) }
     }
 
     /// 숫자도 글꼴의 본래 폭으로 그림, 멈춰 있으면 보통 글과 픽셀까지 같음
@@ -884,6 +886,19 @@ impl LiveText {
         *self.pen.borrow_mut() = Some(PenSpec { font: pen.font.clone(), scale: pen.scale, tones: pen.tones.to_vec(), width: pen.width, align: pen.align });
         self.face.set(self.face());
         self.draw_where(pen, at, |l| !(self.shone && l.lit))
+    }
+
+    /// 지금 차지하는 폭 (px), 바로 뒤에 붙는 글이 숫자가 구르거나 줄이 바뀌는 만큼 이어서 비켜남
+    pub unsafe fn room(&self, pen: &Pen) -> Result<f32> {
+        let Some((line, gone)) = self.lines.split_last() else { return Ok(0.0) };
+        let (was, now) = (self.room.get() * pen.scale, measure(pen, line, self.own)?.width);
+        if !matches!(line.phase, Phase::Wait(_) | Phase::Enter(_)) {
+            self.room.set(now / pen.scale);
+            return Ok(now);
+        }
+        // 넓어질 땐 새 글이 뜨기 전에 비켜나고 좁아질 땐 옛 글이 다 빠진 뒤에 따라붙어서 안 겹침
+        let part = if now > was { 1.0 - gone.last().map_or(0.0, |l| l.look.alpha) } else { line.look.alpha };
+        Ok(was + (now - was) * part)
     }
 
     /// 합성기가 빛 띠를 비추는 줄을 흰 글로 그리고 그 자리를 돌려줌, 없으면 None

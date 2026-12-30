@@ -3136,9 +3136,10 @@ impl Window {
         let band = (y, p.px(CELL));
         ago.show(&m.ago, false, 0, self.frame);
         let x = area.left + p.px(lay::INSET);
-        let pen = Pen { g, font: &f.sub, scale: p.s, tones: &[TEXT], width: right - x, align: Align::Left };
+        let pen = Pen { g, font: &f.item_bold, scale: p.s, tones: &[TEXT], width: right - x, align: Align::Left };
         unsafe { ago.draw(&pen, gfx::pt(x - BEARING, live_text::centered_top(&pen, band)?))? };
-        popup::draw_right(g, &f.sub, band, right, if m.mine { "플레이" } else { "관전" }, SUB)?;
+        let beside = x + unsafe { ago.room(&pen)? } + p.px(lay::CHIP_GAP);
+        p.text_line(if m.mine { "플레이" } else { "관전" }, &f.sub, band, &g.brush(FAINT)?, (beside, right))?;
         for (i, (r, id, look, banned)) in self.match_rows(m, y).enumerate() {
             if r.bottom > area.top && r.top < area.bottom {
                 self.hover_row(p, id, r.top, r.bottom, 1.0)?;
