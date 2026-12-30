@@ -403,6 +403,8 @@ pub struct Model {
     outcome: Option<(usize, usize)>,
     /// 이번 등록에서 올린 수, 끊겼다 이어서 보내면 앞서 올린 것까지
     uploaded: usize,
+    /// 이번 등록에서 서버가 거절한 것, `uploaded`와 같이 셈
+    rejected: BTreeSet<Chart>,
     order: Vec<SongId>,
     /// 대조에서 빠진 줄이 돌아와도 직접 뺐거나 서버가 거절한 기록은 다시 고르기 전까지 안 보냄
     left_out: BTreeMap<Chart, Row>,
@@ -920,6 +922,7 @@ impl Model {
         self.show_all();
         if self.stopped.take().is_none() {
             self.uploaded = 0;
+            self.rejected.clear();
         }
         self.outcome = None;
         self.sending = plan.entries().first().map(|entry| entry.chart);
@@ -938,8 +941,14 @@ impl Model {
         self.sending = progress.next;
         self.uploaded += usize::from(progress.skipped.is_none());
         let result = match progress.skipped {
-            None => RowState::Registered,
-            Some(code) => RowState::Failed(refusal(code).into()),
+            None => {
+                self.rejected.remove(&progress.chart);
+                RowState::Registered
+            }
+            Some(code) => {
+                self.rejected.insert(progress.chart);
+                RowState::Failed(refusal(code).into())
+            }
         };
         self.set_result(progress.chart, result);
     }
@@ -959,8 +968,7 @@ impl Model {
             }
             self.stop_upload(message);
         } else {
-            // 멈췄다 이어 올렸으면 앞서 거절된 줄도 남아 있음
-            let skipped = self.rows.iter().filter(|r| matches!(r, Row::Score { state: RowState::Failed(_), .. })).count();
+            let skipped = self.rejected.len();
             let uploaded = self.uploaded;
             // 뺐던 줄이 남았으면 다시 읽지 않고 이어서 고를 수 있게 목록을 열어 둠
             if self.left() > 0 {
