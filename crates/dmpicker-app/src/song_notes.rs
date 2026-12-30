@@ -92,7 +92,7 @@ impl Notes {
             memo: find(MEMO_LIMIT, ""),
             chips: Vec::new(),
             entry: D2D_RECT_F::default(),
-            body: Spring::new(lay::CHIP_H, popup::PANEL_SPRING.0, popup::PANEL_SPRING.1),
+            body: Spring::new(lay::CHIP_H, popup::SCROLL_SPRING.0, popup::SCROLL_SPRING.1),
             follow: false,
             why: None,
             lit: None,
