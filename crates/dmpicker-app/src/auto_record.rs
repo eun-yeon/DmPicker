@@ -971,7 +971,7 @@ pub struct Jobs {
     unsaved: Arc<AtomicBool>,
     /// 이 앱으로 등록한 기록, 최근 것부터, 못 보낸 줄은 앱을 끄면 사라짐
     done: VecDeque<Done>,
-    /// 끝까지 친 판, 최근 것부터, 켜기 전 판은 통계에 보이는 날까지만
+    /// 점수나 레이트를 직접 읽은 판, 최근 것부터, 켜기 전 판은 통계에 보이는 날까지만
     pub scores: VecDeque<Score>,
     /// 켜기 전까지 등록한 기록과 친 판을 푸는 중, 창을 열 때 받음 (`take_history`)
     old: Option<thread::JoinHandle<(Vec<Done>, Vec<Score>)>>,
@@ -1115,6 +1115,10 @@ impl Jobs {
 
     /// 기록을 넘었는지와 상관없이 친 판으로 남기고 파일에 적을 줄을 돌려줌
     fn count(&mut self, item: &Entry) -> Option<String> {
+        // 선곡 화면이나 방의 최고 기록은 이번 판 점수인지 몰라 등록 내역으로만 셈
+        if item.source == LIST {
+            return None;
+        }
         // 창 없이 다시 켜면 아직 안 합쳐져서 끄기 전에 센 판을 또 셈
         self.take_history();
         let entry = uncompared(item)?;
@@ -1620,7 +1624,7 @@ pub fn receive(a: &mut App) {
         }
     }
     while let Some(item) = a.auto.monitor.as_ref().and_then(|m| m.rx.try_recv().ok()) {
-        // 자동 등록을 끈 종류의 판도 통계에는 들어감
+        // 자동 등록을 끈 종류도 이번 판의 점수를 읽었으면 통계에 들어감
         if let Some(line) = a.auto.count(&item) {
             let store = a.store.clone();
             thread::spawn(move || scores::append(&store, &line));
