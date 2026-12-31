@@ -317,6 +317,7 @@ fn load_settings(p: &mut Popup, path: &std::path::Path) -> bool {
 /// 필터·프리셋·조회 토큰은 없거나 못 읽으면 기본값
 fn apply_settings(p: &mut Popup, v: &serde_json::Value) {
     p.auto_record = v["auto_record"].as_bool().unwrap_or(false);
+    p.auto_member = v["auto_member"].as_u64();
     p.auto_kinds = auto_record::Kind::ALL.map(|kind| v["auto_kinds"][kind.key()].as_bool().unwrap_or(true));
     // 값이 없는 옛 파일은 버서스 설정을 따름
     p.auto_hard_max = v["auto_hard_max"].as_bool().unwrap_or(p.auto_kinds[auto_record::Kind::Versus as usize]);
@@ -363,7 +364,7 @@ fn settings_json(p: &Popup) -> serde_json::Value {
     let mut hidden_songs: Vec<_> = p.hidden_songs().iter().collect();
     hidden_songs.sort();
     serde_json::json!({ "mode": p.mode_choice.label(), "diff": p.diff_choice.label(), "hotkey": p.hotkey.label(), "keep_query": p.keep_query, "show_dlc": p.show_dlc, "glass": p.glass, "hidden_dlc": hidden_dlc, "hidden_songs": hidden_songs, "varchive_token": p.records.token,
-        "auto_record": p.auto_record, "auto_kinds": auto_kinds, "auto_hard_max": p.auto_hard_max, "screenshots": p.screenshots, "ban_pick": p.ban_pick, "played": p.played, "account_path": p.account_path, "music_count": p.music_count, "music_uploaded_at": p.music_uploaded_at, "music_tabs": p.music_tabs, "menu_folded": p.menu_folded, "broadcast": p.broadcast, "animate": p.animate, "random_toast": p.random_toast, "low_toast": p.low_toast, "close_to_tray": p.close_to_tray, "filter": p.record_filter.json(), "presets": p.presets_json() })
+        "auto_record": p.auto_record, "auto_member": p.auto_member, "auto_kinds": auto_kinds, "auto_hard_max": p.auto_hard_max, "screenshots": p.screenshots, "ban_pick": p.ban_pick, "played": p.played, "account_path": p.account_path, "music_count": p.music_count, "music_uploaded_at": p.music_uploaded_at, "music_tabs": p.music_tabs, "menu_folded": p.menu_folded, "broadcast": p.broadcast, "animate": p.animate, "random_toast": p.random_toast, "low_toast": p.low_toast, "close_to_tray": p.close_to_tray, "filter": p.record_filter.json(), "presets": p.presets_json() })
 }
 
 /// 게임만 앞에 있을 때는 늦게 온 답을 저장한 것이라, 곡을 치는 중에 뜰 수 있음

@@ -1912,6 +1912,8 @@ pub struct Popup {
     /// 판 뒤로 흐린 게임 화면을 비침 (앱이 불러오고 저장함), 못 쓰는 PC에서도 값은 그대로 둠
     pub glass: bool,
     pub auto_record: bool,
+    /// 마지막으로 연결한 회원, 다른 회원으로 바뀌면 자동 등록을 끔
+    pub auto_member: Option<u64>,
     /// 자동 등록할 종류 (`auto_record::Kind` 차례), 버서스와 래더는 노말 판정만
     pub auto_kinds: [bool; crate::auto_record::Kind::ALL.len()],
     pub auto_hard_max: bool,
@@ -2321,6 +2323,7 @@ impl Popup {
             show_dlc: false,
             glass: true,
             auto_record: false,
+            auto_member: None,
             auto_kinds: [true; crate::auto_record::Kind::ALL.len()],
             auto_hard_max: true,
             glass_ok: sys::glass_supported(),

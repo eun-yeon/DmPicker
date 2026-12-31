@@ -27,7 +27,7 @@ use crate::toast::Art;
 use crate::upload::{self, Chart, Outcome, Problem};
 use crate::varchive::feat::{self, Before, Feats};
 use crate::varchive::SongRecords;
-use crate::{history, music, scores, side, sys, toast, varchive, App, Badge};
+use crate::{history, music, scores, side, sys, toast, varchive, App, Badge, Popup};
 
 pub const READY: u32 = WM_APP + 12;
 pub(crate) const NO_UPLOADS: &str = "등록한 기록 없음";
@@ -1027,7 +1027,7 @@ impl Jobs {
             items.retain(|item| item.judge != Judge::Standard || waits(item));
         }
         (self.failed, self.batch, self.kept) = (failed, batch, kept);
-        // 자동 등록을 끄면 기다리던 기록은 버려도 줄은 남아서 줄도 따로 봄
+        // 자동 등록을 직접 끄면 기다리던 기록은 버려도 줄은 남아서 줄도 따로 봄
         let lines = self.done.len();
         self.done.retain(|d| {
             let c = d.entry.chart;
@@ -1176,6 +1176,28 @@ impl Jobs {
         if let Err(e) = sys::save_file(&store.join(JUDGE_FILE), &serde_json::to_vec(&self.judged).unwrap()) {
             eprintln!("판정별 기록 저장 실패 {e}");
         }
+    }
+
+    fn sync_member(&mut self, popup: &mut Popup) -> bool {
+        let linked = popup.records.matches_account(popup.account_no);
+        let changed = linked && popup.auto_member != popup.account_no;
+        if changed {
+            // 이전 회원을 모르면 다른 회원으로 바뀌었다고 볼 수 없음
+            if popup.auto_member.is_some() {
+                popup.auto_record = false;
+            }
+            popup.auto_member = popup.account_no;
+        }
+        popup.sync_auto_record();
+        // 다른 회원으로 바뀌어 꺼졌을 때는 전 회원의 못 보낸 기록이 남아야 함
+        if linked && self.account == popup.account_no && !popup.auto_record {
+            self.forget();
+        }
+        if self.connect(popup.account_no.filter(|_| linked && popup.auto_record)) {
+            // 끊긴 사이 다른 길로 올라간 기록은 더 안 기다림
+            self.settle(&popup.records);
+        }
+        changed
     }
 
     /// 회원이 바뀌었으면 참
@@ -1417,14 +1439,8 @@ pub fn summary(a: &App) -> Option<String> {
 pub fn sync(a: &mut App) {
     // 감시를 새로 시작하면 아직 안 가져온 곡도 같이 버려짐
     receive_seen(a);
-    a.popup.sync_auto_record();
-    let on = switch(a);
-    if on == Some(false) {
-        a.auto.forget();
-    }
-    if a.auto.connect(a.popup.account_no.filter(|_| on == Some(true))) {
-        // 끊긴 사이 다른 길로 올라간 기록은 더 안 기다림
-        a.auto.settle(&a.popup.records);
+    if a.auto.sync_member(&mut a.popup) {
+        crate::save_settings(a);
     }
     let account = a.auto.account;
     // 종류를 다 꺼도 통계에 넣을 점수는 읽음
