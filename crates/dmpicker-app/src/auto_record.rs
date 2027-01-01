@@ -1195,6 +1195,8 @@ impl Jobs {
             // 이전 회원을 모르면 다른 회원으로 바뀌었다고 볼 수 없음
             if popup.auto_member.is_some() {
                 popup.auto_record = false;
+                // 앱을 끈 사이 계정 파일이 바뀌었으면 켤 때는 앞 계정을 몰라서 여기서 지움
+                (popup.music_uploaded_at, popup.music_count) = (0, 0);
             }
             popup.auto_member = popup.account_no;
         }
