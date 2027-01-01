@@ -531,6 +531,8 @@ pub(crate) struct Window {
     /// 마지막으로 누른 게 선택 막대나 곡 줄이나 곡 화면에서 고르는 칸이나 키워드의 ×
     /// 이어서 온 두 번째 누름은 그새 바뀐 버튼이나 막대가 들어간 검색바, 새로 열린 곡 화면, 굴러 온 옆 난이도, 당겨 온 옆 키워드의 ×에 떨어져서 버림
     fleeting: bool,
+    /// 마지막으로 누른 데에 아무것도 없었음, 열린 메뉴나 고른 줄이 있었으면 그것만 풀림
+    missed: bool,
     /// 판정 이름을 지나가는 빛 띠 (초), `resting`이면 다 지나간 자리에서 쉼
     band: f32,
     /// 앱 애니메이션을 껐고 게임이 앞에 있음
@@ -627,6 +629,7 @@ impl Window {
             cursor: None,
             down: None,
             fleeting: false,
+            missed: false,
             band: 0.0,
             resting: false,
             turn: 0.0,
@@ -789,6 +792,16 @@ impl Window {
                 scroll.release(step);
             }
             let _ = unsafe { ReleaseCapture() };
+        }
+    }
+
+    /// 이어서 온 두 번째 누름이 첫 누름 때문에 바뀐 데에 떨어지거나 같은 걸 또 열면 버림
+    /// 연결하면 붙여넣기 자리에 연결 해제가 와서 두 번 누르면 바로 풀림, 마이페이지와 폴더와 릴리즈 페이지와 평면 채보는 두 번 열림
+    /// 날짜를 고르면 메뉴가 닫히고 그 뒤에 있던 줄이 옴, 첫 누름이 빈 데였으면 그 누름으로 바뀐 줄이 아니라서 받음
+    fn drops_second(&self, hit: Option<Hit>) -> bool {
+        self.fleeting || match hit {
+            Some(Hit::Row(_)) => !self.missed,
+            hit => matches!(hit, Some(Hit::Link(_) | Hit::MyPage | Hit::Folder | Hit::Update | Hit::Version(_) | Hit::Notice | Hit::Song(song_page::Part::Flat))),
         }
     }
 
@@ -3900,12 +3913,11 @@ pub(crate) fn message(a: &mut App, msg: u32, wp: WPARAM, lp: LPARAM) -> (Option<
             w.follow(sys::mouse_at(lp));
         }
         WM_LBUTTONDOWN | WM_LBUTTONDBLCLK | WM_LBUTTONUP if w.swipe.is_some() => {}
-        // 연결하면 붙여넣기 자리에 연결 해제가 와서 두 번 누르면 바로 풀림, 마이페이지와 폴더와 릴리즈 페이지와 평면 채보는 두 번 열림
-        // 필터를 고르면 메뉴가 닫히고 그 뒤에 있던 줄이 옴
-        WM_LBUTTONDBLCLK if w.fleeting || matches!(w.hit(sys::mouse_at(lp)), Some(Hit::Row(_) | Hit::Link(_) | Hit::MyPage | Hit::Folder | Hit::Update | Hit::Version(_) | Hit::Notice | Hit::Song(song_page::Part::Flat))) => {}
+        WM_LBUTTONDBLCLK if w.drops_second(w.hit(sys::mouse_at(lp))) => {}
         WM_LBUTTONDOWN | WM_LBUTTONDBLCLK => {
             w.wake();
             w.down = w.hit(sys::mouse_at(lp)).filter(|&h| h != Hit::Account || !a.menu.just_left());
+            w.missed = w.down.is_none();
             w.fleeting = matches!(w.down, Some(Hit::Picks(_) | Hit::Row(_) | Hit::Song(song_page::Part::Mode(_) | song_page::Part::Diff(_) | song_page::Part::Memo(_) | song_page::Part::Note(song_notes::Part::Remove(_)))));
             match w.down {
                 Some(Hit::Filter(Part::Button)) => w.filter.button.hold(sys::mouse_at(lp), w.hwnd),
