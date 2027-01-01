@@ -3652,7 +3652,8 @@ impl Window {
                     // 연결하면 붙여넣기 자리에 연결 해제가 와서 두 번 누르면 바로 풀림
                     // 고치던 값이 있으면 첫 번째로 저장만 하고 바뀐 목록을 보여 주는데 두 번째가 그대로 등록해 버림
                     // 전체 해제로 등록 글이 짧아지면 다시 읽기가 그 자리로 밀려와서 두 번째가 읽은 목록을 지움
-                    if msg == WM_LBUTTONDBLCLK && matches!(cmd, Command::Link(_) | Command::Upload | Command::Rescan) {
+                    // 첫 화면에서 연결이 끝나면 붙여넣기 자리에 읽기 버튼이 와서 두 번째가 읽기를 시작함
+                    if msg == WM_LBUTTONDBLCLK && matches!(cmd, Command::Link(_) | Command::Upload | Command::Rescan | Command::Start | Command::Resume) {
                         return None;
                     }
                     if matches!(cmd, Command::Link(_)) {
