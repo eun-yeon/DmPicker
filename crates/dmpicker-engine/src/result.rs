@@ -3,6 +3,7 @@
 pub mod ban;
 mod column;
 mod header;
+pub mod names;
 pub mod team;
 pub mod versus;
 

@@ -1955,6 +1955,9 @@ pub struct Popup {
     pub close_to_tray: bool,
     /// 자동으로 등록한 판의 화면을 저장 (`shots`), 자동 성과 등록을 끄면 값만 남음
     pub screenshots: bool,
+    /// 닉네임을 가린 사진도 저장, `hidden_names`는 나와 상대 차례
+    pub hide_names: bool,
+    pub hidden_names: [bool; 2],
     /// 밴픽 화면에 서열표 층수와, 고르는 곡의 패턴 특성을 표시 (`ban_pick`)
     pub ban_pick: bool,
     /// 밴픽에 나온 곡과 끝까지 친 곡을 클라이언트 창에 쌓음 (`played`)
@@ -2350,6 +2353,8 @@ impl Popup {
             low_toast: false,
             close_to_tray: true,
             screenshots: false,
+            hide_names: false,
+            hidden_names: [true; 2],
             ban_pick: false,
             played: false,
             filter_sheet: record_filter::FilterInput::default(),

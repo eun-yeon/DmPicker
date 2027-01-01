@@ -242,12 +242,20 @@ pub fn board_visible(probe: RgbView<'_>) -> bool {
         && [10, 106].into_iter().any(|y| row(y).chunks_exact(3).all(red) && (17..=26).any(|d| row(y + d).iter().all(|&v| v > 200)))
 }
 
+/// 점수표에서 `y`에 ROUND 띠가 있는지, 왼쪽은 빛줄기가 지나가서 띠 오른쪽을 봄
+fn round_band(frame: &Rgb, y: i32) -> bool {
+    part(frame, 1448, y + 10, 30, 16).is_some_and(|im| im.data.chunks_exact(3).all(red))
+}
+
+/// 라운드 사이의 점수표인지, 매치가 끝난 점수표는 첫 띠가 더 아래에 있음
+pub(super) fn between(frame: &Rgb) -> bool {
+    round_band(frame, 168)
+}
+
 /// 마지막 득점 줄의 라운드와 내 점수
 pub fn board(frame: &Rgb, right: bool) -> Option<(u32, u32)> {
-    // 왼쪽은 빛줄기가 지나가서 띠 오른쪽을 봄
-    let band = |y: i32| part(frame, 1448, y + 10, 30, 16);
-    let round = |y| band(y).is_some_and(|im| im.data.chunks_exact(3).all(red));
-    let (number, y) = if round(168) {
+    let round = |y| round_band(frame, y);
+    let (number, y) = if between(frame) {
         // 두 번째 곡이 아직이면 띠 자리에 흰 제목 칸이 있음
         let title = || part(frame, 1448, 566, 30, 12).is_some_and(|im| (0..im.height).any(|y| im.view().row(y).iter().all(|&v| v > 200)));
         if round(568) {

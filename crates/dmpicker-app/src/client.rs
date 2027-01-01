@@ -212,6 +212,7 @@ pub(crate) fn encode(text: &str) -> String {
 enum Switch {
     Popup(Toggle),
     Screenshots,
+    HideNames,
     BanPick,
     Played,
     Broadcast,
@@ -227,6 +228,7 @@ impl Switch {
         match self {
             Self::Popup(toggle) => toggle.text().0,
             Self::Screenshots => "자동 성과 스크린샷",
+            Self::HideNames => "성과 스크린샷 닉네임 가리기",
             Self::BanPick => "밴 화면에 상수 표시",
             Self::Played => played::NAME,
             Self::Broadcast => "방송 모드",
@@ -243,15 +245,15 @@ impl Switch {
             Self::Popup(toggle) => toggle.tip(),
             Self::Broadcast => Some("V-Archive 닉네임과 계정 파일 이름을 가림"),
             Self::Animate => Some("저사양 PC가 아니면 끄지 않아도 됨"),
-            Self::Screenshots | Self::BanPick | Self::Played | Self::RandomToast | Self::LowToast | Self::Autostart | Self::CloseToTray => None,
+            Self::Screenshots | Self::HideNames | Self::BanPick | Self::Played | Self::RandomToast | Self::LowToast | Self::Autostart | Self::CloseToTray => None,
         }
     }
 }
 
 /// 설정 화면 차례, 검색창 설정과 같고 여기에만 있는 건 그 아래
-const SWITCHES: [Switch; 13] = [
+const SWITCHES: [Switch; 14] = [
     Switch::Popup(Toggle::KeepQuery), Switch::Popup(Toggle::ShowDlc), Switch::Popup(Toggle::Glass), Switch::Popup(Toggle::AutoRecord),
-    Switch::Screenshots, Switch::BanPick, Switch::Played, Switch::Broadcast, Switch::Animate, Switch::RandomToast, Switch::LowToast, Switch::Autostart, Switch::CloseToTray,
+    Switch::Screenshots, Switch::HideNames, Switch::BanPick, Switch::Played, Switch::Broadcast, Switch::Animate, Switch::RandomToast, Switch::LowToast, Switch::Autostart, Switch::CloseToTray,
 ];
 /// 종류를 고르는 버튼이 붙은 줄
 const AUTO: usize = Toggle::AutoRecord as usize;
@@ -259,13 +261,16 @@ const AUTO: usize = Toggle::AutoRecord as usize;
 const SHOTS: usize = AUTO + 1;
 const _: () = assert!(matches!(SWITCHES[SHOTS], Switch::Screenshots));
 const FOLDER: &str = "폴더 열기";
+/// 가릴 닉네임을 고르는 버튼이 붙은 줄
+const HIDE: usize = SHOTS + 1;
+const _: () = assert!(matches!(SWITCHES[HIDE], Switch::HideNames));
 
 /// 설정의 하위 칸, 이름과 거기 나오는 `SWITCHES` 줄
 const GROUPS: [(&str, Range<usize>); 4] = [("검색창", 0..AUTO), ("플레이", AUTO..BROADCAST), ("V-Archive", BROADCAST..BROADCAST), ("기타", BROADCAST..SWITCHES.len())];
 /// 계정을 연결하는 하위 칸, 토글이 없음
 const LINK: usize = 2;
 const _: () = assert!(GROUPS[LINK].1.start == GROUPS[LINK].1.end);
-const BROADCAST: usize = SHOTS + 3;
+const BROADCAST: usize = HIDE + 3;
 const _: () = assert!(matches!(SWITCHES[BROADCAST], Switch::Broadcast));
 /// 하위 칸 왼쪽의 세로선, 밝은 부분은 고른 칸의 글 높이만큼
 const LINE_W: f32 = 2.0;
@@ -301,6 +306,7 @@ enum Hit {
     Switch(usize),
     Info(usize),
     Kinds(kind_menu::Part),
+    Names(kind_menu::Part),
     Folder,
     /// 버전 줄에서 확인 대신 업데이트를 누를 수 있음
     Version(bool),
@@ -323,6 +329,8 @@ struct Look {
     /// 설명과 값, 지금 못 쓰면 값이 None
     switches: [(&'static str, Option<bool>); SWITCHES.len()],
     kinds: [bool; auto_record::Kind::ALL.len()],
+    /// 사진에서 가릴 닉네임
+    names: [bool; 2],
     hard_max: bool,
     link: link::Look,
     version: VersionLine,
@@ -515,6 +523,7 @@ pub(crate) struct Window {
     frame: u64,
     toggles: [ToggleMotion; SWITCHES.len()],
     kinds: kind_menu::Menu,
+    names: kind_menu::Menu,
     tips: [Tween; SWITCHES.len()],
     hover: Option<Hit>,
     cursor: Option<(f32, f32)>,
@@ -611,7 +620,8 @@ impl Window {
             }),
             frame: 0,
             toggles: std::array::from_fn(|_| ToggleMotion::new()),
-            kinds: kind_menu::Menu::new(),
+            kinds: kind_menu::Menu::kinds(),
+            names: kind_menu::Menu::names(),
             tips: [Tween::new(0.0); SWITCHES.len()],
             hover: None,
             cursor: None,
@@ -820,6 +830,7 @@ impl Window {
             || [&self.nav, &self.menu, &self.line].iter().any(|s| !s.settled_to(1e-3))
             || self.toggles.iter().any(|t| !t.done())
             || self.kinds.moving()
+            || self.names.moving()
             || self.telling()
             || self.tips.iter().any(|t| !t.done())
             || self.live.borrow_mut().all().any(|t| t.drawn_at(self.frame) && t.changing()) && !unsafe { IsIconic(self.hwnd) }.as_bool()
@@ -881,8 +892,8 @@ impl Window {
         }
         self.wake();
         for (i, ((motion, (_, old)), (_, on))) in self.toggles.iter_mut().zip(&self.look.switches).zip(&look.switches).enumerate() {
-            // 자동 등록을 끄면 켜져 있던 모양 그대로 흐려짐
-            if SWITCHES[i] == Switch::Screenshots && on.is_none() {
+            // 자동 등록이나 스크린샷을 끄면 켜져 있던 모양 그대로 흐려짐
+            if matches!(SWITCHES[i], Switch::Screenshots | Switch::HideNames) && on.is_none() {
                 continue;
             }
             // 못 쓰다가 쓸 수 있게 된 건 켠 게 아니라서 노브가 안 움직임
@@ -898,9 +909,12 @@ impl Window {
             self.swap.swap();
         }
         self.menu.target = !look.folded as u8 as f32;
-        self.kinds.mark(look.kinds, look.hard_max);
-        if look.switches[AUTO].1 != Some(true) {
-            self.kinds.set_open(false);
+        self.kinds.mark(look.kinds.into_iter().chain([look.hard_max]));
+        self.names.mark(look.names);
+        for (menu, row) in [(&mut self.kinds, AUTO), (&mut self.names, HIDE)] {
+            if look.switches[row].1 != Some(true) {
+                menu.set_open(false);
+            }
         }
         let turned = self.look.version != look.version;
         self.look = look;
@@ -930,6 +944,9 @@ impl Window {
         if !matches!(but, Some(Hit::Kinds(_))) {
             self.kinds.set_open(false);
         }
+        if !matches!(but, Some(Hit::Names(_))) {
+            self.names.set_open(false);
+        }
         self.choosing &= matches!(but, Some(Hit::Group(_) | Hit::Page(Page::Settings)));
     }
 
@@ -943,6 +960,7 @@ impl Window {
         self.played.rise.rest();
         self.played.follow_bans(false);
         self.kinds.reset();
+        self.names.reset();
         self.choosing = false;
         self.chooser.snap(0.0);
         let on = self.has_picks();
@@ -1718,6 +1736,12 @@ impl Window {
                 return Some(Hit::Kinds(part));
             }
         }
+        if self.switches().contains(&HIDE) {
+            let enabled = self.look.switches[HIDE].1 == Some(true);
+            if let Some(part) = self.names.hit(at, self.switch_rect(HIDE), self.scale).filter(|&part| enabled || part == kind_menu::Part::Body) {
+                return Some(Hit::Names(part));
+            }
+        }
         if self.switches().contains(&SHOTS) && self.folder_button().is_some_and(inside) {
             return Some(Hit::Folder);
         }
@@ -2111,7 +2135,7 @@ impl Window {
         let dt = self.lapse(now);
         self.last = now;
         // 가만히 있는 커서 밑으로 메뉴나 다른 줄이 오거나, 왼쪽 메뉴를 접어 내용이 밀려날 수 있음, 이번에 멈춰도 멈춘 자리로 다시 봄
-        let moving = self.rise().moving() || self.on_recent() && (self.filter.moving() || self.picks.moving() || self.list.moving()) || self.board.moving() || self.played.moving() || self.song_moving() || self.kinds.moving()
+        let moving = self.rise().moving() || self.on_recent() && (self.filter.moving() || self.picks.moving() || self.list.moving()) || self.board.moving() || self.played.moving() || self.song_moving() || self.kinds.moving() || self.names.moving()
             || matches!(self.hover, Some(Hit::Group(_) | Hit::Chooser | Hit::Song(song_page::Part::Note(_)))) || !self.menu.settled_to(1e-3) || self.telling();
         self.lay_bars();
         self.list.step(dt);
@@ -2129,6 +2153,7 @@ impl Window {
         }
         self.toggles.iter_mut().for_each(|t| t.step(dt));
         self.kinds.step();
+        self.names.step();
         self.step_notice();
         if self.on_recent() {
             self.rise.step(dt);
@@ -2422,10 +2447,12 @@ impl Window {
         let toggle = self.switch_rect(AUTO);
         let kinds = record_panel(p, self.kinds.panel(toggle, s), || self.kinds.draw(p, over))?;
         let judges = record_panel(p, self.kinds.judges(toggle, s), || self.kinds.draw_judges(p, over))?;
+        let over = if let Some(Hit::Names(part)) = self.over() { Some(part) } else { None };
+        let names = record_panel(p, self.names.panel(self.switch_rect(HIDE), s), || self.names.draw(p, over))?;
         let chooser = record_panel(p, self.chooser_rect().map(|r| (r, self.chooser.value())), || self.draw_chooser(p))?;
         let page = gfx::record(dc, || {
             self.draw_page(p, body.as_ref(), matches.as_ref())?;
-            [kinds, judges, chooser].iter().flatten().for_each(|panel| show_panel(p, panel, gfx::pt(0.0, 0.0)));
+            [kinds, judges, names, chooser].iter().flatten().for_each(|panel| show_panel(p, panel, gfx::pt(0.0, 0.0)));
             Ok(())
         })?;
         let field = match &layers {
@@ -2861,8 +2888,13 @@ impl Window {
             if let Some(r) = self.info_rect(i) {
                 p.draw_info(r, self.hover == Some(Hit::Info(i)))?;
             }
-            // 스크린샷은 보는 앞에서 잠기고 풀려서 자동 등록 토글 색과 같이 섞어 바꿈
-            let usable = if switch == Switch::Screenshots { alpha_step(self.toggles[AUTO].values().1) } else { on.is_some() as u8 as f32 };
+            // 스크린샷과 닉네임 가리기는 보는 앞에서 잠기고 풀려서 위 토글의 색과 같이 섞어 바꿈
+            let above = |row: usize| alpha_step(self.toggles[row].values().1);
+            let usable = match switch {
+                Switch::Screenshots => above(AUTO),
+                Switch::HideNames => above(AUTO) * above(SHOTS),
+                _ => on.is_some() as u8 as f32,
+            };
             let live = || popup::draw_toggle(g, r, self.toggles[i].values(), self.lit(Hit::Switch(i)), p.s);
             if usable == 1.0 {
                 live()?;
@@ -2875,7 +2907,11 @@ impl Window {
             if i == AUTO {
                 // 마우스를 올려 둔 채 연결이 끊기면 못 누르는데 강조만 남음
                 let lit = self.look.switches[AUTO].1 == Some(true) && self.lit(Hit::Kinds(kind_menu::Part::Button));
-                self.kinds.draw_button(p, r, self.look.kinds, self.look.hard_max, lit, self.toggles[i].values().1)?;
+                self.kinds.draw_button(p, r, &kind_menu::label(self.look.kinds, self.look.hard_max), lit, self.toggles[i].values().1)?;
+            }
+            if i == HIDE {
+                let lit = on == Some(true) && self.lit(Hit::Names(kind_menu::Part::Button));
+                self.names.draw_button(p, r, kind_menu::names_label(self.look.names), lit, self.toggles[i].values().1 * usable)?;
             }
             // 찍어 둔 사진은 토글을 꺼도 남아서 늘 누를 수 있음
             if let Some(r) = (i == SHOTS).then(|| self.folder_button()).flatten() {
@@ -3436,6 +3472,8 @@ fn refresh(a: &mut App) {
         Switch::Popup(toggle) => popup.toggle_status(toggle),
         Switch::Screenshots if popup.toggle_value(Toggle::AutoRecord) => ("등록한 성과를 사진 폴더에 저장", Some(popup.screenshots)),
         Switch::Screenshots => ("자동 성과 등록을 켜면 사용 가능", None),
+        Switch::HideNames if popup.toggle_value(Toggle::AutoRecord) && popup.screenshots => ("닉네임을 가린 사진을 한 장 더 저장", Some(popup.hide_names)),
+        Switch::HideNames => ("자동 성과 스크린샷을 켜면 사용 가능", None),
         Switch::BanPick => ("버서스와 래더에서 곡마다 행이봇 상수와 BPM을 표시", Some(popup.ban_pick)),
         Switch::Played => ("친 곡과 버서스에서 나온 곡을 기록", Some(popup.played)),
         Switch::Broadcast => ("화면에 보이는 계정 정보를 가림", Some(popup.broadcast)),
@@ -3449,6 +3487,7 @@ fn refresh(a: &mut App) {
         nickname: popup.member_label().to_owned(),
         switches,
         kinds: popup.auto_kinds,
+        names: popup.hidden_names,
         hard_max: popup.auto_hard_max,
         link: link::Look::new(popup),
         version: a.updates.version_line(auto_record::blocks_update(a)),
@@ -3665,6 +3704,10 @@ fn press(a: &mut App, hit: Hit) -> Option<After> {
                 flip(a, |p| &mut p.screenshots);
                 auto_record::sync(a);
             }
+            Switch::HideNames => {
+                flip(a, |p| &mut p.hide_names);
+                auto_record::sync(a);
+            }
             Switch::BanPick => flip(a, |p| &mut p.ban_pick),
             Switch::Played => {
                 flip(a, |p| &mut p.played);
@@ -3683,6 +3726,13 @@ fn press(a: &mut App, hit: Hit) -> Option<After> {
         Hit::Kinds(part) => {
             if let Some(i) = a.client.kinds.press(part) {
                 crate::flip_kind(a, i);
+            }
+        }
+        Hit::Names(part) => {
+            if let Some(i) = a.client.names.press(part) {
+                a.popup.hidden_names[i] ^= true;
+                crate::save_settings(a);
+                auto_record::sync(a);
             }
         }
         Hit::Folder => match shots::open_dir() {
@@ -3954,7 +4004,7 @@ pub(crate) fn message(a: &mut App, msg: u32, wp: WPARAM, lp: LPARAM) -> (Option<
         }
         WM_KEYDOWN => match key(w, VIRTUAL_KEY(wp.0 as u16)) {
             key if w.note_key(&mut a.popup, key, lp.0 >> 30 & 1 != 0) => sync(a),
-            VK_ESCAPE if w.filter.back() || w.kinds.back() || w.board.menu.back() || std::mem::take(&mut w.choosing) => {
+            VK_ESCAPE if w.filter.back() || w.kinds.back() || w.names.back() || w.board.menu.back() || std::mem::take(&mut w.choosing) => {
                 w.release();
                 w.wake();
             }
@@ -3969,7 +4019,7 @@ pub(crate) fn message(a: &mut App, msg: u32, wp: WPARAM, lp: LPARAM) -> (Option<
             }
             VK_ESCAPE => w.hide(),
             key if w.can_type() && w.edit_key(key) => {}
-            VK_UP | VK_DOWN if w.filter.button.open || w.board.menu.button.open || w.kinds.open || w.choosing => {}
+            VK_UP | VK_DOWN if w.filter.button.open || w.board.menu.button.open || w.kinds.open || w.names.open || w.choosing => {}
             key @ (VK_UP | VK_DOWN) if !w.typing => {
                 pressed = w.beside(key == VK_DOWN);
             }

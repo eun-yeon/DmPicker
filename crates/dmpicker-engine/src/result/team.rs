@@ -47,6 +47,22 @@ pub(super) fn row(frame: Rect, strip: RgbView<'_>) -> Option<i32> {
     hits.next().is_none().then_some(TOP + i * STEP)
 }
 
+/// `mine`과 다른 사람이 있는 줄들의 위 끝, 빈자리는 흐린 배경뿐임
+/// 이름표 쪽은 상세정보를 열면 덮여서 안 봄
+pub(super) fn rows(frame: &Rgb, mine: i32) -> impl Iterator<Item = i32> + '_ {
+    let step = (frame.height as f32 * 3.0 / 1440.0).round().max(1.0) as usize;
+    let inked = move |x: i32, y: i32| {
+        let v = frame.sub(scaled(frame.rect(), x, y + 22, 160, 60));
+        let sharp = |y| {
+            let dots = || v.row(y).chunks_exact(3).step_by(step);
+            dots().zip(dots().skip(1)).filter(|(a, b)| a.iter().zip(*b).map(|(a, b)| u32::from(a.abs_diff(*b))).sum::<u32>() > 60).count()
+        };
+        (0..v.height).map(sharp).sum::<usize>() > v.height
+    };
+    // 버튼 글자, 랭크 그림, 점수 끝자리, 커서나 알림이 한 곳을 덮어도 나머지 둘로 알아봄
+    (0..ROWS).map(|i| TOP + i * STEP).filter(move |&y| y == mine || [790, 1210, 2140].into_iter().filter(|&x| inked(x, y)).count() >= 2)
+}
+
 pub(super) fn pattern(frame: &Rgb, y: i32) -> Option<(u8, Difficulty)> {
     header::colored(&part(frame, 786, y + 20, 56, 71)?, &part(frame, 984, y + 43, 137, 28)?)
 }

@@ -11,6 +11,7 @@ use std::time::{Duration, Instant};
 
 use dmpicker_engine::capture::{self, CaptureMethod};
 use dmpicker_engine::proof::{Place, Shrink, COVERED};
+use dmpicker_engine::result::names::{Scene, Who};
 use dmpicker_engine::result::versus::{self, Judge};
 use dmpicker_engine::result::{self, ban, team, Pattern, Record, Screen};
 use dmpicker_engine::{best, input, state, ListGeom, Rect, RefSet, Rgb, RgbView, SEL_ROW};
@@ -384,7 +385,12 @@ fn shoot_in(secs: u64) -> Option<Rgb> {
 /// 방금 읽은 완료창의 사진, MAX COMBO 배지는 점수보다 늦게 떠서 `later`로 잠깐 뒤에 다시 찍음
 /// 그새 넘어갔거나 다른 창이 덮었으면 처음 읽은 화면을 밝기만 되돌려 씀
 fn result_shot(mut frame: Rgb, screen: Screen, record: Record, refs: Arc<RefSet>, later: impl FnOnce() -> Option<Rgb> + Send + 'static) -> Shot {
-    Shot::of(move || {
+    let scene = match screen {
+        Screen::Match => Scene::Match,
+        Screen::Team => Scene::Team,
+        _ => Scene::Freestyle,
+    };
+    Shot::of(scene, move || {
         let read = |f: &Rgb| match screen {
             Screen::Match => result::match_result(f, &refs)?.1,
             Screen::Team => result::team_result(f, &refs)?.1,
@@ -534,15 +540,16 @@ impl Versus {
     /// 판이 어두워지기 시작하면 찍어서 밝기를 되돌림
     /// 밝을 때 찍으려면 언제 끝날지 몰라 치는 내내 통째로 찍어야 해서 게임이 끊김
     fn snap(&mut self, shoot: impl FnOnce() -> Option<Rgb> + Send + 'static) {
-        let Some((x, now)) = self.live.filter(|_| self.dim.is_some()).zip(self.round.map(value)) else {
+        let Some((x, round)) = self.live.filter(|_| self.dim.is_some()).zip(self.round) else {
             self.photo = None;
             return;
         };
+        let now = value(round);
         // 값이 바뀌었으면 앞 장은 마지막 노트가 끝나기 전 화면
         if self.photo.as_ref().is_some_and(|(_, then)| *then == now) {
             return;
         }
-        let shot = Shot::of(move || {
+        let shot = Shot::of(Scene::Round { x, right: round.right }, move || {
             let mut frame = shoot()?;
             let glow = versus::glow(&frame.crop(versus::panel_rect(frame.rect(), x)), x)?;
             versus::brighten(&mut frame, glow);
@@ -607,7 +614,7 @@ impl Versus {
             if control.shoots(entry.kind, entry.judge) {
                 // 점수표 숫자는 RESULT가 뜨고 3초쯤 뒤에 나옴, 그새 넘어갔으면 안 남김
                 // 동점으로 다시 치면 앞 라운드 줄까지만 있어서 번호도 봄
-                entry.shot = entry.shot.or(move || {
+                entry.shot = entry.shot.or(Scene::Board { right: round.right }, move || {
                     let mine = |(number, score): (u32, u32)| round.number == Some(number) && score / 100 == round.rate;
                     later(3).filter(|im| versus::board(im, round.right).is_some_and(mine))
                 });
@@ -644,7 +651,7 @@ impl Versus {
         let mut entry = self.board(im.as_ref().and_then(|im| versus::board(im, round.right)))?;
         // PC가 멈칫해 어두워지는 판을 놓쳤거나 못 찍었으면 점수표를 남김
         if control.shoots(entry.kind, entry.judge) {
-            entry.shot = entry.shot.or(move || im);
+            entry.shot = entry.shot.or(Scene::Board { right: round.right }, move || im);
         }
         Some(entry)
     }
@@ -1561,7 +1568,8 @@ fn records_changed(a: &mut App) {
 
 fn received(a: &mut App, user: u64, mut item: Entry, entry: upload::Entry, reply: Reply) {
     if matches!(reply, Ok(Outcome::Success(true))) && a.popup.screenshots {
-        shots::save(std::mem::take(&mut item.shot), entry.judge, item.at, a.auto.unsaved.clone());
+        let [mine, others] = a.popup.hidden_names.map(|on| a.popup.hide_names && on);
+        shots::save(std::mem::take(&mut item.shot), entry.judge, item.at, Who { mine, others }, a.auto.unsaved.clone());
     }
     // 파일을 잠깐 못 읽은 것까지 연결 해제로 치면 자동 등록이 꺼진 채 남음
     if matches!(reply, Err(Problem::AccountMismatch)) && a.auto.account == Some(user) {

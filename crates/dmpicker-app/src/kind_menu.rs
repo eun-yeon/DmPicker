@@ -1,4 +1,4 @@
-//! 설정의 자동 성과 등록 줄에 붙은 버튼과 거기서 뜨는 메뉴, 자동으로 등록할 종류를 여러 개 고름
+//! 설정 줄의 토글 옆에 붙은 버튼과 거기서 뜨는 메뉴, 자동으로 등록할 종류나 사진에서 가릴 닉네임을 여러 개 고름
 
 use std::cell::Cell;
 
@@ -14,9 +14,9 @@ use crate::recent_filter::{beside_rect, draw_check, draw_more, fade, highlight, 
 use crate::side::inside;
 
 const COUNT: usize = Kind::ALL.len();
-const MENU_H: f32 = rows_h(COUNT);
 const VERSUS: usize = Kind::Versus as usize;
 const JUDGES: [&str; 2] = ["노말 판정", "하드, 맥스 판정"];
+const NAMES: [&str; 2] = ["내 닉네임", "상대 닉네임"];
 /// 버튼과 오른쪽 토글 사이
 const TOGGLE_GAP: f32 = 12.0;
 const ARROW: f32 = 14.0;
@@ -25,8 +25,7 @@ const ARROW_GAP: f32 = 5.0;
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Part {
     Button,
-    /// `Kind::ALL` 차례
-    Kind(usize),
+    Row(usize),
     /// `JUDGES` 차례
     Judge(usize),
     /// 사라지는 판이 뒤의 버튼을 막음
@@ -44,21 +43,36 @@ pub struct Menu {
     fade: Tween,
     /// 다 멈춘 모습까지 그림
     rested: bool,
+    rows: Vec<&'static str>,
+    /// 체크 대신 옆에 판정을 고르는 판이 뜨는 줄
+    more: Option<usize>,
     side: Flyouts<usize>,
-    /// 체크가 나타난 정도, 버서스 칸은 노말 판정이고 마지막 칸은 하드와 맥스 판정
-    marks: [Tween; COUNT + 1],
-    /// 고른 종류의 이름만큼 넓어져서 그릴 때 잼
+    /// 체크가 나타난 정도, 종류 메뉴에서 버서스 칸은 노말 판정이고 마지막 칸은 하드와 맥스 판정
+    marks: Vec<Tween>,
+    /// 고른 이름만큼 넓어져서 그릴 때 잼
     width: Cell<f32>,
 }
 
 impl Menu {
-    pub fn new() -> Self {
+    /// 자동으로 등록할 종류
+    pub fn kinds() -> Self {
+        Self::new(Kind::ALL.map(Kind::name).to_vec(), Some(VERSUS))
+    }
+
+    /// 사진에서 가릴 닉네임
+    pub fn names() -> Self {
+        Self::new(NAMES.to_vec(), None)
+    }
+
+    fn new(rows: Vec<&'static str>, more: Option<usize>) -> Self {
         Self {
             open: false,
             fade: Tween::new(0.0),
             rested: true,
+            marks: vec![Tween::new(1.0); rows.len() + more.is_some() as usize],
+            rows,
+            more,
             side: Flyouts::new(),
-            marks: [Tween::new(1.0); COUNT + 1],
             width: Cell::new(0.0),
         }
     }
@@ -91,8 +105,8 @@ impl Menu {
         true
     }
 
-    pub fn mark(&mut self, kinds: [bool; COUNT], hard_max: bool) {
-        for (mark, on) in self.marks.iter_mut().zip(kinds.into_iter().chain([hard_max])) {
+    pub fn mark(&mut self, on: impl IntoIterator<Item = bool>) {
+        for (mark, on) in self.marks.iter_mut().zip(on) {
             let v = on as u8 as f32;
             if self.open { mark.go(v, popup::QUICK_SECS, popup::QUICK_EASE) } else { mark.snap(v) }
         }
@@ -121,7 +135,7 @@ impl Menu {
     fn menu(&self, toggle: D2D_RECT_F, s: f32) -> D2D_RECT_F {
         let button = self.button(toggle, s);
         let top = button.bottom + (GAP * s).round();
-        rect(button.right - (MENU_W * s).round(), top, button.right, top + (MENU_H * s).round())
+        rect(button.right - (MENU_W * s).round(), top, button.right, top + (rows_h(self.rows.len()) * s).round())
     }
 
     pub fn panel(&self, toggle: D2D_RECT_F, s: f32) -> Option<(D2D_RECT_F, f32)> {
@@ -141,13 +155,13 @@ impl Menu {
             return Some(if self.side.current.is_some() { Part::Judge(row_at(r, at.1, JUDGES.len(), s)) } else { Part::Body });
         }
         if let Some((r, _)) = self.panel(toggle, s).filter(|(r, _)| inside(r, at)) {
-            return Some(if self.open { Part::Kind(row_at(r, at.1, COUNT, s)) } else { Part::Body });
+            return Some(if self.open { Part::Row(row_at(r, at.1, self.rows.len(), s)) } else { Part::Body });
         }
         inside(&self.button(toggle, s), at).then_some(Part::Button)
     }
 
     pub fn track(&mut self, at: (f32, f32), over: Option<Part>, toggle: D2D_RECT_F, s: f32) {
-        let row = (over == Some(Part::Kind(VERSUS))).then_some(VERSUS);
+        let row = self.more.filter(|&i| over == Some(Part::Row(i)));
         let beside = self.side.current.map(|_| self.judge_rect(toggle, s));
         self.side.track(at, row, beside, s);
     }
@@ -160,8 +174,8 @@ impl Menu {
     pub fn press(&mut self, part: Part) -> Option<usize> {
         match part {
             Part::Button => self.set_open(!self.open),
-            Part::Kind(VERSUS) => { self.side.show(Some(VERSUS)); }
-            Part::Kind(i) => return Some(i),
+            Part::Row(i) if self.more == Some(i) => { self.side.show(Some(i)); }
+            Part::Row(i) => return Some(i),
             Part::Judge(i) => return Some(VERSUS + i),
             Part::Body => {}
         }
@@ -169,29 +183,29 @@ impl Menu {
     }
 
     /// `usable`은 토글이 켜진 정도, 꺼지면 버튼도 못 누름
-    pub fn draw_button(&self, p: &Paint, toggle: D2D_RECT_F, kinds: [bool; COUNT], hard_max: bool, lit: bool, usable: f32) -> Result<()> {
-        let (text, pad, arrow) = (label(kinds, hard_max), p.px(lay::PAD), p.px(ARROW));
-        self.width.set(p.measure(&text, &p.f.item).ceil() + p.px(ARROW_GAP) + arrow + pad * 2.0);
+    pub fn draw_button(&self, p: &Paint, toggle: D2D_RECT_F, text: &str, lit: bool, usable: f32) -> Result<()> {
+        let (pad, arrow) = (p.px(lay::PAD), p.px(ARROW));
+        self.width.set(p.measure(text, &p.f.item).ceil() + p.px(ARROW_GAP) + arrow + pad * 2.0);
         let r = self.button(toggle, p.s);
         if lit || self.open {
             highlight(p, r, FILL_HOVER)?;
         }
         let on = if lit || self.open { TEXT.a } else { SUB.a };
         let ink = p.g.brush(white(DISABLED.a + (on - DISABLED.a) * alpha_step(usable)))?;
-        p.text_line(&text, &p.f.item, (r.top, r.bottom - r.top), &ink, (r.left + pad, r.right - pad - arrow))?;
+        p.text_line(text, &p.f.item, (r.top, r.bottom - r.top), &ink, (r.left + pad, r.right - pad - arrow))?;
         // 메뉴가 떠 있는 동안 위를 봄
         p.g.fill_turned(Icon::Down, (r.right - pad - arrow / 2.0, (r.top + r.bottom) / 2.0), arrow, self.fade.value() / 2.0, &ink)
     }
 
     /// 판 왼쪽 위가 (0, 0)
     pub fn draw(&self, p: &Paint, over: Option<Part>) -> Result<()> {
-        for (i, kind) in Kind::ALL.into_iter().enumerate() {
+        for (i, name) in self.rows.iter().enumerate() {
             let r = nth_row(i, MENU_W, p.s);
-            let lit = over == Some(Part::Kind(i));
-            if kind == Kind::Versus {
-                draw_more(p, r, kind.name(), self.judge_label(), lit || self.side.holds(i))?;
+            let lit = over == Some(Part::Row(i));
+            if self.more == Some(i) {
+                draw_more(p, r, name, self.judge_label(), lit || self.side.holds(i))?;
             } else {
-                draw_check(p, r, kind.name(), self.marks[i].value(), lit)?;
+                draw_check(p, r, name, self.marks[i].value(), lit)?;
             }
         }
         Ok(())
@@ -215,12 +229,21 @@ impl Menu {
     }
 }
 
-fn label(kinds: [bool; COUNT], hard_max: bool) -> String {
+pub fn label(kinds: [bool; COUNT], hard_max: bool) -> String {
     let enabled = Kind::enabled(kinds, hard_max);
     let names: Vec<_> = Kind::ALL.into_iter().filter(|&kind| enabled[kind as usize]).map(Kind::name).collect();
     match names.len() {
         0 => "선택 안 함".into(),
         COUNT => "모든 종류".into(),
         _ => names.join(", "),
+    }
+}
+
+pub fn names_label(hidden: [bool; 2]) -> &'static str {
+    match hidden {
+        [true, true] => "모든 닉네임",
+        [true, false] => NAMES[0],
+        [false, true] => NAMES[1],
+        [false, false] => "선택 안 함",
     }
 }
