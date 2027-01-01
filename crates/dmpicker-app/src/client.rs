@@ -3717,10 +3717,7 @@ fn press(a: &mut App, hit: Hit) -> Option<After> {
                 flip(a, |p| &mut p.screenshots);
                 auto_record::sync(a);
             }
-            Switch::HideNames => {
-                flip(a, |p| &mut p.hide_names);
-                auto_record::sync(a);
-            }
+            Switch::HideNames => flip(a, |p| &mut p.hide_names),
             Switch::BanPick => flip(a, |p| &mut p.ban_pick),
             Switch::Played => {
                 flip(a, |p| &mut p.played);
@@ -3745,7 +3742,6 @@ fn press(a: &mut App, hit: Hit) -> Option<After> {
             if let Some(i) = a.client.names.press(part) {
                 a.popup.hidden_names[i] ^= true;
                 crate::save_settings(a);
-                auto_record::sync(a);
             }
         }
         Hit::Folder => match shots::open_dir() {
