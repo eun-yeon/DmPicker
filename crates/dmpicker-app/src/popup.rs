@@ -6590,7 +6590,8 @@ impl Popup {
                     Hit::Row(_) => !(grab && grabbed),
                     // 풀린 줄이 접히면 다음 곡의 버튼이 같은 자리로 올라옴
                     Hit::ExcludeButton(_) => !self.exclude_filtered,
-                    hit => matches!(hit, Hit::CardButton | Hit::RemoveKeyword(_) | Hit::FilterControl(Reset | Token | Refresh)),
+                    // 첫 누름이 판 밖이었으면 이미 닫혔음, 마지막 줄이 지워져 판이 줄면 그 자리가 판 밖이 됨
+                    hit => matches!(hit, Hit::None | Hit::CardButton | Hit::RemoveKeyword(_) | Hit::FilterControl(Reset | Token | Refresh)),
                 };
                 if msg == WM_LBUTTONDBLCLK && (moved || acts) {
                     return Some((0, Action::None));
