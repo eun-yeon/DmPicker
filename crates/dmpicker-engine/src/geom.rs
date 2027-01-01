@@ -17,6 +17,8 @@ pub const ROW0_OVER_H: f32 = 244.0 / REF_H;
 const BRIGHT: u8 = 150;
 /// 재킷 오른쪽 끝은 막대 오른쪽 끝보다 이만큼 왼쪽 (1440p)
 const JACKET_UNDER_BAR: f32 = 5.0;
+/// 콜라보 곡은 재킷 왼쪽에도 같은 높이의 가는 선이 있음, 그 선에서 막대까지 (1440p)
+const LINE_TO_BAR: (f32, f32) = (85.0, 95.0);
 
 /// 보정된 목록 위치, 클라이언트 픽셀 단위
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -142,15 +144,10 @@ pub fn find_list(img: &Rgb) -> Option<ListGeom> {
         }
     }
 
-    // 일정 간격 구간이 가장 많은 열
     let tol = (3.0 * s).max(2.0);
-    // (샘플 열, 격자 위 구간들을 (위쪽 끝, 기준 구간과의 줄 차이)로)
-    let mut best: Option<(usize, Vec<(f32, i32)>)> = None;
-    for (ci, tops) in runs.iter().enumerate() {
-        if tops.len() < 8 {
-            continue;
-        }
-        let mut col_best: Option<Vec<(f32, i32)>> = None;
+    // 격자 위 구간들을 (위쪽 끝, 기준 구간과의 줄 차이)로
+    let on_grid = |tops: &[u32]| -> Vec<(f32, i32)> {
+        let mut col_best = Vec::new();
         for &anchor in tops {
             let a = anchor as f32;
             let good: Vec<(f32, i32)> = tops
@@ -161,16 +158,36 @@ pub fn find_list(img: &Rgb) -> Option<ListGeom> {
                     ((t - (a + k * pitch)).abs() < tol).then_some((t, k as i32))
                 })
                 .collect();
-            if col_best.as_ref().is_none_or(|b| good.len() > b.len()) {
-                col_best = Some(good);
+            if good.len() > col_best.len() {
+                col_best = good;
             }
         }
-        let good = col_best.unwrap_or_default();
-        if good.len() >= 8 && best.as_ref().is_none_or(|b| good.len() > b.1.len()) {
-            best = Some((ci, good));
+        col_best
+    };
+    // 일정 간격 구간이 가장 많은 샘플 열
+    let most = |from: usize, to: usize| {
+        let mut best: Option<(usize, Vec<(f32, i32)>)> = None;
+        for (ci, tops) in runs.iter().enumerate().take(to).skip(from) {
+            if tops.len() < 8 {
+                continue;
+            }
+            let good = on_grid(tops);
+            if good.len() >= 8 && best.as_ref().is_none_or(|b| good.len() > b.1.len()) {
+                best = Some((ci, good));
+            }
         }
-    }
-    let (ci, good) = best?;
+        best
+    };
+    let found = most(0, ncols)?;
+    // 콜라보 탭은 모든 줄에 선이 있어서 막대 대신 선이 잡힘
+    let beside = |d: f32| found.0 + (d * s / step as f32).round() as usize;
+    // 커서가 막대 두 줄까지 가릴 수 있음, 선과 줄이 안 맞으면 막대가 아님
+    let same_rows = |good: &[(f32, i32)]| {
+        let d = (good[0].0 - found.1[0].0) / pitch;
+        good.len() + 2 >= found.1.len() && (d - d.round()).abs() * pitch < tol
+    };
+    let bar = most(beside(LINE_TO_BAR.0), beside(LINE_TO_BAR.1) + 1).filter(|(_, good)| same_rows(good));
+    let (ci, good) = bar.unwrap_or(found);
     let ngood = good.len();
     let kmin = good.iter().map(|g| g.1).min()?;
     let kmax = good.iter().map(|g| g.1).max()?;
