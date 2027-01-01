@@ -247,6 +247,49 @@ pub fn glow(frame: &Rgb) -> Option<f32> {
     Some(part(frame, 40, 1004, 2480, 60)?.data.chunks_exact(3).map(tone).max()? as f32 / 255.0)
 }
 
+/// 등급 글자가 나타났는지, 배경은 흐린 그림이라 또렷한 윤곽이 거의 없음
+/// 팀 매치는 글자가 작아서 안 봄
+pub fn letter(frame: &Rgb, screen: Screen) -> Option<bool> {
+    const N: usize = 48;
+    let area = frame.rect();
+    let (x, y) = match screen {
+        Screen::Result => (1170, 437),
+        Screen::Match => (my_column(area, frame.sub(power_rect(area)))? + 100, 543),
+        _ => return None,
+    };
+    let im = frame.sub(scaled(area, x, y, 220, 220)).resize(N, N);
+    let sharp = (0..N * N).filter(|i| {
+        let (x, y) = (i % N, i / N);
+        x + 1 < N && im.pixel(x, y).iter().zip(im.pixel(x + 1, y)).any(|(&a, b)| a.abs_diff(b) > 16)
+    });
+    // 글자가 없으면 2.7 %까지, 나타나고 0.7초 동안은 필터로 어두워도 5.6 %부터임
+    Some(sharp.count() * 100 > N * N * 4)
+}
+
+/// 상세정보가 덮거나 화면이 넘어가는 중이라 내 점수나 이름표가 `first`보다 어두운지
+pub fn dimmed(first: &Rgb, later: &Rgb, screen: Screen) -> Option<bool> {
+    let area = first.rect();
+    if later.rect() != area {
+        return None;
+    }
+    let score = match screen {
+        Screen::Team => {
+            let y = team::row(area, first.sub(team::edge_rect(area)))?;
+            if team::name_dimmed(first, later, y) {
+                return Some(true);
+            }
+            scaled(area, 2014, y + 22, 278, 60)
+        }
+        Screen::Match => scaled(area, my_column(area, first.sub(power_rect(area)))?, 1004, 422, 90),
+        _ => scaled(area, 1000, 950, 560, 114),
+    };
+    let peak = |frame: &Rgb| {
+        let v = frame.sub(score);
+        (0..v.height).flat_map(|y| v.row(y).chunks_exact(3)).map(tone).max()
+    };
+    Some(peak(later)? + 5 < peak(first)?)
+}
+
 fn white(frame: &Rgb, x: i32, y: i32, w: i32, h: i32) -> Option<Rgb> {
     let mut im = part(frame, x, y, w, h)?;
     // 필터를 켠 화면은 흰 글자도 150쯤이라 칸에서 가장 밝은 값을 흰색으로 봄

@@ -138,3 +138,13 @@ pub fn glow(frame: &Rgb) -> Option<f32> {
     let im = part(frame, 2060, TOP, 230, STEP * ROWS)?;
     Some(im.data.chunks_exact(3).map(tone).max()? as f32 / 255.0)
 }
+
+// 상세정보가 점수는 그대로 두고 이름표 왼쪽만 어둡게 덮음
+pub(super) fn name_dimmed(first: &Rgb, later: &Rgb, y: i32) -> bool {
+    let area = scaled(first.rect(), 380, y + 16, 160, 80);
+    let sum = |frame: &Rgb| {
+        let v = frame.sub(area);
+        (0..v.height).flat_map(|y| v.row(y)).map(|&c| u32::from(c)).sum::<u32>()
+    };
+    sum(later) * 20 < sum(first) * 19
+}

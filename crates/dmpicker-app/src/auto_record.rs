@@ -396,10 +396,8 @@ fn result_shot(mut frame: Rgb, screen: Screen, record: Record, refs: Arc<RefSet>
             Screen::Team => result::team_result(f, &refs)?.1,
             _ => result::read_result(f),
         };
-        let shine = if screen == Screen::Team { team::glow } else { result::glow };
-        let glow = shine(&frame)?;
-        // 필터를 켠 화면은 흰 글자도 어두워서 처음 화면과 견줌
-        let later = later().filter(|f| shine(f) > Some(glow - 0.02) && read(f) == Some(record));
+        let glow = if screen == Screen::Team { team::glow(&frame) } else { result::glow(&frame) }?;
+        let later = later().filter(|f| result::dimmed(&frame, f, screen) == Some(false) && read(f) == Some(record));
         Some(later.unwrap_or_else(|| {
             versus::brighten(&mut frame, glow);
             frame
@@ -696,6 +694,8 @@ fn monitor(mut reader: Reader, control: &Control, mut emit: impl FnMut(Entry) ->
     let (mut result_at, mut away_at) = (None::<Instant>, Instant::now());
     // 떠 있는 완료창이 처음 보인 때
     let mut opened = None::<Instant>;
+    // 떠 있는 완료창에 등급 글자가 아직 없던 마지막 때
+    let mut bare = None::<Instant>;
     let mut cover = Cover::default();
     loop {
         // `follow`가 깨움
@@ -760,6 +760,7 @@ fn monitor(mut reader: Reader, control: &Control, mut emit: impl FnMut(Entry) ->
         watch.enter(screen);
         control.visible.store(screen != Screen::Other, Ordering::Relaxed);
         opened = matches!(screen, Screen::Result | Screen::Match | Screen::Team).then(|| opened.unwrap_or_else(Instant::now));
+        bare = bare.filter(|_| opened.is_some());
         match screen {
             Screen::Other => {
                 // 한 판은 30초보다 길어서 그 뒤에 뜬 결과는 방 화면을 놓쳤어도 다음 판임
@@ -793,6 +794,7 @@ fn monitor(mut reader: Reader, control: &Control, mut emit: impl FnMut(Entry) ->
                 delay = Duration::from_millis(150);
             }
         }
+        let at = Instant::now();
         let Some(frame) = view.whole() else {
             watch.gap();
             continue;
@@ -805,10 +807,21 @@ fn monitor(mut reader: Reader, control: &Control, mut emit: impl FnMut(Entry) ->
         if let Some(pattern) = watch.news(control.register) {
             seen(pattern);
         }
+        let kind = if screen == Screen::Match { Kind::OpenMatch } else { Kind::Freestyle };
+        if control.shoots(kind, Judge::Standard) && result::letter(&frame, screen) == Some(false) {
+            bare = Some(at);
+        }
         if let Some(mut entry) = entry {
             // 선곡 화면에서 읽었으면 완료창은 이미 지나감
             if control.shoots(entry.kind, entry.judge) && matches!(screen, Screen::Result | Screen::Match | Screen::Team) {
-                entry.shot = result_shot(frame, screen, entry.record, reader.refs.clone(), || shoot_in(1));
+                // 글자는 나타난 순간부터 늘 같은 속도로 돌아서 1.58초 뒤에 앞면과 오른쪽 옆면이 함께 보임
+                // 나타난 때는 다음 장과의 가운데인 0.12초 뒤로 봄
+                // 그때를 모르거나 늦게 읽어서 이미 지났으면 1초 뒤
+                let turn = bare.map(|bare| bare + Duration::from_millis(1700)).filter(|&turn| turn > Instant::now()).unwrap_or(at + Duration::from_secs(1));
+                entry.shot = result_shot(frame, screen, entry.record, reader.refs.clone(), move || {
+                    thread::sleep(turn.saturating_duration_since(Instant::now()));
+                    shoot_in(0)
+                });
             }
             emit(entry)?;
         }
