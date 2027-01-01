@@ -97,6 +97,16 @@ pub(crate) const QUICK_EASE: Ease = Ease(0.16, 1.0, 0.3, 1.0);
 const PRESS_Y: f32 = 10.0 / 12.0;
 const PRESS_SECS: f32 = 0.42;
 const PRESS_EASE: Ease = Ease(0.33, 1.0, 0.68, 1.0);
+/// 뽑은 기록 초기화: 이보다 짧으면 짧게 누른 것, 게이지는 여기서부터 차서 보통 클릭엔 안 보임
+const CLEAR_TAP_SECS: f32 = 0.25;
+/// 이만큼 누르고 있으면 전부 지움
+const CLEAR_HOLD_SECS: f32 = 1.2;
+/// 한 프레임에 셀 수 있는 누른 시간
+const CLEAR_STEP_MAX: f32 = 0.05;
+/// 게이지가 빠지는 시간 (초), 다시 누를 때 새 게이지와 안 겹치게 `CLEAR_TAP_SECS`를 안 넘김
+const CLEAR_GAUGE_SECS: f32 = 0.25;
+/// 꾹 누르면 `초기화` 앞에 붙는 말
+const CLEAR_ALL_WORD: &str = "전체 ";
 /// 닫기: 판이 이 불투명도까지 흐려질 때쯤 글과 줄은 이미 사라짐
 const CLOSE_TEXT_GONE: f32 = 0.5;
 /// 패널 페이드, 높이는 그동안 바 아래에서 펼쳐지고 접힘 (`panel_h`)
@@ -1750,8 +1760,95 @@ struct KeywordLayout {
 struct RollLayout {
     /// 완료 버튼 왼쪽의 초기화 버튼
     clear: D2D_RECT_F,
+    /// 안 넓어진 초기화 버튼, 글은 늘 이 가운데
+    reset: D2D_RECT_F,
+    /// 앞에 붙는 `전체`의 왼쪽 끝
+    word_x: f32,
     done: D2D_RECT_F,
     label: f32,
+}
+
+/// 뽑은 기록 시트의 초기화 버튼
+/// 짧게 누르면 연 곳 목록의 기록만, 꾹 누르면 게이지가 차고 전부 지움
+struct ClearButton {
+    /// 누르고 있는 시간 (초), 그린 프레임만큼만 셈
+    /// 시계로 재면 앱이 잠깐 멈춘 사이의 짧은 클릭이 전부 지우기가 됨
+    held: Option<f32>,
+    /// 다시 눌러도 직전 게이지는 남은 시간만큼 빠짐
+    drain: Option<(f32, f32)>,
+    /// 시트가 겹쳐 바뀌는 동안은 1보다 크게 두고 1부터 옅어짐
+    fade: f32,
+    /// 넓어진 정도, `전체`가 다 들어가면 1이고 스프링이라 살짝 넘기도 함
+    grow: Spring,
+}
+
+impl ClearButton {
+    fn new() -> Self {
+        let grow = Spring::new(0.0, PANEL_SPRING.0, PANEL_SPRING.1);
+        Self { held: None, drain: None, fade: 0.0, grow }
+    }
+
+    fn press(&mut self) {
+        self.held = Some(0.0);
+    }
+
+    fn release(&mut self) -> Option<f32> {
+        let held = self.held.take()?;
+        if held > CLEAR_TAP_SECS {
+            self.drain = Some((Self::charge(held), 1.0));
+        }
+        Some(held)
+    }
+
+    fn charge(held: f32) -> f32 {
+        ((held - CLEAR_TAP_SECS) / (CLEAR_HOLD_SECS - CLEAR_TAP_SECS)).clamp(0.0, 1.0)
+    }
+
+    fn smooth(t: f32) -> f32 {
+        t * t * (3.0 - 2.0 * t)
+    }
+
+    fn gauge(&self) -> f32 {
+        if self.fade > 0.0 {
+            return Self::smooth(self.fade.min(1.0));
+        }
+        let draining = self.drain.map_or(0.0, |(from, left)| from * Self::smooth(left));
+        draining.max(Self::charge(self.held.unwrap_or_default()))
+    }
+
+    fn word_alpha(&self) -> f32 {
+        self.grow.value.clamp(0.0, 1.0).powi(2)
+    }
+
+    /// 게이지가 다 찬 프레임을 한 번 그린 뒤에 지움
+    fn step(&mut self, dt: f32) -> bool {
+        let dt = dt.min(CLEAR_STEP_MAX);
+        let full = self.held.is_some_and(|held| held >= CLEAR_HOLD_SECS);
+        if let Some(held) = &mut self.held {
+            *held += dt;
+        }
+        if let Some((_, left)) = &mut self.drain {
+            *left -= dt / CLEAR_GAUGE_SECS;
+            if *left <= 0.0 {
+                self.drain = None;
+            }
+        }
+        // 시트가 겹쳐 바뀌는 동안 줄면 옛 버튼과 왼쪽 끝이 어긋남
+        let swapping = self.fade > 1.0;
+        self.fade = (self.fade - dt / CLEAR_GAUGE_SECS).max(0.0);
+        self.grow.target = if swapping || self.held.is_some_and(|held| held >= CLEAR_TAP_SECS) { 1.0 } else { 0.0 };
+        self.grow.step(dt);
+        self.grow.land_in(1e-3);
+        // 쉬는 폭보다 좁아지면 왼쪽 끝을 누르던 커서가 버튼 밖이 됨
+        if self.grow.value < 0.0 {
+            self.grow.snap(0.0);
+        }
+        full
+    }
+
+    fn moving(&self) -> bool {
+        self.held.is_some() || self.drain.is_some() || self.fade > 0.0 || self.grow.value != 0.0 || self.grow.velocity != 0.0
+    }
 }
 
 /// 물리 px 기준 프리셋 시트: 맨 위 프리셋 줄의 두 버튼과 안내 글 줄 위쪽
@@ -2014,6 +2111,7 @@ pub struct Popup {
     settings_scroll_s: Scroll, // 설정 내용을 올린 px, 멈추면 정수
     settings_scrolling: bool, // 스크롤이 멈춘 프레임까지 참, 그동안 커서 아래 호버를 다시 봄
     toggle_down: Option<Toggle>, // 누른 토글 (떼면 바뀜)
+    clear: ClearButton,
     row_down: Option<reorder::Grab>, // 떼면 고르고 움직이면 `reorder`로
     reorder: Option<reorder::Reorder>,
     exclude_rows: Vec<ExcludeRow>,
@@ -2391,6 +2489,7 @@ impl Popup {
             settings_scroll_s: Scroll::new(),
             settings_scrolling: false,
             toggle_down: None,
+            clear: ClearButton::new(),
             row_down: None,
             reorder: None,
             exclude_rows: Vec::new(),
@@ -2621,6 +2720,7 @@ impl Popup {
                 || self.list_swap.animating()
                 || self.star.as_ref().is_some_and(|m| !m.done(m.elapsed()))
                 || self.toggles.iter().any(|t| !t.done())
+                || self.clear.moving()
                 || self.tips.iter().any(|t| !t.done())
                 || !self.glass_fade.done()
                 || self.exclude_scroll_s.moving()
@@ -2853,6 +2953,7 @@ impl Popup {
         self.snap_filter_motion();
         self.snap_bar_swaps();
         self.toggle_down = None;
+        self.clear = ClearButton::new();
         for toggle in Toggle::ALL {
             self.toggles[toggle as usize].snap(self.toggle_value(toggle));
         }
@@ -3296,8 +3397,14 @@ impl Popup {
     /// 그리기와 판정이 같이 씀
     fn roll_layout(&self) -> RollLayout {
         let done = self.done_button();
-        let clear = self.head_button(done.left - self.px(8.0), record_filter::RESET_LABEL);
-        RollLayout { clear, done, label: self.panel_top() + self.px(lay::PAD + lay::ROW_H + 8.0) }
+        let reset = self.head_button(done.left - self.px(8.0), record_filter::RESET_LABEL);
+        let word = self.measure(CLEAR_ALL_WORD, |f| &f.item);
+        let pad = (reset.right - reset.left - self.measure(record_filter::RESET_LABEL, |f| &f.item)) / 2.0;
+        // 오른쪽 끝과 초기화 글자는 누른 자리에 남겨 둠
+        let mut clear = reset;
+        clear.left -= word.round() * self.clear.grow.value;
+        let word_x = reset.left + pad - word;
+        RollLayout { clear, reset, word_x, done, label: self.panel_top() + self.px(lay::PAD + lay::ROW_H + 8.0) }
     }
 
     /// 프리셋은 키워드 시트의 별 자리에 삭제 버튼, 탭 자리에 안내 글 한 줄
@@ -3640,7 +3747,7 @@ impl Popup {
             }
             return Hit::Inside;
         }
-        // 기록이 없으면 초기화는 흐리게 보이기만 함, 줄 목록은 아래 결과 줄 판정
+        // 이 목록이 비어도 꾹 누르면 다른 목록의 기록을 지울 수 있음
         if self.view == View::Rolls {
             let rl = self.roll_layout();
             if self.can_clear_rolls() && inside(&rl.clear, x, y) {
@@ -3859,15 +3966,24 @@ impl Popup {
     }
 
     fn can_clear_rolls(&self) -> bool {
-        self.roll_counts().1 > 0
+        !self.rolls.picked.is_empty()
     }
 
     /// 연 곳 목록에서 나온 기록을 지움, 찾는 글로 좁혀 안 보이는 것까지
     fn clear_rolls(&mut self) {
-        if !self.can_clear_rolls() {
-            return;
-        }
-        self.rolls.reset(&self.roll_edit.as_ref().unwrap().scope);
+        let Some(r) = self.roll_edit.as_ref().filter(|r| r.total > 0) else { return };
+        self.rolls.reset(&r.scope);
+        self.rolls_cleared();
+    }
+
+    /// 다른 목록에서 나온 기록까지 전부 지움
+    fn clear_all_rolls(&mut self) {
+        self.rolls.picked.clear();
+        self.rolls.last = None;
+        self.rolls_cleared();
+    }
+
+    fn rolls_cleared(&mut self) {
         self.save_rolls();
         // 나온 곡 줄이 한 프레임에 비지 않게 겹쳐 바꿈
         self.sheet_swap.swap();
@@ -3879,6 +3995,7 @@ impl Popup {
     /// 검색창을 닫거나 다시 열 때, 곡 목록이 바뀔 때도 불림, 찾던 글이 검색어로 남지 않게
     fn restore_roll_query(&mut self) -> Option<(Row, usize)> {
         let r = self.roll_edit.take()?;
+        self.release_clear();
         let row = self.restore_saved_query(r.saved);
         self.view = r.from;
         row
@@ -5991,12 +6108,49 @@ impl Popup {
     /// 토글에서 손을 뗌, 노브가 원으로 돌아옴
     fn release_toggle(&mut self) {
         self.release_exclude();
+        self.release_clear();
         if let Some(toggle) = self.toggle_down.take() {
             self.toggles[toggle as usize].release();
             unsafe {
                 let _ = ReleaseCapture();
             }
         }
+    }
+
+    /// 초기화에서 손을 뗌, 누르고 있던 시간을 돌려줌
+    fn release_clear(&mut self) -> Option<f32> {
+        let held = self.clear.release()?;
+        unsafe {
+            let _ = ReleaseCapture();
+        }
+        Some(held)
+    }
+
+    /// 꾹 누르는 게이지가 다 차면 떼기 전에 전부 지움
+    fn step_clear(&mut self, dt: f32) {
+        if !self.clear.moving() {
+            return;
+        }
+        let width = self.clear.grow.value;
+        let full = self.clear.step(dt);
+        // 커서가 가만히 있어도 버튼이 줄거나 기록이 없어져 꺼지면 버튼 밖임
+        if self.clear.held.is_some() || width != self.clear.grow.value {
+            self.rehover();
+            if self.hover != Hit::ClearRolls {
+                self.release_clear();
+            }
+        }
+        if full && self.clear.held.is_some() {
+            self.finish_clear();
+        }
+    }
+
+    fn finish_clear(&mut self) {
+        self.release_clear();
+        self.clear.drain = None;
+        self.clear.fade = 1.0 + SWAP_SECS / CLEAR_GAUGE_SECS;
+        self.clear_all_rolls();
+        self.rehover();
     }
 
     fn press_bead(&mut self, k: usize, at: (f32, f32)) {
@@ -6465,6 +6619,17 @@ impl Popup {
                 self.release_exclude();
                 Some((0, if over { self.toggle_exclude(i) } else { Action::None }))
             }
+            WM_LBUTTONUP if self.clear.held.is_some() => {
+                let (x, y) = sys::mouse_at(lp);
+                let over = self.hit(x, y) == Hit::ClearRolls;
+                match self.release_clear() {
+                    Some(held) if over && held < CLEAR_TAP_SECS => self.clear_rolls(),
+                    Some(held) if over && held >= CLEAR_HOLD_SECS => self.finish_clear(),
+                    _ => {}
+                }
+                self.rehover();
+                Some((0, Action::None))
+            }
             WM_LBUTTONUP if self.beads.down.is_some() => {
                 self.beads.release();
                 Some((0, Action::None))
@@ -6497,6 +6662,7 @@ impl Popup {
                 if let Some(toggle) = self.toggle_down.take() {
                     self.toggles[toggle as usize].release();
                 }
+                self.clear.release();
                 self.beads.lost_capture();
                 self.release_scroll();
                 None
@@ -6672,6 +6838,10 @@ impl Popup {
         let look = |p: &Self| (p.hover, p.in_zone, p.selected, p.scroll, p.exclude_focus);
         let before = look(self);
         self.point_at(x, y);
+        // 누른 채 벗어나면 취소, 다시 들어와도 안 이어짐
+        if self.hover != Hit::ClearRolls {
+            self.release_clear();
+        }
         look(self) != before || self.in_motion() || !self.rested
     }
 
@@ -6861,8 +7031,14 @@ impl Popup {
                 self.close_row_sheet();
                 Action::None
             }
+            // 짧게 누른 건지 꾹 누르는 건지 아직 몰라서 여기선 안 지움
             Hit::ClearRolls => {
-                self.clear_rolls();
+                // 입력 칸을 끌다 놓은 뒤에는 마지막 이동 좌표가 누른 자리와 다를 수 있음
+                self.point_at(x, y);
+                self.clear.press();
+                unsafe {
+                    SetCapture(self.hwnd);
+                }
                 Action::None
             }
             Hit::RemoveKeyword(i) => {
@@ -6992,6 +7168,58 @@ impl Popup {
         let g = self.gfx.as_ref().unwrap();
         self.draw_slot_icon(y, Icon::Random)?;
         self.draw_row_text(y, right - self.px(8.0), "무작위로 고르기", note, None, (&g.brush(TEXT)?, &g.brush(SUB)?))?;
+        Ok(())
+    }
+
+    /// `초기화`는 안 움직이고 버튼이 넓어진 자리에 `전체`만 나타남
+    fn draw_clear_button(&self, rl: &RollLayout) -> Result<()> {
+        let (g, f, s) = (self.gfx.as_ref().unwrap(), self.fonts.as_ref().unwrap(), self.scale);
+        let r = rl.clear;
+        let on = self.can_clear_rolls();
+        if on {
+            draw_button_fill(g, r, self.hover == Hit::ClearRolls, s)?;
+        } else {
+            draw_button_off_fill(g, r, s)?;
+        }
+        let shown = self.clear.word_alpha();
+        let gauge = self.clear.gauge();
+        let ink = if on { TEXT } else { DISABLED };
+        let (edge, fill, inner) = if self.clear.fade > 0.0 {
+            // 다 지운 뒤에는 글을 한 번만 그리고 색을 이음
+            // 두 색의 글을 겹쳐 흐리면 바탕과 비슷해지는 순간 글자 테두리만 남음
+            let k = alpha_step(gauge);
+            let at = |a: f32, b: f32| a + (b - a) * k;
+            let v = at(ink.r, TINT.r);
+            (r.right, with_alpha(TEXT, k), color(v, v, v, at(ink.a, TINT.a)))
+        } else {
+            (r.left + (r.right - r.left) * gauge, TEXT, TINT)
+        };
+        for (ink, left, right, fill) in [(ink, edge, r.right, None), (inner, r.left, edge, Some(fill))] {
+            if left >= right {
+                continue;
+            }
+            unsafe { g.dc.PushAxisAlignedClip(&rect(left, r.top, right, r.bottom), D2D1_ANTIALIAS_MODE_PER_PRIMITIVE) };
+            let drawn = (|| -> Result<()> {
+                if let Some(fill) = fill {
+                    unsafe { g.dc.FillRoundedRectangle(&rounded(r, (lay::BUTTON_R * s).round()), &g.brush(fill)?) };
+                }
+                draw_centered(g, &f.item, rl.reset, record_filter::RESET_LABEL, ink)?;
+                if shown > 0.0 {
+                    // 가운데 맞춤은 끝 공백을 안 세서 그만큼 밀림
+                    let l = g.layout(CLEAR_ALL_WORD, &f.item, r.right - r.left, r.bottom - r.top)?;
+                    unsafe {
+                        l.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER)?;
+                        let brush = g.brush(ink)?;
+                        brush.SetOpacity(shown);
+                        g.dc.DrawTextLayout(gfx::pt(rl.word_x, r.top), &l, &brush, D2D1_DRAW_TEXT_OPTIONS_NONE);
+                        brush.SetOpacity(1.0);
+                    }
+                }
+                Ok(())
+            })();
+            unsafe { g.dc.PopAxisAlignedClip() };
+            drawn?;
+        }
         Ok(())
     }
 
@@ -7375,6 +7603,7 @@ impl Popup {
         self.update_reveal(now);
         self.sel_y.step(dt);
         self.step_row_motion(dt);
+        self.step_clear(dt);
         let (span, over) = (self.span(), self.hover == Hit::Scroll);
         if self.scroller_mut().lay(span, over) {
             self.follow_scroll();
@@ -7678,8 +7907,7 @@ impl Popup {
                     let rl = self.roll_layout();
                     // 무작위 줄: 결과의 무작위 줄과 같은 모양 (선택 강조 없음), 레벨 칸 자리에 초기화와 완료
                     self.draw_random_row(ct + self.px(lay::PAD), rl.clear.left, &self.roll_note())?;
-                    let lit = self.can_clear_rolls().then(|| self.hover == Hit::ClearRolls);
-                    draw_button_or_off(g, &f.item, rl.clear, record_filter::RESET_LABEL, lit, s)?;
+                    self.draw_clear_button(&rl)?;
                     draw_button(g, &f.item, rl.done, DONE_LABEL, self.hover == Hit::DoneRolls, s)?;
                     // 곡 수는 라벨 오른쪽 16 정렬선에 한 단계 흐리게
                     self.text_line("이 목록에서 나온 곡", &f.sub, rl.label, self.px(16.0), &sub_b, (l0, r0))?;
