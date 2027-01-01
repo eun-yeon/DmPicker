@@ -553,8 +553,10 @@ impl Versus {
             let mut frame = shoot()?;
             let glow = versus::glow(&frame.crop(versus::panel_rect(frame.rect(), x)), x)?;
             versus::brighten(&mut frame, glow);
-            // 늦게 찍혀 점수표로 넘어갔으면 이름 자리가 달라서 버림
-            (!versus::board_visible(frame.sub(versus::board_probe(frame.rect())))).then_some(frame)
+            // 늦게 찍혀 RESULT나 점수표로 넘어갔으면 이름 자리가 달라서 버림
+            let area = frame.rect();
+            let over = versus::result_visible(area, frame.sub(versus::result_rect(area))) || versus::board_visible(frame.sub(versus::board_probe(area)));
+            (!over).then_some(frame)
         });
         self.photo = Some((shot, now));
     }
