@@ -38,6 +38,8 @@ const PLATE: (f32, f32) = (1000.0 / 3.0, 80.0);
 const DETAILS: f32 = 560.0;
 /// 그 판 밑에서는 흰색도 이보다 안 밝음
 const DIM: u32 = 27;
+/// 창에 적힌 글로 보는 밝기, 그래픽카드 필터가 어두운 곳을 밝히면 비치는 이름도 50까지 오름
+const WORDS: u8 = 60;
 
 /// 가릴 이름이 없거나 내 자리를 못 찾으면 None
 pub fn hidden(mut im: Rgb, scene: Scene, who: Who) -> Option<Rgb> {
@@ -188,7 +190,7 @@ fn clear_plate(im: &mut Rgb, x: f32, y: f32, details: bool) {
         match under(px) {
             false => new,
             // 창에 적힌 글은 두고 그 뒤로 비치는 이름만 지움
-            true if old.iter().all(|&v| v <= DIM as f32) => new.map(|v| v * 0.1),
+            true if old.iter().all(|&v| v <= f32::from(WORDS)) => new.map(|v| v * 0.1),
             true => old,
         }
     });

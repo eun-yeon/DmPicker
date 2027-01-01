@@ -55,7 +55,7 @@ pub(super) fn rows(frame: &Rgb, mine: i32) -> impl Iterator<Item = i32> + '_ {
         let v = frame.sub(scaled(frame.rect(), x, y + 22, 160, 60));
         let sharp = |y| {
             let dots = || v.row(y).chunks_exact(3).step_by(step);
-            dots().zip(dots().skip(1)).filter(|(a, b)| a.iter().zip(*b).map(|(a, b)| u32::from(a.abs_diff(*b))).sum::<u32>() > 60).count()
+            dots().zip(dots().skip(1)).filter(|(a, b)| a.iter().zip(*b).map(|(a, b)| u32::from(a.abs_diff(*b))).sum::<u32>() > 40).count()
         };
         (0..v.height).map(sharp).sum::<usize>() > v.height
     };
