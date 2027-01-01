@@ -21,7 +21,7 @@ use windows::Win32::Graphics::Dwm::{DwmExtendFrameIntoClientArea, DwmSetWindowAt
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Controls::MARGINS;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    GetKeyState, ReleaseCapture, SetCapture, VIRTUAL_KEY, VK_BACK, VK_CONTROL, VK_DOWN, VK_ESCAPE, VK_PROCESSKEY, VK_RETURN, VK_SHIFT, VK_UP, VK_V,
+    GetDoubleClickTime, GetKeyState, ReleaseCapture, SetCapture, VIRTUAL_KEY, VK_BACK, VK_CONTROL, VK_DOWN, VK_ESCAPE, VK_PROCESSKEY, VK_RETURN, VK_SHIFT, VK_UP, VK_V,
 };
 use windows::Win32::UI::WindowsAndMessaging::*;
 
@@ -531,6 +531,8 @@ pub(crate) struct Window {
     /// 마지막으로 누른 게 선택 막대나 곡 줄이나 곡 화면에서 고르는 칸이나 키워드의 ×
     /// 이어서 온 두 번째 누름은 그새 바뀐 버튼이나 막대가 들어간 검색바, 새로 열린 곡 화면, 굴러 온 옆 난이도, 당겨 온 옆 키워드의 ×에 떨어져서 버림
     fleeting: bool,
+    /// 메모를 못 써서 넘어가지 않고 멈춘 때
+    stopped: Option<Instant>,
     /// 마지막으로 누른 데에 아무것도 없었음, 열린 메뉴나 고른 줄이 있었으면 그것만 풀림
     missed: bool,
     /// 판정 이름을 지나가는 빛 띠 (초), `resting`이면 다 지나간 자리에서 쉼
@@ -629,6 +631,7 @@ impl Window {
             cursor: None,
             down: None,
             fleeting: false,
+            stopped: None,
             missed: false,
             band: 0.0,
             resting: false,
@@ -1053,6 +1056,32 @@ impl Window {
         }
     }
 
+    /// 제목 줄 버튼이 켜져 있는지, 뒤로와 앞으로는 갈 화면이 있을 때만
+    fn usable(&self, hit: Hit) -> bool {
+        match hit {
+            Hit::Back => !self.trail.0.is_empty(),
+            Hit::Forward => !self.trail.1.is_empty(),
+            _ => true,
+        }
+    }
+
+    /// 마우스 옆 버튼으로 뒤로나 앞으로 버튼을 누름, 안 넘어갈 때는 거짓
+    fn press_side(&mut self, hit: Hit) -> bool {
+        // 저장을 못 해 멈췄는데 두 번 눌렀으면 까닭을 보기도 전에 넘어감
+        let again = self.stopped.is_some_and(|at| at.elapsed().as_millis() < unsafe { GetDoubleClickTime() }.into());
+        if again || !self.usable(hit) || self.down.is_some() || self.swipe.is_some() {
+            return false;
+        }
+        self.down = Some(hit);
+        self.close_notes();
+        // 앞으로 가서 곡을 열면 목록의 찾던 글이 남으므로 조합 중인 글자부터 넣음
+        if self.typing {
+            self.finish();
+            self.focus(false);
+        }
+        true
+    }
+
     fn turn(&mut self, Place { page, group, chart }: Place) {
         self.wake();
         self.release();
@@ -1223,6 +1252,7 @@ impl Window {
                     self.release();
                     // 두 번 눌렀으면 두 번째에 넘어가 버림
                     self.fleeting = true;
+                    self.stopped = Some(Instant::now());
                 }
                 if let Some(page) = self.song.as_mut().filter(|page| page.chart == chart) {
                     page.notes.tell(Slot::Memo, why);
@@ -2676,11 +2706,7 @@ impl Window {
     fn draw_bar(&self, p: &Paint) -> Result<()> {
         let g = p.g;
         for (hit, icon, size, r) in self.bar_buttons() {
-            let usable = match hit {
-                Hit::Back => !self.trail.0.is_empty(),
-                Hit::Forward => !self.trail.1.is_empty(),
-                _ => true,
-            };
+            let usable = self.usable(hit);
             let lit = usable && self.lit(hit);
             if lit {
                 let (radius, fill) = match hit {
@@ -3799,6 +3825,20 @@ pub(crate) fn holds_frame(msg: u32, wp: WPARAM) -> bool {
     msg == WM_NCACTIVATE && wp.0 == 0 && PICKING.get()
 }
 
+/// 누른 것을 바로 처리하게 내줌, 메모를 못 쓰면 누른 것이 풀려서 안 넘어가고 까닭이 보임
+fn take_press(a: &mut App) -> Option<Hit> {
+    if !a.client.unsaved.is_empty() {
+        sync(a);
+    }
+    let hit = a.client.down;
+    a.client.release();
+    hit
+}
+
+// 이 둘 때문에 windows 크레이트 기능을 하나 더 켜지 않으려고 값만 적음
+const APPCOMMAND_BROWSER_BACKWARD: u32 = 1;
+const APPCOMMAND_BROWSER_FORWARD: u32 = 2;
+
 pub(crate) fn message(a: &mut App, msg: u32, wp: WPARAM, lp: LPARAM) -> (Option<LRESULT>, Option<After>) {
     let w = &mut a.client;
     let mut pressed = None;
@@ -3948,12 +3988,7 @@ pub(crate) fn message(a: &mut App, msg: u32, wp: WPARAM, lp: LPARAM) -> (Option<
                 w.press_bar(sys::mouse_at(lp).1);
             }
             if w.down.is_some_and(|hit| w.chooses(hit)) {
-                // 메모를 못 쓰면 누른 것이 풀려서 안 넘어가고 까닭이 보임
-                if !w.unsaved.is_empty() {
-                    sync(a);
-                }
-                pressed = a.client.down;
-                a.client.release();
+                pressed = take_press(a);
             }
         }
         WM_LBUTTONUP => {
@@ -3969,6 +4004,19 @@ pub(crate) fn message(a: &mut App, msg: u32, wp: WPARAM, lp: LPARAM) -> (Option<
         WM_CAPTURECHANGED => {
             w.wake();
             w.release();
+        }
+        // 마우스 옆 버튼을 떼면 제목 줄 위에서도 윈도우가 이걸로 바꿔 보냄
+        WM_APPCOMMAND => {
+            // 위쪽 네 비트는 보낸 장치라 뺌
+            let hit = match (lp.0 >> 16) as u32 & 0xFFF {
+                APPCOMMAND_BROWSER_BACKWARD => Hit::Back,
+                APPCOMMAND_BROWSER_FORWARD => Hit::Forward,
+                // 음량 같은 다른 명령은 윈도우에 맡김
+                _ => return (None, None),
+            };
+            if w.press_side(hit) {
+                pressed = take_press(a);
+            }
         }
         WM_MOUSEWHEEL => {
             let at = sys::mouse_in(w.hwnd, lp);
@@ -4043,5 +4091,6 @@ pub(crate) fn message(a: &mut App, msg: u32, wp: WPARAM, lp: LPARAM) -> (Option<
     if pressed.is_some() || !a.client.unsaved.is_empty() {
         sync(a);
     }
-    (Some(LRESULT(0)), after)
+    // 이 메시지만 처리했으면 1로 답해야 함
+    (Some(LRESULT((msg == WM_APPCOMMAND) as isize)), after)
 }
