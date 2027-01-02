@@ -1774,6 +1774,8 @@ struct ClearButton {
     /// 누르고 있는 시간 (초), 그린 프레임만큼만 셈
     /// 시계로 재면 앱이 잠깐 멈춘 사이의 짧은 클릭이 전부 지우기가 됨
     held: Option<f32>,
+    /// 누른 사이 지울 기록이 바뀌었으면 짧게 눌러도 안 지움
+    tap: bool,
     /// 다시 눌러도 직전 게이지는 남은 시간만큼 빠짐
     drain: Option<(f32, f32)>,
     /// 시트가 겹쳐 바뀌는 동안은 1보다 크게 두고 1부터 옅어짐
@@ -1785,11 +1787,12 @@ struct ClearButton {
 impl ClearButton {
     fn new() -> Self {
         let grow = Spring::new(0.0, PANEL_SPRING.0, PANEL_SPRING.1);
-        Self { held: None, drain: None, fade: 0.0, grow }
+        Self { held: None, tap: false, drain: None, fade: 0.0, grow }
     }
 
     fn press(&mut self) {
         self.held = Some(0.0);
+        self.tap = true;
     }
 
     fn release(&mut self) -> Option<f32> {
@@ -6624,7 +6627,7 @@ impl Popup {
                 let (x, y) = sys::mouse_at(lp);
                 let over = self.hit(x, y) == Hit::ClearRolls;
                 match self.release_clear() {
-                    Some(held) if over && held < CLEAR_TAP_SECS => self.clear_rolls(),
+                    Some(held) if over && held < CLEAR_TAP_SECS && self.clear.tap => self.clear_rolls(),
                     Some(held) if over && held >= CLEAR_HOLD_SECS => self.finish_clear(),
                     _ => {}
                 }

@@ -127,10 +127,12 @@ fn details_open(im: &Rgb, mine: i32) -> bool {
         let v = im.sub(scaled(im.rect(), 540, 480, 12, 60));
         (0..v.height).flat_map(|y| v.row(y)).map(|&v| u32::from(v)).sum::<u32>() <= (v.width * v.height * 3) as u32 * DIM
     };
-    let r = scaled(im.rect(), 380, mine - 6, 160, 14);
+    // 커서 하나로는 절반을 못 덮는 길이
+    // 어두운 곳을 밝히는 필터를 켜면 창에 비친 테두리도 노래서 밝기도 봄
+    let r = scaled(im.rect(), 240, mine - 6, 300, 14);
     let yellow = |x: i32| (r.y..r.y + r.h).any(|y| {
         let [r, g, b] = im.pixel(x as usize, y as usize);
-        u32::from(r.min(g).saturating_sub(b)) > DIM
+        r.min(g) > WORDS && u32::from(r.min(g).saturating_sub(b)) > DIM
     });
     dark && (r.x..r.x + r.w).filter(|&x| yellow(x)).count() as i32 * 2 < r.w
 }

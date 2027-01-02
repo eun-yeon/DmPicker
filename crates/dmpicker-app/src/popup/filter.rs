@@ -118,7 +118,12 @@ impl Popup {
                 Sheet::Results
             };
             let scope = self.random_scope(sheet);
-            self.roll_edit.as_mut().unwrap().scope = scope;
+            let r = self.roll_edit.as_mut().unwrap();
+            // 초기화를 누르고 떼는 사이 목록에 든 곡까지 지워짐
+            if self.clear.held.is_some() && self.rolls.recent(&r.scope) != self.rolls.recent(&scope) {
+                self.clear.tap = false;
+            }
+            r.scope = scope;
             self.fill_rolls();
         }
         if self.view == View::Filter || self.listing() {

@@ -12,8 +12,9 @@ const ROWS: i32 = 6;
 
 /// 내 줄에만 두르는 노란 테두리의 오른쪽 끝이 지나는 세로 띠
 /// 왼쪽의 YOU 딱지는 상세정보를 열면 덮임
+/// 첫 줄의 윗선 바깥도 보고, 창 높이에 따라 반올림으로 끝이 넘쳐서 위아래로 조금 더 찍음
 pub fn edge_rect(frame: Rect) -> Rect {
-    scaled(frame, 724, TOP, 36, STEP * ROWS)
+    scaled(frame, 724, TOP - 8, 36, STEP * ROWS + 10)
 }
 
 /// 테두리를 두른 줄의 위 끝
@@ -28,20 +29,29 @@ pub(super) fn row(frame: Rect, strip: RgbView<'_>) -> Option<i32> {
         i32::from(p[0].min(p[1])) - i32::from(p[2])
     };
     let mut hits = (0..ROWS).filter(|i| {
-        let cut = |x, w| {
-            let r = scaled(frame, x, TOP + i * STEP + 8, w, 96);
+        let cut = |x, y, w, h| {
+            let r = scaled(frame, x, TOP + i * STEP + y, w, h);
             Rect { x: r.x - all.x, y: r.y - all.y, ..r }
         };
-        let (inside, line, outside) = (cut(724, 10), cut(739, 8), cut(750, 8));
+        let mean = |r: Rect, y| (r.x..r.x + r.w).map(|x| yellow(x, y)).sum::<i32>() / r.w;
+        let (inside, line, outside) = (cut(724, 8, 10, 96), cut(739, 8, 8, 96), cut(750, 8, 8, 96));
         // A팀 줄은 안쪽도 노래서 선이 안팎보다 노란지 봄
-        // 가장 노란 배경에서도 51 이상, 다른 화면은 40 아래, 47까지 가는 방은 제목으로 먼저 걸러짐
-        // 버서스 점수표 위로 판정 띠가 들어올 때만 70까지 올라서 부르는 쪽이 라운드 중엔 안 봄
-        let clear = (line.y..line.y + line.h).filter(|&y| {
-            let mean = |r: Rect| (r.x..r.x + r.w).map(|x| yellow(x, y)).sum::<i32>() / r.w;
-            let side = mean(inside).max(mean(outside));
-            (line.x..line.x + line.w).any(|x| yellow(x, y) - side >= 44)
+        // 가장 노란 배경에서도 51 이상, 47까지 가는 방은 제목으로 먼저 걸러짐
+        let side = (line.y..line.y + line.h).filter(|&y| {
+            let near = mean(inside, y).max(mean(outside, y));
+            (line.x..line.x + line.w).any(|x| yellow(x, y) - near >= 44)
         });
-        clear.count() as i32 * 10 >= line.h * 9
+        // 버서스에선 파란 배경 사이의 회색 선이나 이모티콘 옆으로 비친 노란 배경도 세로선으로 보임
+        // 테두리는 네모라 가로선도 있는지 봄, 그런 화면은 8 이하이고 진짜는 작은 창에서 흐려져도 36 이상
+        // 커서가 가릴 수 있어 위아래 중 하나면 됨
+        let across = |y| {
+            let peak = |y, h| {
+                let r = cut(724, y, 10, h);
+                (r.y..r.y + r.h).map(|y| mean(r, y)).max().unwrap_or(0)
+            };
+            peak(y, 5) - peak(y - 7, 6).max(peak(y + 6, 6)) >= 20
+        };
+        side.count() as i32 * 10 >= line.h * 9 && (across(-1) || across(108))
     });
     let i = hits.next()?;
     hits.next().is_none().then_some(TOP + i * STEP)
