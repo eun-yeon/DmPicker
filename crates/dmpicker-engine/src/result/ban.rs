@@ -1,5 +1,6 @@
 //! 버서스와 래더에서 제외할 곡을 고르는 화면 판독
 
+use std::ops::Range;
 use std::sync::OnceLock;
 
 use super::{header, label, part, scaled, spot, with_jacket, Pattern, RATE};
@@ -157,18 +158,27 @@ pub fn crosses(frame: Rect, strip: RgbView<'_>, bans: [Option<bool>; 5]) -> [boo
 
 /// 재킷 아래 띠의 버튼 수와 난이도, 견본 그림의 줄마다 [`header::BUTTONS`]와 [`Difficulty::ALL`]의 차례
 /// 글자만 보면 커서가 걸친 8이 6으로 읽혀서 둘레의 무늬까지 조각으로 나눠 봄
+/// 난이도 칸은 반투명해서 버튼마다 다른 무늬가 비침, 그 버튼의 무늬가 깔린 견본끼리 견줘야 글자로만 갈림
 /// 색은 필터나 HDR에 따라 바뀌어서 안 봄
 fn strip(frame: &Rgb, i: usize) -> Option<(u8, Difficulty)> {
-    static SAMPLES: OnceLock<[Vec<Piece>; 2]> = OnceLock::new();
-    let [buttons, levels] = SAMPLES.get_or_init(|| {
+    static SAMPLES: OnceLock<(Vec<Piece>, [Vec<Piece>; 4])> = OnceLock::new();
+    let (buttons, levels) = SAMPLES.get_or_init(|| {
         let sheet = Rgb::decode(include_bytes!("../../assets/ban_strips.png")).expect("strips");
         // 버튼은 숫자부터 난이도 칸 앞까지, 난이도는 칸 테두리 안쪽
-        [pieces(&sheet, 0, 0, 6, 2), pieces(&sheet, 124, 11, 5, 1)]
+        (pieces(&sheet, 0, (0, 0), (25, 3)), std::array::from_fn(|mode| pieces(&sheet, 107 * mode as i32, (124, 11), (20, 1))))
     });
     let im = part(frame, column(i), 785, 228, 42)?;
-    let mode = elect(&im, buttons, header::small_digit(&im.crop(Rect::new(10, 6, 25, 31))))?;
-    let diff = elect(&im, levels, header::small_text(&im.crop(Rect::new(120, 11, 107, 23))))?;
-    Some((header::BUTTONS[mode], Difficulty::ALL[diff]))
+    let at = shift(&im, buttons, (0..5, 0..5));
+    let gain = gain(&im, levels, at);
+    // 막 나타나는 카드는 무늬가 반올림에 묻혀서 다른 버튼처럼 보임, 화면 전체가 이만큼 어두울 때도 [`bans`]가 못 알아봄
+    if gain < 0.06 {
+        return None;
+    }
+    let mode = button(&im, buttons, at, gain)?;
+    let levels = &levels[mode];
+    // 카드마다 소수 자리가 달라서 한 칸까지는 다시 맞춤
+    let at = shift(&im, levels, (at.0 - 1..at.0 + 2, at.1 - 1..at.1 + 2));
+    Some((header::BUTTONS[mode], Difficulty::ALL[level(&im, levels, at, gain)?]))
 }
 
 /// 띠의 한 조각에서 본 네 견본
@@ -176,39 +186,121 @@ struct Piece {
     /// 사방 두 칸까지 밀어 보기 전의 왼쪽 위 자리
     at: Rect,
     looks: [Vec<f32>; 4],
+    /// 글자가 제대로 들어온 견본은 30을 넘고 빈칸은 2 안팎
+    depth: [f32; 4],
+    /// 이만큼 닮으면 그 견본이라는 증거가 됨, 글자가 안 갈리는 조각은 닿지 않게 2
+    proof: [f32; 4],
 }
 
 const PIECE: i32 = 19;
 const SIDE: usize = PIECE as usize;
+/// 커서 옆으로 조금만 보여도 쓸 수 있게 촘촘히 겹쳐 자름
+const STEP: i32 = 4;
 
-fn pieces(sheet: &Rgb, x: i32, y: i32, across: i32, down: i32) -> Vec<Piece> {
+/// `skip`은 견본 그림에서 그 버튼의 난이도 칸까지 건너뛸 너비
+fn pieces(sheet: &Rgb, skip: i32, (x, y): (i32, i32), (across, down): (i32, i32)) -> Vec<Piece> {
     (0..across * down).map(|k| {
-        let at = Rect::new(x + k % across * PIECE, y + k / across * PIECE, PIECE, PIECE);
-        let look = |i| luma_feature(sheet.sub(Rect { x: at.x + 2, y: at.y + 2 + i as i32 * 42, ..at }), SIDE, SIDE);
-        Piece { at, looks: std::array::from_fn(look) }
+        let at = Rect::new(x + k % across * STEP, y + k / across * PIECE / 2, PIECE, PIECE);
+        let view = |i| sheet.sub(Rect { x: at.x + skip + 2, y: at.y + 2 + i as i32 * 42, ..at });
+        let depth: [f32; 4] = std::array::from_fn(|i| depth(view(i)));
+        // 커서의 까만 데도 빈칸 같아서, 빈칸은 다른 견본에 다 글자가 있는 자리에서 더 또렷이 닮아야 함
+        let proof = std::array::from_fn(|i| match depth[i] {
+            30.0.. => 0.8,
+            _ if (0..4).all(|other| other == i || depth[other] >= 30.0) => 0.9,
+            _ => 2.0,
+        });
+        Piece { at, looks: std::array::from_fn(|i| luma_feature(view(i), SIDE, SIDE)), depth, proof }
     }).collect()
 }
 
-/// 견본 하나만 뚜렷이 닮은 조각마다 한 표, 글자 전체를 읽은 것 (`whole`)도 한 표
-/// 커서의 가장자리도 한 조각쯤은 다른 견본과 닮아서 두 표부터, 2위의 두 배를 넘어야 믿음
-fn elect(im: &Rgb, pieces: &[Piece], whole: Option<usize>) -> Option<usize> {
-    let seen: Vec<Vec<[f32; 4]>> = pieces.iter().map(|p| {
-        let mut seen = Vec::new();
-        luma_shifts(im.view(), p.at, &[0, 1, 2, 3, 4], &[0, 1, 2, 3, 4], (SIDE, SIDE), |_, ink| seen.push(p.looks.each_ref().map(|look| dot(ink, look))));
-        seen
-    }).collect();
-    // 띠가 밀린 만큼은 조각마다 같아서 견본마다 한 자리로 정함
-    let place: [usize; 4] = std::array::from_fn(|i| {
-        let fit = |k: usize| seen.iter().map(|s| (s[k][i] - 0.5).max(0.0)).sum::<f32>();
-        (0..seen[0].len()).max_by(|&a, &b| fit(a).total_cmp(&fit(b))).unwrap()
-    });
-    let clear = |s: &Vec<[f32; 4]>| {
-        let like: [f32; 4] = std::array::from_fn(|i| s[place[i]][i]);
-        (0..4).find(|&i| like[i] >= 0.85 && (0..4).all(|other| other == i || like[i] - like[other] >= 0.15))
-    };
-    let mut votes = [0; 4];
-    whole.into_iter().chain(seen.iter().filter_map(clear)).for_each(|i| votes[i] += 1);
-    (0..4).find(|&i| votes[i] >= 2 && (0..4).all(|other| other == i || votes[i] > votes[other] * 2))
+/// 명암, 화소 밝기의 표준편차
+fn depth(v: RgbView<'_>) -> f32 {
+    let (mut sum, mut square) = (0u32, 0u32);
+    for p in (0..v.height).flat_map(|y| v.row(y).chunks_exact(3)) {
+        let l = p.iter().map(|&c| u32::from(c)).sum::<u32>();
+        sum += l;
+        square += l * l;
+    }
+    let count = (v.width * v.height) as f32;
+    let mean = sum as f32 / count;
+    (square as f32 / count - mean * mean).max(0.0).sqrt() / 3.0
+}
+
+/// 띠가 밀린 만큼, 어느 견본이든 가장 잘 맞는 자리
+/// 견본마다 따로 찾으면 커서 조각이나 찢어진 화면이 엉뚱한 견본과 닮는 자리까지 찾아냄
+fn shift(im: &Rgb, pieces: &[Piece], (dxs, dys): (Range<i32>, Range<i32>)) -> (i32, i32) {
+    let inside = |r: Range<i32>| r.filter(|d| (0..5).contains(d)).collect::<Vec<i32>>();
+    let (dxs, dys) = (inside(dxs), inside(dys));
+    let mut fits = vec![[0.0f32; 4]; dxs.len() * dys.len()];
+    // 안 겹치는 조각만 봐도 같은 자리가 나옴
+    let first = pieces[0].at;
+    for p in pieces.iter().filter(|p| (p.at.x - first.x) % (5 * STEP) == 0 && (p.at.y - first.y) % PIECE == 0) {
+        let mut fits = fits.iter_mut();
+        luma_shifts(im.view(), p.at, &dxs, &dys, (SIDE, SIDE), |_, ink| {
+            fits.next().unwrap().iter_mut().zip(&p.looks).for_each(|(fit, look)| *fit += (dot(ink, look) - 0.5).max(0.0));
+        });
+    }
+    let fit = |k: usize| fits[k].into_iter().fold(0.0, f32::max);
+    let best = (0..fits.len()).max_by(|&a, &b| fit(a).total_cmp(&fit(b))).unwrap();
+    (dxs[best / dys.len()], dys[best % dys.len()])
+}
+
+/// 카드가 보이는 진하기, 난이도 글자에서 가장 닮은 조각이 견본보다 흐린 만큼
+/// 어두운 카드에 커서만 밝게 걸치기도 해서 띠의 가장 밝은 화소로는 못 정함
+/// 글자가 덮이면 크게 빗나가기도 해서 너무 진한 조각과 거의 까만 카드를 거르는 데만 씀
+fn gain(im: &Rgb, levels: &[Vec<Piece>; 4], at: (i32, i32)) -> f32 {
+    let mut best = (0.0, 0.0);
+    for k in 0..levels[0].len() {
+        let r = levels[0][k].at;
+        luma_shifts(im.view(), r, &[at.0], &[at.1], (SIDE, SIDE), |_, ink| {
+            let seen = depth(im.sub(Rect { x: r.x + at.0, y: r.y + at.1, ..r }));
+            for (look, &depth) in levels.iter().flat_map(|l| l[k].looks.iter().zip(&l[k].depth)) {
+                let like = dot(ink, look);
+                if depth >= 30.0 && like > best.0 {
+                    best = (like, seen / depth);
+                }
+            }
+        });
+    }
+    best.1
+}
+
+/// 견본마다 `floor`를 넘게 닮은 만큼 더한 점수와, `sure`가 닮은 정도와 다른 견본보다 앞선 정도를 보고 그 견본이라고 믿은 조각의 자리
+/// 커서 가장자리는 획이나 무늬처럼 보여도 어중간하게만 닮아서, 닮은 만큼 점수를 더하면 또렷한 글자와 갈림
+/// 명암을 맞춰 모양만 견주면 흐린 무늬가 커서 가장자리와도 닮아서, 그 카드의 견본보다 두 배 넘게 진하면 안 닮은 걸로 침
+fn tally(im: &Rgb, pieces: &[Piece], at: (i32, i32), gain: f32, floor: f32, sure: impl Fn(f32, f32, f32) -> bool) -> [(f32, Vec<Rect>); 4] {
+    let mut sum = [const { (0.0, Vec::new()) }; 4];
+    for p in pieces {
+        luma_shifts(im.view(), p.at, &[at.0], &[at.1], (SIDE, SIDE), |_, ink| {
+            let like = p.looks.each_ref().map(|look| dot(ink, look));
+            let seen = depth(im.sub(Rect { x: p.at.x + at.0, y: p.at.y + at.1, ..p.at }));
+            for (i, (score, found)) in sum.iter_mut().enumerate() {
+                if seen > p.depth[i] * 2.0 * gain + 0.3 {
+                    continue;
+                }
+                *score += (like[i] - floor).max(0.0);
+                let rival = (0..4).filter(|&other| other != i).map(|other| like[other]).fold(0.0, f32::max);
+                if sure(like[i], like[i] - rival, p.proof[i]) {
+                    found.push(p.at);
+                }
+            }
+        });
+    }
+    sum
+}
+
+/// 겹친 조각은 커서 끝 한 곳에 함께 속아서, 안 겹치는 두 곳이 그 버튼만 닮아야 믿음
+/// 커서가 카드를 거의 다 가리면 어느 버튼도 점수가 없다시피 해서, 그중 1등이라도 0.5점은 넘어야 함
+fn button(im: &Rgb, pieces: &[Piece], at: (i32, i32), gain: f32) -> Option<usize> {
+    let sum = tally(im, pieces, at, gain, 0.85, |like, lead, _| like >= 0.85 && lead >= 0.15);
+    let apart = |found: &[Rect]| found.iter().any(|a| found.iter().any(|b| b.x - a.x >= PIECE || b.y - a.y >= PIECE));
+    (0..4).find(|&i| apart(&sum[i].1) && sum[i].0 >= 0.5 && (0..4).all(|other| other == i || sum[i].0 > sum[other].0 * 1.5))
+}
+
+/// 커서가 글자를 다 덮으면 양옆 끝만으로도 점수가 차서, 글자가 갈리는 조각이 하나는 맞아야 함
+fn level(im: &Rgb, pieces: &[Piece], at: (i32, i32), gain: f32) -> Option<usize> {
+    let sum = tally(im, pieces, at, gain, 0.7, |like, lead, proof| like >= proof && lead >= 0.3);
+    (0..4).find(|&i| !sum[i].1.is_empty() && sum[i].0 >= 1.0 && (0..4).all(|other| other == i || sum[i].0 > sum[other].0 * 2.0))
 }
 
 /// `i`번째 곡, 제외한 곡은 재킷을 X가 덮어서 대개 못 읽음

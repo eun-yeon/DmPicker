@@ -371,13 +371,11 @@ pub(crate) fn luma_shifts(v: RgbView, r: Rect, dxs: &[i32], dys: &[i32], (w, h):
         .flat_map(|y| area.row(y).chunks_exact(3).map(|p| (f32::from(p[0]) + f32::from(p[1]) + f32::from(p[2])) / 3.0))
         .collect();
     for dx in dxs {
-        let across: Vec<f32> = luma
-            .chunks_exact(area.width)
-            .flat_map(|row| {
-                let row = &row[(dx - left) as usize..];
-                ox.rows.iter().map(move |(start, w)| w.iter().zip(&row[*start..]).map(|(w, v)| w * v).sum::<f32>())
-            })
-            .collect();
+        let mut across = Vec::with_capacity(area.height * w);
+        for row in luma.chunks_exact(area.width) {
+            let row = &row[(dx - left) as usize..];
+            across.extend(ox.rows.iter().map(|(start, w)| w.iter().zip(&row[*start..]).map(|(w, v)| w * v).sum::<f32>()));
+        }
         for dy in &dys {
             let top = (dy - up) as usize * w;
             let mut f = apply_vertical(&across[top..top + r.h as usize * w], w, &oy);

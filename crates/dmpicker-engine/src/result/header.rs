@@ -76,11 +76,11 @@ pub(super) fn small(digit: &Rgb, text: &Rgb) -> Option<(u8, Difficulty)> {
     Some((BUTTONS[small_digit(digit)?], Difficulty::ALL[small_text(text)?]))
 }
 
-pub(super) fn small_digit(im: &Rgb) -> Option<usize> {
+fn small_digit(im: &Rgb) -> Option<usize> {
     inner(lift(im, |p| p[0].min(p[1]).min(p[2])), (34, 44), &samples()[0], 0.82)
 }
 
-pub(super) fn small_text(im: &Rgb) -> Option<usize> {
+fn small_text(im: &Rgb) -> Option<usize> {
     inner(lift(im, value), (60, 11), &samples()[1], 0.78)
 }
 
