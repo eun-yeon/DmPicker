@@ -39,6 +39,9 @@ pub(super) fn pattern(frame: &Rgb) -> Option<(u8, Difficulty)> {
     // 난이도 배지 테두리와 별을 빼고 안쪽 글자만 비교
     let mode = read(104, 38, 68, 88, buttons)?;
     let diff = read(945, 116, 120, 22, levels)?;
+    if !tinted(part(frame, 80, 0, 8, 128)?.data.chunks_exact(3), mode) {
+        return None;
+    }
     Some((BUTTONS[mode], Difficulty::ALL[diff]))
 }
 
@@ -89,6 +92,9 @@ pub(super) fn colored(digit: &Rgb, text: &Rgb) -> Option<(u8, Difficulty)> {
     let button = inner(lift(digit, value), (34, 44), &samples()[0], 0.82)?;
     // 캐릭터 커서에 덮인 HARD가 SC와 0.83까지 닮음, 멀쩡한 글자는 0.88 이상
     let diff = inner(lift(text, value), (60, 11), &samples()[1], 0.86)?;
+    if !tinted(strokes(digit, button), button) {
+        return None;
+    }
     Some((BUTTONS[button], Difficulty::ALL[diff]))
 }
 
@@ -109,4 +115,31 @@ fn only(scores: [f32; 4], floor: f32) -> Option<usize> {
     let mut hits = (0..4).filter(|&i| scores[i] >= floor);
     let index = hits.next()?;
     hits.next().is_none().then_some(index)
+}
+
+/// 커서가 숫자를 가리면 6과 다른 버튼이 헷갈리는데, 게임이 칠하는 색은 6만 주황이라 빨강이 파랑보다 셈
+/// 커서 색도 조금 섞이니 반대 색이 절반 넘게 많을 때만 잘못 읽은 것으로 침
+fn tinted<'a>(ink: impl Iterator<Item = &'a [u8]>, mode: usize) -> bool {
+    let (mut all, mut orange) = (0, 0);
+    for p in ink {
+        let (r, b) = (i32::from(p[0]), i32::from(p[2]));
+        all += 1;
+        // 따뜻한 필터에 살짝 물든 초록과 보라는 주황으로 안 침
+        if (r - b).abs() * 4 > i32::from(value(p)) {
+            orange += (r - b).signum();
+        }
+    }
+    let off = if BUTTONS[mode] == 6 { -orange } else { orange };
+    off * 2 <= all
+}
+
+/// 숫자 획이 놓인 자리의 점, 둘레에는 곡 그림이 비쳐서 색을 못 믿음
+fn strokes(digit: &Rgb, button: usize) -> impl Iterator<Item = &[u8]> {
+    let sample = &samples()[0][button];
+    let full = sample.iter().copied().fold(0.0, f32::max);
+    let at = |i: usize, cells: usize, len: usize| 2 + i * (len - 4) / cells;
+    sample.iter().enumerate().filter(move |(_, &v)| v > full * 0.9).map(move |(i, _)| {
+        let (x, y) = (at(i % 34, 34, digit.width), at(i / 34, 44, digit.height));
+        &digit.data[(y * digit.width + x) * 3..][..3]
+    })
 }
