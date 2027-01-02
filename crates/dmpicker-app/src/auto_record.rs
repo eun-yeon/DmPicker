@@ -376,9 +376,9 @@ pub(crate) fn pressed() -> bool {
     unsafe { GetAsyncKeyState(VK_LBUTTON.0.into()) < 0 }
 }
 
-/// `secs`초 뒤의 게임 화면, 사진 스레드에서만 부름
-fn shoot_in(secs: u64) -> Option<Rgb> {
-    thread::sleep(Duration::from_secs(secs));
+/// `wait` 뒤의 게임 화면, 사진 스레드에서만 부름
+fn shoot_in(wait: Duration) -> Option<Rgb> {
+    thread::sleep(wait);
     View::open(capture::find_game_window()?, |area| area)?.whole()
 }
 
@@ -396,12 +396,11 @@ fn result_shot(mut frame: Rgb, screen: Screen, record: Record, refs: Arc<RefSet>
             Screen::Team => result::team_result(f, &refs)?.1,
             _ => result::read_result(f),
         };
-        let glow = if screen == Screen::Team { team::glow(&frame) } else { result::glow(&frame) }?;
-        let later = later().filter(|f| result::dimmed(&frame, f, screen) == Some(false) && read(f) == Some(record));
-        Some(later.unwrap_or_else(|| {
+        later().filter(|f| result::dimmed(&frame, f, screen) == Some(false) && read(f) == Some(record)).or_else(|| {
+            let glow = result::glow(&frame, screen)?;
             versus::brighten(&mut frame, glow);
-            frame
-        }))
+            Some(frame)
+        })
     })
 }
 
@@ -604,7 +603,7 @@ impl Versus {
         self.ended.is_some() || self.open && self.round.is_some()
     }
 
-    fn observe(&mut self, reader: &mut Reader, view: View, control: &Control, now: Instant, later: fn(u64) -> Option<Rgb>) -> Option<Entry> {
+    fn observe(&mut self, reader: &mut Reader, view: View, control: &Control, now: Instant, later: fn(Duration) -> Option<Rgb>) -> Option<Entry> {
         self.open = false;
         // RESULT 띠는 판의 띠로도 보여서 먼저 봄
         self.ended = self.ended.filter(|&at| now - at < Duration::from_secs(6));
@@ -617,7 +616,7 @@ impl Versus {
                 // 동점으로 다시 치면 앞 라운드 줄까지만 있어서 번호도 봄
                 entry.shot = entry.shot.or(Scene::Board { right: round.right }, move || {
                     let mine = |(number, score): (u32, u32)| round.number == Some(number) && score / 100 == round.rate;
-                    later(3).filter(|im| versus::board(im, round.right).is_some_and(mine))
+                    later(Duration::from_secs(3)).filter(|im| versus::board(im, round.right).is_some_and(mine))
                 });
             }
             return Some(entry);
@@ -813,15 +812,12 @@ fn monitor(mut reader: Reader, control: &Control, mut emit: impl FnMut(Entry) ->
         }
         if let Some(mut entry) = entry {
             // 선곡 화면에서 읽었으면 완료창은 이미 지나감
-            if control.shoots(entry.kind, entry.judge) && matches!(screen, Screen::Result | Screen::Match | Screen::Team) {
+            if control.shoots(entry.kind, entry.judge) && opened.is_some() {
                 // 글자는 나타난 순간부터 늘 같은 속도로 돌아서 1.58초 뒤에 앞면과 오른쪽 옆면이 함께 보임
                 // 나타난 때는 다음 장과의 가운데인 0.12초 뒤로 봄
                 // 그때를 모르거나 늦게 읽어서 이미 지났으면 1초 뒤
                 let turn = bare.map(|bare| bare + Duration::from_millis(1700)).filter(|&turn| turn > Instant::now()).unwrap_or(at + Duration::from_secs(1));
-                entry.shot = result_shot(frame, screen, entry.record, reader.refs.clone(), move || {
-                    thread::sleep(turn.saturating_duration_since(Instant::now()));
-                    shoot_in(0)
-                });
+                entry.shot = result_shot(frame, screen, entry.record, reader.refs.clone(), move || shoot_in(turn.saturating_duration_since(Instant::now())));
             }
             emit(entry)?;
         }

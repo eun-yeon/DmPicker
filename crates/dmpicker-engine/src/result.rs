@@ -241,10 +241,16 @@ fn tone(p: &[u8]) -> u32 {
     u32::from(p[0].min(p[1]).min(p[2]))
 }
 
+/// 밝기 합
+fn sum(v: RgbView<'_>) -> u32 {
+    (0..v.height).flat_map(|y| v.row(y)).map(|&c| u32::from(c)).sum()
+}
+
 /// 완료창 점수 글자의 밝기, 나가느라 까맣게 어두워지는 중에도 기록은 읽힘
-/// 프리스타일과 프리 매치 점수가 겹치는 높이만 봐서 다른 데 뜬 커서는 안 셈
-pub fn glow(frame: &Rgb) -> Option<f32> {
-    Some(part(frame, 40, 1004, 2480, 60)?.data.chunks_exact(3).map(tone).max()? as f32 / 255.0)
+/// 프리스타일과 프리 매치 점수가 겹치는 높이나 팀 매치의 점수 열만 봐서 다른 데 뜬 커서는 안 셈
+pub fn glow(frame: &Rgb, screen: Screen) -> Option<f32> {
+    let (x, y, w, h) = if screen == Screen::Team { (2060, team::TOP, 230, team::STEP * team::ROWS) } else { (40, 1004, 2480, 60) };
+    Some(part(frame, x, y, w, h)?.data.chunks_exact(3).map(tone).max()? as f32 / 255.0)
 }
 
 /// 등급 글자가 나타났는지, 배경은 흐린 그림이라 또렷한 윤곽이 거의 없음

@@ -2,7 +2,7 @@
 //! 이름표와 라운드 판의 이름 칸을 통째로 흐려서 글자 없이 바탕색만 남김, 긴 이름은 게임이 작게 그려서 글자 자리를 안 찾음
 //! 자리는 1440p 기준이고 게임 UI 배치 값(1080p)의 4/3배라 소수점이 있음
 
-use super::{my_column, power_rect, scaled, team, versus};
+use super::{my_column, power_rect, scaled, sum, team, versus};
 use crate::state::DESIGN_W;
 use crate::{Rect, Rgb, REF_H};
 
@@ -123,10 +123,8 @@ fn card(im: &Rgb, (x, y): (f32, f32)) -> bool {
 /// `mine`은 내 줄의 위 끝, 창에 덮이면 줄 위쪽의 배경이 어둡고 내 줄의 노란 테두리도 안 보임
 /// 배경만 보면 원래 어두운 곡에서 창이 열린 줄 알고 이름을 남김
 fn details_open(im: &Rgb, mine: i32) -> bool {
-    let dark = {
-        let v = im.sub(scaled(im.rect(), 540, 480, 12, 60));
-        (0..v.height).flat_map(|y| v.row(y)).map(|&v| u32::from(v)).sum::<u32>() <= (v.width * v.height * 3) as u32 * DIM
-    };
+    let back = im.sub(scaled(im.rect(), 540, 480, 12, 60));
+    let dark = sum(back) <= (back.width * back.height * 3) as u32 * DIM;
     // 커서 하나로는 절반을 못 덮는 길이
     // 어두운 곳을 밝히는 필터를 켜면 창에 비친 테두리도 노래서 밝기도 봄
     let r = scaled(im.rect(), 240, mine - 6, 300, 14);

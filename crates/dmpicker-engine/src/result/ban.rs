@@ -3,7 +3,7 @@
 use std::ops::Range;
 use std::sync::OnceLock;
 
-use super::{header, label, part, scaled, spot, with_jacket, Pattern, RATE};
+use super::{header, label, part, scaled, spot, sum, with_jacket, Pattern, RATE};
 use crate::features::dot;
 use crate::img::{luma_feature, luma_shifts};
 use crate::panel::Difficulty;
@@ -84,8 +84,7 @@ pub fn choosing(guide: RgbView<'_>) -> bool {
 }
 
 fn mean(v: RgbView<'_>) -> f32 {
-    let sum: u32 = (0..v.height).flat_map(|y| v.row(y)).map(|&c| u32::from(c)).sum();
-    sum as f32 / (v.width * v.height * 3) as f32
+    sum(v) as f32 / (v.width * v.height * 3) as f32
 }
 
 /// 곡마다 제외됐는지, 커서가 가렸거나 걸친 칸은 None, 절반 넘게 안 보이면 다른 화면

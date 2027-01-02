@@ -74,17 +74,11 @@ pub(super) fn band(frame: &Rgb, x: i32) -> Option<(u8, Difficulty)> {
     Some((BUTTONS[mode], Difficulty::ALL[only(diffs, 0.70)?]))
 }
 
-/// 재킷 아래나 라운드 판의 작은 띠, 견본 칸보다 사방 두 칸씩 크게 자른 버튼 숫자와 난이도 글자
+/// 라운드 판의 작은 띠, 견본 칸보다 사방 두 칸씩 크게 자른 버튼 숫자와 난이도 글자
 pub(super) fn small(digit: &Rgb, text: &Rgb) -> Option<(u8, Difficulty)> {
-    Some((BUTTONS[small_digit(digit)?], Difficulty::ALL[small_text(text)?]))
-}
-
-fn small_digit(im: &Rgb) -> Option<usize> {
-    inner(lift(im, |p| p[0].min(p[1]).min(p[2])), (34, 44), &samples()[0], 0.82)
-}
-
-fn small_text(im: &Rgb) -> Option<usize> {
-    inner(lift(im, value), (60, 11), &samples()[1], 0.78)
+    let button = inner(lift(digit, |p| p[0].min(p[1]).min(p[2])), (34, 44), &samples()[0], 0.82)?;
+    let diff = inner(lift(text, value), (60, 11), &samples()[1], 0.78)?;
+    Some((BUTTONS[button], Difficulty::ALL[diff]))
 }
 
 /// 버튼 수가 색으로 칠해진 칸

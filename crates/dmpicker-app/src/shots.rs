@@ -33,7 +33,8 @@ impl Photo {
     /// 닉네임을 가린 것, 안 가리거나 가릴 자리를 못 찾았으면 None
     /// 못 보낸 기록이 쌓여도 한 장씩만 들고 있게 저장할 때 만듦
     fn hidden(&self, who: Who) -> Option<Vec<u8>> {
-        if who == Who::default() {
+        // 프리스타일엔 내 이름만 있음
+        if who == Who::default() || matches!(self.scene, Scene::Freestyle) && !who.mine {
             return None;
         }
         encode(&names::hidden(Rgb::decode(&self.png).ok()?, self.scene, who)?)

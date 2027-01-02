@@ -45,14 +45,16 @@ pub fn list(img: &Rgb) -> Option<ListGeom> {
     find_list(img).filter(|g| g.rows_seen >= MIN_ROWS)
 }
 
+/// 배율과 디자인 배치의 왼쪽 끝, 온라인 방 목록이 아니면 None
+/// 목록 막대에서 구해서 21:9처럼 판이 가운데로 밀려도 맞음
+fn origin(geom: &ListGeom) -> Option<(f32, f32)> {
+    let s = geom.scale();
+    (layout_kind(geom) == ScreenKind::OnlineList).then_some((s, geom.bar_x as f32 - ONLINE_BAR_X * s))
+}
+
 /// F4 칸의 밝은 회색 비율과 견본 상관계수, 온라인 방 목록이 아니면 None
 fn f4_scores(img: &Rgb, geom: &ListGeom) -> Option<(f32, f32)> {
-    if layout_kind(geom) != ScreenKind::OnlineList {
-        return None;
-    }
-    // 목록 막대에서 디자인 배치의 왼쪽 끝을 구함, 21:9처럼 판이 가운데로 밀려도 맞음
-    let s = geom.scale();
-    let left = geom.bar_x as f32 - ONLINE_BAR_X * s;
+    let (s, left) = origin(geom)?;
     let r = Rect::new(
         (left + F4_X * s).round() as i32,
         (F4_Y * s).round() as i32,
@@ -82,11 +84,7 @@ fn chat_border(p: [u8; 3]) -> bool {
 /// 온라인 방 채팅 입력창이 열려 있음, 그러면 방향키는 글자 칸을 움직이고 글자 키는 입력됨
 /// `geom`은 이 프레임의 목록, 온라인 방이 아니면 false
 pub fn chat_open_at(img: &Rgb, geom: &ListGeom) -> bool {
-    if layout_kind(geom) != ScreenKind::OnlineList {
-        return false;
-    }
-    let s = geom.scale();
-    let left = geom.bar_x as f32 - ONLINE_BAR_X * s;
+    let Some((s, left)) = origin(geom) else { return false };
     let px = |x: f32| (left + x * s).round() as i32;
     let py = |y: f32| (y * s).round() as i32;
     // 위 테두리와 왼쪽 테두리의 가운데 줄, 모서리는 뺌

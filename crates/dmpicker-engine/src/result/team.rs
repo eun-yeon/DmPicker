@@ -1,14 +1,15 @@
 //! 팀 매치 결과에서 내 줄 판독
 
-use super::{header, lift, part, scaled, tone, white, Record, TONES};
-use crate::music_data::digits::{find_digit, max_badge};
+use super::versus::brighten;
+use super::{glow, header, lift, part, scaled, sum, white, Record, Screen, TONES};
+use crate::music_data::digits::{find_digit, max_badge, read_near};
 use crate::panel::Difficulty;
 use crate::{Rect, Rgb, RgbView};
 
 /// 첫 줄의 위 끝과 줄 간격, 방 자리가 여섯이라 줄도 여섯까지
-const TOP: i32 = 557;
-const STEP: i32 = 120;
-const ROWS: i32 = 6;
+pub(super) const TOP: i32 = 557;
+pub(super) const STEP: i32 = 120;
+pub(super) const ROWS: i32 = 6;
 
 /// 내 줄에만 두르는 노란 테두리의 오른쪽 끝이 지나는 세로 띠
 /// 왼쪽의 YOU 딱지는 상세정보를 열면 덮임
@@ -121,13 +122,10 @@ fn max_combo(frame: &Rgb, y: i32) -> Option<bool> {
     let im = part(frame, 1710, y + 28, 58, 42)?;
     let tones: [fn(&[u8]) -> u8; 2] = [|p| p[0].saturating_sub(p[1].max(p[2])), |p| p[0]];
     // 810p에서 커서가 덮은 0이 3과 0.90까지 닮음
-    let (digit, _) = tones.iter().find_map(|&tone| find_digit(lift(&im, tone).view(), Rect::new(5, 3, 21, 36), 3, 0.92, 0.12))?;
+    let digit = tones.iter().find_map(|&tone| read_near(lift(&im, tone).view(), Rect::new(5, 3, 21, 36), 3, 0.92, 0.12))?;
     let mut badge = part(frame, 1288, y + 46, 60, 66)?;
     // 필터를 켠 화면은 딱지의 흰 글자도 점수만큼 어두움
-    let peak = glow(frame)?;
-    for v in &mut badge.data {
-        *v = (f32::from(*v) / peak) as u8;
-    }
+    brighten(&mut badge, glow(frame, Screen::Team)?);
     match (digit, max_badge(badge.view())) {
         (0, badge) => (badge != Some(false)).then_some(true),
         (_, badge) => (badge != Some(true)).then_some(false),
@@ -143,18 +141,8 @@ pub(super) fn record(frame: &Rgb, y: i32) -> Option<Record> {
     Some(Record { score, rate: score / 100, max_combo: score == 1_000_000 || max_combo(frame, y)? })
 }
 
-/// 줄마다 오른쪽 끝에 흰 점수가 있음
-pub fn glow(frame: &Rgb) -> Option<f32> {
-    let im = part(frame, 2060, TOP, 230, STEP * ROWS)?;
-    Some(im.data.chunks_exact(3).map(tone).max()? as f32 / 255.0)
-}
-
 // 상세정보가 점수는 그대로 두고 이름표 왼쪽만 어둡게 덮음
 pub(super) fn name_dimmed(first: &Rgb, later: &Rgb, y: i32) -> bool {
     let area = scaled(first.rect(), 380, y + 16, 160, 80);
-    let sum = |frame: &Rgb| {
-        let v = frame.sub(area);
-        (0..v.height).flat_map(|y| v.row(y)).map(|&c| u32::from(c)).sum::<u32>()
-    };
-    sum(later) * 20 < sum(first) * 19
+    sum(later.sub(area)) * 20 < sum(first.sub(area)) * 19
 }
