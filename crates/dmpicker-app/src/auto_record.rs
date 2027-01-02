@@ -499,7 +499,7 @@ impl Versus {
     fn follow(&mut self, reader: &mut Reader, view: &View, now: Instant) -> Option<Duration> {
         let x = self.live?;
         let im = view.part(|area| versus::panel_rect(area, x));
-        match im.and_then(|im| versus::glow(&im, x).map(|glow| (im, glow))) {
+        match im.and_then(|im| versus::glow(im.view(), x).map(|glow| (im, glow))) {
             // PC가 멈칫해 까만 화면을 건너뛰면 RESULT의 붉은 띠가 다시 밝아지거나 계속 흐린 판으로 보임
             Some(_) if self.dim.is_some() && finished(view) => self.shown = None,
             Some((im, glow)) if glow > 0.93 => {
@@ -548,7 +548,7 @@ impl Versus {
         }
         let shot = Shot::of(Scene::Round { x, right: round.right }, move || {
             let mut frame = shoot()?;
-            let glow = versus::glow(&frame.crop(versus::panel_rect(frame.rect(), x)), x)?;
+            let glow = versus::glow(frame.sub(versus::panel_rect(frame.rect(), x)), x)?;
             versus::brighten(&mut frame, glow);
             // 늦게 찍혀 RESULT나 점수표로 넘어갔으면 이름 자리가 달라서 버림
             let area = frame.rect();

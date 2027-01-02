@@ -1,7 +1,7 @@
 //! 팀 매치 결과에서 내 줄 판독
 
 use super::versus::brighten;
-use super::{glow, header, lift, part, scaled, sum, white, Record, Screen, TONES};
+use super::{blank_digit, glow, header, lift, part, scaled, sum, white, Record, Screen, TONES};
 use crate::music_data::digits::{find_digit, max_badge, read_near};
 use crate::panel::Difficulty;
 use crate::{Rect, Rgb, RgbView};
@@ -95,8 +95,7 @@ fn score(frame: &Rgb, y: i32) -> Option<u32> {
     let mut score = next(&im, &mut at, 0)?;
     for j in 1..=7 {
         let left = im.sub(Rect { x: at.x - at.w, ..at });
-        // 작은 창에선 옆 숫자가 칸 오른쪽 가장자리로 번짐
-        if (0..left.height).all(|y| (0..left.width * 5 / 6).all(|x| left.pixel(x, y)[0] <= 110)) {
+        if blank_digit(left) {
             return (score <= 1_000_000).then_some(score);
         }
         score += next(&im, &mut at, -31)? * 10u32.pow(j);

@@ -62,6 +62,10 @@ pub(crate) fn part(frame: &Rgb, x: i32, y: i32, w: i32, h: i32) -> Option<Rgb> {
     if r.intersect(&frame.rect()) != Some(r) {
         return None;
     }
+    // 1440p도 창 너비가 홀수면 가운데가 반 픽셀 밀려 보간해야 함
+    if s == 1.0 && left.fract() == 0.0 {
+        return Some(frame.crop(r));
+    }
     let op = |len: i32, at: f64, out: i32| Op1d::window(len as usize, at - at.floor(), s, out as usize, 0.0);
     let data = apply_rgb(frame.sub(r), &op(r.w, left, w), &op(r.h, top, h));
     Some(Rgb { width: w as usize, height: h as usize, data: data.iter().map(|v| v.round() as u8).collect() })
@@ -391,17 +395,20 @@ pub(crate) fn lift(im: &Rgb, tone: fn(&[u8]) -> u8) -> Rgb {
     out
 }
 
+/// 작은 창에선 옆 숫자가 칸 오른쪽 가장자리로 번져서 거긴 빈칸 판정에서 뺌
+fn blank_digit(cell: RgbView<'_>) -> bool {
+    (0..cell.height).all(|y| (0..cell.width * 5 / 6).all(|x| cell.pixel(x, y)[0] <= 110))
+}
+
 /// 오른쪽 끝이 `last` 칸에 맞춰진 숫자
 /// 왼쪽으로 빛줄기가 지나가서 오른쪽부터 빈칸이 나올 때까지 읽음
-/// 작은 창에선 옆 숫자가 칸 오른쪽 가장자리로 번져서 거긴 빈칸 판정에서 뺌
 fn count(im: &Rgb, last: Rect) -> Option<u32> {
     TONES.iter().find_map(|&tone| {
         let im = lift(im, tone);
         let mut value = 0;
         for j in 0..6 {
             let r = Rect { x: last.x - j * last.w, ..last };
-            let cell = im.sub(r);
-            if j > 0 && (0..cell.height).all(|y| (0..cell.width * 5 / 6).all(|x| cell.pixel(x, y)[0] <= 110)) {
+            if j > 0 && blank_digit(im.sub(r)) {
                 return Some(value);
             }
             value += near(&im, r)? * 10u32.pow(j as u32);

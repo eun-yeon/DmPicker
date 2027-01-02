@@ -56,7 +56,7 @@ pub fn panel_rect(frame: Rect, x: i32) -> Rect {
 
 /// [`panel_rect`]로 자른 판의 밝기, 한 판이 끝나면 숫자가 멈춘 채 0.5초쯤 걸려 까맣게 어두워짐
 /// 어두워져도 띠의 색 비율은 그대로라 다른 게 비치거나 덮은 것과 갈림
-pub fn glow(im: &Rgb, x: i32) -> Option<f32> {
+pub fn glow(im: RgbView<'_>, x: i32) -> Option<f32> {
     let s = im.height as f32 / PANEL.1 as f32;
     let px = |v: i32| (v as f32 * s).round() as i32;
     let v = im.sub(Rect::new(px(if x < 540 { 508 } else { 61 }), px(28), px(30), px(8)));
